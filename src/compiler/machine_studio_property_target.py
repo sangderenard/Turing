@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -255,17 +256,26 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 retrofit_controls.get(control["id"],-1))
 
 
-def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=()):
+def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server=""):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
     add("map_compute_rack", quoted(rack["identity"]))
     if matrix := rack.get("video_matrix"):
         buffers = [matrix["buffers"][feed] for feed in ("player", "studio")]
+        if map_video := matrix.get("map_video"):
+            if (map_video["format"] != "DVI-D" or not map_server or
+                    not map_video["from"].startswith(map_server.rsplit("/", 1)[0] + "/")):
+                raise ValueError("Map video must originate on the House Map Server's DVI output")
+            if not map_video["to"].startswith(matrix["board"].rsplit("/", 1)[0] + "/"):
+                raise ValueError("Map DVI must connect to the placed Video Mixer")
+            buffers.append(matrix["buffers"]["map"])
         settings = [part["circuit"]["boards"][0]["chips"][0]["settings"] for part in buffers]
-        if settings[0] != settings[1] or settings[0]["slots"] < 2 or settings[0]["keep"] != 0:
+        if any(setting != settings[0] for setting in settings) or settings[0]["slots"] < 2 or settings[0]["keep"] != 0:
             raise ValueError("Live video requires matching lossless double buffers")
-        add("map_video_matrix", quoted(matrix["board"]), *(quoted(part["board"]) for part in buffers),
+        add("map_video_matrix", quoted(matrix["board"]), *(quoted(part["board"]) for part in buffers[:2]),
             settings[0]["slots"])
+        if map_video:
+            add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
     for placement, machine in rack["boards"].items():
         chips = [chip for card in machine["boards"] for chip in card["chips"]]
         phong = machine["name"] == "phong-renderer"
@@ -465,6 +475,7 @@ def _bake_generator_engine(destination: Path) -> Path:
         command = [sys.executable, "-m", "PyInstaller", "--onedir", "--name", "generator-engine",
                    "--workpath", str(scratch / "work"), "--distpath", str(scratch / "dist"),
                    "--specpath", str(scratch), "--paths", str(turing),
+                   "--collect-submodules", "pkg_resources._vendor",
                    "--add-data", f"{turing / 'src' / 'common'}:src/common",
                    "--add-data", f"{turing / 'configs'}:configs"]
         for module in ("torch", "tensorflow", "IPython", "matplotlib", "pytest"):
@@ -472,6 +483,22 @@ def _bake_generator_engine(destination: Path) -> Path:
         subprocess.run([*command, str(worker.resolve())], cwd=scratch, check=True)
         shutil.copytree(scratch / "dist" / "generator-engine", destination, dirs_exist_ok=True)
     return destination / ("generator-engine.exe" if os.name == "nt" else "generator-engine")
+
+
+def _package_static_file(source, destination):
+    """Share immutable package inputs on the same drive, including across install moves."""
+    destination = Path(destination)
+    pending = destination.with_name(destination.name+".packaging")
+    pending.unlink(missing_ok=True)
+    try:
+        try:
+            os.link(source,pending)
+        except OSError:
+            shutil.copy2(source,pending)
+        pending.replace(destination)
+    finally:
+        pending.unlink(missing_ok=True)
+    return os.fspath(destination)
 
 
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
@@ -509,6 +536,12 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                         dirs_exist_ok=True, ignore=shutil.ignore_patterns("compiler-work", "*.pdb", "*.lib"))
     if data.get("workbench_panels") == "workbench":
         shutil.copytree(manifest.parent/"workbench",out/"workbench",dirs_exist_ok=True)
+    if curtains := data.get("curtain_poses"):
+        name = "curtain-poses.npz"
+        if curtains["file"] != name:
+            raise ValueError("Unexpected curtain pose product")
+        shutil.copyfile(manifest.parent / name, out / name)
+        (out / "curtain-poses.json").write_text(json.dumps(curtains, indent=2),encoding="utf-8")
     if optics := data.get("camera_optics"):
         _package_camera_optics(optics,out)
     if heads := data.get("camera_heads"):
@@ -812,6 +845,14 @@ void main() {""")
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
         if clearance := data.get("edit_clearance"):
             add("map_edit_clearance",quoted(clearance))
+        if curtains := data.get("curtain_poses"):
+            with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
+                has_fabric_card = any(key.startswith("config-") for key in archive.files)
+            if has_fabric_card:
+                from tools.build_spring_nodus_row import stage_native_law
+
+                library,entry = stage_native_law(out/"curtain-fabric")
+                add("map_curtain_solver",quoted(library.relative_to(out).as_posix()),quoted(entry))
         _package_tone_tables(data, out, tone_table, add, quoted)
         if programmer := data.get("chip_programmer"):
             canvas = programmer["canvas"]
@@ -838,6 +879,13 @@ void main() {""")
                         add("map_socketed_board",quoted(notebook["board"]),quoted(socket[0].as_posix()))
                 else:
                     add("map_programmer_notebook",*package)
+            if math_notebook := programmer.get("math_notebook"):
+                path = Path(math_notebook)
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid math notebook path {path}")
+                (out / path).parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(manifest.parent / path,out / path)
+                add("map_programmer_math_notebook",quoted(path.as_posix()))
         if order := data.get("fabricator_panel_order"):
             paths = [Path(order[key]) for key in ("class", "descriptor", "manifest")]
             for path in paths:
@@ -900,12 +948,54 @@ void main() {""")
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")
             add("map_walk_board", quoted(walking["board"]), quoted(chip["source"]))
             if ai := walking.get("ai"):
-                link=ai["fiber"]
-                if (link["transport"]!="nodus-fifo" or
-                        not link["from"].startswith(ai["board"].removesuffix(".main")+".control_out.") or
-                        not link["to"].startswith(walking["board"].removesuffix(".walk_board")+".ai_input.")):
-                    raise ValueError("AI control must connect to the Walk / Collide input over fiber")
-                add("map_walk_ai",quoted(ai["board"]))
+                source = ai["board"].removesuffix(".main") + ".control_out."
+                target = walking["board"].removesuffix(".walk_board") + ".ai_input."
+                receiver = ai.get("receiver_board")
+                links = [(ai["fiber"], source, target)]
+                if receiver:
+                    owner = data["game_io"]["part"].rsplit("/", 1)[0]
+                    if receiver != f"{owner}/game-io.board":
+                        raise ValueError("The AI receiver must be on the placed Game I/O board")
+                    panel = receiver.removesuffix(".board")
+                    links = [(ai["fiber"], source, panel + ".ai_in."),
+                             (ai["receiver_fiber"], panel + ".ai_out.", target)]
+                for link, origin, destination in links:
+                    if (link["transport"] != "nodus-fifo" or not link["from"].startswith(origin) or
+                            not link["to"].startswith(destination)):
+                        raise ValueError("AI control fibers must connect the authored AI, Game I/O and Walk ports")
+                add("map_walk_ai", quoted(ai["board"]), *((quoted(receiver),) if receiver else ()))
+            if resident_rack := data.get("resident_rack"):
+                resident, avatar = (resident_rack[key] for key in ("resident", "avatar_projector"))
+                bridge = resident_rack["bridge"]
+                service = resident_rack.get("service_board")
+                from ipaddress import IPv4Address
+                wire = {link["jacket"].rsplit("/", 1)[-1]: link for link in data["fiber_backbone"]}
+                links = [("resident_order", resident, walking["board"]),
+                         ("resident_receipt", walking["board"], resident),
+                         ("resident_avatar", walking["board"], avatar)]
+                if service:
+                    links.extend([("resident_service_request", resident, service),
+                                  ("resident_service_response", service, resident)])
+                for name, a, b in links:
+                    link = wire[name]
+                    if (link["transport"] != "nodus-fifo" or not link["duplex"] or
+                            not link["from"].startswith(a.rsplit("/", 1)[0] + "/") or
+                            not link["to"].startswith(b.rsplit("/", 1)[0] + "/")):
+                        raise ValueError(f"Incorrect resident rack optical link {name}")
+                    add("map_resident_cable", quoted(name), quoted(link["jacket"] + ".tx"))
+                card, = (route["chip"].removesuffix("_rest") for route in data["rest_routes"]
+                         if route["interface"] == bridge)
+                add("map_resident_rack", quoted(resident), quoted(avatar), quoted(card),
+                    int(IPv4Address(bridge["ip"])), int(bridge["loopback"].rsplit(":", 1)[1]))
+                if service:
+                    paths = [Path(resident_rack[key]) for key in ("class", "descriptor")]
+                    for path in paths:
+                        if path.is_absolute() or ".." in path.parts:
+                            raise ValueError(f"Invalid SpeakToMe Bridge package path {path}")
+                        target = out / path
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(manifest.parent / path, target)
+                    add("map_resident_service", quoted(service), *(quoted(path.as_posix()) for path in paths))
         if view_rack:
             boards = (blueprint["board"], data["walk_machine"]["board"], view_rack["camera"], view_rack["geometry-filter"])
             desk, walk_box, camera, filter_box = (board.rsplit("/", 1)[0]+"/" for board in boards)
@@ -919,7 +1009,8 @@ void main() {""")
                     raise ValueError(f"Incorrect resident rack optical link {line}")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
-            _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()))
+            _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
+                             data.get("map_machine", {}).get("board", ""))
             if light:
                 thermal = light["thermal"]
                 if tuple(thermal["outputs"]) != ("temperature_next",):
@@ -942,6 +1033,16 @@ void main() {""")
                     not any(link["to"] == board.removesuffix(".main")+".view.flange" for board in rack["boards"])):
                     raise ValueError("The Camera fiber must terminate on the placed Phong renderer")
                 add("map_compute_phong_glyphs", *phong_glyphs)
+                images = [(route, endpoint) for route in data.get("rest_routes", ())
+                          for endpoint in route["manifest"]["endpoints"]
+                          if route["manifest"]["machine"] == "phong-renderer" and endpoint["path"] == "/images/spool"]
+                if images:
+                    (route, endpoint), = images
+                    if (endpoint["method"], endpoint["type"], endpoint["to"]) != ("PUT", "i64", "resolve.image_3"):
+                        raise ValueError("Phong Ethernet image spool must feed input 3")
+                    interface = route["interface"]
+                    add("map_compute_phong_network", quoted(route["chip"].removesuffix("_rest")),
+                        quoted(interface["ip"]), int(interface["loopback"].rsplit(":", 1)[1]))
         _package_table_modes(data, add, quoted)
     physics = data["native_physics"]
     if physics["abi"] != "f64-input-output-arrays":
@@ -1008,7 +1109,7 @@ void main() {""")
         if program.name not in {"generator-engine","generator-engine.exe"} or not program.is_file():
             raise ValueError("Expected the Engine Sim generator executable and its runtime directory")
         if program.parent!=package:
-            shutil.copytree(program.parent,package,dirs_exist_ok=True)
+            shutil.copytree(program.parent,package,dirs_exist_ok=True,copy_function=_package_static_file)
         owners[generator["flywheel"]]=next_pose
         add("generator_engine",next_pose,*generator["shaft_at"],*generator["crank_axis"],
             quoted(f"generator-engine/{program.name}"),quoted(generator["engine"]))
@@ -1036,12 +1137,13 @@ void main() {""")
         right, up, normal = door["axes"]
         add("door",quoted(door["name"]),*door["center"],door["width_m"],door["initial_deg"],door["open_deg"],0)
         add("hinge",next_pose,*(-value for value in up),*door["hinge"])
-        add("cabinet_leaf",*right,*up,*normal,door["height_m"])
+        add("cabinet_leaf",*right,*up,*normal,door["height_m"],int(door.get("paper_service",False)))
         owners.update(dict.fromkeys(door["members"],next_pose))
         next_pose += 1
     chassis_poses = []
     shifted_controls = {}
     retrofit_controls = {}
+    inventory_images = {}
     if data.get("map_machine"):
         from .abstract_ui_tools import InventoryItem
 
@@ -1052,6 +1154,8 @@ void main() {""")
             add("inventory_workbench", *workbench)
         if notebook := data.get("workbench_notebook"):
             add("workbench_notebook", *notebook)
+        if terminal := data.get("fabricator_terminal"):
+            add("fabricator_terminal",*terminal["keyboard"],*terminal["monitor"])
         if circuit := data.get("workbench_circuit"):
             add("workbench_circuit", *circuit["position"])
             for part in circuit["types"]:
@@ -1081,8 +1185,27 @@ void main() {""")
                 *entry["position"], *entry["normal"], entry["radius"],
                 int(entry.get("requires_tool", not item.is_tool)), int(entry.get("lead", False)),
                 quoted(entry.get("power_target", "")))
+            if preview_placements := entry.get("preview_placements"):
+                key = tuple(preview_placements)
+                preview = inventory_images.setdefault(key, f"inventory/{index}.pir")
+                add("inventory_image", index, quoted(preview))
+            elif preview := entry.get("preview"):
+                target = out / preview
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.resolve() != (manifest.parent / preview).resolve():
+                    shutil.copyfile(manifest.parent / preview, target)
+                add("inventory_image", index, quoted(preview))
             for grip in entry.get("grips", ()):
                 add("inventory_grip", index, *grip["position"], *grip["normal"], grip["radius"])
+            if entry.get("override_socket") or entry.get("override_card"):
+                offset = entry.get("override_socket",{}).get("card_offset_m",(0.,0.,0.))
+                add("inventory_override",index,quoted(entry["override_interface"]),quoted(entry.get("fabrication_key","")),
+                    int(bool(entry.get("override_socket"))),*offset)
+            if material := entry.get("construction_material"):
+                count = entry["construction_quantity"]
+                if type(count) is not int or count <= 0:
+                    raise ValueError(f"Invalid construction stock for {entry['part']}")
+                add("construction_material", index, quoted(material), count)
             if entry.get("workpiece"):
                 add("inventory_workpiece", index, *entry["rest_origin"])
             if bounds := entry.get("portable_bounds"):
@@ -1204,11 +1327,66 @@ void main() {""")
             add("tone_segment", next_pose, quoted(part.rsplit("/", 1)[0]), segment["slot"], segment["segment"])
             next_pose += 1
     chassis_base_poses = set()
+    if wifi := data.get("printer_wifi"):
+        owners[wifi["antenna"]] = next_pose
+        add("printer_wifi_antenna",next_pose,wifi["travel_m"])
+        next_pose += 1
+    if not standalone_walk:
+        for field, record in (("printer_wifi","map_printer_wifi"),("paper_printer_wifi","map_paper_wifi")):
+            if wifi := data.get(field):
+                add(record,wifi["slots"],*(quoted(plug) for plug in wifi["plugs"]))
+                for board in wifi["boards"]:
+                    path = Path(board["descriptor"])
+                    if path.is_absolute() or ".." in path.parts:
+                        raise ValueError("Invalid printer Wi-Fi board package")
+                    (out / path).parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copyfile(manifest.parent / path,out / path)
+                    add(record+"_board",quoted(board["owner"]),quoted(path.as_posix()))
+                if laser := wifi.get("laser"):
+                    path = Path(laser["descriptor"])
+                    if path.is_absolute() or ".." in path.parts:
+                        raise ValueError("Invalid office laser board package")
+                    (out / path).parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copyfile(manifest.parent / path,out / path)
+                    add("map_paper_laser",quoted(laser["owner"]),quoted(path.as_posix()),
+                        int(laser.get("separator_pad",False)))
+                    add("paper_output",quoted(wifi["tray"]))
+                    catalogue = manifest.parent / "blueprint-library" / "paper-catalogue.json"
+                    if catalogue.is_file():
+                        for sheet in json.loads(catalogue.read_bytes()):
+                            document = Path(sheet["document"])
+                            if document.name != sheet["document"] or document.suffix != ".svg":
+                                raise ValueError("Invalid printable schematic")
+                            add("paper_sheet",quoted(sheet["label"]),quoted((Path("blueprint-library") / document).as_posix()),
+                                int("construction" in sheet))
+                            if construction := sheet.get("construction"):
+                                for material, count in construction["materials"].items():
+                                    if not material or type(count) is not int or count <= 0:
+                                        raise ValueError("Invalid construction sheet material requirement")
+                                    add("paper_material", quoted(material), count)
+                                add("paper_tool", quoted(construction["required_tool"]))
+                                for part in construction["parts"]:
+                                    add("paper_ghost_box", *part["at_m"], *part["half_m"])
+    receivers = data.get("game_io", {}).get("ai_receivers", ()) if data.get("map_machine") else ()
+    if receivers:
+        if len(receivers) != 2 or {plug["actor"] for plug in receivers} != {"resident", "player"}:
+            raise ValueError("Game I/O needs distinct resident and player receiver plugs")
+        for plug in receivers:
+            part = plug["part"]
+            if not plug["inserted"] or part in owners:
+                raise ValueError("Game I/O receiver plugs must have unique seated parts")
+            owners[part] = next_pose
+            next_pose += 1
     for index,pose,members in chassis_poses:
         poses = sorted({owners.setdefault(part,pose) for part in members})
         if pose in poses:
             chassis_base_poses.add(pose)
         add("inventory_chassis_poses",index,*poses)
+    resident = data.get("resident", {}).get("placement")
+    if resident and data.get("resident_rack") and not standalone_walk:
+        owners[resident] = next_pose
+        add("resident", next_pose)
+        next_pose += 1
     garden = data.get("garden_play") if data.get("map_machine") else None
     terrain = {}
     if garden:
@@ -1358,6 +1536,8 @@ void main() {""")
             owners[card]=next_pose
             next_pose+=1
         add("game_io",*game_io["at"],*(owners[card] for card in game_io["cards"]))
+        for plug in receivers:
+            add("game_receiver", quoted(plug["actor"]), owners[plug["part"]], *plug["at"])
     if (weather := data.get("property_services", {}).get("weather")) and data.get("map_machine"):
         boards=weather.get("boards", {})
         if boards:
@@ -1417,6 +1597,10 @@ void main() {""")
 
     add("sun", *data["sun"]["direction"], *data["sun"]["color_linear"])
     material_ids = assets["material_index"]
+    with (out / "inventory-materials.txt").open("w", encoding="utf-8") as catalogue:
+        for name, material in material_ids.items():
+            catalogue.write(f"{json.dumps(name)} {material}\n")
+
     if phong_glyphs:
         add("phong_led", material_ids["rack_led_blue"])
     if screen := data.get("light_profile_display"):
@@ -1436,7 +1620,7 @@ void main() {""")
         src_library = manifest.parent / "blueprint-library"
         library = out / "blueprint-library"
         if src_library != library:
-            shutil.copytree(src_library, library, dirs_exist_ok=True)
+            shutil.copytree(src_library, library, dirs_exist_ok=True,copy_function=_package_static_file)
             shutil.copy2(manifest.parent / "blueprint-projection.bmp", out / "blueprint-projection.bmp")
         (out / "fiber-backbone.json").write_text(json.dumps(data["fiber_backbone"], indent=2), encoding="utf-8")
         cards = json.loads((library / "catalog.json").read_text(encoding="utf-8"))
@@ -1488,10 +1672,13 @@ void main() {""")
     visibility_members = []
     occluders = []
     vertex_count = 0
-    resident = data.get("resident", {}).get("placement")
     sheet_meshes = {item["sheet_mesh"]["part"]:item["sheet_mesh"]
                     for item in data.get("inventory_parts",()) if "sheet_mesh" in item}
     mounted_models = set(data.get("mounted_mesh_models",data.get("mounted_pcb_models",())))
+    print_catalogue = []
+    print_parts = data.get("printer_meshes",{})
+    inventory_placements = {index for selection in inventory_images for index in selection}
+    image_ranges = {}
     with (out / "geometry.f32").open("wb") as geometry_out:
         def mesh_range(offset, count, *, reservation=0, owner=None):
             nonlocal vertex_count
@@ -1513,8 +1700,8 @@ void main() {""")
                 vertex_count += reservation or len(vertices)
             return shapes[key]
 
-        for offset, count, name, part, axes, translation, *readout in data["placements"]:
-            if resident and part == resident:
+        for placed, (offset, count, name, part, axes, translation, *readout) in enumerate(data["placements"]):
+            if resident and part == resident and part not in owners:
                 continue
             sheet = sheet_meshes.get(part)
             pcb_room = (3 << (count//9).bit_length()) if part in mounted_models else 0
@@ -1525,6 +1712,10 @@ void main() {""")
             else:
                 first,center,mid,half = mesh_range(offset,count)
             detail = readout[2] if len(readout) > 2 else None
+            if str(placed) in print_parts:
+                mesh_offset,mesh_count = detail if detail else (offset,count)
+                mesh_first,*_ = mesh_range(mesh_offset,mesh_count)
+                print_catalogue.append([print_parts[str(placed)],mesh_first,mesh_count//3,axes])
             material = material_ids[name]
             base = material * pbr["floats_per_record"]
             transmission, opacity = pbr["data"][base + 5], pbr["data"][base + 7]
@@ -1550,6 +1741,17 @@ void main() {""")
                 low = np.minimum(mid-half,dense_mid-dense_half)
                 high = np.maximum(mid+half,dense_mid+dense_half)
                 mid,half = (low+high)*.5,(high-low)*.5
+            if placed in inventory_placements:
+                frame = np.asarray(axes)
+                transform = np.eye(4,dtype="<f4")
+                transform[:3,:3] = frame.T
+                transform[:3,3] = translation
+                center = mid @ frame + translation
+                scale = half @ np.abs(frame)
+                image_ranges[placed] = (
+                    dense_first if detail else first, (detail[1] if detail else count)//3, material,
+                    transform.ravel(order="F"), center-scale, center+scale,
+                )
             if len(readout) > 1 and readout[1] == 1:
                 # A ray probe uses one triangle from the same mounted mesh the
                 # raster reads from the drive. Keep it in the mesh's local frame.
@@ -1590,6 +1792,83 @@ void main() {""")
                     # The origin and local corners come from the same float
                     # vertices and instance transform uploaded by the renderer.
                     occluders.append([*world_center, *(half[:,None]*frame).ravel()])
+        if curtains := data.get("curtain_poses"):
+            with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
+                triangles = archive["triangles"]
+                baked = {}
+                for track in curtains["tracks"]:
+                    if "pull" not in track:
+                        continue  # Older exports already include the static posed panels.
+                    key = track["vertices"]
+                    if key not in baked:
+                        positions = archive[key]
+                        points = positions[:,triangles]
+                        edges_a = points[:,:,1] - points[:,:,0]
+                        edges_b = points[:,:,2] - points[:,:,0]
+                        normals = np.cross(edges_a,edges_b)
+                        shared = np.zeros_like(positions)
+                        for corner in triangles.T:
+                            np.add.at(shared,(slice(None),corner),normals)
+                        lengths = np.linalg.norm(shared,axis=2,keepdims=True)
+                        if not np.isfinite(positions).all() or np.any(lengths<=0):
+                            raise ValueError("Curtain frames require finite, nondegenerate cloth triangles")
+                        shared /= lengths
+                        front = np.concatenate((positions+.0004*shared,shared),axis=2)
+                        back = np.concatenate((positions-.0004*shared,-shared),axis=2)
+                        frames = np.concatenate((front[:,triangles],back[:,triangles[:,::-1]]),axis=1)
+                        name = f"curtain-{len(baked)}.f32"
+                        frames.tofile(out / name)
+                        baked[key] = name,frames.reshape(len(frames),-1,6)
+                    name,frames = baked[key]
+                    opened,closed = track["open_frame"],track["close_frame"]
+                    if not 0 < opened < closed or closed+1 != len(frames):
+                        raise ValueError("Curtain bake is missing its opening or closing interval")
+                    initial = opened if track["opened"] else 0
+                    positions = frames[initial,:,:3]
+                    axes,at = track["axes"],track["center_m"]
+                    first,count = vertex_count,len(positions)
+                    material = material_ids[track["material"]]
+                    base = material * pbr["floats_per_record"]
+                    opaque = pbr["data"][base + 7] >= .999 and pbr["data"][base + 5] <= 0
+                    frames[initial].tofile(geometry_out)
+                    add("instance",first,count,material,0,int(opaque),*positions.mean(axis=0),*at,
+                        *(lane for axis in axes for lane in axis),-1,0)
+                    add("curtain",quoted(name),track["fps"],opened,closed,initial,*track["pull"]["center_m"])
+                    if f"config-{key}" in archive:
+                        rail = track["rail"]
+                        scope = rail.rpartition("/")[0]
+                        socket = indexes[scope+"/draw-curtain.card_socket"]
+                        topology = f"{name}.topology"
+                        target = f"{name}.rail"
+                        archive[f"config-{key}"].astype("<f8").tofile(out / topology)
+                        rail_frames = archive[f"rail-{key}"].reshape(len(frames),-1,3)
+                        np.concatenate((rail_frames,archive[key]),axis=2).astype("<f8").tofile(out / target)
+                        triangle_file = f"{name}.faces"
+                        triangles.astype("<u4").tofile(out / triangle_file)
+                        add("curtain_override",socket,quoted(topology),quoted(target),quoted(triangle_file),
+                            len(triangles),archive[f"rail-{key}"].shape[2]*archive[f"rail-{key}"].shape[3])
+                    vertex_count += count
+                    if view_rack:
+                        group = track["rail"].rpartition("/")[0]
+                        if group not in visibility_groups:
+                            visibility_groups[group] = (len(visibility_groups),set())
+                        visibility_members.append(visibility_groups[group][0])
+                        motion = frames[...,:3].reshape(-1,3)
+                        world = motion @ np.asarray(axes) + at
+                        mid = (world.min(axis=0)+world.max(axis=0))*.5
+                        bounds.append([*mid,float(np.linalg.norm(world-mid,axis=1).max()),1.])
+                        visibility_layout.append([first,count,0,0,0,material,*at,
+                                                  *(lane for axis in axes for lane in axis)])
+    for selection, path in inventory_images.items():
+        target = out / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        parts = [image_ranges[placed] for placed in selection]
+        low = np.min([part[4] for part in parts],axis=0)
+        high = np.max([part[5] for part in parts],axis=0)
+        with target.open("wb") as preview:
+            preview.write(struct.pack("<4sI6f",b"PIR1",len(parts),*low,*high))
+            for first,count,material,transform,_,_ in parts:
+                preview.write(struct.pack("<III16f",first,count,material,*transform))
     add("vertices", vertex_count)
     if blueprint:
         mesh_bytes = (out / "geometry.f32").stat().st_size
@@ -1615,6 +1894,8 @@ void main() {""")
             for label in data.get("geometry_excluded_labels", []):
                 stream.write(quoted(label)+"\n")
     target = out / "studio-property.sdl.txt"
+    if print_catalogue:
+        (out / "printer-catalogue.json").write_text(json.dumps(print_catalogue,ensure_ascii=False),encoding="utf-8")
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target
 

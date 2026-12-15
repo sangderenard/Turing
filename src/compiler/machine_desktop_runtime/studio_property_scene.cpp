@@ -4,6 +4,7 @@
 #include "studio_blueprint_machine.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -98,6 +99,14 @@ void Door::update(double dt, std::vector<Mat>& poses) {
     }
 }
 
+int Curtain::sample() const { return static_cast<int>(std::round(frame)); }
+
+void Curtain::step(double dt) {
+    if (target_open && frame == close_frame) frame = 0.;
+    const auto target = target_open ? open_frame : frame < open_frame ? 0 : close_frame;
+    frame += std::clamp(target-frame,-fps*dt,fps*dt);
+}
+
 static void collision_record(WalkWorld& state, const std::string& key, std::istream& row) {
     if (key == "surface") {
         Support surface{};
@@ -147,7 +156,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         if (!(row >> key)) continue;
         if (key.starts_with("map_")) {
             if (safety) continue;
-            if (standalone_still && (key.starts_with("map_programmer") || key == "map_panel_order" ||
+            if (standalone_still && (key.starts_with("map_programmer") || key.starts_with("map_printer_wifi") || key == "map_panel_order" ||
                                      key.starts_with("map_sheet_") || key.starts_with("map_tone"))) continue;
             if (key == "map_machine" && !map_machine) map_machine = std::make_unique<MapMachine>();
             if (!map_machine) throw std::runtime_error("Map data was supplied without a placed machine");
@@ -227,6 +236,15 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             row >> device.position;
             for (auto& pose:device.cards) row >> pose;
             if (!row) throw std::runtime_error("Invalid game I/O rack");
+        } else if (key=="game_receiver" && game_io) {
+            std::string actor;
+            GameIo::Receiver receiver;
+            if (!(row>>std::quoted(actor)>>receiver.pose>>receiver.at) ||
+                (actor!="resident" && actor!="player") || receiver.pose<=0)
+                throw std::runtime_error("Invalid Game I/O receiver");
+            auto& slot=game_io->receivers[actor=="resident"?0:1];
+            if (slot.pose) throw std::runtime_error("Duplicate Game I/O receiver");
+            slot=receiver;
         } else if (key=="roof_weather") {
             auto& weather=roof_weather.emplace();
             row >> weather.bottom >> weather.top >> weather.ground_eye >> weather.roof_eye;
@@ -364,6 +382,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             auto& door = state.doors.back();
             row >> door.right >> door.up >> door.normal >> door.cabinet_height;
             if (!row || door.cabinet_height <= 0.) throw std::runtime_error("Invalid cabinet door surface");
+            row >> door.paper_service;
         } else if (key == "track" && !state.doors.empty()) {
             auto& door = state.doors.back();
             row >> door.pose >> door.panels >> track_rows;
@@ -442,6 +461,53 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
                 throw std::runtime_error("Invalid portable equipment wall bracket");
             inventory_parts[item].portable_wall=rear;
         }
+        else if (key=="construction_material") {
+            std::size_t item{};
+            std::string material;
+            int quantity{};
+            if (!(row>>item>>std::quoted(material)>>quantity) || item>=inventory_parts.size() ||
+                material.empty() || quantity<=0)
+                throw std::runtime_error("Invalid wall construction stock");
+            inventory_parts[item].construction_material=std::move(material);
+            inventory_parts[item].construction_quantity=quantity;
+        }
+        else if (key == "inventory_image") {
+            std::size_t index{};
+            std::string source;
+            if (!(row >> index >> std::quoted(source)) || index >= inventory_parts.size())
+                throw std::runtime_error("Invalid inventory image source");
+            inventory_parts[index].image_mesh = folder / std::filesystem::u8path(source);
+        }
+        else if (key == "paper_output") {
+            if (!(row >> std::quoted(paper_output))) throw std::runtime_error("Invalid office printer output");
+        }
+        else if (key == "paper_sheet") {
+            auto& sheet = paper_sheets.emplace_back();
+            std::string path;
+            if (!(row >> std::quoted(sheet.label) >> std::quoted(path) >> sheet.construction))
+                throw std::runtime_error("Invalid printed schematic");
+            sheet.document = folder / std::filesystem::u8path(path);
+        }
+        else if (key == "paper_ghost_box") {
+            if (paper_sheets.empty() || !paper_sheets.back().construction)
+                throw std::runtime_error("Construction geometry needs a build sheet");
+            auto& [center,half] = paper_sheets.back().boxes.emplace_back();
+            if (!(row >> center >> half) || std::ranges::any_of(half,[](double value) { return !(value > 0.); }))
+                throw std::runtime_error("Invalid build sheet part");
+        }
+        else if (key=="paper_material") {
+            std::string material;
+            int quantity{};
+            if (paper_sheets.empty() || !paper_sheets.back().construction ||
+                !(row>>std::quoted(material)>>quantity) || material.empty() || quantity<=0 ||
+                !paper_sheets.back().materials.emplace(material,quantity).second)
+                throw std::runtime_error("Invalid build sheet materials");
+        }
+        else if (key=="paper_tool") {
+            if (paper_sheets.empty() || !paper_sheets.back().construction ||
+                !(row>>std::quoted(paper_sheets.back().tool)) || paper_sheets.back().tool!="screwdriver")
+                throw std::runtime_error("Invalid build sheet tool");
+        }
         else if (key == "inventory_workbench") {
             Vec mount;
             if (!(row >> mount)) throw std::runtime_error("Invalid workbench mount");
@@ -451,6 +517,14 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             Vec location;
             if (!(row >> location)) throw std::runtime_error("Invalid workbench notebook position");
             workbench_notebook = location;
+        }
+        else if (key == "fabricator_terminal") {
+            auto& terminal = fabricator_terminal.emplace();
+            if (!(row >> terminal[0] >> terminal[1])) throw std::runtime_error("Invalid Fabricator terminal placement");
+        }
+        else if (key == "printer_wifi_antenna") {
+            if (!(row >> printer_antenna_pose >> printer_antenna_travel) || printer_antenna_pose < 1 || printer_antenna_travel <= 0.)
+                throw std::runtime_error("Invalid bench printer antenna pose");
         }
         else if (key == "workbench_circuit") {
             auto& book = circuit_sketchbook.emplace();
@@ -696,6 +770,18 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
                 throw std::runtime_error("Invalid tray print template");
             inventory_parts[index].print_template = true;
         }
+        else if (key == "inventory_override") {
+            std::size_t index{};
+            bool socket{};
+            row >> index;
+            auto& part = inventory_parts.at(index);
+            row >> std::quoted(part.override_interface) >> std::quoted(part.fabrication_key) >> socket;
+            part.override_socket = socket;
+            part.override_card = !socket;
+            row >> part.override_offset;
+            if (!row || part.override_interface.empty() || (!socket && part.fabrication_key.empty()))
+                throw std::runtime_error("Invalid simulation card inventory part");
+        }
         else if (key == "inventory_programmer_socket") {
             std::size_t index{};
             int site{};
@@ -853,6 +939,54 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
                 throw std::runtime_error("Invalid Phong profile segment");
             for (int i = 0; i < 3; ++i) placement.transform[12+i] = float(translation[i]);
             placements.push_back(placement);
+        } else if (key == "curtain" && !placements.empty()) {
+            const auto& placement = placements.back();
+            auto& motion = state.curtains.emplace_back();
+            auto& mesh = curtain_meshes.emplace_back();
+            row >> std::quoted(name) >> motion.fps >> motion.open_frame >> motion.close_frame >> mesh.sample >> motion.pull;
+            const auto product = std::filesystem::path(name);
+            if (!row || product != product.filename() || !placement.count || !std::isfinite(motion.fps) ||
+                motion.fps <= 0. || motion.open_frame <= 0 || motion.close_frame <= motion.open_frame ||
+                (mesh.sample != 0 && mesh.sample != motion.open_frame))
+                throw std::runtime_error("Invalid curtain pose track");
+            mesh.first = placement.first;
+            mesh.capacity = placement.count;
+            motion.frame = mesh.sample;
+            motion.target_open = mesh.sample == motion.open_frame;
+            std::ifstream input(path.parent_path()/product,std::ios::binary | std::ios::ate);
+            const auto count = (static_cast<std::size_t>(motion.close_frame)+1)*mesh.capacity*6;
+            const auto size = count*sizeof(float);
+            if (!input || input.tellg() != static_cast<std::streamoff>(size))
+                throw std::runtime_error("Incomplete curtain pose product");
+            mesh.frames.resize(count);
+            if (!input.seekg(0).read(reinterpret_cast<char*>(mesh.frames.data()),size))
+                throw std::runtime_error("Cannot read curtain pose product");
+        } else if (key == "curtain_override" && !state.curtains.empty()) {
+            auto& motion = state.curtains.back();
+            std::string config,rails,faces;
+            std::size_t socket{}, face_count{};
+            row >> socket >> std::quoted(config) >> std::quoted(rails) >> std::quoted(faces)
+                >> face_count >> motion.nodes_per_leaf;
+            if (!row || !inventory_parts.at(socket).override_socket || motion.nodes_per_leaf < 4 ||
+                motion.nodes_per_leaf > 256 || face_count*6 != curtain_meshes.back().capacity)
+                throw std::runtime_error("Invalid cloth card mount or topology");
+            motion.socket = socket;
+            const auto load = [&](auto& data, const std::string& filename, std::size_t count) {
+                const auto product = std::filesystem::path(filename);
+                if (product != product.filename()) throw std::runtime_error("Invalid fabric product name");
+                std::ifstream file(path.parent_path()/product,std::ios::binary | std::ios::ate);
+                const auto bytes = count*sizeof(typename std::decay_t<decltype(data)>::value_type);
+                if (!file || file.tellg() != static_cast<std::streamoff>(bytes))
+                    throw std::runtime_error("Incomplete fabric product");
+                data.resize(count);
+                if (!file.seekg(0).read(reinterpret_cast<char*>(data.data()),bytes))
+                    throw std::runtime_error("Cannot read fabric product");
+            };
+            load(motion.configuration,config,8*256*38);
+            load(motion.rails,rails,(motion.close_frame+1)*motion.nodes_per_leaf*12);
+            load(motion.faces,faces,face_count*3);
+            if (*std::max_element(motion.faces.begin(),motion.faces.end()) >= motion.nodes_per_leaf*2)
+                throw std::runtime_error("Invalid fabric face index");
         } else if (key == "mesh_detail" && !placements.empty()) {
             auto& placement = placements.back();
             if (placement.detail_count) throw std::runtime_error("Duplicate dense mesh for a placement");
@@ -1065,17 +1199,22 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
     state.load_physics(folder / std::filesystem::u8path(dll), entry);
     if (map_machine) {
         if (house_power.ready()) map_machine->set_house_power(&house_power);
-        if (map_machine->boot_walk(local_walk)) local_walk.reset();
+        if (!valid_pose(avatar_pose)) throw std::runtime_error("Invalid Resident avatar pose");
+        if (map_machine->boot_walk(local_walk, avatar_pose)) local_walk.reset();
         map_machine->sync_player(walking().position, WalkWorld::eye_height);
+        restore_game_receivers();
         if (!standalone_still) {
             map_machine->boot_inventory(inventory_parts);
-            for (const auto& product:map_machine->saved_socketed_cards(folder)) {
-                const auto item=inventory_parts.size();
-                map_machine->stage_saved_card(product);
-                refresh_programmed_pickup();
-                map_machine->restore_saved_card_slot(item);
+            if (!restore_inventory_custody()) {
+                for (const auto& product:map_machine->saved_socketed_cards(folder)) {
+                    const auto item=inventory_parts.size();
+                    map_machine->stage_saved_card(product);
+                    refresh_programmed_pickup();
+                    map_machine->restore_saved_card_slot(item);
+                }
             }
             load_portable_items();
+            restore_construction();
             sync_inventory_poses();
             step_weather(.25);
         }
@@ -1262,11 +1401,11 @@ std::optional<MapConsoleAction> MapMonitor::aimed_action(const Vec& eye, const V
     return std::nullopt;
 }
 
-int Scene::send(WalkCommand command) {
+int Scene::send(WalkCommand command,bool route_receiver) {
     if (!local_walk) {
         const auto previous = walking().position;
         try {
-            if (const auto result = map_machine->walk(command)) {
+            if (const auto result = map_machine->walk(command,route_receiver)) {
                 const auto& walk = walking();
                 if (std::all_of(walk.position.begin(),walk.position.end(),[](double value) { return std::isfinite(value); }) &&
                     std::isfinite(walk.yaw) && std::isfinite(walk.pitch)) {
@@ -1327,7 +1466,51 @@ const Door* Scene::use() {
 }
 
 bool Scene::move_doors(double dt) {
-    const bool moved = send({WalkOperation::doors, {dt}}) != 0;
+    bool moved = send({WalkOperation::doors, {dt}}) != 0;
+    const auto& curtains = walking().curtains;
+    for (std::size_t i=0; i<curtain_meshes.size(); ++i) {
+        auto& mesh = curtain_meshes[i];
+        const int sample = curtains[i].sample();
+        const auto& curtain = curtains[i];
+        if (!curtain.positions.empty()) {
+            if (mesh.live_revision == curtain.live_revision) continue;
+            mesh.live_revision = curtain.live_revision;
+            moved = true;
+            const auto nodes = curtain.nodes_per_leaf*2;
+            std::vector<Vec> points(nodes), normals(nodes);
+            for (std::size_t v=0; v<nodes; ++v) {
+                const auto index = (v/curtain.nodes_per_leaf*256+v%curtain.nodes_per_leaf)*3;
+                std::copy_n(curtain.positions.begin()+index,3,points[v].begin());
+            }
+            for (std::size_t f=0; f<curtain.faces.size(); f+=3) {
+                const auto a=curtain.faces[f], b=curtain.faces[f+1], c=curtain.faces[f+2];
+                const auto n = cross(points[b]-points[a],points[c]-points[a]);
+                for (auto v : {a,b,c}) normals[v] = normals[v]+n;
+            }
+            for (auto& n : normals) n = unit(n);
+            mesh.vertices.clear();
+            mesh.vertices.reserve(mesh.capacity*6);
+            const auto append = [&](std::uint32_t v,double face) {
+                const auto n = normals[v]*face;
+                const auto p = points[v]+n*.0004;
+                mesh.vertices.insert(mesh.vertices.end(),p.begin(),p.end());
+                mesh.vertices.insert(mesh.vertices.end(),n.begin(),n.end());
+            };
+            for (auto v : curtain.faces) append(v,1.);
+            for (std::size_t f=0; f<curtain.faces.size(); f+=3)
+                for (int j : {2,1,0}) append(curtain.faces[f+j],-1.);
+            mesh.revision = "live-"+std::to_string(mesh.live_revision);
+            mesh.sample = -1;
+            continue;
+        }
+        mesh.live_revision = 0;
+        if (mesh.sample == sample) continue;
+        moved = true;
+        mesh.sample = sample;
+        const auto vertices = std::span(mesh.frames).subspan(std::size_t(sample)*mesh.capacity*6,mesh.capacity*6);
+        mesh.vertices.assign(vertices.begin(),vertices.end());
+        mesh.revision = std::to_string(sample);
+    }
     refresh_fabricator_pickup();
     refresh_print_pickup();
     refresh_programmed_pickup();
@@ -1413,8 +1596,7 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
     }
     if (!map_machine) return false;
     if (control.machine == "nodus.studio.video.matrix" && map_machine->video_matrix()) {
-        map_machine->video_matrix()->select(control.action == "shell_source" ? 0 : 1,steps);
-        return true;
+        return map_machine->video_matrix()->select(control.action == "shell_source" ? 0 : 1,steps);
     }
     if (!steps && control.action == "go" && map_machine->programmer_owner(control.owner)) {
         map_machine->program_notebook(inventory_feedback);
@@ -1595,7 +1777,8 @@ std::optional<std::size_t> Scene::aimed_inventory_part() const {
     };
     for (std::size_t i = 0; i < owners.size(); ++i) {
         const auto& part = inventory_parts[i];
-        if ((part.output_item && (!part.workpiece || bench != i)) || (part.panel_cover && installed[*part.panel_cover])) continue;
+        if ((part.output_item && (!part.workpiece || bench != i)) || (part.panel_cover && installed[*part.panel_cover]) ||
+            (part.override_card && std::find(installed.begin(),installed.end(),i+1) != installed.end())) continue;
         if (part.programmer_socket && !map_machine->programmed_chip_in_socket(part.programmer_socket)) continue;
         if (part.bench_parent && (bench != part.bench_parent || !inventory_workbench)) continue;
         if (owners[i] && !part.panel_cover && !part.cover) {
@@ -1712,14 +1895,19 @@ void Scene::refresh_fabricator_pickup() {
     });
     if (bin == inventory_parts.end()) throw std::runtime_error("The Fabricator has no placed output drawer");
     if (!offer->identity.starts_with("fabricator/output/") || offer->name.empty() || offer->revision.size() != 64 ||
-        offer->revision.find_first_not_of("0123456789abcdef") != std::string::npos ||
-        std::any_of(inventory_parts.begin(),inventory_parts.end(),[&](const InventoryPart& part) {
-            return part.identity == offer->identity;
-        })) throw std::runtime_error("Invalid Fabricator workpiece identity or revision");
+        offer->revision.find_first_not_of("0123456789abcdef") != std::string::npos)
+        throw std::runtime_error("Invalid Fabricator workpiece identity or revision");
+    if (const auto found=std::ranges::find(inventory_parts,offer->identity,&InventoryPart::identity);
+        found!=inventory_parts.end()) {
+        map_machine->reattach_restored_fabricator_pickup(*offer,std::size_t(found-inventory_parts.begin()));
+        return;
+    }
     InventoryPart part;
     part.identity = offer->identity;
     part.label = offer->name;
     part.fabrication_key = offer->revision;
+    if (const auto* drive = std::getenv("NODUS_PROGRAMMER_DISK"))
+        part.image_mesh = std::filesystem::u8path(drive)/"workbench"/"inventory"/(offer->revision+".pim");
     part.pose = -1;
     part.output_item = true;
     part.pickup_bin = static_cast<std::size_t>(bin-inventory_parts.begin());
@@ -1733,12 +1921,21 @@ void Scene::refresh_print_pickup() {
     while (const auto offer = map_machine->next_print_pickup()) {
         const auto& profile = inventory_parts.at(offer->part);
         InventoryPart part;
-        part.identity = profile.identity + "/print/" + std::to_string(offer->serial);
+        auto serial=offer->serial;
+        const auto prefix=profile.identity+"/print/";
+        do {
+            part.identity=prefix+std::to_string(serial++);
+        } while (std::ranges::find(inventory_parts,part.identity,&InventoryPart::identity)!=inventory_parts.end());
         part.label = profile.label;
         part.pose = -1;
         part.output_item = true;
         part.pickup_bin = profile.pickup_bin;
         part.fabrication_key = profile.fabrication_key;
+        part.image_mesh = profile.image_mesh;
+        if (const auto* drive = std::getenv("NODUS_PROGRAMMER_DISK"); drive && part.fabrication_key.size() == 64) {
+            const auto mesh = std::filesystem::u8path(drive)/"workbench"/"inventory"/(part.fabrication_key+".pim");
+            if (std::filesystem::is_regular_file(mesh)) part.image_mesh = mesh;
+        }
         part.printed_from = offer->part;
         inventory_parts.reserve(inventory_parts.size()+1);
         map_machine->register_print_pickup(*offer,inventory_parts.size(),part.fabrication_key);
@@ -1757,6 +1954,7 @@ void Scene::refresh_programmed_pickup() {
     part.pose = -1;
     part.output_item = true;
     part.pickup_bin = profile.pickup_bin;
+    part.image_mesh = profile.image_mesh;
     inventory_parts.reserve(inventory_parts.size()+1);
     map_machine->register_programmed_pickup(inventory_parts.size());
     inventory_parts.push_back(std::move(part));
@@ -1984,6 +2182,8 @@ void Scene::sync_inventory_poses() {
     for (std::size_t i = 0; i < inventory_parts.size(); ++i) {
         const auto& part = inventory_parts[i];
         const auto& mount = part.knob_mount;
+        if (part.override_socket && installed[i])
+            positions[inventory_parts.at(installed[i]-1).pose] = part.override_offset;
         if (!mount) continue;
         const auto parent = *part.bench_parent;
         const auto offset = mount->fitting ? positions.at(mount->fitting) :
@@ -1998,6 +2198,12 @@ void Scene::sync_inventory_poses() {
         positions[mount->shaft] = hardware ? offset : carried;
         positions[mount->cap] = printed ? offset : carried;
         if (mount->pointer) positions[mount->pointer] = printed ? extended : original ? offset : carried;
+    }
+    if (game_io && game_io->swapped) {
+        const auto& receivers=game_io->receivers;
+        for (std::size_t i=0; i<receivers.size(); ++i)
+            if (auto pose=positions.find(receivers[i].pose); pose!=positions.end())
+                pose->second=pose->second+receivers[1-i].at-receivers[i].at;
     }
     const auto turn_cover = [&](int pose,const Mat& transform,const Vec& reference) {
         if (walking().poses.at(pose) == transform) return;
@@ -2034,6 +2240,7 @@ void Scene::sync_inventory_poses() {
         const auto center=((*part.portable_bounds)[0]+(*part.portable_bounds)[1])*.5;
         turn_cover(part.pose,*placement,center);
     }
+    if (printer_antenna_pose >= 0) move_pose(printer_antenna_pose,{0.,map_machine->printer_wifi_associated() ? 0. : -printer_antenna_travel,0.});
 }
 
 bool Scene::use_inventory_part(bool precise) {
@@ -2061,7 +2268,9 @@ bool Scene::use_inventory_part(bool precise) {
             }
         }
         sync_inventory_poses();
-        if (part.chassis) {
+        if (part.override_socket) inventory_feedback = "Spring fabric card removed";
+        else if (part.override_card) inventory_feedback = "Spring fabric card picked up";
+        else if (part.chassis) {
             inventory_feedback = part.label + " carried";
         } else if (part.cover) {
             inventory_feedback = part.booklet ? "Case cover open · Table booklet inside" : "Case cover removed";
@@ -2077,6 +2286,10 @@ bool Scene::use_inventory_part(bool precise) {
         else inventory_feedback = part.tool ? "Driver picked up" : "Screw removed";
     } else if (result == 2) {
         sync_inventory_poses();
+        if (part.override_socket) {
+            inventory_feedback = "Spring fabric card seated";
+            return true;
+        }
         inventory_feedback = part.label + (part.lead ? " reconnected" : " installed");
     }
     else if (result == -1) inventory_feedback = "Equip the Phillips driver";
@@ -2101,7 +2314,8 @@ bool Scene::use_inventory_part(bool precise) {
     else if (result == -5) inventory_feedback = "Reassemble the case before moving the machine";
     else if (result == -6) inventory_feedback = "Return the connected machines to their rack seats first";
     else if (result == -7) inventory_feedback = "Remove the case cover to service the " + part.label;
-    else if (result == -8) inventory_feedback = !part.chip_board.empty() ? "Select firmware for this board" :
+    else if (result == -8) inventory_feedback = part.override_socket ? "Select a compatible simulation card" :
+                                                !part.chip_board.empty() ? "Select firmware for this board" :
                                                 part.knob_mount ? "Select a knob with the matching D-shaped bore" :
                                                 part.cover ? "Select a cover that fits this chassis" :
                                                 part.plate_mount ? "Select a faceplate for this chassis" :
@@ -2131,6 +2345,85 @@ bool Scene::aimed_workbench() const {
 
 bool Scene::aimed_notebook() const {
     return aimed_workbench_surface(walking(),heading(),workbench_notebook,.145);
+}
+
+int Scene::aimed_fabricator_terminal() const {
+    if (!fabricator_terminal || !map_machine || !map_machine->has_office_stock()) return 0;
+    if (aimed_workbench_surface(walking(),heading(),(*fabricator_terminal)[0],.085)) return 1;
+    if (aimed_workbench_surface(walking(),heading(),(*fabricator_terminal)[1],.109)) return 2;
+    return 0;
+}
+
+std::string Scene::print_mesh(std::string_view source,std::string_view key) {
+    auto job = map_machine->prepare_print(source,key);
+    auto& tray = inventory_parts.at(job.part);
+    auto& mesh = sheet_meshes.at(tray.pose);
+    stage_mesh(mesh,job.revision,std::move(job.vertices));
+    tray.label = std::move(job.label);
+    tray.fabrication_key = std::move(job.revision);
+    return map_machine->print_preset("custom");
+}
+
+std::string Scene::list_paper_sheets(std::size_t page) const {
+    constexpr std::size_t count = 7;
+    const auto pages = (paper_sheets.size()+count-1)/count;
+    if (!page || page > pages) return "Use sheets 1 through "+std::to_string(pages);
+    std::ostringstream listing;
+    for (auto index = (page-1)*count; index < std::min(page*count,paper_sheets.size()); ++index)
+        listing << (index+1) << "  " << paper_sheets[index].label << '\n';
+    listing << "Page " << page << '/' << pages << "  ·  sheet NUMBER sends it to the office laser";
+    return listing.str();
+}
+
+const Door* Scene::paper_service_door() const {
+    const auto& doors = walking().doors;
+    const auto door = std::ranges::find(doors,true,&Door::paper_service);
+    return door == doors.end() ? nullptr : &*door;
+}
+
+bool Scene::service_paper_printer() {
+    const auto* door = paper_service_door();
+    if (!door || door->target != door->open || door->value < door->open*.85 ||
+        !map_machine || !map_machine->office_paper_jammed()) return false;
+    const auto& world = walking();
+    const auto hit = door->cabinet_hit(world.eye(),heading(),world.poses.front());
+    if (!hit || *hit > 1.65) return false;
+    using Result = MapMachine::PaperResult;
+    const auto reply = map_machine->office_paper_request(-1,true);
+    inventory_feedback = reply == Result::cleared ? "Jammed sheet removed. Close the printer door."
+                                                  : "The office laser did not acknowledge the cleared paper path.";
+    return true;
+}
+
+std::string Scene::print_paper_sheet(std::size_t number) {
+    if (!number || number > paper_sheets.size()) return "Use sheets to find a printable schematic";
+    const auto& sheet = paper_sheets[number-1];
+    const auto tray = std::ranges::find(inventory_parts,paper_output,&InventoryPart::identity);
+    if (!map_machine || tray == inventory_parts.end() || !std::filesystem::is_regular_file(sheet.document))
+        return "The office printer or schematic is unavailable";
+    InventoryPart paper;
+    paper.identity = paper_output+"/sheets/"+std::to_string(paper_serial+1);
+    paper.label = sheet.label;
+    paper.pose = -1;
+    paper.output_item = true;
+    paper.paper_document = sheet.document;
+    paper.pickup_bin = std::size_t(tray-inventory_parts.begin());
+    inventory_parts.reserve(inventory_parts.size()+1);
+    using Result = MapMachine::PaperResult;
+    const auto* door = paper_service_door();
+    const auto result = map_machine->office_paper_request(static_cast<std::int64_t>(number),
+                                                        door && (door->target > 0. || door->value > 0.));
+    switch (result) {
+        case Result::printed: break;
+        case Result::jammed: return "Paper jam. Open the printer door, then use the exposed paper path.";
+        case Result::open: return "Close the printer door before printing.";
+        case Result::empty: return "The office printer is out of paper.";
+        default: return "The office printer did not answer. Check its Wi-Fi link.";
+    }
+    map_machine->register_paper_pickup(inventory_parts.size());
+    inventory_parts.push_back(std::move(paper));
+    ++paper_serial;
+    return "Printed "+sheet.label+". Pick it up at the office printer.";
 }
 
 bool Scene::aimed_panel_sketchbook() const {
@@ -2185,6 +2478,10 @@ void Scene::refresh_office_mail() {
         if (!(row >> number >> std::quoted(identity) >> key >> quantity) || number <= office.last_delivery ||
             quantity < 1 || !identity.starts_with(inventory_parts[office.mail].identity+"/deliveries/"))
             throw std::runtime_error("Invalid parcel from the office mail tray");
+        if (std::ranges::find(inventory_parts,identity,&InventoryPart::identity)!=inventory_parts.end()) {
+            office.last_delivery=number;
+            continue;
+        }
         const auto entry = std::find_if(office.entries.begin(),office.entries.end(),[&](const auto& part) {
             return part.key == key;
         });
@@ -2850,6 +3147,51 @@ bool Scene::aimed_game_io() const {
            !inventory_ray_blocked(world,eye,ray,distance-.07);
 }
 
+bool Scene::aimed_game_receiver() const {
+    if (!game_io || !map_machine || !map_machine->has_ai_receivers()) return false;
+    const auto& world=walking();
+    const auto eye=world.eye(), ray=heading();
+    return std::ranges::any_of(game_io->receivers,[&](const auto& receiver) {
+        if (receiver.pose<=0) return false;
+        const auto offset=point(world.poses.at(receiver.pose),receiver.at)-eye;
+        const auto distance=dot(offset,ray);
+        const auto miss=offset-ray*distance;
+        return distance>0. && distance<1.65 && dot(miss,miss)<.00065 &&
+            !inventory_ray_blocked(world,eye,ray,distance-.055);
+    });
+}
+
+void Scene::restore_game_receivers() {
+    if (!game_io || !map_machine || !map_machine->has_ai_receivers()) return;
+    for (const auto& receiver:game_io->receivers)
+        if (receiver.pose<=0 || std::size_t(receiver.pose)>=walking().poses.size())
+            throw std::runtime_error("Game I/O is missing a physical receiver plug");
+    std::ifstream state(folder/"game-io-receivers.txt");
+    std::string version;
+    if (state && (!(state>>version>>game_io->swapped) || version!="studio-receivers-v1"))
+        throw std::runtime_error("Invalid saved Game I/O receivers");
+    map_machine->set_ai_receivers_swapped(game_io->swapped);
+}
+
+bool Scene::swap_game_receivers() {
+    if (!aimed_game_receiver()) return false;
+    const auto temporary=folder/"game-io-receivers.txt.tmp";
+    std::ofstream state(temporary);
+    state << "studio-receivers-v1 " << !game_io->swapped << '\n';
+    state.close();
+    std::error_code error;
+    if (state) std::filesystem::rename(temporary,folder/"game-io-receivers.txt",error);
+    if (!state || error) {
+        inventory_feedback="Could not save the Game I/O receiver positions";
+        return true;
+    }
+    restore_game_receivers();
+    sync_inventory_poses();
+    inventory_feedback=game_io->swapped ? "AI receiver → Player · Human receiver → Resident" :
+                                         "AI receiver → Resident · Human receiver → Player";
+    return true;
+}
+
 bool Scene::aimed_weather_ladder() const {
     if (!roof_weather) return false;
     const auto& weather=*roof_weather;
@@ -3348,7 +3690,7 @@ std::string Scene::opening_hint() const {
         " · Ctrl+O "+opening_stock_names[opening_settings[2]];
 }
 
-bool Scene::queue_property_edit(const WallPress::Target& wall,std::string_view packet,
+bool Scene::queue_property_edit(const WallPress::Target* wall,std::string_view packet,
                                 std::string_view status,const std::filesystem::path& editions) {
     auto& job=wall_press;
     const auto fail=[&](std::string message) {
@@ -3371,9 +3713,206 @@ bool Scene::queue_property_edit(const WallPress::Target& wall,std::string_view p
     auto* input=SDL_GetProcessInput(job.process.get());
     if (!input || SDL_WriteIO(input,packet.data(),packet.size())!=packet.size())
         return fail("Could not send the approved edit for saving");
-    job.active=&wall;
+    job.active=wall;
     job.requested_at=SDL_GetTicks();
     job.feedback=status;
+    return true;
+}
+
+std::optional<Scene::ConstructionSite> Scene::construction_preview(std::size_t recipe) const {
+    if (recipe>=paper_sheets.size() || paper_sheets[recipe].boxes.empty()) return {};
+    const auto& world=walking();
+    const auto ray=heading(), eye=world.eye();
+    if (ray[1]>=-.04 || std::hypot(ray[0],ray[2])<.01) return {};
+    std::optional<Vec> target;
+    double nearest=5.;
+    for (const auto& floor:world.surfaces) {
+        const auto& pose=world.poses.at(floor.pose);
+        const Support surface{point(pose,floor.origin),direction(pose,floor.u),direction(pose,floor.v)};
+        const auto distance=(surface.origin[1]-eye[1])/ray[1];
+        if (distance<.40 || distance>=nearest) continue;
+        const auto hit=eye+ray*distance;
+        if (!surface.contains(hit[0],hit[2])) continue;
+        target=hit;
+        nearest=distance;
+    }
+    if (!target || inventory_ray_blocked(world,eye,ray,nearest-.05)) return {};
+    const auto normal=unit(Vec{ray[0],0.,ray[2]});
+    const auto right=cross(Vec{0,1,0},normal);
+    double width{};
+    for (const auto& [center,half]:paper_sheets[recipe].boxes) width=std::max(width,center[0]+half[0]);
+    return ConstructionSite{recipe,*target-right*(width*.5),
+                            std::atan2(normal[0],normal[2])*180./std::numbers::pi};
+}
+
+bool Scene::save_construction(const std::filesystem::path& destination,bool assembled) const {
+    if (!construction_site && construction_spent.empty()) {
+        std::error_code error;
+        std::filesystem::remove(destination/"construction-state.txt",error);
+        return !error;
+    }
+    const auto temporary=destination/"construction-state.txt.tmp";
+    std::ofstream state(temporary);
+    state << "studio-construction-v1 " << construction_serial+assembled << '\n' << std::setprecision(17);
+    if (construction_site && !assembled) {
+        const auto& site=*construction_site;
+        state << "site " << std::quoted(paper_sheets.at(site.recipe).label) << ' '
+              << site.origin[0] << ' ' << site.origin[1] << ' ' << site.origin[2] << ' ' << site.yaw << '\n';
+    }
+    for (const auto& item:construction_spent) state << "spent " << std::quoted(item) << '\n';
+    for (const auto& item:construction_escrow) state << (assembled?"spent ":"escrow ") << std::quoted(item) << '\n';
+    state.close();
+    std::error_code error;
+    if (state) std::filesystem::rename(temporary,destination/"construction-state.txt",error);
+    return state && !error;
+}
+
+void Scene::restore_construction() {
+    std::ifstream state(folder/"construction-state.txt");
+    if (!state) return;
+    std::string version;
+    if (!(state>>version>>construction_serial) || version!="studio-construction-v1")
+        throw std::runtime_error("Invalid construction site save");
+    std::string record,label;
+    std::set<std::string> seen;
+    while (state>>record) {
+        if (!(state>>std::quoted(label))) throw std::runtime_error("Truncated construction site save");
+        if (record=="site" && !construction_site) {
+            const auto recipe=std::ranges::find(paper_sheets,label,&PaperSheet::label);
+            ConstructionSite site;
+            if (recipe==paper_sheets.end() || !recipe->construction || !(state>>site.origin>>site.yaw) ||
+                !std::isfinite(site.yaw) || !std::ranges::all_of(site.origin,[](double coordinate) {
+                    return std::isfinite(coordinate);
+                }))
+                throw std::runtime_error("Invalid saved construction site");
+            site.recipe=recipe-paper_sheets.begin();
+            construction_site=site;
+        } else if ((record=="spent" || record=="escrow") && seen.insert(label).second) {
+            const auto item=std::ranges::find(inventory_parts,label,&InventoryPart::identity);
+            if (item==inventory_parts.end() || item->construction_material.empty())
+                throw std::runtime_error("Invalid saved construction stock");
+            (record=="spent"?construction_spent:construction_escrow).push_back(label);
+            map_machine->restore_construction_part(item-inventory_parts.begin());
+        } else throw std::runtime_error("Invalid saved construction record");
+    }
+    if (!state.eof() || (!construction_site && !construction_escrow.empty()))
+        throw std::runtime_error("Incomplete construction site save");
+}
+
+bool Scene::use_construction(const std::filesystem::path& editions) {
+    if (!map_machine || wall_press.process || !wall_press.ready.empty()) return false;
+    const auto slots=map_machine->inventory_slots();
+    const auto selected=map_machine->inventory_selection();
+    if (selected<1 || std::size_t(selected)>slots.size() || !slots[selected-1]) return false;
+    const auto index=std::size_t(slots[selected-1]-1);
+    const auto& equipped=inventory_parts.at(index);
+    const auto sheet=equipped.paper_document.empty()?paper_sheets.end():
+        std::ranges::find(paper_sheets,equipped.paper_document,&PaperSheet::document);
+    if (!construction_site) {
+        if (sheet==paper_sheets.end() || !sheet->construction) return false;
+        construction_site=construction_preview(sheet-paper_sheets.begin());
+        if (construction_site && !save_construction(folder)) {
+            construction_site.reset();
+            inventory_feedback="Could not save the construction site";
+        } else inventory_feedback=construction_site?"Wall site marked. Equip each material bundle and press E at the site.":
+                                                    "Aim the wall sheet at a clear floor";
+        return true;
+    }
+    const auto& site=*construction_site;
+    const auto& recipe=paper_sheets.at(site.recipe);
+    const auto eye=walking().eye(), ray=heading();
+    const auto yaw=site.yaw*std::numbers::pi/180.;
+    const Vec right{std::cos(yaw),0.,-std::sin(yaw)};
+    double width{};
+    for (const auto& [center,half]:recipe.boxes) width=std::max(width,center[0]+half[0]);
+    const auto offset=site.origin+right*(width*.5)+Vec{0,.65,0}-eye;
+    const auto distance=dot(offset,ray);
+    const auto miss=offset-ray*distance;
+    if (distance<.1 || distance>3. || dot(miss,miss)>1.05) return false;
+    if (sheet!=paper_sheets.end() && sheet->construction) {
+        inventory_feedback="Equip wall materials, then a screwdriver. Delete returns deposited bundles.";
+        return true;
+    }
+    if (!equipped.tool && equipped.construction_material.empty()) return false;
+    auto needed=recipe.materials;
+    for (const auto& name:construction_escrow) {
+        const auto item=std::ranges::find(inventory_parts,name,&InventoryPart::identity);
+        needed.at(item->construction_material)-=item->construction_quantity;
+    }
+    if (!equipped.construction_material.empty()) {
+        const auto material=needed.find(equipped.construction_material);
+        if (material==needed.end() || material->second<equipped.construction_quantity ||
+            !map_machine->deposit_construction_part(index)) {
+            inventory_feedback="The wall does not need this bundle";
+            return true;
+        }
+        construction_escrow.push_back(equipped.identity);
+        material->second-=equipped.construction_quantity;
+        if (!save_construction(folder)) {
+            construction_escrow.pop_back();
+            map_machine->withdraw_construction_part(index);
+            inventory_feedback="Could not save the deposited material";
+        } else {
+            inventory_feedback=std::ranges::all_of(needed,[](const auto& row) { return row.second==0; })?
+                "Materials complete. Equip the screwdriver and press E to assemble.":"Deposited "+equipped.label;
+            sync_inventory_poses();
+        }
+        return true;
+    }
+    if (!std::ranges::all_of(needed,[](const auto& row) { return row.second==0; })) {
+        inventory_feedback="Deposit all required wall materials before assembly";
+        return true;
+    }
+    if (recipe.tool!="screwdriver") {
+        inventory_feedback="The wall sheet has no supported assembly tool";
+        return true;
+    }
+    if (!map_machine->room_edit_card_ready() || !map_machine->edit_clearance(0.)) {
+        inventory_feedback="Install the fabricated Room Edit card before assembly";
+        return true;
+    }
+    std::ostringstream packet;
+    packet << std::setprecision(17) << "construction {\"site\":\"built-wall-" << construction_serial+1
+           << "\",\"at_m\":[" << site.origin[0] << ',' << site.origin[1] << ',' << site.origin[2]
+           << "],\"yaw_deg\":" << site.yaw << ",\"tool\":\"screwdriver\",\"escrow\":{";
+    const char* separation="";
+    for (const auto& [material,quantity]:recipe.materials) {
+        packet << separation << std::quoted(material) << ':' << quantity;
+        separation=",";
+    }
+    packet << "}}\n";
+    queue_property_edit(nullptr,packet.str(),"Assembling the wall and rebuilding collision",editions);
+    construction_building=bool(wall_press.process);
+    if (!construction_building) inventory_feedback=wall_press.feedback;
+    return true;
+}
+
+bool Scene::cancel_construction() {
+    if (!construction_site || !map_machine || wall_press.process || !wall_press.ready.empty()) return false;
+    const auto delta=construction_site->origin-walking().eye();
+    if (dot(delta,delta)>16.) return false;
+    const auto snapshot=map_machine->inventory_for_reload();
+    auto site=std::exchange(construction_site,std::nullopt);
+    auto escrow=std::exchange(construction_escrow,{});
+    for (const auto& name:escrow) {
+        const auto item=std::ranges::find(inventory_parts,name,&InventoryPart::identity);
+        if (!map_machine->withdraw_construction_part(item-inventory_parts.begin())) {
+            map_machine->restore_inventory_for_reload(snapshot);
+            construction_site=site;
+            construction_escrow=std::move(escrow);
+            inventory_feedback="Could not return the deposited materials";
+            return true;
+        }
+    }
+    if (!save_construction(folder)) {
+        map_machine->restore_inventory_for_reload(snapshot);
+        construction_site=site;
+        construction_escrow=std::move(escrow);
+        inventory_feedback="Could not save construction cancellation";
+        return true;
+    }
+    sync_inventory_poses();
+    inventory_feedback="Wall site cleared. Deposited bundles returned to inventory.";
     return true;
 }
 
@@ -3413,7 +3952,7 @@ bool Scene::edit_wall_opening(bool remove,const std::filesystem::path& editions)
     command << "opening " << wall->key << ' ' << std::setprecision(17) << (*reply)[0] << ' '
             << (remove?"remove":opening_styles[opening_settings[0]]) << ' '
             << opening_materials[opening_settings[1]] << ' ' << stud_width << ' ' << stud_depth << '\n';
-    if (queue_property_edit(*wall,command.str(),"Saving opening and rebuilding the property",editions) && !job.active)
+    if (queue_property_edit(wall,command.str(),"Saving opening and rebuilding the property",editions) && !job.active)
         inventory_feedback=job.feedback;
     return true;
 }
@@ -3426,6 +3965,7 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         job.response.clear();
         job.feedback=std::move(message);
         inventory_feedback=job.feedback;
+        construction_building=false;
         if (job.process) SDL_KillProcess(job.process.get(),true);
         job.process.reset();
         return true;
@@ -3476,7 +4016,7 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         if (std::abs(job.distance)<1e-7) return fail("Wall at its clearance limit");
         std::ostringstream command;
         command << "commit " << wall.key << ' ' << std::setprecision(17) << job.distance*wall.sign << '\n';
-        return queue_property_edit(wall,command.str(),"Saving wall and rebuilding plumbing and wiring",editions);
+        return queue_property_edit(&wall,command.str(),"Saving wall and rebuilding plumbing and wiring",editions);
     }
     const auto& camera=walking().position;
     const auto axis=wall.axis;
@@ -3694,8 +4234,8 @@ void Scene::place_for_verification(const Vec& position) {
 void Scene::resume_after_wall_press(const Vec& eye,const Vec& direction) {
     send({WalkOperation::place,{eye[0],eye[1],eye[2]}});
     const auto& world=walking();
-    look((std::atan2(direction[2],direction[0])-world.yaw)/world.sensitivity,
-         (world.pitch-std::asin(std::clamp(direction[1],-1.,1.)))/world.sensitivity);
+    send({WalkOperation::look,{(std::atan2(direction[2],direction[0])-world.yaw)/world.sensitivity,
+                               (world.pitch-std::asin(std::clamp(direction[1],-1.,1.)))/world.sensitivity}},false);
     sync_inventory_poses();
 }
 
@@ -3730,6 +4270,20 @@ int WalkWorld::apply(const WalkCommand& command) {
     return 0;
 }
 
+int WalkWorld::apply(WalkActor& actor, const WalkCommand& command) {
+    // The actor owns contact history. Geometry, door poses and the physics law stay shared.
+    auto& local = static_cast<WalkActor&>(*this);
+    std::swap(local, actor);
+    try {
+        const auto result = apply(command);
+        std::swap(local, actor);
+        return result;
+    } catch (...) {
+        std::swap(local, actor);
+        throw;
+    }
+}
+
 void WalkWorld::input(const char* name, double value) { inputs[physics_in.at(name)] = value; }
 
 void WalkWorld::reset() {
@@ -3741,7 +4295,7 @@ void WalkWorld::reset() {
     velocity = {};
     vertical_velocity = 0;
     grounded = true;
-    for (auto& collider : colliders) collider.side = Collider::none;
+    contacts.assign(colliders.size(), Collider::none);
 }
 
 void WalkWorld::look(double x, double y) {
@@ -3819,6 +4373,20 @@ const Door* WalkWorld::use() {
         nearest = along;
         chosen = &door;
     }
+    Curtain* pull = nullptr;
+    for (auto& curtain : curtains) {
+        const Vec offset = curtain.pull-camera;
+        const double along = dot(offset,forward);
+        if (along <= 0. || along >= nearest || along > 1.85) continue;
+        const auto miss = offset-forward*along;
+        if (dot(miss,miss) > .12*.12) continue;
+        nearest = along;
+        pull = &curtain;
+    }
+    if (pull) {
+        pull->target_open = !pull->target_open;
+        return nullptr;
+    }
     if (!chosen || chosen->locked) return nullptr;
     chosen->target = chosen->target == chosen->open ? 0 : chosen->open;
     return chosen;
@@ -3834,6 +4402,11 @@ bool WalkWorld::move_doors(double dt) {
     if (dirty)
         for (auto& box : colliders)
             if (box.pose) box.update(poses[box.pose]);
+    for (auto& curtain : curtains) {
+        const int before = curtain.sample();
+        curtain.step(dt);
+        dirty = curtain.sample() != before || dirty;
+    }
     return dirty;
 }
 
@@ -3842,30 +4415,33 @@ bool WalkWorld::move_doors(double dt) {
 void WalkWorld::horizontal(const Vec& previous, Vec& target) {
     auto& x = target[0];
     auto& z = target[2];
-    for (auto& box : colliders) {
+    contacts.resize(colliders.size(), Collider::none);
+    for (std::size_t index = 0; index < colliders.size(); ++index) {
+        const auto& box = colliders[index];
+        auto& side = contacts[index];
         if (box.surface || previous[1]+radius <= box.minimum[1]+1e-5 ||
             previous[1]-height() >= box.maximum[1]-1e-5) continue;
         const double clearance = radius*box.radius_scale;
         const double left = box.minimum[0]-clearance, right = box.maximum[0]+clearance;
         const double back = box.minimum[2]-clearance, front = box.maximum[2]+clearance;
-        if (previous[0] <= left) box.side = Collider::west;
-        else if (previous[0] >= right) box.side = Collider::east;
-        else if (previous[2] <= back) box.side = Collider::south;
-        else if (previous[2] >= front) box.side = Collider::north;
+        if (previous[0] <= left) side = Collider::west;
+        else if (previous[0] >= right) side = Collider::east;
+        else if (previous[2] <= back) side = Collider::south;
+        else if (previous[2] >= front) side = Collider::north;
         if (z > back && z < front) {
             if ((previous[0] <= left && x > left) ||
-                (previous[0] > left && previous[0] < right && box.side == Collider::west && x > previous[0]))
+                (previous[0] > left && previous[0] < right && side == Collider::west && x > previous[0]))
                 { x = left; velocity[0] = 0; }
             else if ((previous[0] >= right && x < right) ||
-                     (previous[0] > left && previous[0] < right && box.side == Collider::east && x < previous[0]))
+                     (previous[0] > left && previous[0] < right && side == Collider::east && x < previous[0]))
                 { x = right; velocity[0] = 0; }
         }
         if (x > left && x < right) {
             if ((previous[2] <= back && z > back) ||
-                (previous[2] > back && previous[2] < front && box.side == Collider::south && z > previous[2]))
+                (previous[2] > back && previous[2] < front && side == Collider::south && z > previous[2]))
                 { z = back; velocity[1] = 0; }
             else if ((previous[2] >= front && z < front) ||
-                     (previous[2] > back && previous[2] < front && box.side == Collider::north && z < previous[2]))
+                     (previous[2] > back && previous[2] < front && side == Collider::north && z < previous[2]))
                 { z = front; velocity[1] = 0; }
         }
     }
@@ -3945,5 +4521,216 @@ void WalkWorld::walk(double dt, double forward, double strafe, bool sprint, bool
     for (int axis : {0, 2}) target[axis] = std::clamp(target[axis], minimum[axis]+radius, maximum[axis]-radius);
     position = target;
     vertical(dt);
+}
+namespace {
+struct SavedPickup {
+    std::string kind, identity, label, revision, bin, profile, paper, mesh_scope, mesh, board, receipt;
+    std::uint64_t job{};
+    int site{};
+    bool in_programmer{};
+};
+
+std::filesystem::path custody_drive() {
+    if (const auto* drive=std::getenv("NODUS_PROGRAMMER_DISK"); drive && *drive) return std::filesystem::u8path(drive);
+    return {};
+}
+
+std::filesystem::path custody_relative(const std::filesystem::path& root,const std::filesystem::path& asset) {
+    if (root.empty() || asset.empty()) return {};
+    const auto relative=std::filesystem::weakly_canonical(asset).lexically_relative(std::filesystem::weakly_canonical(root));
+    if (relative.empty() || relative.has_root_path() || *relative.begin()==".." || relative==".") return {};
+    return relative;
+}
+
+std::filesystem::path custody_asset(const std::filesystem::path& root,const std::string& name) {
+    const auto relative=std::filesystem::u8path(name);
+    if (root.empty() || relative.empty() || relative.has_root_path() ||
+        std::ranges::any_of(relative,[](const auto& segment) { return segment==".."; }))
+        throw std::runtime_error("Invalid inventory asset path");
+    const auto path=(root/relative).lexically_normal();
+    if (custody_relative(root,path).empty() || !std::filesystem::is_regular_file(path))
+        throw std::runtime_error("Inventory asset is unavailable: "+name);
+    return path;
+}
+} // namespace
+
+bool Scene::save_inventory_custody() const {
+    if (!map_machine) return true;
+    const auto first=std::ranges::find_if(inventory_parts,[](const InventoryPart& part) { return part.pose<0; });
+    const auto path=folder/"inventory-custody.txt";
+    std::error_code error;
+    if (first==inventory_parts.end()) {
+        std::filesystem::remove(path,error);
+        return !error;
+    }
+    const auto authored=std::size_t(first-inventory_parts.begin());
+    const auto drive=custody_drive();
+    std::ostringstream content;
+    content<<"studio-inventory-custody-v1\n"<<authored<<' '<<inventory_parts.size()<<"\n";
+    for (std::size_t item=0; item<authored; ++item) content<<std::quoted(inventory_parts[item].identity)<<'\n';
+    const auto identity_at=[&](const std::optional<std::size_t>& index) {
+        return index?inventory_parts.at(*index).identity:std::string{};
+    };
+    for (std::size_t item=authored; item<inventory_parts.size(); ++item) {
+        const auto& part=inventory_parts[item];
+        if (part.pose>=0 || !part.output_item) throw std::runtime_error("Dynamic inventory no longer follows authored items");
+        SavedPickup entry;
+        entry.identity=part.identity;
+        entry.label=part.label;
+        entry.revision=part.fabrication_key;
+        entry.bin=identity_at(part.pickup_bin);
+        if (const auto* chip=map_machine->programmed_chip(item)) {
+            entry.kind="chip";
+            entry.board=chip->board;
+            entry.profile=inventory_parts.at(chip->part).identity;
+            entry.job=chip->job;
+            entry.site=chip->site;
+            entry.in_programmer=map_machine->programmed_chip_in_socket(chip->site)==item;
+            entry.receipt=custody_relative(drive,chip->receipt).generic_string();
+            if (entry.receipt.empty()) throw std::runtime_error("Saved chip receipt is outside the Fabricator drive");
+        } else if (!part.paper_document.empty()) {
+            entry.kind="paper";
+            entry.paper=custody_relative(folder,part.paper_document).generic_string();
+            if (entry.paper.empty()) throw std::runtime_error("Saved sheet is outside the property edition");
+        } else if (part.office_parcel) {
+            entry.kind="parcel";
+        } else if (part.printed_from) {
+            entry.kind="print";
+            entry.profile=identity_at(part.printed_from);
+        } else {
+            entry.kind="fabricator";
+        }
+        if (!part.image_mesh.empty() && std::filesystem::is_regular_file(part.image_mesh)) {
+            auto mesh=custody_relative(folder,part.image_mesh);
+            entry.mesh_scope="edition";
+            if (mesh.empty()) {
+                mesh=custody_relative(drive,part.image_mesh);
+                entry.mesh_scope="drive";
+            }
+            if (mesh.empty()) throw std::runtime_error("Saved inventory preview is outside its asset roots");
+            entry.mesh=mesh.generic_string();
+        }
+        for (const auto* value:{&entry.kind,&entry.identity,&entry.label,&entry.revision,&entry.bin,&entry.profile,
+                                &entry.paper,&entry.mesh_scope,&entry.mesh,&entry.board,&entry.receipt})
+            content<<std::quoted(*value)<<' ';
+        content<<entry.job<<' '<<entry.site<<' '<<entry.in_programmer<<'\n';
+    }
+    const auto state=map_machine->inventory_for_reload();
+    content<<state.size()<<'\n';
+    for (const auto& [field,values]:state) {
+        content<<std::quoted(field)<<' '<<values.size();
+        for (const auto value:values) content<<' '<<value;
+        content<<'\n';
+    }
+    auto pending=path;
+    pending+=".tmp";
+    std::ofstream file(pending);
+    file<<content.str();
+    file.close();
+    if (file) std::filesystem::rename(pending,path,error);
+    return file && !error;
+}
+
+bool Scene::restore_inventory_custody() {
+    std::ifstream file(folder/"inventory-custody.txt");
+    if (!file) return false;
+    std::string schema;
+    std::size_t authored{},total{};
+    if (!(file>>schema>>authored>>total) || schema!="studio-inventory-custody-v1" ||
+        authored!=inventory_parts.size() || total<=authored || total>100000)
+        throw std::runtime_error("Inventory custody does not match this edition");
+    std::map<std::string,std::size_t,std::less<>> profiles;
+    for (std::size_t index=0; index<authored; ++index) {
+        std::string name;
+        if (!(file>>std::quoted(name)) || inventory_parts[index].identity!=name ||
+            !profiles.emplace(std::move(name),index).second)
+            throw std::runtime_error("Authored inventory order changed in this edition");
+    }
+    std::vector<SavedPickup> pickups(total-authored);
+    std::set<std::string,std::less<>> identities;
+    for (auto& entry:pickups) {
+        for (auto* value:{&entry.kind,&entry.identity,&entry.label,&entry.revision,&entry.bin,&entry.profile,
+                          &entry.paper,&entry.mesh_scope,&entry.mesh,&entry.board,&entry.receipt}) file>>std::quoted(*value);
+        if (!(file>>entry.job>>entry.site>>entry.in_programmer) || entry.identity.empty() ||
+            profiles.contains(entry.identity) || !identities.insert(entry.identity).second)
+            throw std::runtime_error("Invalid saved pickup");
+    }
+    const auto template_state=map_machine->inventory_for_reload();
+    MapMachine::InventoryReload state;
+    std::size_t fields{};
+    if (!(file>>fields) || fields!=template_state.size()) throw std::runtime_error("Invalid inventory custody table");
+    for (std::size_t index=0; index<fields; ++index) {
+        std::string name;
+        std::size_t count{};
+        if (!(file>>std::quoted(name)>>count) || !template_state.contains(name) || state.contains(name))
+            throw std::runtime_error("Invalid inventory custody column");
+        const bool item_column=name=="held_by" || name=="installed" || name=="output_released";
+        if (count!=(item_column?total:template_state.at(name).size()))
+            throw std::runtime_error("Inventory custody column has a different length");
+        auto& values=state[name];
+        values.resize(count);
+        for (std::size_t item=0; item<count; ++item) {
+            auto& value=values[item];
+            if (!(file>>value)) throw std::runtime_error("Invalid inventory custody value");
+            const bool construction_stock=name=="held_by" && item<authored &&
+                                          !inventory_parts[item].construction_material.empty();
+            if (value<(construction_stock?-1:0) ||
+                ((name=="installed" || name=="slots" || name=="workbench") && std::uint64_t(value)>total))
+                throw std::runtime_error("Invalid inventory custody value");
+        }
+    }
+    const auto drive=custody_drive();
+    for (const auto& entry:pickups) {
+        const auto index=inventory_parts.size();
+        InventoryPart part;
+        part.identity=entry.identity;
+        part.label=entry.label;
+        part.fabrication_key=entry.revision;
+        part.pose=-1;
+        part.output_item=true;
+        if (!entry.bin.empty()) part.pickup_bin=profiles.at(entry.bin);
+        if (!entry.mesh.empty()) {
+            if (entry.mesh_scope!="drive" && entry.mesh_scope!="edition")
+                throw std::runtime_error("Invalid saved preview asset scope");
+            part.image_mesh=custody_asset(entry.mesh_scope=="drive"?drive:folder,entry.mesh);
+        }
+        if (entry.kind=="paper") {
+            part.paper_document=custody_asset(folder,entry.paper);
+            const auto sheet=std::ranges::find(paper_sheets,part.paper_document,&PaperSheet::document);
+            const auto prefix=paper_output+"/sheets/";
+            std::size_t serial{};
+            if (sheet==paper_sheets.end() || !part.identity.starts_with(prefix))
+                throw std::runtime_error("Saved paper has no authored schematic");
+            const auto finish=part.identity.data()+part.identity.size();
+            const auto number=std::from_chars(part.identity.data()+prefix.size(),finish,serial);
+            if (!serial || number.ec!=std::errc{} || number.ptr!=finish)
+                throw std::runtime_error("Invalid saved paper serial");
+            paper_serial=std::max(paper_serial,serial);
+            map_machine->register_paper_pickup(index);
+        } else if (entry.kind=="chip") {
+            const auto profile=profiles.at(entry.profile);
+            const auto expected=entry.profile+"/job/"+std::to_string(entry.job);
+            if (part.identity!=expected) throw std::runtime_error("Saved firmware identity does not match its programmer");
+            map_machine->register_restored_programmed_card({entry.job,entry.site,profile,entry.label,entry.board,
+                custody_asset(drive,entry.receipt)},index,entry.in_programmer);
+            if (std::ranges::find(state.at("installed"),static_cast<int64_t>(index+1))!=state.at("installed").end())
+                map_machine->restore_saved_card_slot(index);
+        } else if (entry.kind=="parcel") {
+            part.office_parcel=true;
+            map_machine->register_office_parcel(index,part.identity);
+        } else if (entry.kind=="print" || entry.kind=="fabricator") {
+            if (entry.kind=="print") {
+                part.printed_from=profiles.at(entry.profile);
+                if (!part.identity.starts_with(entry.profile+"/print/")) throw std::runtime_error("Invalid saved print identity");
+            } else if (!part.identity.starts_with("fabricator/output/"))
+                throw std::runtime_error("Invalid saved Fabricator identity");
+            map_machine->register_restored_workpiece(index,part.fabrication_key);
+        } else {
+            throw std::runtime_error("Unknown saved pickup kind");
+        }
+        inventory_parts.push_back(std::move(part));
+    }
+    map_machine->restore_inventory_for_reload(state);
+    return true;
 }
 } // namespace studio

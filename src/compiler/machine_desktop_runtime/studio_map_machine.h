@@ -125,6 +125,10 @@ public:
     bool phong_worker_connected() const;
     bool phong_render_cable_seated() const;
     std::optional<std::size_t> phong_render_cable_part() const;
+    static constexpr std::uint64_t phong_image = 1020;
+    bool queue_phong_image(std::uint64_t image);
+    bool spool_phong_image(std::string_view address, int port, std::string_view path, std::uint64_t image);
+    void service_phong_images(std::string_view adapter, std::mutex& scene_access, const std::atomic<std::uint64_t>& finished);
     void submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
                       const std::atomic<std::uint64_t>& finished);
     void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
@@ -132,9 +136,11 @@ public:
     ~MapMachine();
     void record(const std::string& key, std::istream& row);
     void boot(const std::filesystem::path& folder);
-    bool boot_walk(std::shared_ptr<WalkWorld> state);
-    std::optional<int> walk(const WalkCommand& command);
+    bool boot_walk(std::shared_ptr<WalkWorld> state, int avatar_pose = 0);
+    std::optional<int> walk(const WalkCommand& command,bool route_receiver=true);
     bool has_ai_walk() const { return !walk_ai_board.empty(); }
+    bool has_ai_receivers() const { return !walk_ai_receiver_board.empty(); }
+    void set_ai_receivers_swapped(bool swapped) { ai_receivers_swapped=swapped; }
     bool submit_ai_walk(const WalkCommand& command);
     const std::optional<ViewPose>& event_view_pose() const { return event_view; }
     std::shared_ptr<WalkWorld> release_walk();
@@ -142,6 +148,13 @@ public:
     const WalkWorld& walking() const;
     const std::string& walk_identity() const { return walk_board; }
     std::uint64_t walk_commands() const { return walk_count; }
+    bool resident_installed() const { return resident_rack.graph != nullptr; }
+    int resident_avatar_pose() const { return resident_rack.avatar_pose; }
+    bool resident_submit(const WalkCommand& command);
+    std::optional<std::array<double,8>> resident_receipt();
+    bool resident_service_submit(std::string_view request);
+    std::optional<std::string> resident_service_reply();
+    void verify_resident_bridge(std::ostream& report);
     void suspend_walk_for_verification();
     void reset();
     void idle(double dt);
@@ -211,6 +224,9 @@ public:
     std::optional<std::size_t> programmed_chip_in_socket(int site) const;
     std::vector<ProgrammedPickup> saved_socketed_cards(const std::filesystem::path& folder) const;
     void stage_saved_card(const ProgrammedPickup& product);
+    void register_restored_programmed_card(const ProgrammedPickup& product,std::size_t index,bool in_programmer);
+    void register_restored_workpiece(std::size_t index,std::string revision);
+    void reattach_restored_fabricator_pickup(const FabricatorPickup& pickup,std::size_t index);
     void restore_saved_card_slot(std::size_t item);
     const ProgrammedPickup* programmed_chip(std::size_t index) const;
     bool dimmer_control(std::string_view owner, std::string_view pin, int steps);
@@ -230,6 +246,9 @@ public:
     using InventoryReload = std::map<std::string,std::vector<int64_t>>;
     InventoryReload inventory_for_reload() const;
     void restore_inventory_for_reload(const InventoryReload& state);
+    bool deposit_construction_part(std::size_t index);
+    bool withdraw_construction_part(std::size_t index);
+    void restore_construction_part(std::size_t index);
     std::span<const int64_t> installed_panel_boards() const;
     bool player_frozen() const;
     int seek_turn() const;
@@ -280,6 +299,14 @@ public:
     std::size_t notebook_count() const;
     std::string_view notebook_label() const;
     std::string_view notebook_board() const;
+    bool math_notebook() const;
+    std::string math_notebook_mapping() const;
+    std::string fabricate_math_notebook();
+    bool select_math_notebook();
+    std::string print_preset(std::string_view recipe);
+    bool printer_wifi_associated();
+    struct PreparedPrint { std::size_t part{}; std::string label,revision; std::vector<float> vertices; };
+    PreparedPrint prepare_print(std::string_view source,std::string_view key);
     void cycle_notebook(int direction);
     std::string notebook_source() const;
     void save_notebook(std::string_view source) const;
@@ -290,6 +317,10 @@ public:
     bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
     bool has_office_stock() const { return panel_order.stock; }
     std::string stock_command(std::string_view request);
+    enum class PaperResult { offline, printed, jammed, open, empty, cleared, ready };
+    PaperResult office_paper_request(std::int64_t order, bool cover_open);
+    bool office_paper_jammed() const;
+    void register_paper_pickup(std::size_t index);
     void register_office_parcel(std::size_t index, std::string identity);
     bool load_stock_parcel(std::size_t index, std::string_view location, std::string& feedback);
     std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
@@ -350,6 +381,7 @@ private:
         std::string name, from, to;
         Vec approach;
     };
+    struct WalkCrossing { std::int64_t index, target; bool outgoing; };
     struct OccupantSpawn {
         std::string identity, room;
         Vec eye;
@@ -420,6 +452,26 @@ private:
         void load_job(std::size_t job) const;
     };
     void boot_sheet_motion(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    struct PrinterWifi {
+        NodusHeadlessGraph* graph{};
+        std::vector<std::pair<std::string,std::string>> boards;
+        std::vector<std::string> plugs;
+        std::vector<std::size_t> inventory;
+        std::array<std::string,2> firmware;
+        GP_CanvasEdgeDesc command{}, radio{}, reply{};
+        std::vector<GP_CanvasEdgeDesc> laser_links;
+        std::string laser_owner, laser_descriptor, laser_firmware;
+        std::int64_t paper_remaining{500};
+        int slots{};
+        bool separator_pad{};
+        bool associated{};
+        std::span<std::int64_t> paper_state() const;
+    } printer_wifi,paper_wifi;
+    void boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,const std::filesystem::path& folder,
+                           const char* label);
+    bool printer_wifi_exchange(PrinterWifi& wifi,std::int64_t order,bool cover_open=false,PaperResult* status=nullptr);
+    bool printer_wifi_associated(PrinterWifi& wifi);
+    bool custom_print_ready{};
     void feed_sheet_motion(double dt);
     void publish_sheet_motion();
     const SheetMotion* sheet_card(std::string_view owner) const;
@@ -435,6 +487,7 @@ private:
         struct Notebook {
             std::string label, board, source, request, contract, request_fields;
             std::filesystem::path source_file, extraction_contract;
+            bool math{};
         };
         std::string board, topology, prefix;
         std::vector<Notebook> notebooks;
@@ -443,6 +496,7 @@ private:
         int capacity{}, port{}, adopt{};
         std::uint64_t loan_ticks{}, host_id{};
         std::uint64_t job{};
+        std::uint64_t math_job{};
         std::uint64_t target_job{};
         std::size_t target_notebook{};
         int target_site{};
@@ -484,6 +538,12 @@ private:
     int64_t* field(const char* name, std::size_t count = 1) const;
     int64_t place(const std::string& name) const;
     void traverse(const Vec& position, double height, double dt, bool already_stepped);
+    std::optional<WalkCrossing> walk_crossing(std::int64_t at, const Vec& position, double height) const;
+    void boot_resident_rack(NodusHeadlessGraph* house, int map_holder, int map_row,const std::filesystem::path& folder);
+    void wire_resident_walk(int row);
+    void seat_resident_cable(std::string_view name, bool seated);
+    std::array<double,8> run_resident(const std::array<double,6>& order);
+    void project_resident(const std::array<double,8>& pose);
     std::string occupant_identity(std::size_t slot) const;
     std::int64_t occupant_slot(std::string_view identity) const;
     double* occupant_feet() const;
@@ -507,14 +567,51 @@ private:
     int blueprint_video_slots{};
     std::unique_ptr<VideoMatrix> video_matrix_;
     std::string video_matrix_board_;
-    std::array<std::string,2> video_feed_boards_;
+    std::array<std::string,3> video_feed_boards_;
     int video_feed_slots_{};
+    std::string map_dvi_plug_;
+    std::optional<std::size_t> map_dvi_part_;
     std::string camera_board, filter_board;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;
-    std::string walk_board, walk_tool, walk_ai_board;
+    struct CurtainCard {
+        NodusHeadlessGraph* graph{};
+        GP_CanvasEdgeDesc command{}, positions{};
+        std::uint64_t address{}, pending{};
+        int phase{};
+        double rail_frame{-1.};
+        bool seated{};
+    };
+    std::vector<CurtainCard> curtain_cards;
+    std::string curtain_library, curtain_entry;
+    NodusHeadlessGraph* house_canvas{};
+    void boot_curtain_cards();
+    void feed_curtain_cards(double dt);
+    void receive_curtain_cards();
+    struct ResidentRack {
+        struct Cable {
+            std::string plug;
+            GP_CanvasEdgeDesc contacts{};
+            int32_t bytes{};
+            bool tensor{};
+        };
+        std::string resident_board, projector_board, bridge_card;
+        std::string service_board, service_schema, service_descriptor, service_tool;
+        std::int64_t bridge_ip{};
+        int bridge_port{}, avatar_pose{};
+        NodusHeadlessGraph* graph{};
+        NodusHeadlessGraph* housing{};
+        std::array<int,3> map_ports{};
+        std::map<std::string,Cable,std::less<>> cables;
+        std::map<std::size_t,std::string> plugs;
+        WalkActor actor;
+        double sequence{};
+        bool registered{}, bridge_registered{}, end_registered{};
+    } resident_rack;
+    std::string walk_board, walk_tool, walk_ai_board, walk_ai_receiver_board;
     std::int64_t* ai_walk_sequence{};
-    bool ai_walk_registered{};
+    bool ai_walk_registered{}, ai_receiver_registered{}, ai_receivers_swapped{};
+    std::optional<std::array<double,8>> ai_resident_receipt;
     std::uint64_t walk_count{};
     std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};
     NodusHeadlessGraph* canvas{};

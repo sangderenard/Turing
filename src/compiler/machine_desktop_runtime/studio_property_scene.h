@@ -74,13 +74,28 @@ struct Door {
     int pose{}, panels{};
     Vec right{}, up{}, normal{};
     double cabinet_height{};
+    bool paper_service{};
     std::vector<std::vector<Point2>> track;
     void update(double dt, std::vector<Mat>& poses);
     std::optional<double> cabinet_hit(const Vec& eye, const Vec& ray, const Mat& matrix) const;
 };
 
+struct Curtain {
+    Vec pull;
+    int open_frame{}, close_frame{};
+    double fps{}, frame{};
+    bool target_open{};
+    std::optional<std::size_t> socket;
+    std::vector<double> configuration, rails, positions;
+    std::vector<std::uint32_t> faces;
+    std::size_t nodes_per_leaf{};
+    std::uint64_t live_revision{};
+    int sample() const;
+    void step(double dt);
+};
+
 struct Collider {
-    enum Side { none, west, east, south, north } side = none;
+    enum Side { none, west, east, south, north };
     int pose{};
     bool surface{};
     bool walk_support = true;
@@ -99,24 +114,33 @@ struct WalkCommand {
     std::array<double, 4> parameters{};
 };
 
-struct WalkWorld {
-    void load_physics(const std::filesystem::path& file, const std::string& entry);
-    void input(const char* name, double value);
-    Vec heading() const;
-    Vec eye() const;
-    int apply(const WalkCommand& command);
-
-    Vec minimum, maximum, spawn, start_direction, position;
-    double yaw{}, pitch{}, move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
-    static constexpr double eye_height = 1.65, radius = .25;
-    static constexpr double bend_eye_height = 1.36, crouch_eye_height = 1.03;
+struct WalkActor {
+    Vec position{};
+    double yaw{}, pitch{};
+    static constexpr double eye_height = 1.65;
     double eye_level = eye_height, lean_distance{};
     double height() const { return eye_level; }
     Point2 velocity{};
     double vertical_velocity{};
     bool grounded = true;
+    std::vector<Collider::Side> contacts;
+};
+
+struct WalkWorld : WalkActor {
+    void load_physics(const std::filesystem::path& file, const std::string& entry);
+    void input(const char* name, double value);
+    Vec heading() const;
+    Vec eye() const;
+    int apply(const WalkCommand& command);
+    int apply(WalkActor& actor, const WalkCommand& command);
+
+    Vec minimum, maximum, spawn, start_direction;
+    double move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
+    static constexpr double radius = .25;
+    static constexpr double bend_eye_height = 1.36, crouch_eye_height = 1.03;
     std::vector<Mat> poses;
     std::vector<Door> doors;
+    std::vector<Curtain> curtains;
     std::vector<Collider> colliders;
     std::vector<double> geometry_override;
     std::uint64_t geometry_override_revision{};
@@ -237,13 +261,20 @@ struct InventoryPart {
     std::string identity, label;
     std::string interaction_tool;
     std::string power_target;
+    std::filesystem::path image_mesh;
+    std::filesystem::path paper_document;
     std::string fabrication_key, machine_owner, output_producer, output_recipe;
     std::string chip_board;
+    bool override_socket{}, override_card{};
+    std::string override_interface;
+    Vec override_offset{};
     int pose{};
     bool tool{}, requires_tool{}, lead{};
     Vec center, normal;
     std::optional<std::array<Vec,2>> portable_bounds;
     std::optional<Vec> portable_wall;
+    std::string construction_material;
+    int construction_quantity{};
     double radius{};
     std::vector<Grip> grips;
     std::vector<HarnessVariant> harness_variants;
@@ -420,13 +451,22 @@ struct Scene {
     std::array<int,3> opening_settings{};
     std::string opening_hint() const;
     bool edit_wall_opening(bool remove, const std::filesystem::path& editions);
-    bool queue_property_edit(const WallPress::Target& wall, std::string_view packet,
+    bool queue_property_edit(const WallPress::Target* wall, std::string_view packet,
                              std::string_view status, const std::filesystem::path& editions);
     bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
     void preview_wall_press(double distance, const std::vector<Mat>& tiles);
-    struct GameIo { Vec position; std::array<int,4> cards{}; };
+    struct GameIo {
+        struct Receiver { int pose{}; Vec at{}; };
+        Vec position;
+        std::array<int,4> cards{};
+        std::array<Receiver,2> receivers{};
+        bool swapped{};
+    };
     std::optional<GameIo> game_io;
     bool aimed_game_io() const;
+    bool aimed_game_receiver() const;
+    bool swap_game_receivers();
+    void restore_game_receivers();
     struct RoofWeather {
         Vec bottom{}, top{}, ground_eye{}, roof_eye{}, daylight_direction{};
         std::array<std::string,4> boards;
@@ -536,12 +576,20 @@ struct Scene {
     void refresh_fabricator_pickup();
     void refresh_print_pickup();
     void refresh_programmed_pickup();
+    bool save_inventory_custody() const;
+    bool restore_inventory_custody();
     std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
     bool use_inventory_part(bool precise = false);
     bool place_inventory_part();
     bool edit_garden_soil(int layers);
     bool aimed_workbench() const;
     bool aimed_notebook() const;
+    int aimed_fabricator_terminal() const;
+    std::string print_mesh(std::string_view source,std::string_view key);
+    std::string list_paper_sheets(std::size_t page) const;
+    std::string print_paper_sheet(std::size_t number);
+    const Door* paper_service_door() const;
+    bool service_paper_printer();
     bool aimed_panel_sketchbook() const;
     bool aimed_circuit_sketchbook() const;
     const MapMachine* inventory_machine() const;
@@ -568,11 +616,45 @@ struct Scene {
     };
     std::map<int,SheetMesh> sheet_meshes;
     std::map<int,std::vector<PcbMesh>> pcb_meshes;
+    struct CurtainMesh : MeshUpdate {
+        std::vector<float> frames;
+        int sample{};
+        std::uint64_t live_revision{};
+    };
+    std::vector<CurtainMesh> curtain_meshes;
     void stage_panel_mount(std::size_t tray, const std::string& face, const std::string& revision,
                            std::span<const float> vertices, const PanelOffsets& offsets);
     void stage_mesh(MeshUpdate& mesh, const std::string& revision, std::vector<float> vertices);
     std::optional<Vec> inventory_workbench;
     std::optional<Vec> workbench_notebook;
+    std::optional<std::array<Vec,2>> fabricator_terminal;
+    struct PaperSheet {
+        std::string label;
+        std::filesystem::path document;
+        bool construction{};
+        std::vector<std::pair<Vec,Vec>> boxes;
+        std::map<std::string,int> materials;
+        std::string tool;
+    };
+    std::vector<PaperSheet> paper_sheets;
+    struct ConstructionSite {
+        std::size_t recipe{};
+        Vec origin{};
+        double yaw{};
+    };
+    std::optional<ConstructionSite> construction_site;
+    std::vector<std::string> construction_escrow,construction_spent;
+    std::size_t construction_serial{};
+    bool construction_building{};
+    std::optional<ConstructionSite> construction_preview(std::size_t recipe) const;
+    bool use_construction(const std::filesystem::path& editions);
+    bool cancel_construction();
+    bool save_construction(const std::filesystem::path& destination,bool assembled=false) const;
+    void restore_construction();
+    std::string paper_output;
+    std::size_t paper_serial{};
+    int printer_antenna_pose{-1};
+    double printer_antenna_travel{};
     std::optional<PanelSketchbook> panel_sketchbook;
     std::optional<CircuitSketchbook> circuit_sketchbook;
     std::optional<OfficeStock> office_stock;
@@ -595,7 +677,7 @@ struct Scene {
     Vec light_mesh_center{};
     double light_mesh_radius{.070};
     double fov{};
-    int avatar_pose{};  // Exclude the optional resident mesh in older packages.
+    int avatar_pose{};
     int monitor_knob_pose{};
     int phong_led{-1};
     double authored_eye_height{};
@@ -628,7 +710,7 @@ private:
     bool dispatch_control(const FaceControl& control, int steps);
     void sync_inventory_poses();
     std::uint64_t inventory_output_revision{};
-    int send(WalkCommand command);
+    int send(WalkCommand command,bool route_receiver=true);
     std::shared_ptr<WalkWorld> local_walk = std::make_shared<WalkWorld>();
 };
 } // namespace studio

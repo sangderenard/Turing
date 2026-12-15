@@ -40,7 +40,8 @@ namespace {
     X(PFNGLCREATESHADERPROC, CreateShader) X(PFNGLSHADERSOURCEPROC, ShaderSource) \
     X(PFNGLCOMPILESHADERPROC, CompileShader) X(PFNGLGETSHADERIVPROC, GetShaderiv) \
     X(PFNGLGETSHADERINFOLOGPROC, GetShaderInfoLog) X(PFNGLDELETESHADERPROC, DeleteShader) \
-    X(PFNGLCREATEPROGRAMPROC, CreateProgram) X(PFNGLATTACHSHADERPROC, AttachShader) \
+    X(PFNGLCREATEPROGRAMPROC, CreateProgram) X(PFNGLDELETEPROGRAMPROC, DeleteProgram) \
+    X(PFNGLATTACHSHADERPROC, AttachShader) \
     X(PFNGLLINKPROGRAMPROC, LinkProgram) X(PFNGLGETPROGRAMIVPROC, GetProgramiv) \
     X(PFNGLGETPROGRAMINFOLOGPROC, GetProgramInfoLog) X(PFNGLUSEPROGRAMPROC, UseProgram) \
     X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation) X(PFNGLUNIFORM1IPROC, Uniform1i) \
@@ -48,7 +49,7 @@ namespace {
     X(PFNGLUNIFORM4FPROC, Uniform4f) \
     X(PFNGLUNIFORMMATRIX3FVPROC, UniformMatrix3fv) X(PFNGLUNIFORMMATRIX4FVPROC, UniformMatrix4fv) \
     X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays) X(PFNGLBINDVERTEXARRAYPROC, BindVertexArray) \
-    X(PFNGLDELETEVERTEXARRAYSPROC, DeleteVertexArrays) X(PFNGLDELETEPROGRAMPROC, DeleteProgram) \
+    X(PFNGLDELETEVERTEXARRAYSPROC, DeleteVertexArrays) \
     X(PFNGLGENBUFFERSPROC, GenBuffers) X(PFNGLBINDBUFFERPROC, BindBuffer) \
     X(PFNGLBUFFERDATAPROC, BufferData) X(PFNGLBUFFERSUBDATAPROC, BufferSubData) \
     X(PFNGLGETBUFFERSUBDATAPROC, GetBufferSubData) X(PFNGLDELETEBUFFERSPROC, DeleteBuffers) \
@@ -720,8 +721,13 @@ struct Renderer {
     };
     std::vector<Person> last_people;
     std::optional<MapDisplaySettings> last_display;
+    MapMonitor::View console_view{};
+    std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> console_blueprint{nullptr,SDL_DestroySurface};
+    std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> console_frame{nullptr,SDL_DestroySurface};
+    uint64_t console_revision{}, composed_console{};
     int last_seek{};
     void update_console();
+    void upload_console_video(GLuint texture);
     void update_light_profiles();
     void update_blueprint();
     const ViewRack::Plan* update_view(int width, int height, double exposure, std::size_t lights,
@@ -857,6 +863,7 @@ void Renderer::update_console() {
         if (actor.selected) focus = actor.feet;
     }
     const auto view = monitor.view(settings, focus);
+    console_view = view;
     gl.Uniform4f(phong.location("uMonitorCrop"), float(view.crop[0]/monitor.width), float(view.crop[1]/monitor.height),
                  float(view.crop[2]/monitor.width), float(view.crop[3]/monitor.height));
     gl.Uniform2f(phong.location("uMonitorInset"), float(view.inset[0]), float(view.inset[1]));
@@ -872,6 +879,7 @@ void Renderer::update_console() {
     if (people == last_people && settings == last_display) return;
     last_people = people;
     last_display = settings;
+    ++console_revision;
     constexpr SDL_Color palette[]{{66, 218, 255, 255}, {255, 181, 80, 255}, {122, 229, 146, 255},
                                   {213, 167, 255, 255}, {255, 129, 159, 255}, {236, 227, 125, 255}};
     constexpr SDL_Color white{229, 244, 255, 255};
@@ -938,6 +946,35 @@ void Renderer::update_console() {
         "LEVEL " + std::to_string(settings.floor+1);
     text_at(graphics, 12, 245, label + "   ZOOM " + std::to_string(settings.zoom+1), 1.5f, white);
     roster.upload(gl, 14);
+}
+
+void Renderer::upload_console_video(GLuint texture) {
+    const auto& monitor = *scene.monitor;
+    if (!console_blueprint) {
+        const auto file = (scene.folder/"map-screen.bmp").u8string();
+        console_blueprint.reset(SDL_LoadBMP(reinterpret_cast<const char*>(file.c_str())));
+        console_frame.reset(SDL_CreateSurface(monitor.width,monitor.height,SDL_PIXELFORMAT_RGBA32));
+        if (!console_blueprint || !console_frame) throw std::runtime_error("Cannot open the Map Console DVI surface");
+    }
+    if (composed_console != console_revision) {
+        const auto pixel = [](double value) { return static_cast<int>(std::lround(value)); };
+        const auto& crop = console_view.crop;
+        const SDL_Rect source{pixel(crop[0]),pixel(crop[1]),pixel(crop[2]),pixel(crop[3])};
+        const int width = pixel(monitor.width*console_view.inset[0]), height = pixel(monitor.height*console_view.inset[1]);
+        const SDL_Rect destination{(monitor.width-width)/2,(monitor.height-height)/2,width,height};
+        if (!SDL_SetSurfaceBlendMode(overlay.image.get(),SDL_BLENDMODE_BLEND) ||
+            !SDL_FillSurfaceRect(console_frame.get(),nullptr,SDL_MapSurfaceRGB(console_frame.get(),30,44,60)) ||
+            !SDL_BlitSurfaceScaled(console_blueprint.get(),&source,console_frame.get(),&destination,SDL_SCALEMODE_LINEAR) ||
+            !SDL_BlitSurfaceScaled(overlay.image.get(),&source,console_frame.get(),&destination,SDL_SCALEMODE_LINEAR) ||
+            !SDL_FlipSurface(console_frame.get(),SDL_FLIP_VERTICAL))
+            throw std::runtime_error(std::string("Cannot compose the Map Console DVI frame: ")+SDL_GetError());
+        composed_console = console_revision;
+    }
+    gl.ActiveTexture(GL_TEXTURE15);
+    glBindTexture(GL_TEXTURE_2D,texture);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,console_frame->pitch/4);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,monitor.width,monitor.height,GL_RGBA,GL_UNSIGNED_BYTE,console_frame->pixels);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
 }
 
 void Renderer::update_light_profiles() {
@@ -1567,6 +1604,7 @@ void Renderer::upload_sheet_meshes(const StillInput* still) {
     };
     if (still) for (const auto& mesh : still->meshes) upload(mesh);
     else {
+        for (const auto& mesh : scene.curtain_meshes) upload(mesh);
         for (const auto& [pose,mesh] : scene.sheet_meshes) upload(mesh);
         for (const auto& [pose,meshes] : scene.pcb_meshes)
             for (const auto& mesh : meshes) upload(mesh);
@@ -1633,8 +1671,8 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
                 position = views->sampled_visibility_enabled() ? 1. : 0.;
         }
         if (const auto* video = map->video_matrix()) {
-            if (knob.action == "shell_source") position = double(video->selected(0));
-            if (knob.action == "projector_source") position = video->selected(1)*.5;
+            if (knob.action == "shell_source") position = double(video->selected(0))/(video->source_positions(0)-1);
+            if (knob.action == "projector_source") position = double(video->selected(1))/(video->source_positions(1)-1);
         }
         if (!position) continue;
         const auto pose = rigid(knob.normal,(.5-*position)*1.5*std::numbers::pi,knob.center,knob.center);
@@ -1909,7 +1947,6 @@ GLsizei Renderer::prepare_glass(const ViewRack::Plan* plan, const Vec& eye, cons
     for (const auto& [command, p] : glass) {
         if (!groups.empty() && !groups[p->source]) continue;
         if (plan && !plan->visible[p->source]) continue;
-        if (p->pose && p->pose == scene.avatar_pose) continue;
         glass_triangles += command.count/3;
         const Vec center = point(poses[p->pose], point(p->transform, p->center));
         keyed.emplace_back(dot(center-eye, forward), command);
@@ -2441,6 +2478,158 @@ GLuint capture_target(Renderer& renderer, int width, int height, std::array<GLui
     return output;
 }
 
+std::vector<Uint32> read_camera(int width, int height, const std::filesystem::path& path);
+
+void render_inventory_image(Renderer& renderer, const std::filesystem::path& source,
+                            const std::filesystem::path& destination,
+                            const std::map<std::string,int>& catalogue) {
+    std::ifstream mesh(source,std::ios::binary);
+    std::array<char,4> signature{};
+    uint32_t groups{};
+    mesh.read(signature.data(),signature.size());
+    mesh.read(reinterpret_cast<char*>(&groups),sizeof(groups));
+    const bool resident = signature == std::array{'P','I','R','1'};
+    if (!mesh || (!resident && signature != std::array{'P','I','M','1'}) || !groups || groups > 32768)
+        throw std::runtime_error("Invalid Phong inventory image mesh");
+    std::vector<float> points;
+    std::vector<Instance> instances;
+    std::vector<Draw> draws;
+    Vec low{INFINITY,INFINITY,INFINITY}, high{-INFINITY,-INFINITY,-INFINITY};
+    if (resident) {
+        std::array<float,6> bounds{};
+        mesh.read(reinterpret_cast<char*>(bounds.data()),sizeof(bounds));
+        for (int axis=0; axis<3; ++axis) {
+            low[axis] = bounds[axis];
+            high[axis] = bounds[axis+3];
+            if (!std::isfinite(low[axis]) || !std::isfinite(high[axis]) || high[axis] < low[axis])
+                throw std::runtime_error("Invalid resident image bounds");
+        }
+    }
+    for (uint32_t group = 0; group < groups; ++group) {
+        if (resident) {
+            std::array<uint32_t,3> range{};
+            Mat transform{};
+            mesh.read(reinterpret_cast<char*>(range.data()),sizeof(range));
+            mesh.read(reinterpret_cast<char*>(transform.data()),sizeof(transform));
+            const auto [first,count,material] = range;
+            if (!mesh || !count || count%3 || first > renderer.scene.vertices ||
+                count > renderer.scene.vertices-first)
+                throw std::runtime_error("Invalid resident image range");
+            draws.push_back({count,1,first,GLuint(instances.size())});
+            instances.push_back({transform,GLint(material),0,-1,0});
+            continue;
+        }
+        uint32_t length{}, vertices{};
+        mesh.read(reinterpret_cast<char*>(&length),sizeof(length));
+        mesh.read(reinterpret_cast<char*>(&vertices),sizeof(vertices));
+        if (!mesh || !length || length > 256 || !vertices || vertices%3 ||
+            points.size()/6+vertices > 1'500'000)
+            throw std::runtime_error("Invalid Phong inventory image group");
+        std::string material(length,' ');
+        mesh.read(material.data(),length);
+        const auto slot = catalogue.find(material);
+        if (slot == catalogue.end()) throw std::runtime_error("Unknown Studio inventory material "+material);
+        draws.push_back({vertices,1,GLuint(points.size()/6),GLuint(instances.size())});
+        instances.push_back({identity,slot->second,0,-1,0});
+        const auto first = points.size();
+        points.resize(first+6*std::size_t(vertices));
+        mesh.read(reinterpret_cast<char*>(points.data()+first),std::streamsize(vertices)*6*sizeof(float));
+        if (!mesh) throw std::runtime_error("Incomplete Phong inventory image mesh");
+        for (std::size_t vertex=first; vertex<points.size(); vertex+=6)
+            for (int axis=0; axis<3; ++axis) {
+                const auto value = double(points[vertex+axis]);
+                if (!std::isfinite(value)) throw std::runtime_error("Invalid Phong inventory vertex");
+                low[axis] = std::min(low[axis],value);
+                high[axis] = std::max(high[axis],value);
+            }
+    }
+    constexpr int width=144, height=96;
+    const auto& gl = renderer.gl;
+    struct Targets {
+        const Gl& gl;
+        GLuint vao{}, fbo{}, pose_texture{};
+        std::array<GLuint,2> attachments{};
+        std::array<GLuint,4> buffers{};
+        ~Targets() {
+            gl.BindFramebuffer(GL_FRAMEBUFFER,0);
+            gl.DeleteFramebuffers(1,&fbo);
+            glDeleteTextures(2,attachments.data());
+            glDeleteTextures(1,&pose_texture);
+            gl.DeleteBuffers(GLsizei(buffers.size()),buffers.data());
+            gl.DeleteVertexArrays(1,&vao);
+        }
+    } target{gl};
+    target.fbo = capture_target(renderer,width,height,&target.attachments);
+    gl.GenVertexArrays(1,&target.vao);
+    gl.BindVertexArray(target.vao);
+    gl.GenBuffers(GLsizei(target.buffers.size()),target.buffers.data());
+    gl.BindBuffer(GL_ARRAY_BUFFER,resident ? renderer.mesh_buffer : target.buffers[0]);
+    if (!resident) gl.BufferData(GL_ARRAY_BUFFER,points.size()*sizeof(float),points.data(),GL_STREAM_DRAW);
+    for (GLuint slot : {0u,1u}) {
+        gl.EnableVertexAttribArray(slot);
+        gl.VertexAttribPointer(slot,3,GL_FLOAT,GL_FALSE,6*sizeof(float),
+                               reinterpret_cast<const void*>(slot*3*sizeof(float)));
+    }
+    gl.BindBuffer(GL_ARRAY_BUFFER,target.buffers[1]);
+    gl.BufferData(GL_ARRAY_BUFFER,instances.size()*sizeof(Instance),instances.data(),GL_STREAM_DRAW);
+    for (GLuint col=0; col<4; ++col) {
+        gl.EnableVertexAttribArray(8+col);
+        gl.VertexAttribPointer(8+col,4,GL_FLOAT,GL_FALSE,sizeof(Instance),
+                              reinterpret_cast<const void*>(offsetof(Instance,transform)+col*4*sizeof(float)));
+        gl.VertexAttribDivisor(8+col,1);
+    }
+    for (const auto& [slot,offset] : {std::pair{2u,offsetof(Instance,material)}, {12u,offsetof(Instance,pose)},
+                                    {13u,offsetof(Instance,phong_segment)}, {14u,offsetof(Instance,light_surface)}}) {
+        gl.EnableVertexAttribArray(slot);
+        gl.VertexAttribIPointer(slot,1,GL_INT,sizeof(Instance),reinterpret_cast<const void*>(offset));
+        gl.VertexAttribDivisor(slot,1);
+    }
+    gl.VertexAttribI4i(4,0,0,0,0);
+    gl.VertexAttribI4i(5,1,0,0,0);
+    gl.BindBuffer(GL_TEXTURE_BUFFER,target.buffers[2]);
+    gl.BufferData(GL_TEXTURE_BUFFER,sizeof(identity),identity.data(),GL_STREAM_DRAW);
+    gl.ActiveTexture(GL_TEXTURE11);
+    GLint poses{};
+    glGetIntegerv(GL_TEXTURE_BINDING_BUFFER,&poses);
+    glGenTextures(1,&target.pose_texture);
+    glBindTexture(GL_TEXTURE_BUFFER,target.pose_texture);
+    gl.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,target.buffers[2]);
+    gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER,target.buffers[3]);
+    gl.BufferData(GL_DRAW_INDIRECT_BUFFER,draws.size()*sizeof(Draw),draws.data(),GL_STREAM_DRAW);
+    gl.BindFramebuffer(GL_FRAMEBUFFER,target.fbo);
+    glViewport(0,0,width,height);
+    glEnable(GL_DEPTH_TEST);
+    glClearColor(.035f,.075f,.12f,1.f);
+    glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    const auto camera = unit(Vec{-.7,-.55,-1.});
+    const auto centre = (low+high)*.5;
+    const double radius = std::max(.001,std::sqrt(dot(high-low,high-low))*.5);
+    const auto view = eye_view(centre-camera*(3.*radius),camera);
+    const auto projection = camera_projection(double(width)/height,42.);
+    // Frame tiny components at a common scale while keeping the Studio near plane.
+    auto model_view = view;
+    const auto scale = std::max(1.,.5/radius);
+    for (int col=0; col<4; ++col)
+        for (int row=0; row<3; ++row) model_view[col*4+row] *= float(scale);
+    auto& phong = renderer.phong;
+    gl.UseProgram(phong.id);
+    phong.matrix("uMV",model_view);
+    phong.matrix("uMVP",multiply(projection,model_view));
+    phong.integer("uShadowEnabled",0);
+    phong.integer("uLinearOutput",0);
+    phong.scalar("uExposure",1.f);
+    phong.integer("uEnableEmissionDirect",1);
+    const Light sun{{0,0,0},{1,1,1},{},2.,{-1,-1}};
+    renderer.upload_lights(view,false,std::span(&sun,1),{},true);
+    gl.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,GLsizei(draws.size()),0);
+    phong.integer("uShadowEnabled",1);
+    glBindTexture(GL_TEXTURE_BUFFER,GLuint(poses));
+    // The scene renderer owns this resident binding. The image mesh has its own pose slot.
+    const auto pending = std::filesystem::path(destination).concat(".writing");
+    read_camera(width,height,pending);
+    std::filesystem::rename(pending,destination);
+}
+
 struct PhongWorkerGraphics {
     struct LiveSlot {
         VideoFrame frame{};
@@ -2456,11 +2645,15 @@ struct PhongWorkerGraphics {
     std::mutex access;
     std::exception_ptr failure;
     std::atomic<uint64_t> finished{};
+    std::mutex image_sources_lock;
+    std::map<std::filesystem::path,uint64_t> image_ids;
+    std::map<uint64_t,std::filesystem::path> image_sources;
     Renderer* renderer{};
     GLuint color{}, read_target{};
     GLsync rendered{}, presented{};
-    std::array<std::array<LiveSlot,2>,2> live_slots{};
-    std::array<bool,2> live_changes{};
+    std::array<std::array<LiveSlot,2>,3> live_slots{};
+    std::array<bool,3> live_changes{};
+    uint64_t sent_console{};
     uint64_t live_sequence{};
     bool buffered{};
     std::optional<StudioHdrCapture> shot;
@@ -2479,6 +2672,9 @@ struct PhongWorkerGraphics {
         window = presenter.window;
         adapter = gpu_name();
         context = presenter.share_context();
+        for (std::size_t index=0; index<property.inventory_parts.size(); ++index)
+            if (const auto& mesh = property.inventory_parts[index].image_mesh; !mesh.empty())
+                image_sources.emplace(index+1,mesh);
     }
 
     bool connected(const Scene& property) const {
@@ -2497,6 +2693,27 @@ struct PhongWorkerGraphics {
         }
     }
 
+    void request_image(std::size_t index) {
+        if (!scene) return;
+        const auto& part = scene->inventory_parts.at(index);
+        if (!scene || !connected(*scene) || part.image_mesh.empty() ||
+            !std::filesystem::is_regular_file(part.image_mesh)) return;
+        auto image = part.image_mesh;
+        image.replace_extension(".bmp");
+        if (std::filesystem::is_regular_file(image)) return;
+        const std::lock_guard lock(image_sources_lock);
+        if (image_ids.contains(part.image_mesh)) return;
+        const auto identity = index+1;
+        if (scene->map_machine->queue_phong_image(identity)) {
+            image_sources.insert_or_assign(identity,part.image_mesh);
+            image_ids.emplace(part.image_mesh,identity);
+        }
+    }
+
+    void service_images() {
+        if (scene && connected(*scene)) scene->map_machine->service_phong_images(adapter,access,finished);
+    }
+
     static bool signalled(const Gl& gl,GLsync fence) {
         if (!fence) return true;
         const auto result = gl.ClientWaitSync(fence,0,0);
@@ -2507,6 +2724,11 @@ struct PhongWorkerGraphics {
     void poll_video(VideoMatrix& matrix) {
         const Gl gl;
         matrix.receive();
+        if (!matrix.map_dvi_seated()) {
+            sent_console = 0;
+            for (auto& slot : live_slots[VideoMatrix::map_console_feed])
+                if (slot.ready) gl.DeleteSync(std::exchange(slot.ready,nullptr));
+        }
         for (auto& feed : live_slots) {
             // Report completed generations in capture order even when the slots alternate.
             const auto first = feed[0].frame.sequence > feed[1].frame.sequence ? 1 : 0;
@@ -2630,8 +2852,12 @@ public:
             try {
                 run(ticket);
                 status = 0;
+            } catch (const std::exception& error) {
+                if (ticket[1] == MapMachine::phong_image)
+                    std::fprintf(stderr,"Phong image order: %s\n",error.what());
+                else graphics_.failure = std::current_exception();
             } catch (...) {
-                graphics_.failure = std::current_exception();
+                if (ticket[1] != MapMachine::phong_image) graphics_.failure = std::current_exception();
             }
             graphics_.finished.store(ticket[3],std::memory_order_release);
         }
@@ -2643,16 +2869,12 @@ public:
     }
 
 private:
+    std::map<std::string,int> image_catalogue_;
+
     void run(const std::array<uint64_t,4>& ticket) {
         auto& scene = *graphics_.scene;
-        if (!graphics_.connected(scene) || ticket[0]!=MapMachine::phong_card || ticket[1]!=MapMachine::phong_frame)
+        if (!graphics_.connected(scene) || ticket[0]!=MapMachine::phong_card)
             throw std::runtime_error("Phong draw has no connected render context");
-        std::array<double,4> frame;
-        {
-            const auto state = library_.borrow_cpu(ticket[0],ticket[1],false);
-            if (!state || state.bytes()!=sizeof(frame)) throw std::runtime_error("Invalid Phong work context");
-            std::memcpy(frame.data(),state.data(),sizeof(frame));
-        }
         if (!renderer_) {
             if (!SDL_GL_MakeCurrent(graphics_.window,graphics_.context)) throw std::runtime_error(SDL_GetError());
             const auto id = reinterpret_cast<uintptr_t>(graphics_.context);
@@ -2671,6 +2893,37 @@ private:
             renderer_->hold_profile_digits = graphics_.hold_profile_digits;
             renderer_->sample_geometry = graphics_.sample_geometry;
             graphics_.renderer = renderer_.get();
+        }
+        if (ticket[1] == MapMachine::phong_image) {
+            uint64_t identity{};
+            {
+                const auto state = library_.borrow_cpu(ticket[0],ticket[1],false);
+                if (!state || state.bytes()!=sizeof(identity)) throw std::runtime_error("Invalid Phong image context");
+                std::memcpy(&identity,state.data(),sizeof(identity));
+            }
+            std::filesystem::path source;
+            {
+                const std::lock_guard lock(graphics_.image_sources_lock);
+                source = graphics_.image_sources.at(identity);
+            }
+            if (image_catalogue_.empty()) {
+                std::ifstream materials(scene.folder/"inventory-materials.txt");
+                std::string name;
+                int slot{};
+                while (materials >> std::quoted(name) >> slot) image_catalogue_.emplace(name,slot);
+                if (image_catalogue_.empty()) throw std::runtime_error("Missing Studio image material catalogue");
+            }
+            auto output = source;
+            output.replace_extension(".bmp");
+            if (!std::filesystem::is_regular_file(output)) render_inventory_image(*renderer_,source,output,image_catalogue_);
+            return;
+        }
+        if (ticket[1] != MapMachine::phong_frame) throw std::runtime_error("Unknown Phong work address");
+        std::array<double,4> frame;
+        {
+            const auto state = library_.borrow_cpu(ticket[0],ticket[1],false);
+            if (!state || state.bytes()!=sizeof(frame)) throw std::runtime_error("Invalid Phong work context");
+            std::memcpy(frame.data(),state.data(),sizeof(frame));
         }
         if (graphics_.shot) {
             graphics_.capture_timings = renderer_->hdr(*graphics_.shot,CapturePath::tensor,graphics_.reference);
@@ -2710,12 +2963,21 @@ private:
         const auto* views = scene.map_machine->views();
         if (!views) return;
         const auto& gl = renderer_->gl;
-        const auto width = int(frame[0]), height = int(frame[1]);
         if (frame[2]!=0.) graphics_.live_changes.fill(true);
-        for (int feed=0; feed<2; ++feed) {
+        for (int feed=0; feed<matrix.sources(); ++feed) {
             if (matrix.selected(0) != feed && matrix.selected(1) != feed) continue;
-            const auto camera = views->video_camera(scene.view_pose(),scene.fov,double(width)/height,feed);
-            if (!camera) continue;
+            const bool console = feed == VideoMatrix::map_console_feed;
+            if (console) {
+                if (!matrix.map_dvi_seated() || !scene.monitor || !scene.monitor->roster) continue;
+                gl.UseProgram(renderer_->phong.id);
+                renderer_->update_console();
+                if (graphics_.sent_console == renderer_->console_revision) continue;
+            }
+            const int width = console ? scene.monitor->width : int(frame[0]);
+            const int height = console ? scene.monitor->height : int(frame[1]);
+            const auto camera = console ? std::nullopt :
+                views->video_camera(scene.view_pose(),scene.fov,double(width)/height,feed);
+            if (!console && !camera) continue;
             auto& pool = graphics_.live_slots[feed];
             const auto slot = std::find_if(pool.begin(),pool.end(),[&](const auto& item) {
                 return !item.ready && (!item.published || !matrix.retains(item.frame)) &&
@@ -2731,7 +2993,10 @@ private:
             }
             slot->frame = {++graphics_.live_sequence,slot->attachments[0],unsigned(width),unsigned(height),unsigned(feed)};
             slot->published = false;
-            renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,false,&*camera);
+            if (console) {
+                renderer_->upload_console_video(slot->attachments[0]);
+                graphics_.sent_console = renderer_->console_revision;
+            } else renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,false,&*camera);
             slot->ready = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
             glFlush();
             if (!slot->ready || glGetError()!=GL_NO_ERROR)
@@ -3223,6 +3488,109 @@ void verify_cabinet_access(Scene& scene, const std::filesystem::path& folder) {
     if (tuned) report << tuned << " tone generators accepted coarse wheel and fine drag on their running Nodus tables.\n";
 }
 
+void verify_office_studio_door(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
+    scene.reset();
+    const auto& walk = scene.walking();
+    const auto door = std::find_if(walk.doors.begin(), walk.doors.end(),
+                                  [](const auto& entry) { return entry.name == "office_studio_entry"; });
+    if (door == walk.doors.end() || door->value != 0.)
+        throw std::runtime_error("The office to Studio entrance is missing or starts open");
+    const double wall = door->threshold[0];
+    const auto arrive = [&](double offset, double yaw) {
+        scene.stop();
+        scene.place_for_verification(door->threshold + Vec{offset,WalkWorld::eye_height,0.});
+        scene.look((yaw-walk.yaw)/walk.sensitivity,walk.pitch/walk.sensitivity);
+    };
+    const auto advance = [&](int frames, bool walking) {
+        for (int i=0; i<frames; ++i) {
+            scene.move_doors(1./120.);
+            if (walking) scene.walk(1./120.,1.,0.,false,false);
+        }
+    };
+    arrive(.62,std::numbers::pi);
+    advance(80,true);
+    if (walk.position[0] <= wall || scene.use() != &*door)
+        throw std::runtime_error("The closed Studio door failed to block the office approach or respond to Use");
+    advance(120,false);
+    arrive(.62,std::numbers::pi);
+    advance(70,true);
+    if (walk.position[0] >= wall-.20)
+        throw std::runtime_error("The open Studio door blocked the office-to-studio route");
+    arrive(-.62,0.);
+    advance(70,true);
+    if (walk.position[0] <= wall+.20)
+        throw std::runtime_error("The open Studio door blocked the studio-to-office route");
+    std::ofstream(receipt) << "Office door blocked the walking camera when closed, responded to Use, "
+                              "and cleared both directions when open.\n";
+    if (walk.curtains.empty() || !scene.machine_walking())
+        throw std::runtime_error("Studio curtain verification needs the placed Walk / Collide board and cloth track");
+    const auto& curtain = walk.curtains.front();
+    const auto& cloth = scene.curtain_meshes.front();
+    scene.stop();
+    scene.place_for_verification(curtain.pull - Vec{0.,0.,1.});
+    scene.look((std::numbers::pi/2-walk.yaw)/walk.sensitivity,walk.pitch/walk.sensitivity);
+    for (const bool target : {false,true}) {
+        scene.use();
+        if (curtain.target_open != target) throw std::runtime_error("Use did not move the curtain pull");
+        advance(120,false);
+        if (cloth.sample == curtain.open_frame || cloth.sample == 0 || cloth.sample == curtain.close_frame)
+            throw std::runtime_error("The curtain skipped its intermediate baked poses");
+        advance(115,false);
+        if (cloth.sample != (target ? curtain.open_frame : curtain.close_frame))
+            throw std::runtime_error("The curtain did not reach its settled pose");
+        renderer.upload_sheet_meshes();
+        std::vector<float> presented(cloth.vertices.size());
+        renderer.gl.BindBuffer(GL_ARRAY_BUFFER,renderer.mesh_buffer);
+        renderer.gl.GetBufferSubData(GL_ARRAY_BUFFER,cloth.first*6*sizeof(float),presented.size()*sizeof(float),
+                                     presented.data());
+        if (presented != cloth.vertices) throw std::runtime_error("SDL did not draw from the current curtain mesh");
+    }
+    std::ofstream(receipt,std::ios::app) << "Walk / Collide handled the bay-window pull in both directions and "
+                                          "the renderer uploaded the matching baked mesh range.\n";
+    if (!curtain.socket) throw std::runtime_error("The curtain has no simulation card socket");
+    const auto card = std::find_if(scene.inventory_parts.begin(),scene.inventory_parts.end(),
+                                  [](const auto& part) { return part.override_card; });
+    if (card == scene.inventory_parts.end()) throw std::runtime_error("Missing manufactured spring fabric card");
+    auto& map = *scene.map_machine;
+    const auto aim = [&](const Vec& point) {
+        scene.place_for_verification(point-Vec{0.,0.,.70});
+        scene.look((std::numbers::pi/2-walk.yaw)/walk.sensitivity,walk.pitch/walk.sensitivity);
+    };
+    const auto item = static_cast<std::size_t>(card-scene.inventory_parts.begin());
+    aim(card->center);
+    if (scene.aimed_inventory_part() != item || !scene.use_inventory_part() ||
+        !map.inventory_carried_here(item) || !map.equip_inventory_item(item))
+        throw std::runtime_error("Cannot pick up and equip the fabric card");
+    const auto& socket = scene.inventory_parts[*curtain.socket];
+    aim(socket.center);
+    if (scene.aimed_inventory_part() != curtain.socket || !scene.use_inventory_part() ||
+        map.installed_panel_boards()[*curtain.socket] != item+1)
+        throw std::runtime_error("The compatible fabric card did not seat");
+    advance(10,false);
+    if (curtain.positions.empty() || !cloth.revision.starts_with("live-"))
+        throw std::runtime_error("The installed Nodus card did not publish a cloth mesh");
+    const auto before = curtain.positions;
+    aim(curtain.pull);
+    scene.use();
+    advance(90,false);
+    if (curtain.target_open || curtain.positions == before || !cloth.revision.starts_with("live-"))
+        throw std::runtime_error("The live fabric did not follow the curtain pull");
+    renderer.upload_sheet_meshes();
+    std::vector<float> presented(cloth.vertices.size());
+    renderer.gl.BindBuffer(GL_ARRAY_BUFFER,renderer.mesh_buffer);
+    renderer.gl.GetBufferSubData(GL_ARRAY_BUFFER,cloth.first*6*sizeof(float),presented.size()*sizeof(float),presented.data());
+    if (presented != cloth.vertices) throw std::runtime_error("The renderer missed the Nodus card's live frame");
+    aim(socket.center);
+    if (!scene.use_inventory_part() || map.installed_panel_boards()[*curtain.socket] != 0)
+        throw std::runtime_error("The spring fabric card did not unplug");
+    advance(10,false);
+    if (!curtain.positions.empty() || cloth.revision.starts_with("live-"))
+        throw std::runtime_error("The curtain did not resume its baked pose after unplugging");
+    std::ofstream(receipt,std::ios::app) << "Picked up and seated the fabric card through Living Map inventory. Its tensor "
+                                          "FIFO drove the live cloth mesh through the shared state library, and removing "
+                                          "the card restored the baked track.\n";
+}
+
 int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
     constexpr double dt = 1.0/120;
     int width{}, height{};
@@ -3312,6 +3680,65 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
     if (door->value != 0 || std::abs(dot(scene.walking().position-stopped, forward)) > 1e-4)
         throw std::runtime_error("Closing the Studio entrance did not restore its collision");
     const double reclosed_travel = dot(scene.walking().position-spawn, forward);
+
+    std::ostringstream resident_report;
+    if (map && map->resident_installed()) {
+        map->verify_resident_bridge(resident_report);
+        const auto local_position = scene.walking().position;
+        const auto local_room = map->room();
+        if (!map->update_occupant("Resident",spawn-Vec{0,WalkWorld::eye_height,0},"rear_path"))
+            throw std::runtime_error("Cannot seed Resident entrance verification");
+        const auto send = [&](const WalkCommand& command) {
+            if (!map->resident_submit(command)) throw std::runtime_error("Resident order FIFO is full");
+            for (int step = 0; step < 12; ++step) {
+                map->idle(dt);
+                if (const auto receipt = map->resident_receipt()) return *receipt;
+            }
+            throw std::runtime_error("No Resident walk receipt");
+        };
+        const auto& walk = scene.walking();
+        send({WalkOperation{}});
+        send({WalkOperation::look,{(std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+              -std::asin(forward[1])/walk.sensitivity}});
+        const auto use = [&] {
+            const auto result = send({WalkOperation::use});
+            if (result[1] != static_cast<double>(door-scene.walking().doors.data()))
+                throw std::runtime_error("Resident did not reach the house entrance interaction");
+            for (int i = 0; i < 150; ++i) scene.move_doors(dt);
+        };
+        if (door->target != 0.) use();
+        for (int i = 0; i < 120; ++i) send({WalkOperation::walk,{dt,1.,0.,0.}});
+        const auto blocked = occupant("Resident");
+        if (blocked.room != "rear_path" || dot(blocked.feet-(spawn-Vec{0,WalkWorld::eye_height,0}),forward) >= .6)
+            throw std::runtime_error("Resident crossed the closed entrance");
+        use();
+        for (int i = 0; i < 135; ++i) send({WalkOperation::walk,{dt,1.,0.,0.}});
+        const auto entered = occupant("Resident");
+        const auto avatar = scene.walking().poses.at(scene.avatar_pose);
+        if (entered.room != "entry_gallery" || dot(entered.feet-blocked.feet,forward) < 1.75 ||
+            scene.walking().position != local_position || map->room() != local_room ||
+            std::abs(avatar[12]-entered.feet[0]) > 1e-5 || std::abs(avatar[14]-entered.feet[2]) > 1e-5)
+            throw std::runtime_error("Resident traversal, local player independence, or projected pose was incorrect");
+        resident_report << "Resident orders and receipts crossed the three rack fibers. The same Walk / Collide blocked the "
+               "closed door, opened it on Resident use, crossed into entry_gallery and drove the Avatar Projector.\n";
+        if (!map->update_occupant("Resident",blocked.feet,blocked.room))
+            throw std::runtime_error("Cannot return Resident to the entrance for verification cleanup");
+        send({WalkOperation::look,{(std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+              -std::asin(forward[1])/walk.sensitivity}});
+        use();
+        if (!map->update_occupant("Resident",resident.feet,resident.room))
+            throw std::runtime_error("Cannot restore the Resident spawn");
+        send({WalkOperation{}});
+        std::fputs(resident_report.str().c_str(),stdout);
+    }
+    if (std::getenv("NODUS_VERIFY_RESIDENT_RACK")) {
+        if (resident_report.str().empty()) throw std::runtime_error("The placed Resident rack is missing");
+        std::ofstream out(receipt);
+        out << resident_report.str();
+        if (!out) throw std::runtime_error("Could not write the Resident rack receipt");
+        return 0;
+    }
+
 
     const auto garage = std::find_if(scene.walking().doors.begin(), scene.walking().doors.end(),
                                     [](const Door& candidate) { return candidate.name == "garage_yard"; });
@@ -3429,19 +3856,6 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
     }
     const bool used_machine = scene.machine_walking();
     const auto machine_commands = map ? map->walk_commands() : 0;
-    if (used_machine) {
-        scene.map_machine->suspend_walk_for_verification();
-        scene.reset();
-        if (scene.machine_walking()) throw std::runtime_error("SDL did not assume local navigation after the board stopped");
-        advance(120);
-        if (std::abs(dot(scene.walking().position-stopped, forward)) > 1e-4 || map_revision() != 0)
-            throw std::runtime_error("SDL fallback did not preserve the closed door collision");
-        if (scene.use() != door) throw std::runtime_error("SDL fallback could not use the entrance");
-        for (int i = 0; i < 150; ++i) scene.move_doors(dt);
-        advance(135);
-        if (map_revision() != 1 || map->room() != "entry_gallery")
-            throw std::runtime_error("SDL fallback did not feed the existing map transition");
-    }
     bool verified_wall = false, verified_light_panel = false, verified_quality = false;
     int verified_light_knobs{};
     std::size_t high_triangles{}, standard_triangles{};
@@ -3820,8 +4234,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             << "Map room after traversal " << traversed_room << " (slot " << traversed_slot
             << "), revision " << traversed_revision << '\n';
     if (used_machine)
-        out << "Navigation owner " << map->walk_identity() << ", commands " << machine_commands << '\n'
-            << "After firmware suspension SDL explicitly assumed walking and collision; MapState reached entry_gallery\n";
+        out << "Navigation owner " << map->walk_identity() << ", commands " << machine_commands << '\n';
     else out << "Navigation owner SDL standalone fallback\n";
     if (has_roster)
         out << "Map console " << scene.monitor->width << "x" << scene.monitor->height
@@ -3832,6 +4245,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
         out << "Map console " << scene.monitor->width << "x" << scene.monitor->height << ", plan levels "
             << scene.monitor->levels.size() << ", Player marker follows active navigation pose\n";
     if (scene.map_machine) scene.map_machine->verify_compute(out);
+    out << resident_report.str();
     if (map && map->blueprint()) map->blueprint()->verify(out);
     if (verified_wall) out << "Ceiling projector, DVI-D 1920x1080 frames, Map and Reference, wall control and depth occlusion verified\n";
     if (verified_light_panel)
@@ -3864,6 +4278,27 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             [](int mask) { return mask != 0; })) throw std::runtime_error("Placed Phong chip did not draw and update its readout");
         out << "Placed Phong raster chip executed " << map->phong_frames() << " scene draw commands\n";
     }
+    if (used_machine) {
+        // Suspension removes the board's row. Exercise recovery after the
+        // checks that depend on the normal Walk / Collide outputs.
+        scene.reset();
+        if (door->target != 0.) {
+            if (scene.use() != door) throw std::runtime_error("Cannot reset the entrance for SDL recovery");
+            for (int i = 0; i < 150; ++i) scene.move_doors(dt);
+        }
+        scene.map_machine->suspend_walk_for_verification();
+        scene.reset();
+        if (scene.machine_walking()) throw std::runtime_error("SDL did not assume local navigation after the board stopped");
+        advance(120);
+        if (std::abs(dot(scene.walking().position-stopped, forward)) > 1e-4 || map_revision() != 0)
+            throw std::runtime_error("SDL fallback did not preserve the closed door collision");
+        if (scene.use() != door) throw std::runtime_error("SDL fallback could not use the entrance");
+        for (int i = 0; i < 150; ++i) scene.move_doors(dt);
+        advance(135);
+        if (dot(scene.walking().position-stopped,forward) < 1.75 || map_revision() != 0)
+            throw std::runtime_error("SDL recovery did not preserve local walking independently of MapState");
+        out << "After firmware suspension SDL preserved walking and collision while MapState held its last revision.\n";
+    }
     if (!out) throw std::runtime_error("Could not write SDL Studio verification receipt");
     return 0;
 }
@@ -3886,6 +4321,10 @@ public:
         glDeleteTextures(1,&texture_);
     }
     SDL_Renderer* canvas() const { return sheet_.canvas.get(); }
+    static Point2 coordinates(float x,float y,int target_width,int target_height) {
+        const auto scale = std::min(.94*target_width/width,.94*target_height/height);
+        return {(x-(target_width-width*scale)*.5)/scale,(y-(target_height-height*scale)*.5)/scale};
+    }
     void upload() {
         gl_.ActiveTexture(GL_TEXTURE0+20);
         glBindTexture(GL_TEXTURE_2D,texture_);
@@ -4496,6 +4935,33 @@ private:
     }
 };
 
+class InventoryImages {
+public:
+    bool refresh(SDL_Renderer* canvas,const InventoryPart& part) {
+        if (part.image_mesh.empty() || textures_.contains(part.image_mesh)) return false;
+        auto path = part.image_mesh;
+        path.replace_extension(".bmp");
+        if (!std::filesystem::is_regular_file(path)) return false;
+        const auto filename = path.u8string();
+        std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
+            SDL_LoadBMP(reinterpret_cast<const char*>(filename.c_str())),SDL_DestroySurface);
+        if (!surface) return false;
+        Texture texture(SDL_CreateTextureFromSurface(canvas,surface.get()),SDL_DestroyTexture);
+        if (!texture) return false;
+        textures_.emplace(part.image_mesh,std::move(texture));
+        return true;
+    }
+
+    bool draw(SDL_Renderer* canvas,const InventoryPart& part,const SDL_FRect& bounds) const {
+        const auto icon = textures_.find(part.image_mesh);
+        return icon != textures_.end() && SDL_RenderTexture(canvas,icon->second.get(),nullptr,&bounds);
+    }
+
+private:
+    using Texture = std::unique_ptr<SDL_Texture,decltype(&SDL_DestroyTexture)>;
+    std::map<std::filesystem::path,Texture> textures_;
+};
+
 class RackPage {
 public:
     explicit RackPage(Scene& scene,const RackBinder* binder = nullptr,bool carried = false)
@@ -4589,7 +5055,7 @@ public:
             propose(static_cast<int>((x-54)/180)-1);
         } else if (x >= 54 && x < 234 && y >= 536 && y < 592) apply();
     }
-    void present(int width, int height) {
+    void present(int width, int height, PhongWorkerGraphics* worker = nullptr) {
         const auto now = SDL_GetTicksNS();
         if (cover_ && now >= next_refresh_) {
             next_refresh_ = now+250'000'000;
@@ -4607,6 +5073,15 @@ public:
             selected_ = std::clamp(selected_,0,std::max(0,static_cast<int>(outputs_.size())-1));
             paint();
         }
+        if (!schedule() && now >= next_image_refresh_) {
+            next_image_refresh_ = now+150'000'000;
+            bool changed = false;
+            for (int i=output_start(); i<std::min(output_start()+outputs_per_page_,static_cast<int>(outputs_.size())); ++i) {
+                if (worker) worker->request_image(outputs_[i]);
+                changed |= images_.refresh(sheet_.canvas(),scene_.inventory_parts[outputs_[i]]);
+            }
+            if (changed) paint();
+        }
         sheet_.present(width,height);
     }
 private:
@@ -4614,7 +5089,7 @@ private:
     static constexpr std::array<std::string_view,5> modes_{"Inherit","Sequential","Pooled","Slip","Free"};
     static constexpr std::size_t findings_per_page_ = 7;
     static constexpr int outputs_per_page_ = 9;
-    uint64_t output_revision_{};
+    uint64_t output_revision_{}, next_image_refresh_{};
     int output_start() const { return (selected_/outputs_per_page_)*outputs_per_page_; }
     int inspection_pages() const {
         return std::max(1,static_cast<int>((binder_->findings.size()+findings_per_page_-1)/findings_per_page_));
@@ -4717,7 +5192,8 @@ private:
                 const auto y = 181.f+36.f*(i-output_start());
                 const bool current = i == selected_;
                 if (current) box(canvas,54,y,916,32,blue);
-                text_at(canvas,65,y+8,part.label,2,current ? white : ink);
+                const bool image = images_.draw(canvas,part,{61,y+2,42,28});
+                text_at(canvas,image ? 115 : 65,y+8,part.label,2,current ? white : ink);
             }
             if (!outputs_.empty()) {
                 box(canvas,54,525,180,53,blue);
@@ -4806,6 +5282,7 @@ private:
     }
     static constexpr int width_ = PageSurface::width, height_ = PageSurface::height;
     PageSurface sheet_;
+    InventoryImages images_;
     Scene& scene_;
     const RackBinder* binder_{};
     const InventoryPart* cover_{};
@@ -4827,6 +5304,7 @@ public:
     }
 
     void insert(std::string text) {
+        if (show_mapping_) return;
         std::erase(text,'\r');
         const auto size = selected_ ? text.size() : source_.size()+text.size();
         if (size > 128*1024) {
@@ -4869,6 +5347,7 @@ public:
                         std::erase(source_,'\r');
                         cursor_ = top_ = left_ = 0;
                         selected_ = false;
+                        show_mapping_ = false;
                         feedback_.clear();
                     } catch (const std::exception& error) {
                         map_.cycle_notebook(-direction);
@@ -4878,7 +5357,10 @@ public:
                 return;
             case SDL_SCANCODE_RETURN:
             case SDL_SCANCODE_KP_ENTER:
-                if (!event.repeat && save()) map_.program_notebook(feedback_);
+                if (!event.repeat && save()) {
+                    map_.program_notebook(feedback_);
+                    if (map_.math_notebook()) show_mapping_ = true;
+                }
                 return;
             case SDL_SCANCODE_C:
                 if (selected_) SDL_SetClipboardText(source_.c_str());
@@ -4891,6 +5373,7 @@ public:
             default: return;
             }
         }
+        if (show_mapping_) return;
         if (selected_ && (event.scancode == SDL_SCANCODE_BACKSPACE || event.scancode == SDL_SCANCODE_DELETE)) {
             insert({});
             return;
@@ -4940,6 +5423,33 @@ public:
         sheet_.present(width,height);
     }
 
+    void click(float mouse_x,float mouse_y,int width,int height) {
+        const auto [x,y] = PageSurface::coordinates(mouse_x,mouse_y,width,height);
+        if (x >= 771 && x < 974 && y >= 82 && y < 111 && save()) {
+            if (map_.math_notebook()) map_.cycle_notebook(1);
+            else if (!map_.select_math_notebook()) return;
+            source_ = map_.notebook_source();
+            std::erase(source_,'\r');
+            cursor_ = top_ = left_ = 0;
+            selected_ = show_mapping_ = false;
+            feedback_.clear();
+            repaint_ = true;
+            return;
+        }
+        if (!map_.math_notebook()) return;
+        if (y < 625 || y >= 658) return;
+        repaint_ = true;
+        if (x >= 54 && x < 210) show_mapping_ = false;
+        else if (x >= 220 && x < 380 && save()) {
+            map_.program_notebook(feedback_);
+            show_mapping_ = true;
+        } else if (x >= 390 && x < 550) show_mapping_ = true;
+        else if (x >= 560 && x < 788 && save()) {
+            try { feedback_ = map_.fabricate_math_notebook(); }
+            catch (const std::exception& error) { feedback_ = error.what(); }
+        }
+    }
+
 private:
     std::size_t line_start(std::size_t at) const {
         if (!at) return 0;
@@ -4966,11 +5476,38 @@ private:
         text_at(canvas,54,44,"Workbench notebook",4,ink);
         const auto label = std::string(map_.notebook_label())+"  source.py"+(modified_ ? "  *" : "");
         text_at(canvas,54,88,label,2,ink);
+        box(canvas,771,82,203,29,blue);
+        text_at(canvas,785,90,map_.math_notebook() ? "Envelope notebook" : "Pure math chip",1.25f,white);
         text_at(canvas,54,116,status_,2,blue);
         if (!map_.notebook_board().empty()) text_at(canvas,54,139,map_.notebook_board(),1.f,ink);
+        if (show_mapping_) {
+            std::istringstream mapping(map_.math_notebook_mapping());
+            std::string row;
+            float y = 160.f;
+            if (!mapping.peek() || mapping.eof()) text_at(canvas,54,y,"The LLVM mapping will appear after lowering succeeds.",1.5f,ink);
+            while (std::getline(mapping,row)) {
+                text_at(canvas,54,y,row,1.5f,ink);
+                y += 23.f;
+            }
+        } else draw_source(canvas,blue,white,ink);
+        if (map_.math_notebook()) {
+            for (const auto& [x,w,label] : std::array<std::tuple<float,float,const char*>,4>{
+                {{54,156,"Edit source"},{220,160,"Lower to LLVM"},{390,160,"LLVM mapping"},{560,228,"Fabricate card"}}}) {
+                box(canvas,x,625,w,33,blue);
+                text_at(canvas,x+10,635,label,1.25f,white);
+            }
+            if (!feedback_.empty()) text_at(canvas,54,604,feedback_.substr(0,110),1.f,ink);
+        } else if (!feedback_.empty()) text_at(canvas,54,628,feedback_.substr(0,110),1.f,ink);
+        text_at(canvas,54,665,"Ctrl+S Save    Ctrl+Enter Program    Ctrl+A Select all    Esc Save and close",1.25f,ink);
+        if (map_.notebook_count() > 1) text_at(canvas,54,686,"Ctrl+Page Up / Down Change chip",1.25f,ink);
+        sheet_.upload();
+        repaint_ = false;
+    }
+
+    void draw_source(SDL_Renderer* canvas,SDL_Color blue,SDL_Color white,SDL_Color ink) {
         const auto cursor_start = line_start(cursor_);
         const auto row = static_cast<std::size_t>(std::count(source_.begin(),source_.begin()+cursor_start,'\n'));
-        constexpr std::size_t visible_rows = 23, visible_columns = 104;
+        constexpr std::size_t visible_rows = 22, visible_columns = 104;
         if (row < top_) top_ = row;
         if (row >= top_+visible_rows) top_ = row-visible_rows+1;
         const auto col = cursor_-cursor_start;
@@ -4989,17 +5526,240 @@ private:
             if (start == cursor_start && !selected_) box(canvas,110.f+8.f*(cursor_-from),y-3,1,14,blue);
             start = end+1;
         }
-        if (!feedback_.empty()) text_at(canvas,54,628,feedback_.substr(0,110),1.f,ink);
-        text_at(canvas,54,665,"Ctrl+S Save    Ctrl+Enter Program    Ctrl+A Select all    Esc Save and close",1.25f,ink);
-        if (map_.notebook_count() > 1) text_at(canvas,54,686,"Ctrl+Page Up / Down Change chip",1.25f,ink);
-        sheet_.upload();
-        repaint_ = false;
     }
     PageSurface sheet_;
     MapMachine& map_;
     std::string source_, feedback_, status_;
     std::size_t cursor_{}, top_{}, left_{};
-    bool selected_{}, modified_{}, repaint_{true};
+    bool selected_{}, modified_{}, repaint_{true}, show_mapping_{};
+};
+
+class FabricatorTerminalPage {
+public:
+    FabricatorTerminalPage(Scene& scene,bool keyboard) : scene_(scene), map_(*scene.map_machine), keyboard_(keyboard) {}
+
+    void text(std::string_view text) {
+        if (keyboard_ && input_.size()+text.size() <= 220) input_ += text;
+        else if (printer_ && searching_ && query_.size()+text.size() <= 65) query_ += text;
+        else if (board_entry_ && board_.size()+text.size() <= 65) board_ += text;
+    }
+
+    void key(const SDL_KeyboardEvent& event) {
+        if (event.scancode == SDL_SCANCODE_TAB && !event.repeat) keyboard_ = !keyboard_;
+        if (!keyboard_ && printer_ && searching_) {
+            if (event.scancode == SDL_SCANCODE_BACKSPACE && !query_.empty()) query_.pop_back();
+            if (event.scancode == SDL_SCANCODE_RETURN || event.scancode == SDL_SCANCODE_KP_ENTER) {
+                searching_ = false;
+                list(source_,0);
+            }
+        }
+        if (!keyboard_ && board_entry_) {
+            if (event.scancode == SDL_SCANCODE_BACKSPACE && !board_.empty()) board_.pop_back();
+            if (event.scancode == SDL_SCANCODE_RETURN || event.scancode == SDL_SCANCODE_KP_ENTER) queue_board();
+        }
+        if (!keyboard_) return;
+        if (event.scancode == SDL_SCANCODE_BACKSPACE && !input_.empty()) {
+            auto end = input_.size()-1;
+            while (end && (input_[end]&0xc0) == 0x80) --end;
+            input_.erase(end);
+        } else if ((event.scancode == SDL_SCANCODE_RETURN || event.scancode == SDL_SCANCODE_KP_ENTER) &&
+                   !event.repeat && !input_.empty()) {
+            const auto command = std::exchange(input_,{});
+            if (command == "clear") messages_.clear();
+            if (command.starts_with("fab ")) run("fabrication queue "+command.substr(4));
+            else if (command.starts_with("print ")) print(command.substr(6));
+            else if (command == "sheets") log(scene_.list_paper_sheets(1));
+            else if (command.starts_with("sheets ") || command.starts_with("sheet ")) {
+                std::istringstream argument(command.substr(command.find(' ')+1));
+                std::size_t number{};
+                if (!(argument >> number)) log("Use sheets PAGE or sheet NUMBER");
+                else log(command.starts_with("sheets ") ? scene_.list_paper_sheets(number) : scene_.print_paper_sheet(number));
+            }
+            else if (command == "clear") run("console clear");
+            else {
+                std::ostringstream request;
+                request << "console " << std::quoted(command);
+                run(request.str());
+            }
+        }
+    }
+
+    bool click(float mouse_x,float mouse_y,int width,int height) {
+        const auto [x,y] = PageSurface::coordinates(mouse_x,mouse_y,width,height);
+        if (x < 54 || x >= 946 || y < 109 || y >= 631) return false;
+        if (y < 146) {
+            keyboard_ = board_entry_ = false;
+            printer_ = x >= 262 && x < 470;
+            if (x < 262) { device_.clear(); run("console jobs"); }
+            else if (printer_) { entries_.clear(); source_.clear(); }
+            else if (x < 875) {
+                device_ = x < 678 ? "etcher" : "assembler";
+                run("fabrication state "+device_);
+            }
+        } else if (y >= 172 && y < 209 && !keyboard_) {
+            if (!printer_) {
+                if (x < 260) return map_.select_math_notebook();
+                if (x < 468 && !device_.empty()) board_entry_ = true;
+                return false;
+            }
+            if (x < 260) { source_.clear(); entries_.clear(); }
+            else {
+                query_.clear();
+                list(x < 468 ? "machines" : x < 676 ? "disk" : "notebooks",0);
+            }
+        } else if (!keyboard_ && board_entry_ && y >= 277 && y < 314 && x >= 678) queue_board();
+        else if (!keyboard_ && printer_) {
+            if (source_.empty()) {
+                if (y >= 276 && y < 313) {
+                    if (x < 260) print("knob");
+                    else if (x < 468) print("bracket");
+                }
+            } else if (y < 272) searching_ = true;
+            else if (y >= 283 && y < 443 && x < 674) {
+                const auto entry = std::size_t((y-283)/40);
+                if (entry < entries_.size()) select(entry);
+            } else if (y >= 453 && y < 490) {
+                if (x < 260 && page_ > 0) list(source_,page_-1);
+                else if (x < 468 && page_ < last_page_) list(source_,page_+1);
+                else if (x >= 678 && !selected_.empty()) {
+                    try { log(scene_.print_mesh(source_,selected_)); }
+                    catch (const std::exception& error) { log(error.what()); }
+                }
+            }
+        }
+        return false;
+    }
+
+    void present(int width,int height) {
+        auto* canvas = sheet_.canvas();
+        constexpr SDL_Color background{24,32,36,255}, panel{42,61,66,255}, ink{205,230,222,255};
+        color(canvas,background);
+        SDL_RenderClear(canvas);
+        text_at(canvas,54,40,"Fabricator terminal",4,ink);
+        const auto button = [&](float x,float y,const char* label) {
+            box(canvas,x,y,197,37,panel);
+            text_at(canvas,x+12,y+10,label,1.5f,ink);
+        };
+        button(54,109,"Jobs"); button(262,109,"3D printer"); button(470,109,"Etcher"); button(678,109,"Assembler");
+        if (!keyboard_) {
+            if (printer_) {
+                button(54,172,"Presets"); button(262,172,"Machine meshes"); button(470,172,"Disk drive");
+                button(678,172,"Design notebooks");
+            }
+            else {
+                button(54,172,"Math notebook");
+                if (!device_.empty()) button(262,172,"New board job");
+            }
+        }
+        float log_y = 280.f;
+        if (!keyboard_ && printer_) {
+            if (source_.empty()) {
+                button(54,276,"Print D-shaft knob"); button(262,276,"Print corner bracket");
+            } else {
+                box(canvas,54,232,616,39,panel);
+                text_at(canvas,67,245,"Search: "+query_+(searching_ ? "_  Enter" : ""),1.25f,ink);
+                for (std::size_t i = 0; i < entries_.size(); ++i) {
+                    const float y = 283.f+40.f*i;
+                    box(canvas,54,y,616,35,panel);
+                    text_at(canvas,67,y+10,entries_[i].second,1.25f,ink);
+                }
+                has_preview(canvas,ink);
+                if (page_ > 0) button(54,453,"Previous");
+                if (page_ < last_page_) button(262,453,"Next");
+                if (!selected_.empty()) button(678,453,"Print selected mesh");
+            }
+            text_at(canvas,54,508,map_.printer_wifi_associated() ? "Bench printer associated" : "Bench printer offline",1.25f,ink);
+            log_y = 541.f;
+        } else {
+            text_at(canvas,54,243,map_.fabricator_status().substr(0,106),1.25f,ink);
+            if (!keyboard_ && board_entry_) {
+                box(canvas,54,277,610,37,panel);
+                text_at(canvas,67,288,"Board name on disk: "+board_+"_",1.25f,ink);
+                button(678,277,"Queue board");
+                log_y = 329.f;
+            }
+        }
+        const std::size_t rows = std::size_t((610.f-log_y)/19.f);
+        const auto first = messages_.size() > rows ? messages_.size()-rows : 0;
+        for (std::size_t n = first; n < messages_.size(); ++n)
+            text_at(canvas,54,log_y+19.f*float(n-first),messages_[n].substr(0,110),1.f,ink);
+        if (keyboard_) text_at(canvas,54,625,"> "+input_+(input_.size()<108 ? "_" : ""),1.f,ink);
+        text_at(canvas,54,681,keyboard_ ? "Enter Run    Tab Job controls    Esc Close" : "Click a job control    Tab Keyboard    Esc Close",1.25f,ink);
+        sheet_.upload();
+        sheet_.present(width,height);
+    }
+private:
+    void queue_board() {
+        if (board_.empty()) return;
+        std::ostringstream order;
+        order << "fabrication queue " << std::quoted(board_);
+        run(order.str());
+        board_entry_ = false;
+    }
+    void list(std::string source,int page) {
+        source_ = std::move(source);
+        entries_.clear();
+        selected_.clear();
+        preview_.clear();
+        try {
+            if (!attached_) {
+                const auto path = scene_.folder.generic_string();
+                std::ostringstream attach;
+                attach << "printer attach " << std::quoted(path);
+                const auto response = map_.stock_command(attach.str());
+                if (!response.starts_with("OK ")) throw std::runtime_error(response);
+                attached_ = true;
+            }
+            std::ostringstream order;
+            order << "printer list " << source_ << ' ' << page << ' ' << std::quoted(query_);
+            std::istringstream reply(map_.stock_command(order.str()));
+            std::string line;
+            if (!(reply >> page_ >> last_page_)) throw std::runtime_error(reply.str());
+            std::getline(reply,line);
+            while (std::getline(reply,line)) {
+                std::istringstream entry(line);
+                std::string key,label;
+                if (entry >> std::quoted(key) && std::getline(entry >> std::ws,label)) entries_.emplace_back(key,label);
+            }
+            if (entries_.empty()) log("No matching meshes on this source");
+        } catch (const std::exception& error) { log(error.what()); }
+    }
+    void select(std::size_t entry) {
+        selected_ = entries_.at(entry).first;
+        std::ostringstream request;
+        request << "printer preview " << source_ << ' ' << std::quoted(selected_);
+        try {
+            preview_ = map_.stock_command(request.str());
+            if (preview_.size() != 287) { log(preview_); preview_.clear(); }
+        } catch (const std::exception& error) { log(error.what()); }
+    }
+    void has_preview(SDL_Renderer* canvas,SDL_Color ink) const {
+        if (preview_.empty()) return;
+        for (std::size_t i = 0; i < preview_.size(); ++i)
+            if (preview_[i] == '#') box(canvas,685.f+7.f*(i%24),300.f+7.f*(i/24),7,7,ink);
+    }
+    void print(std::string_view recipe) {
+        try { log(map_.print_preset(recipe)); }
+        catch (const std::exception& error) { log(error.what()); }
+    }
+    void run(const std::string& command) {
+        try { log(map_.stock_command(command)); }
+        catch (const std::exception& error) { log(error.what()); }
+    }
+    void log(std::string_view text) {
+        std::istringstream lines{std::string(text)};
+        std::string line;
+        while (std::getline(lines,line)) messages_.push_back(std::move(line));
+        if (messages_.size()>40) messages_.erase(messages_.begin(),messages_.end()-40);
+    }
+    PageSurface sheet_;
+    Scene& scene_;
+    MapMachine& map_;
+    bool keyboard_{}, printer_{}, attached_{}, searching_{}, board_entry_{};
+    int page_{},last_page_{};
+    std::string input_, source_, query_, selected_, preview_, device_, board_;
+    std::vector<std::pair<std::string,std::string>> entries_;
+    std::vector<std::string> messages_;
 };
 
 class PanelSketchPage {
@@ -5574,6 +6334,87 @@ private:
     bool replace_{},dragging_{},repaint_{true};
 };
 
+class ConstructionGhost {
+public:
+    ConstructionGhost() : program_(gl_,
+        "#version 430 core\nlayout(location=0) in vec3 point; uniform mat4 view;"
+        "void main(){gl_Position=view*vec4(point,1.0);}",
+        "#version 430 core\nout vec4 colour; void main(){colour=vec4(.24,.79,1.0,.62);}") {
+        gl_.GenVertexArrays(1,&vao_);
+        gl_.BindVertexArray(vao_);
+        gl_.GenBuffers(1,&buffer_);
+        gl_.BindBuffer(GL_ARRAY_BUFFER,buffer_);
+        gl_.EnableVertexAttribArray(0);
+        gl_.VertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,3*sizeof(float),nullptr);
+    }
+    ~ConstructionGhost() {
+        gl_.DeleteProgram(program_.id);
+        gl_.DeleteBuffers(1,&buffer_);
+        gl_.DeleteVertexArrays(1,&vao_);
+    }
+
+    static const Scene::PaperSheet* selected(const Scene& scene) {
+        if (!scene.map_machine) return nullptr;
+        if (const auto* matrix = scene.map_machine->video_matrix(); matrix && matrix->selected(0) != 0) return nullptr;
+        if (scene.construction_site) return &scene.paper_sheets.at(scene.construction_site->recipe);
+        const auto slots = scene.map_machine->inventory_slots();
+        const int slot = scene.map_machine->inventory_selection();
+        if (slot < 1 || std::size_t(slot)>slots.size() || !slots[slot-1]) return nullptr;
+        const auto& document = scene.inventory_parts.at(slots[slot-1]-1).paper_document;
+        if (document.empty()) return nullptr;
+        const auto paper = std::ranges::find(scene.paper_sheets,document,&Scene::PaperSheet::document);
+        return paper == scene.paper_sheets.end() || paper->boxes.empty() ? nullptr : &*paper;
+    }
+
+    void present(const Scene& scene,const Scene::PaperSheet& sheet,int width,int height) {
+        if (height<1) return;
+        const auto site=scene.construction_site?scene.construction_site:
+            scene.construction_preview(&sheet-scene.paper_sheets.data());
+        if (!site) return;
+        const auto yaw=site->yaw*std::numbers::pi/180.;
+        const Vec normal{std::sin(yaw),0.,std::cos(yaw)},right{std::cos(yaw),0.,-std::sin(yaw)};
+        const auto [eye,forward]=scene.view_pose();
+        const auto local_origin=site->origin;
+        std::vector<std::array<float,3>> lines;
+        lines.reserve(sheet.boxes.size()*24);
+        for (const auto& [center,half] : sheet.boxes) {
+            const auto corner = [&](int bits) {
+                const auto at = local_origin+right*(center[0]+((bits&1) ? half[0] : -half[0]))+
+                    Vec{0.,center[1]+((bits&2) ? half[1] : -half[1]),0.}+
+                    normal*(center[2]+((bits&4) ? half[2] : -half[2]));
+                return std::array{float(at[0]),float(at[1]),float(at[2])};
+            };
+            for (int corner_index=0; corner_index<8; ++corner_index)
+                for (const int axis : {1,2,4})
+                    if (!(corner_index&axis)) {
+                        lines.push_back(corner(corner_index));
+                        lines.push_back(corner(corner_index|axis));
+                    }
+        }
+        const double aspect = double(width)/height;
+        const auto* views = scene.map_machine->views();
+        const auto optics = views ? views->camera_optics() : std::nullopt;
+        const auto fov = optics ? optics->field(aspect) : scene.fov;
+        gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
+        glViewport(0,0,width,height);
+        gl_.UseProgram(program_.id);
+        program_.matrix("view",multiply(camera_projection(aspect,fov),eye_view(eye,forward)));
+        gl_.BindVertexArray(vao_);
+        gl_.BindBuffer(GL_ARRAY_BUFFER,buffer_);
+        gl_.BufferData(GL_ARRAY_BUFFER,lines.size()*sizeof(lines.front()),lines.data(),GL_STREAM_DRAW);
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+        glDrawArrays(GL_LINES,0,GLsizei(lines.size()));
+        glDisable(GL_BLEND);
+    }
+
+private:
+    Gl gl_;
+    Program program_;
+    GLuint vao_{},buffer_{};
+};
+
 class HotbarOverlay {
 public:
     HotbarOverlay() {
@@ -5590,13 +6431,22 @@ public:
         gl_.DeleteFramebuffers(1,&frame_);
         glDeleteTextures(1,&texture_);
     }
-    void present(const Scene& scene, int width, int height, std::string_view hint={}) {
+    void present(const Scene& scene, int width, int height, std::string_view hint={}, PhongWorkerGraphics* worker=nullptr) {
         if (!scene.map_machine) return;
         const auto slots = scene.map_machine->inventory_slots();
         if (slots.empty()) return;
         const int selected = scene.map_machine->inventory_selection();
         const auto feedback=hint.empty()?std::string_view(scene.inventory_feedback):hint;
-        if (!std::equal(slots.begin(),slots.end(),slots_.begin(),slots_.end()) ||
+        bool changed = false;
+        const auto now = SDL_GetTicksNS();
+        if (now >= next_image_refresh_) {
+            next_image_refresh_ = now+150'000'000;
+            for (const auto slot : slots) if (slot) {
+                if (worker) worker->request_image(slot-1);
+                changed |= images_.refresh(sheet_.canvas.get(),scene.inventory_parts.at(slot-1));
+            }
+        }
+        if (changed || !std::equal(slots.begin(),slots.end(),slots_.begin(),slots_.end()) ||
             selected != selected_ || feedback_ != feedback) {
             slots_.assign(slots.begin(),slots.end());
             selected_ = selected;
@@ -5612,6 +6462,7 @@ public:
                 if (slots[index]) {
                     const auto& item = scene.inventory_parts.at(slots[index]-1);
                     const auto label = item.tool ? std::string("Driver") : item.label.substr(0,14);
+                    images_.draw(canvas,item,{x+55,26,39,26});
                     text_at(canvas,x+8,49,label,1,{237,243,237,255});
                 }
             }
@@ -5631,13 +6482,41 @@ private:
     static constexpr int width_ = 1000, height_ = 72;
     Gl gl_;
     ConsoleSurface sheet_;
+    InventoryImages images_;
+    uint64_t next_image_refresh_{};
     GLuint texture_{}, frame_{};
     std::vector<int64_t> slots_;
     int selected_{};
     std::string feedback_;
 };
 
-void verify_inventory_hud(Window& window,Scene& scene,const std::filesystem::path& receipt) {
+void verify_phong_image(MapMachine& map,PhongWorkerGraphics& worker,const std::filesystem::path& output) {
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    do {
+        worker.service_images();
+        map.idle(1./120.);
+        if (std::filesystem::is_regular_file(output)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now()<deadline);
+    const auto filename = output.u8string();
+    std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> image(
+        SDL_LoadBMP(reinterpret_cast<const char*>(filename.c_str())),SDL_DestroySurface);
+    if (!image || image->w!=144 || image->h!=96)
+        throw std::runtime_error("The Phong worker did not produce an inventory image for "+output.string());
+    Uint8 background[3]{};
+    SDL_ReadSurfacePixel(image.get(),0,0,&background[0],&background[1],&background[2],nullptr);
+    bool shaded = false;
+    for (int y=6; y<image->h && !shaded; y+=4)
+        for (int x=6; x<image->w && !shaded; x+=4) {
+            Uint8 pixel[3]{};
+            shaded = SDL_ReadSurfacePixel(image.get(),x,y,&pixel[0],&pixel[1],&pixel[2],nullptr) &&
+                !std::equal(std::begin(pixel),std::end(pixel),std::begin(background));
+        }
+    if (!shaded) throw std::runtime_error("The inventory image contained only the clear colour");
+}
+
+void verify_inventory_hud(Window& window,Scene& scene,const std::filesystem::path& receipt,
+                          PhongWorkerGraphics* worker=nullptr) {
     auto* map=scene.inventory_machine();
     const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
     if (!map || shovel==scene.inventory_parts.end())
@@ -5653,21 +6532,44 @@ void verify_inventory_hud(Window& window,Scene& scene,const std::filesystem::pat
     int width{}, height{};
     if (!SDL_GetWindowSizeInPixels(window.window,&width,&height) || width<100 || height<100)
         throw std::runtime_error("Inventory HUD check could not allocate the window");
+    if (worker) {
+        const auto alternate = std::find_if(scene.inventory_parts.begin(),scene.inventory_parts.end(),
+            [&](const InventoryPart& part) {
+                return part.tool && !part.image_mesh.empty() && part.image_mesh != shovel->image_mesh;
+            });
+        if (shovel->image_mesh.empty() || alternate==scene.inventory_parts.end())
+            throw std::runtime_error("Missing the Phong inventory image sources");
+        auto local = shovel->image_mesh;
+        auto remote = alternate->image_mesh;
+        local.replace_extension(".bmp");
+        remote.replace_extension(".bmp");
+        if (std::filesystem::exists(local) || std::filesystem::exists(remote))
+            throw std::runtime_error("Run image verification with a fresh image cache");
+        const auto remote_id = static_cast<std::size_t>(alternate-scene.inventory_parts.begin())+1;
+        if (!map->spool_phong_image("10.40.0.43",80,"/images/spool",remote_id))
+            throw std::runtime_error("The Phong Ethernet image spool rejected the offered request");
+        worker->request_image(item);
+        verify_phong_image(*map,*worker,local);
+        if (std::filesystem::exists(remote)) throw std::runtime_error("Ethernet image overtook the local image lane");
+        verify_phong_image(*map,*worker,remote);
+    }
     glClearColor(0.f,0.f,0.f,1.f);
     glClear(GL_COLOR_BUFFER_BIT);
     const auto background=read_camera(width,height,{});
     HotbarOverlay hotbar;
-    hotbar.present(scene,width,height);
+    hotbar.present(scene,width,height,{},worker);
     const auto hotbar_pixels=read_camera(width,height,{});
     glClear(GL_COLOR_BUFFER_BIT);
     RackPage page(scene,nullptr,true);
-    page.present(width,height);
+    page.present(width,height,worker);
     const auto inventory_pixels=read_camera(width,height,{});
     if (hotbar_pixels==background || inventory_pixels==background || hotbar_pixels==inventory_pixels)
         throw std::runtime_error("The hotbar and carried inventory did not present distinct overlays");
     std::ofstream report(receipt);
     report << "Equipped the shed shovel in the installed Living Map inventory. The selected hotbar slot held "
-           << "the shovel, and both the hotbar and the carried-inventory page rendered in standalone.\n";
+           << "the shovel, and both the hotbar and the carried-inventory page rendered.\n";
+    if (worker) report << "Local input 2 completed ahead of the input 3 Ethernet request. "
+                       << "Both 144 x 96 images came from the Phong worker through the State Tensor Library.\n";
     if (!report) throw std::runtime_error("Could not write the inventory HUD receipt");
 }
 
@@ -6376,6 +7278,7 @@ void verify_notebook(Scene& scene, const std::filesystem::path& receipt) {
     for (std::size_t i = 1; i < map->notebook_count(); ++i) {
         chord.scancode = SDL_SCANCODE_PAGEDOWN;
         page.key(chord);
+        if (map->math_notebook()) break;
         if (map->notebook_board().empty()) throw std::runtime_error("The next notebook has no placed board");
         const auto board_source = map->notebook_source();
         if (board_source == saved) throw std::runtime_error("Board selection reused the envelope document");
@@ -6398,6 +7301,189 @@ void verify_notebook(Scene& scene, const std::filesystem::path& receipt) {
         page.key(chord);
         if (!map->notebook_board().empty() || map->notebook_source() != saved)
             throw std::runtime_error("Switching board notebooks changed the envelope document");
+    }
+}
+
+void verify_math_workbench(Scene& scene,const std::filesystem::path& receipt) {
+    auto& map = *scene.map_machine;
+    if (!scene.workbench_notebook) throw std::runtime_error("Missing Workbench notebook");
+    const auto target = *scene.workbench_notebook;
+    const Vec offset{-.34,.56,0.};
+    scene.place_for_verification(target+offset);
+    const auto forward = unit(offset*-1.);
+    const auto& world = scene.walking();
+    scene.look((std::atan2(forward[2],forward[0])-world.yaw)/world.sensitivity,
+               (world.pitch-std::asin(forward[1]))/world.sensitivity);
+    if (!scene.aimed_notebook()) throw std::runtime_error("Cannot aim at the Workbench notebook");
+    for (std::size_t i = 0; i < map.notebook_count() && !map.math_notebook(); ++i) map.cycle_notebook(-1);
+    if (!map.math_notebook()) throw std::runtime_error("Missing math chip design notebook");
+    NotebookPage page(map);
+    SDL_KeyboardEvent edit{};
+    edit.mod = SDL_KMOD_CTRL;
+    edit.scancode = SDL_SCANCODE_A;
+    page.key(edit);
+    page.insert("# chip: bench_gain\n# input: samples f64 4\n# input: amount f64 4\n# output: scaled f64 4\n\n"
+                "def bench_gain(samples, amount):\n    return samples * amount\n");
+    const auto press = [&](float x) { page.click(x*.94f+30.72f,641*.94f+21.6f,1024,720); };
+    press(290);
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(110);
+    std::string mapping;
+    do {
+        map.idle(1./60.);
+        scene.move_doors(0.);
+        mapping = map.math_notebook_mapping();
+        if (!mapping.empty()) break;
+        const auto status = map.notebook_status();
+        if (status == "Ready" || status.starts_with("Job ") || status.starts_with("Chip adopted") ||
+            std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("The math chip did not lower: "+status);
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    } while (true);
+    if (!mapping.starts_with("LLVM bench_gain") || mapping.find("OUTPUT scaled") == std::string::npos ||
+        mapping.find("buffer 2") == std::string::npos)
+        throw std::runtime_error("The Workbench did not report the mapped native buffers: "+mapping);
+    const auto count = map.fabricator_completed();
+    press(670);
+    for (int i = 0; i < 300 && map.fabricator_completed() == count; ++i) {
+        map.step_fabricator_for_verification(15.);
+        scene.move_doors(0.);
+    }
+    const auto output = std::find_if(scene.inventory_parts.begin(),scene.inventory_parts.end(),[](const auto& part) {
+        return part.output_item && part.label.starts_with("bench_gain-");
+    });
+    if (map.fabricator_completed() != count+1 || output == scene.inventory_parts.end())
+        throw std::runtime_error("The math board did not reach the Fabricator drawer: "+map.fabricator_status());
+    std::ofstream(receipt) << "Edited a pure math chip at the Workbench, lowered it through the placed Programmer, "
+                             "read the LLVM mapping and queued the board with the Fabricate Card button. "
+                             "The etcher and assembler delivered " << output->label << " to the Fabricator drawer.\n"
+                          << mapping;
+}
+
+void verify_fabricator_terminal(Scene& scene,const std::filesystem::path& receipt) {
+    auto& map = *scene.map_machine;
+    if (!scene.fabricator_terminal || !map.printer_wifi_associated())
+        throw std::runtime_error("The Fabricator terminal did not reach the bench printer through the paired cards");
+    const auto console = map.stock_command("console jobs");
+    if (console.empty()) throw std::runtime_error("The Fabricator terminal did not read the job spooler");
+    std::ostringstream attach;
+    attach << "printer attach " << std::quoted(scene.folder.generic_string());
+    if (!map.stock_command(attach.str()).starts_with("OK ")) throw std::runtime_error("The terminal did not attach its mesh library");
+    const auto listing = map.stock_command("printer list machines 0 \"\"");
+    if (listing.find('"') == std::string::npos) throw std::runtime_error("The terminal listed no machine meshes");
+    const auto preview = map.stock_command("printer preview machines 0");
+    if (preview.size() != 287 || preview.find('#') == std::string::npos)
+        throw std::runtime_error("The terminal did not render a machine mesh thumbnail");
+    const auto started = map.print_preset("knob");
+    if (!started.starts_with("Printing")) throw std::runtime_error("The terminal preset did not start: "+started);
+    map.step_sheet_for_verification(1800.);
+    scene.move_doors(0.);
+    const auto* drive = std::getenv("NODUS_PROGRAMMER_DISK");
+    if (!drive) throw std::runtime_error("The terminal has no server disk");
+    const auto files = std::filesystem::u8path(drive)/"workbench"/"print-files";
+    std::ofstream(files/"check-block.obj") <<
+        "v 0 0 0\nv .008 0 0\nv .008 0 .008\nv 0 0 .008\n"
+        "v 0 .004 0\nv .008 .004 0\nv .008 .004 .008\nv 0 .004 .008\n"
+        "f 1 2 3 4\nf 8 7 6 5\nf 2 1 5 6\nf 3 2 6 7\nf 4 3 7 8\nf 1 4 8 5\n";
+    if (map.stock_command("printer list disk 0 check").find("check-block.obj") == std::string::npos ||
+        !scene.print_mesh("disk","check-block.obj").starts_with("Printing"))
+        throw std::runtime_error("The selected mesh did not start on the physical printer");
+    for (int i = 0; i < 60; ++i) {
+        map.step_sheet_for_verification(10.);
+        scene.move_doors(0.);
+        if (std::ranges::any_of(scene.inventory_parts,[](const auto& part) {
+            return part.output_item && !part.print_template && part.label == "check-block";
+        })) {
+            std::ofstream(receipt,std::ios::app) << "Fabricator terminal listed the job spooler and a machine mesh preview. "
+                "The paired radio cards started a preset and a disk OBJ on the placed Kpath board. "
+                "The sliced OBJ reached the printed parts tray.\n";
+            return;
+        }
+    }
+    throw std::runtime_error("The custom print did not reach the tray");
+}
+
+void verify_office_paper_printer(Window& window,Scene& scene,const std::filesystem::path& receipt) {
+    const auto sheet = std::ranges::find(scene.paper_sheets,true,&Scene::PaperSheet::construction);
+    if (sheet == scene.paper_sheets.end())
+        throw std::runtime_error("The office printer has no construction schematic");
+    FabricatorTerminalPage terminal(scene,true);
+    terminal.text("sheet "+std::to_string(sheet-scene.paper_sheets.begin()+1));
+    SDL_KeyboardEvent enter{};
+    enter.scancode = SDL_SCANCODE_RETURN;
+    const auto index = scene.inventory_parts.size();
+    terminal.key(enter);
+    if (scene.inventory_parts.size()!=index+1 || scene.inventory_parts.back().paper_document!=sheet->document ||
+        !scene.inventory_parts.back().pickup_bin || !scene.map_machine->fabrication_output_ready(index))
+        throw std::runtime_error("The office laser did not release the selected paper schematic");
+    const auto& tray = scene.inventory_parts.at(*scene.inventory_parts.back().pickup_bin);
+    const auto offset = tray.normal*.52+Vec{0.,.38,0.};
+    const auto tray_direction = unit(offset*-1.);
+    scene.place_for_verification(tray.center+offset);
+    const auto& walk = scene.walking();
+    scene.look((std::atan2(tray_direction[2],tray_direction[0])-walk.yaw)/walk.sensitivity,
+               (walk.pitch-std::asin(tray_direction[1]))/walk.sensitivity);
+    if (!scene.take_fabricator_output(index) || !scene.map_machine->equip_inventory_item(index) ||
+        !scene.map_machine->inventory_carried_here(index) || scene.take_fabricator_output(index))
+        throw std::runtime_error("The office paper did not transfer exactly once to Living Map inventory");
+    if (ConstructionGhost::selected(scene) != &*sheet)
+        throw std::runtime_error("The equipped wall sheet did not select its placement preview");
+    const auto& world = scene.walking();
+    const auto floor = std::ranges::find_if(world.surfaces,[](const Support& support) {
+        return dot(support.u,support.u)>9. && dot(support.v,support.v)>9. && support.pose==0;
+    });
+    if (floor==world.surfaces.end()) throw std::runtime_error("No open floor for the construction preview");
+    const Vec target = floor->origin+floor->u*.5+floor->v*.5;
+    const Vec offset_to_eye{0.,1.65,1.65};
+    const auto down = unit(offset_to_eye*-1.);
+    scene.place_for_verification(target+offset_to_eye);
+    scene.look((std::atan2(down[2],down[0])-world.yaw)/world.sensitivity,
+               (world.pitch-std::asin(down[1]))/world.sensitivity);
+    int width{},height{};
+    if (!SDL_GetWindowSizeInPixels(window.window,&width,&height) || width<1 || height<1)
+        throw std::runtime_error("No display surface for the construction preview");
+    glClearColor(0,0,0,1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const auto background = read_camera(width,height,{});
+    ConstructionGhost ghost;
+    ghost.present(scene,*sheet,width,height);
+    if (read_camera(width,height,{})==background)
+        throw std::runtime_error("The equipped wall sheet did not draw a placement preview");
+    std::ofstream(receipt) << "The Fabricator terminal sent " << sheet->label
+                           << " through the Wi-Fi bridge and office laser board. The sheet was collected "
+                              "from the office tray, equipped in Living Map inventory, and selected its "
+                              "visible placement preview on the floor.\n";
+    if (const auto* door = scene.paper_service_door()) {
+        auto& printer = *scene.map_machine;
+        using Result = MapMachine::PaperResult;
+        const auto order = std::int64_t(sheet-scene.paper_sheets.begin()+1);
+        auto result = Result::printed;
+        for (int attempt=0; attempt<300 && result==Result::printed; ++attempt)
+            result = printer.office_paper_request(order,false);
+        if (result != Result::jammed || !printer.office_paper_jammed() ||
+            printer.office_paper_request(-1,false) != Result::jammed)
+            throw std::runtime_error("The separator pad did not jam with its printer door interlock");
+        const auto aim = [&](const Vec& target,const Vec& distance) {
+            const auto direction = unit(distance*-1.);
+            scene.place_for_verification(target+distance);
+            scene.look((std::atan2(direction[2],direction[0])-world.yaw)/world.sensitivity,
+                       (world.pitch-std::asin(direction[1]))/world.sensitivity);
+        };
+        const auto distance = door->normal*.58+Vec{0.,.22,0.};
+        aim(door->threshold,distance);
+        if (scene.service_paper_printer() || scene.use() != door)
+            throw std::runtime_error("The normal use action did not open the printer service door");
+        for (int step=0; step<30; ++step) scene.move_doors(.05);
+        if (!scene.service_paper_printer() || printer.office_paper_jammed() ||
+            !scene.print_paper_sheet(std::size_t(order)).starts_with("Close the printer door"))
+            throw std::runtime_error("The open paper path did not clear the jam and inhibit printing");
+        aim(point(world.poses.at(door->pose),door->threshold),direction(world.poses.at(door->pose),door->normal)*.58);
+        if (scene.use() != door) throw std::runtime_error("Could not close the printer service door");
+        for (int step=0; step<30; ++step) scene.move_doors(.05);
+        if (!scene.print_paper_sheet(std::size_t(order)).starts_with("Printed "))
+            throw std::runtime_error("Printing did not resume after the door latched");
+        std::ofstream(receipt,std::ios::app) << "The worn separator jammed. The closed printer rejected recovery. "
+            "The Use action opened the door and cleared the jam from the exposed paper path. "
+            "Printing resumed after closing the door.\n";
     }
 }
 
@@ -6438,7 +7524,7 @@ void verify_programmer_pickup(Scene& scene, const std::filesystem::path& receipt
         report << "Programmer target " << product->site << " transferred " << scene.inventory_parts[*item].identity
                << " with native receipt " << product->receipt.generic_string() << " to Living Map inventory.\n";
     }
-    if (collected != map->notebook_count()) throw std::runtime_error("The target sockets did not hold one chip per accepted job");
+    if (collected+1 != map->notebook_count()) throw std::runtime_error("The target sockets did not hold one chip per accepted job");
 }
 
 void verify_chip_installation(Scene& scene, const std::filesystem::path& receipt) {
@@ -7024,6 +8110,39 @@ void verify_live_fabricator_pickup(Scene& scene, const std::filesystem::path& re
     map->step_fabricator_for_verification(0.);
 }
 
+void verify_manufactured_images(Scene& scene,PhongWorkerGraphics& worker,const std::filesystem::path& receipt) {
+    verify_live_fabricator_pickup(scene,receipt);
+    auto& map = *scene.map_machine;
+    const auto printed = std::ranges::find_if(scene.inventory_parts,[](const InventoryPart& part) {
+        return part.output_item && !part.print_template && part.label == "check-block";
+    });
+    const auto fabricated = std::ranges::find_if(scene.inventory_parts,[](const InventoryPart& part) {
+        return part.output_item && part.label.starts_with("bench_gain-");
+    });
+    if (printed == scene.inventory_parts.end() || fabricated == scene.inventory_parts.end() || !printed->pickup_bin)
+        throw std::runtime_error("Verification needs a finished PCB and disk print");
+    const auto part_index = [&](auto part) { return std::size_t(part-scene.inventory_parts.begin()); };
+    const auto& tray = scene.inventory_parts.at(*printed->pickup_bin);
+    const auto reach = tray.normal*.57+Vec{0.,.44,0.};
+    const auto aim = unit(reach*-1.);
+    scene.place_for_verification(tray.center+reach);
+    const auto& walk = scene.walking();
+    scene.look((std::atan2(aim[2],aim[0])-walk.yaw)/walk.sensitivity,(walk.pitch-std::asin(aim[1]))/walk.sensitivity);
+    if (!scene.take_fabricator_output(part_index(printed)))
+        throw std::runtime_error("Could not collect the custom print from the tray");
+    for (const auto part : {fabricated,printed}) {
+        auto output = part->image_mesh;
+        if (!map.inventory_carried_here(part_index(part)) || output.extension() != ".pim" ||
+            !std::filesystem::is_regular_file(output))
+            throw std::runtime_error("The finished workpiece has no carried image mesh: "+part->label);
+        output.replace_extension(".bmp");
+        worker.request_image(part_index(part));
+        verify_phong_image(map,worker,output);
+    }
+    std::ofstream(receipt,std::ios::app) << "The PCB and custom print reached Living Map inventory with shaded "
+                                          "Phong images rendered from their manufactured revisions.\n";
+}
+
 void verify_office_stock(Scene& scene,const std::filesystem::path& receipt) {
     if (!scene.office_stock || !scene.map_machine || !scene.map_machine->has_office_stock()) return;
     auto& map = *scene.map_machine;
@@ -7225,6 +8344,8 @@ public:
         input.poses = resolved_poses(scene,map.seek_turn());
         for (std::size_t group=0; group<rack.geometry_groups().size(); ++group)
             input.groups.push_back(rack.geometry_group_enabled(group));
+        for (const auto& mesh : scene.curtain_meshes)
+            if (!mesh.revision.empty()) input.meshes.push_back(mesh);
         for (const auto& [pose,mesh] : scene.sheet_meshes)
             if (!mesh.revision.empty()) input.meshes.push_back(mesh);
         for (const auto& [pose,meshes] : scene.pcb_meshes)
@@ -7619,11 +8740,31 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
     auto* matrix = map.video_matrix();
     if (!matrix || !worker.connected(scene)) throw std::runtime_error("The live video boards are missing");
     worker.buffered = true;
-    matrix->select(1,-1);
+    const auto select = [&](int sink,int source) {
+        const int steps = source-matrix->selected(sink);
+        if (!steps) return;
+        if (matrix->sources() > VideoMatrix::map_console_feed) {
+            const auto action = sink ? "projector_source" : "shell_source";
+            const auto dial = std::find_if(scene.face_controls.begin(),scene.face_controls.end(),[&](const auto& region) {
+                return region.machine == "nodus.studio.video.matrix" && region.action == action &&
+                       region.owner.ends_with("/video-mixer");
+            });
+            if (dial == scene.face_controls.end()) throw std::runtime_error("The mixer selector dial is missing");
+            scene.place_for_verification(dial->center+dial->normal*.47);
+            const auto forward = unit(dial->center-scene.walking().eye());
+            const auto& walk = scene.walking();
+            scene.look((std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+                       (walk.pitch-std::asin(forward[1]))/walk.sensitivity);
+            if (scene.aimed_face_control() != &*dial || !scene.use_face_control(steps))
+                throw std::runtime_error("Cannot turn the physical video mixer selector");
+        } else if (!matrix->select(sink,steps)) throw std::runtime_error("Cannot enqueue the video selector");
+        for (int tick=0; tick<24 && matrix->selected(sink)!=source; ++tick) map.idle(1./120.);
+        if (matrix->selected(sink) != source) throw std::runtime_error("The mixer board did not select the dial's feed");
+    };
     std::ofstream report(receipt);
     for (const auto& feeds : {std::array{0,1},std::array{1,0}}) {
-        if (matrix->selected(0) != feeds[0]) matrix->select(0,1);
-        if (matrix->selected(1) != feeds[1]) matrix->select(1,-1);
+        select(0,feeds[0]);
+        select(1,feeds[1]);
         int presented = 0;
         uint64_t last{};
         bool projector_sampled = false;
@@ -7647,6 +8788,41 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             throw std::runtime_error("The video matrix did not deliver independent ready feeds");
         report << "SDL selected " << (feeds[0] ? "Studio" : "Player") << " while the wall sampled "
                << (feeds[1] ? "Studio" : "Player") << ". Presented four new ready frames through the output FIFO.\n";
+    }
+    if (matrix->sources() > VideoMatrix::map_console_feed) {
+        constexpr auto console = VideoMatrix::map_console_feed;
+        const auto await_frame = [&](int sink) {
+            for (int tick=0; tick<240; ++tick) {
+                map.idle(1./120.);
+                worker.poll_video(*matrix);
+                const auto frame = matrix->output(sink);
+                if (frame.texture && frame.feed == console &&
+                    (sink == 0 || (worker.renderer && worker.renderer->projected_video == frame.sequence)))
+                    return frame;
+                worker.submit({320.,180.,0.,0.});
+                SDL_Delay(1);
+            }
+            throw std::runtime_error("The Map Console did not reach the selected video output");
+        };
+        select(0,console);
+        const auto frame = await_frame(0);
+        if (frame.width != 1920 || frame.height != 1080 || !worker.present_video(frame,320,180) ||
+            worker.renderer->last_people.size() < 2)
+            throw std::runtime_error("Missing a ready 1080p Map Console feed with the live occupants");
+        const Gl gl;
+        GLuint read{};
+        gl.GenFramebuffers(1,&read);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read);
+        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frame.texture,0);
+        read_camera(frame.width,frame.height,receipt.parent_path()/"map-console-dvi.bmp");
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+        gl.DeleteFramebuffers(1,&read);
+        select(0,0);
+        select(1,console);
+        const auto projected = await_frame(1);
+        if (projected.texture != frame.texture)
+            throw std::runtime_error("The projector did not receive the same resident Map Console texture");
+        report << "Physical Screen and Projector dials routed the live 1920x1080 Map Console DVI feed independently.\n";
     }
     report << "Both routes used resident GPU textures. The SDL blit used ready frames without a producer fence wait.\n";
 }
@@ -8105,6 +9281,30 @@ struct WallPressReload {
     bool quit{}, memory_card{};
 };
 
+void verify_custody_pickups(Scene& scene,const std::filesystem::path& receipt) {
+    const auto selected=std::ranges::find(scene.paper_sheets,true,&Scene::PaperSheet::construction);
+    if (!scene.map_machine || selected==scene.paper_sheets.end())
+        throw std::runtime_error("Inventory custody verification needs an authored construction sheet");
+    const auto sheet=scene.inventory_parts.size();
+    if (!scene.print_paper_sheet(std::size_t(selected-scene.paper_sheets.begin())+1).starts_with("Printed ") ||
+        scene.inventory_parts.size()!=sheet+1 || scene.map_machine->collect_fabricator_output(sheet)!=1)
+        throw std::runtime_error("Could not collect the printed construction sheet for reload");
+    verify_bench_printer(scene,receipt);
+    auto& map=*scene.map_machine;
+    if (!scene.circuit_sketchbook || !map.has_circuit_editor())
+        throw std::runtime_error("Inventory custody verification needs the circuit sketchbook");
+    map.save_circuit_draft(scene.circuit_sketchbook->source);
+    const auto before=map.fabricator_completed();
+    const auto order=map.run_circuit_draft(false);
+    if (order.find("queued")==std::string::npos)
+        throw std::runtime_error("Could not order a PCB for inventory custody verification: "+order);
+    for (int tick=0; tick<800 && map.fabricator_completed()==before; ++tick)
+        map.step_fabricator_for_verification(15.);
+    if (map.fabricator_completed()!=before+1)
+        throw std::runtime_error("The Fabricator did not finish the custody PCB: "+map.fabricator_status());
+    verify_live_fabricator_pickup(scene,receipt);
+}
+
 WallPressReload wall_press_reload(Scene& scene,const std::filesystem::path& path,bool quit=false) {
     WallPressReload reload;
     reload.path=path;
@@ -8138,12 +9338,14 @@ void commit_wall_edition(const std::filesystem::path& editions,const std::filesy
 
 constexpr std::array game_state_files{
     "house-power-state.txt","engine-shop.txt","garden-soil.txt","garden-irrigation.txt",
-    "basement-soil.txt","pond-state.txt","portable-items.txt","room-edit-card.txt"
+    "basement-soil.txt","pond-state.txt","portable-items.txt","room-edit-card.txt","inventory-custody.txt",
+    "game-io-receivers.txt","construction-state.txt"
 };
 
 void flush_game_state(Scene& scene) {
     scene.house_power.save();
     if (!scene.save_garden_soil() || !scene.save_irrigation() || !scene.save_excavations() || !scene.save_pond() ||
+        !scene.save_inventory_custody() || !scene.save_construction(scene.folder) ||
         (scene.map_machine && !scene.map_machine->save_socketed_cards(scene.folder)))
         throw std::runtime_error("Could not save the game state");
 }
@@ -8155,6 +9357,8 @@ void save_for_wall_reload(Scene& scene,const std::filesystem::path& target) {
         if (std::filesystem::is_regular_file(file))
             std::filesystem::copy_file(file,target.parent_path()/name,std::filesystem::copy_options::overwrite_existing);
     }
+    if (scene.construction_building && !scene.save_construction(target.parent_path(),true))
+        throw std::runtime_error("Could not save assembled wall material custody");
 }
 
 std::filesystem::path memory_bay(const std::filesystem::path& editions,int bay) {
@@ -8171,7 +9375,8 @@ void show_memory_cards(Scene& scene,const std::filesystem::path& editions) {
 }
 
 void write_memory_save(Scene& scene,const std::filesystem::path& editions,int bay) {
-    if (scene.wall_press.active) throw std::runtime_error("Wait for the wall edit to finish before saving");
+    if (scene.wall_press.active || scene.wall_press.process)
+        throw std::runtime_error("Wait for the property edit to finish before saving");
     const auto card=memory_bay(editions,bay);
     if (std::filesystem::exists(card/"ejected")) throw std::runtime_error("Insert this memory card first");
     flush_game_state(scene);
@@ -8917,6 +10122,142 @@ void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
                   "source, waited when the source was unavailable, and returned to the local clock.\n";
 }
 
+void verify_controller_receivers(Scene& scene) {
+    auto& map=*scene.map_machine;
+    const auto resident_feet=[&] {
+        const auto people=map.occupants();
+        const auto resident=std::ranges::find(people,"Resident",&MapOccupant::identity);
+        if (resident==people.end()) throw std::runtime_error("Game I/O has no independent Resident");
+        return resident->feet;
+    };
+    const auto player_origin=scene.walking().position,player_heading=scene.heading();
+    const auto swap=[&] {
+        for (const auto& receiver:scene.game_io->receivers)
+            for (const auto& offset:std::array<Vec,4>{Vec{.65,0,0},Vec{-.65,0,0},Vec{0,0,.65},Vec{0,0,-.65}}) {
+                scene.resume_after_wall_press(receiver.at+offset,unit(Vec{}-offset));
+                if (scene.aimed_game_receiver() && scene.swap_game_receivers()) return;
+            }
+        throw std::runtime_error("Could not reach the physical Game I/O receiver plugs");
+    };
+    if (scene.game_io->swapped) swap();
+    scene.resume_after_wall_press(player_origin,player_heading);
+    const auto before=resident_feet();
+    const auto local_pose=scene.view_pose();
+    if (!map.submit_ai_walk({WalkOperation::look,{12.,0.}}))
+        throw std::runtime_error("The Game I/O AI receiver rejected a Resident look command");
+    for (const auto& input:std::array<Vec,4>{Vec{1,0,0},Vec{-1,0,0},Vec{0,1,0},Vec{0,-1,0}}) {
+        for (int step=0;step<8;++step)
+            if (!map.submit_ai_walk({WalkOperation::walk,{1./30.,input[0],input[1],0.}}))
+                throw std::runtime_error("The Game I/O AI receiver rejected a Resident movement command");
+        if (dot(resident_feet()-before,resident_feet()-before)>1e-5) break;
+    }
+    scene.move_doors(1./120.);
+    const auto after=resident_feet();
+    const auto reply=map.resident_receipt();
+    const auto& avatar=scene.walking().poses.at(map.resident_avatar_pose());
+    if (dot(after-before,after-before)<=1e-5 || scene.view_pose()!=local_pose || !reply ||
+        std::abs(avatar[12]-after[0])>1e-4 || std::abs(avatar[13]-after[1])>1e-4 ||
+        std::abs(avatar[14]-after[2])>1e-4)
+        throw std::runtime_error("Default AI routing failed to move the Resident and avatar while holding the Player still");
+    for (std::size_t i=0;i<2;++i) {
+        const auto& receiver=scene.game_io->receivers[i];
+        if (point(scene.walking().poses.at(receiver.pose),receiver.at)!=receiver.at)
+            throw std::runtime_error("The default receivers were not seated in their authored plugs");
+    }
+    swap();
+    if (!scene.game_io->swapped) throw std::runtime_error("The receiver plugs did not swap");
+    for (std::size_t i=0;i<2;++i) {
+        const auto& receiver=scene.game_io->receivers[i];
+        const auto delta=point(scene.walking().poses.at(receiver.pose),receiver.at)-scene.game_io->receivers[1-i].at;
+        if (dot(delta,delta)>1e-10) throw std::runtime_error("A physical receiver plug did not move to the other seat");
+    }
+    const auto player_yaw=scene.walking().yaw;
+    if (!map.submit_ai_walk({WalkOperation::look,{12.,0.}}) || scene.walking().yaw==player_yaw ||
+        resident_feet()!=after || map.submit_ai_walk({WalkOperation::place,{0.,0.,0.}}))
+        throw std::runtime_error("The swapped AI receiver did not target only the Player");
+    const auto after_ai=scene.view_pose();
+    for (const auto& input:std::array<Vec,4>{Vec{1,0,0},Vec{-1,0,0},Vec{0,1,0},Vec{0,-1,0}}) {
+        for (int step=0;step<8;++step) scene.walk(1./30.,input[0],input[1],false,false);
+        if (dot(resident_feet()-after,resident_feet()-after)>1e-5) break;
+    }
+    if (scene.view_pose()!=after_ai || dot(resident_feet()-after,resident_feet()-after)<=1e-5)
+        throw std::runtime_error("The swapped human receiver did not move only the Resident");
+    swap();
+    scene.resume_after_wall_press(player_origin,player_heading);
+}
+
+void verify_wall_construction(Scene& scene,const std::filesystem::path& receipt,
+                              const std::filesystem::path& editions,WallPressReload& reload) {
+    verify_room_edit_card(scene);
+    verify_custody_pickups(scene,receipt);
+    auto& map=*scene.map_machine;
+    const auto recipe=std::ranges::find(scene.paper_sheets,true,&Scene::PaperSheet::construction);
+    const auto paper=std::ranges::find(scene.inventory_parts,recipe->document,&InventoryPart::paper_document);
+    if (paper==scene.inventory_parts.end() || !map.equip_inventory_item(paper-scene.inventory_parts.begin()))
+        throw std::runtime_error("The wall sheet did not enter the active inventory");
+    double width{};
+    for (const auto& [center,half]:recipe->boxes) width=std::max(width,center[0]+half[0]);
+    const Vec origin{28.89,3.,3.33},target=origin-Vec{0,0,width*.5};
+    const Vec eye=target+Vec{-1.1,1.65,0};
+    scene.resume_after_wall_press(eye,unit(target-eye));
+    if (!scene.use_construction(editions) || !scene.construction_site ||
+        dot(scene.construction_site->origin-origin,scene.construction_site->origin-origin)>1e-5)
+        throw std::runtime_error("The authored wall preview could not mark its garage site: "+scene.inventory_feedback);
+    const Vec material_target=target+Vec{0,.65,0};
+    scene.resume_after_wall_press(eye,unit(material_target-eye));
+    for (const auto& [material,quantity]:recipe->materials) {
+        const auto bundle=std::ranges::find_if(scene.inventory_parts,[&](const auto& item) {
+            return item.construction_material==material && item.construction_quantity==quantity;
+        });
+        if (bundle==scene.inventory_parts.end()) throw std::runtime_error("Construction stock is missing: "+material);
+        const auto index=std::size_t(bundle-scene.inventory_parts.begin());
+        if (map.use_inventory_part(index)!=1 || !map.equip_inventory_item(index) ||
+            !scene.use_construction(editions) || map.inventory_carried_here(index) ||
+            map.inventory_owners()[index]!=-1)
+            throw std::runtime_error("Could not deposit real wall stock: "+material+" "+scene.inventory_feedback);
+    }
+    if (!map.equip_inventory_item(paper-scene.inventory_parts.begin()) ||
+        !scene.use_construction(editions) || scene.wall_press.process)
+        throw std::runtime_error("Assembly accepted the wall sheet in place of a screwdriver");
+    const auto driver=std::ranges::find(scene.inventory_parts,true,&InventoryPart::tool);
+    if (driver==scene.inventory_parts.end() || !map.equip_inventory_item(driver-scene.inventory_parts.begin()) ||
+        !scene.use_construction(editions) || !scene.construction_building)
+        throw std::runtime_error("The equipped screwdriver did not start an ordinary wall rebuild: "+scene.inventory_feedback);
+    const auto deadline=SDL_GetTicks()+900000;
+    while (scene.wall_press.process && scene.wall_press.ready.empty() && SDL_GetTicks()<deadline) {
+        scene.step_wall_press(.01,0,editions);
+        SDL_Delay(25);
+    }
+    if (scene.wall_press.ready.empty()) throw std::runtime_error(scene.wall_press.feedback);
+    const auto destination=wall_edition(editions,scene.wall_press.ready);
+    save_for_wall_reload(scene,destination);
+    reload=wall_press_reload(scene,destination,true);
+    std::ofstream(receipt,std::ios::app) << "Placed the printed wall sheet, deposited each real inventory bundle, "
+        "and authorized the native wall rebuild with the equipped screwdriver.\n";
+}
+
+void verify_constructed_wall(Scene& scene,const std::filesystem::path& receipt) {
+    if (scene.construction_site || scene.construction_serial!=1 || scene.construction_spent.size()!=3)
+        throw std::runtime_error("Assembly material custody did not survive the edition rebuild");
+    bool paper=false, printed=false;
+    for (std::size_t i=0;i<scene.inventory_parts.size();++i) {
+        const auto& item=scene.inventory_parts[i];
+        if (!scene.map_machine->inventory_carried_here(i)) continue;
+        paper|=!item.paper_document.empty() && std::filesystem::is_regular_file(item.paper_document);
+        printed|=item.printed_from.has_value() && std::filesystem::is_regular_file(item.image_mesh);
+    }
+    if (!paper || !printed) throw std::runtime_error("A carried construction sheet or Fabricator part was lost");
+    const auto across=[&](double z) {
+        scene.resume_after_wall_press({28.22,3.+WalkWorld::eye_height,z},{1.,0.,0.});
+        for (int i=0;i<80;++i) scene.walk(1./120.,1.,0.,false,false);
+        return scene.walking().position[0];
+    };
+    if (across(2.75)>28.84 || across(1.55)<29.1)
+        throw std::runtime_error("The rebuilt wall did not stop a solid approach and admit its opening");
+    std::ofstream(receipt,std::ios::app) << "Reopened the built edition with the carried sheet and Fabricator part. "
+        "Walk / Collide stopped at its solid panel and passed through its opening.\n";
+}
+
 void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
                     const std::filesystem::path& editions,WallPressReload& reload) {
     if (!scene.game_io || !scene.map_machine) throw std::runtime_error("The game I/O rack did not load");
@@ -8935,7 +10276,8 @@ void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
     scene.look(10.,0.);
     if (scene.walking().yaw==before) throw std::runtime_error("The routed event did not reach Walk / Collide");
     const auto human_heading=scene.walking().yaw;
-    if (scene.map_machine->has_ai_walk() &&
+    if (scene.map_machine->has_ai_receivers()) verify_controller_receivers(scene);
+    else if (scene.map_machine->has_ai_walk() &&
         (!scene.map_machine->submit_ai_walk({WalkOperation::look,{10.,0.}}) ||
          scene.walking().yaw==human_heading ||
          scene.map_machine->submit_ai_walk({WalkOperation::place,{0.,0.,0.}})))
@@ -8949,6 +10291,7 @@ void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
         if (plan.eye!=pose.eye || plan.direction!=pose.heading)
             throw std::runtime_error("The view rack did not consume the Game Events pose");
     }
+    if (std::getenv("NODUS_VERIFY_INVENTORY_CUSTODY")) verify_custody_pickups(scene,receipt);
     write_memory_save(scene,editions,0);
     const auto directory=memory_bay(editions,0);
     std::filesystem::path record;
@@ -8963,7 +10306,10 @@ void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
               "and memory bay 1 saved the game state.\n";
     report << "The view rack consumed the camera pose returned through the Game Events machine.\n";
     report << "Game Events selected the memory panel over competing popups and resolved the Geometry panel.\n";
-    if (scene.map_machine->has_ai_walk())
+    if (scene.map_machine->has_ai_receivers())
+        report << "AI moved the Resident and Avatar Projector over the Game I/O board while the Player stayed fixed. "
+                  "Swapping both physical plugs routed AI to the Player and human motion to the Resident.\n";
+    else if (scene.map_machine->has_ai_walk())
         report << "The resident AI used its fiber to turn through Walk / Collide. The input rejected direct placement.\n";
 }
 
@@ -8973,6 +10319,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     std::unique_ptr<Renderer> local;
     std::unique_ptr<RackPage> manual;
     std::unique_ptr<NotebookPage> notebook;
+    std::unique_ptr<FabricatorTerminalPage> terminal;
     std::unique_ptr<PanelSketchPage> sketchbook;
     std::unique_ptr<CircuitPage> circuit;
     std::unique_ptr<StockPage> stock;
@@ -8984,9 +10331,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     show_memory_cards(scene,editions);
     std::optional<HotbarOverlay> hotbar;
     PlacementGimbal gimbal;
+    std::optional<ConstructionGhost> construction_ghost;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false, quit_after_press = false;
-    bool apply_after_exit=false;
-    const auto authored_items=scene.inventory_parts.size();
     bool resume_after_manual = true;
     bool render_status = false;
     std::array<double,120> present_intervals{};
@@ -9007,7 +10353,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     };
     if (resume) capture(true);
     const auto quit=[&] {
-        if (scene.wall_press.active && !apply_after_exit) {
+        if (scene.wall_press.active || scene.wall_press.process) {
             quit_after_press=true;
             capture(false);
         } else running=false;
@@ -9062,6 +10408,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         return false;
     };
     const auto use_context = [&] {
+        if (scene.swap_game_receivers() || scene.use_construction(editions)) {
+            dirty=true;
+            return;
+        }
         const auto garden=scene.aimed_garden_control();
         const auto* power=scene.house_power.aimed(scene.walking().position,scene.heading());
         const auto* cover=scene.aimed_case_booklet();
@@ -9129,7 +10479,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         default: break;
         }
         if (scene.dig_excavation() || scene.use_weather_control() || scene.use_pond_control() ||
-            scene.use_engine_shop() || scene.edit_garden_soil(-1) ||
+            scene.service_paper_printer() || scene.use_engine_shop() || scene.edit_garden_soil(-1) ||
             scene.place_inventory_part() || scene.use_inventory_part()) {
             dirty=true;
             return;
@@ -9218,6 +10568,23 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     circuit->drag(e.motion.x,e.motion.y,width,height);
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.windowID == id) circuit->release();
             }
+            else if (terminal) {
+                if (e.type == SDL_EVENT_TEXT_INPUT && e.text.windowID == id) terminal->text(e.text.text);
+                else if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id) {
+                    if (e.key.scancode == SDL_SCANCODE_ESCAPE && !e.key.repeat) {
+                        SDL_StopTextInput(window.window);
+                        terminal.reset();
+                        capture(true);
+                    } else terminal->key(e.key);
+                } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id && e.button.button == SDL_BUTTON_LEFT) {
+                    int width{},height{};
+                    SDL_GetWindowSize(window.window,&width,&height);
+                    if (terminal->click(e.button.x,e.button.y,width,height)) {
+                        terminal.reset();
+                        notebook = std::make_unique<NotebookPage>(*scene.map_machine);
+                    }
+                }
+            }
             else if (notebook) {
                 if (e.type == SDL_EVENT_TEXT_INPUT && e.text.windowID == id) notebook->insert(e.text.text);
                 else if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id) {
@@ -9228,6 +10595,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                             capture(true);
                         }
                     } else notebook->key(e.key);
+                } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id && e.button.button == SDL_BUTTON_LEFT) {
+                    int width{},height{};
+                    SDL_GetWindowSize(window.window,&width,&height);
+                    notebook->click(e.button.x,e.button.y,width,height);
                 }
             }
             else if (sketchbook) {
@@ -9370,6 +10741,12 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             }
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id && e.button.button == SDL_BUTTON_LEFT) {
                 if (captured) {
+                    if (const int target = scene.aimed_fabricator_terminal()) {
+                        terminal = std::make_unique<FabricatorTerminalPage>(scene,target==1);
+                        if (!SDL_StartTextInput(window.window)) throw std::runtime_error(SDL_GetError());
+                        capture(false);
+                        continue;
+                    }
                     if (open_face_popup(choose_popup(face_popup()))) continue;
                     if (scene.use_inventory_part(true)) {
                         dirty = true;
@@ -9491,6 +10868,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 } else if (captured && (e.key.scancode==SDL_SCANCODE_P || e.key.scancode==SDL_SCANCODE_DELETE)
                            && scene.equipped_edit_tool()=="room") {
                     dirty=scene.edit_wall_opening(e.key.scancode==SDL_SCANCODE_DELETE,editions) || dirty;
+                } else if (captured && e.key.scancode==SDL_SCANCODE_DELETE && scene.construction_site) {
+                    dirty=scene.cancel_construction() || dirty;
                 } else if (captured && e.key.scancode==SDL_SCANCODE_BACKSPACE &&
                            scene.equipped_edit_tool()=="room") {
                     dirty=scene.open_excavation() || dirty;
@@ -9539,22 +10918,11 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             dirty=scene.step_excavation(dt) || dirty;
             const int press=edit_tool=="room"?int(bool(buttons&SDL_BUTTON_LMASK))-int(bool(buttons&SDL_BUTTON_RMASK)):0;
             dirty=scene.step_wall_press(dt,press,editions) || dirty;
-            if (!apply_after_exit && !scene.wall_press.ready.empty()) {
+            if (!scene.wall_press.ready.empty()) {
                 const auto edition=wall_edition(editions,scene.wall_press.ready);
-                if (scene.inventory_parts.size()==authored_items ||
-                    (scene.inventory_parts.size()==authored_items+1 && scene.map_machine &&
-                     scene.map_machine->mounted_room_edit_card(authored_items))) {
-                    reload=wall_press_reload(scene,edition,quit_after_press);
-                    running=false;
-                    break;
-                }
-                // The live workshop has pickup meshes created after this edition opened.
-                // Keep their current session running and select the saved house for its next launch.
-                save_for_wall_reload(scene,edition);
-                commit_wall_edition(editions,edition);
-                scene.wall_press.feedback="House saved. Reopen to apply the rebuilt property after this workshop session.";
-                apply_after_exit=true;
-                if (quit_after_press) { running=false; break; }
+                reload=wall_press_reload(scene,edition,quit_after_press);
+                running=false;
+                break;
             }
             if (quit_after_press && !scene.wall_press.active) {
                 running=false;
@@ -9634,6 +11002,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_game_io()) title="Marble Studio | Game I/O · E open memory cards";
+        if (captured && scene.aimed_game_receiver()) title="Marble Studio | Game I/O · E swap Resident and Player receivers";
         if (captured && scene.aimed_weather_ladder()) title="Marble Studio | Roof weather ladder · E climb";
         if (captured && scene.aimed_case_booklet()) title = "Marble Studio | Table booklet · E open";
         if (captured && scene.aimed_pond_clock()) {
@@ -9648,8 +11017,9 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             title="Marble Studio | "+control->label+" · E open";
         std::string_view wall_hint;
         std::string opening_controls;
-        if (scene.wall_press.active) {
-            title="Marble Studio | "+scene.wall_press.active->label+" · "+scene.wall_press.feedback;
+        if (scene.wall_press.active || scene.construction_building) {
+            title="Marble Studio | "+(scene.wall_press.active?scene.wall_press.active->label:"Wall construction")+
+                " · "+scene.wall_press.feedback;
             wall_hint=scene.wall_press.feedback;
         } else if (edit_tool=="room") {
             wall_hint="Aim at a wall · Hold left to push or right to pull";
@@ -9669,6 +11039,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             if (scene.map_machine && !scene.map_machine->room_edit_card_ready())
                 wall_hint="Program and install the Room edit card in the game-system rack";
             if (preview.hit && !preview.valid) title+=" · Blocked";
+        }
+        if (captured) {
+            const int target = scene.aimed_fabricator_terminal();
+            if (target) title = target == 1 ? "Fabricator terminal | Click keyboard to type" : "Fabricator terminal | Click monitor to open";
         }
         if (aimed && scene.map_machine && aimed->action == "go" && scene.map_machine->programmer_owner(aimed->owner))
             title += " · " + scene.map_machine->notebook_status();
@@ -9722,17 +11096,20 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             ? " · awaiting video" : " · SDL render recovery · reseat render fiber";
         if (const auto* matrix = scene.map_machine ? scene.map_machine->video_matrix() : nullptr;
             matrix && render_status) {
-            constexpr const char* names[]{"Player","Studio","Blueprint"};
-            title += " · F9 Screen ";
-            title += names[matrix->selected(0)];
-            title += " · F10 Projector ";
-            title += names[matrix->selected(1)];
+            title += " · Video Mixer Screen ";
+            title += matrix->source_label(0);
+            title += " · Projector ";
+            title += matrix->source_label(1);
         }
         if (title != last_title) {
             SDL_SetWindowTitle(window.window,title.c_str());
             last_title = std::move(title);
         }
         if (captured) {
+            if (const auto* paper = ConstructionGhost::selected(scene)) {
+                if (!construction_ghost) construction_ghost.emplace();
+                construction_ghost->present(scene,*paper,width,height);
+            }
             glEnable(GL_SCISSOR_TEST);
             glScissor(width/2-2,height/2-2,5,5);
             glClearColor(.04f,.06f,.07f,1.f);
@@ -9744,6 +11121,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         }
         const bool video_dirty = std::exchange(dirty,false);
         if (notebook) notebook->present(width,height);
+        if (terminal) terminal->present(width,height);
         else if (circuit) circuit->present(width,height);
         else if (sketchbook) sketchbook->present(width,height);
         else if (memory_cards) memory_cards->present(width,height);
@@ -9751,11 +11129,11 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         else if (house_power) house_power->present(width,height);
         else if (house_clock) house_clock->present(width,height);
         else if (geometry_groups) geometry_groups->present(width,height);
-        else if (manual) manual->present(width,height);
+        else if (manual) manual->present(width,height,&worker);
         else if (stock) stock->present(width,height);
         else if (scene.map_machine && !scene.map_machine->inventory_slots().empty()) {
             if (!hotbar) hotbar.emplace();
-            hotbar->present(scene,width,height,wall_hint);
+            hotbar->present(scene,width,height,wall_hint,&worker);
         }
         if (edit_tool=="placement" && scene.placement_tool.locked) gimbal.present(scene,width,height);
         const bool swapped = SDL_GL_SwapWindow(window.window);
@@ -9769,6 +11147,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 window.restore_context();
             }
         }
+        if (swapped && !scene.safety_mode()) worker.service_images();
         if (swapped && scene.map_machine) {
             const auto now = SDL_GetTicksNS();
             if (!fps_window_started || fps_renderer != render_path) {
@@ -9868,8 +11247,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
         window.emplace(!receipt.empty() || !hdr.output.empty());
         if (scene.map_machine && scene.map_machine->phong_worker_connected()) worker.attach(*window,scene);
         const auto* verify_press=receipt.empty()?nullptr:std::getenv("NODUS_VERIFY_WALL_PRESS");
-        const bool verify_memory=!receipt.empty() && std::getenv("NODUS_VERIFY_GAME_IO");
-        if ((receipt.empty() && hdr.output.empty()) || verify_press || verify_memory) {
+        const bool verify_construction=!receipt.empty() && std::getenv("NODUS_VERIFY_CONSTRUCTION");
+        const bool verify_custody=!receipt.empty() && std::getenv("NODUS_VERIFY_INVENTORY_CUSTODY");
+        const bool verify_memory=!receipt.empty() && (std::getenv("NODUS_VERIFY_GAME_IO") || verify_custody);
+        if ((receipt.empty() && hdr.output.empty()) || verify_press || verify_memory || verify_construction) {
             if (resume) {
                 std::vector<std::string> items;
                 for (const auto& item:scene.inventory_parts) items.push_back(item.identity);
@@ -9892,10 +11273,31 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                            << "with the equipped room tool still in the same selected slot.\n";
                     return report?0:1;
                 }
+                if (verify_construction) {
+                    if (resume->path.empty()) return 1;
+                    studio::verify_constructed_wall(scene,receipt);
+                    return 0;
+                }
                 if (verify_memory) {
                     if (resume->path.empty()) return 1;
                     std::ofstream report(receipt,std::ios::app);
                     report << "Loaded the staged property and restored inventory and pose from the memory card.\n";
+                    if (verify_custody) {
+                        const auto restored=[&](auto predicate) {
+                            for (std::size_t item=0; item<scene.inventory_parts.size(); ++item)
+                                if (scene.map_machine->inventory_carried_here(item) && predicate(scene.inventory_parts[item]))
+                                    return true;
+                            return false;
+                        };
+                        if (!restored([](const auto& item) { return !item.paper_document.empty() &&
+                                                                  std::filesystem::is_regular_file(item.paper_document); }) ||
+                            !restored([](const auto& item) { return item.printed_from.has_value() &&
+                                                                  std::filesystem::is_regular_file(item.image_mesh); }) ||
+                            !restored([](const auto& item) { return item.identity.starts_with("fabricator/output/") &&
+                                                                  std::filesystem::is_regular_file(item.image_mesh); }))
+                            throw std::runtime_error("Reload lost a collected sheet, print, PCB or original preview asset");
+                        report << "Restored the collected construction sheet, printed part, fabricated PCB, and their original assets.\n";
+                    }
                     return report?0:1;
                 }
                 if (resume->quit) return 0;
@@ -9906,6 +11308,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (verify_memory) {
                 studio::verify_game_io(scene,receipt,editions,reload);
+                return 0;
+            }
+            if (verify_construction) {
+                studio::verify_wall_construction(scene,receipt,editions,reload);
                 return 0;
             }
             studio::interact(*window,scene,worker,editions,reload,resume.has_value());
@@ -9955,7 +11361,24 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             return 0;
         }
         if (!receipt.empty()) {
-            if (std::getenv("NODUS_VERIFY_LIVE_VIDEO")) {
+            if (std::getenv("NODUS_VERIFY_PAPER_PRINTER")) {
+                studio::verify_office_paper_printer(*window,scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_MATH_WORKBENCH")) {
+                studio::verify_math_workbench(scene,receipt);
+                studio::verify_fabricator_terminal(scene,receipt);
+                if (std::getenv("NODUS_VERIFY_PHONG_IMAGES"))
+                    studio::verify_manufactured_images(scene,worker,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_OFFICE_STUDIO_DOOR")) {
+                studio::verify_office_studio_door(scene,renderer,receipt);
+                return 0;
+            }
+            const bool resident_rack = std::getenv("NODUS_VERIFY_RESIDENT_RACK") != nullptr;
+            const bool live_video = std::getenv("NODUS_VERIFY_LIVE_VIDEO") != nullptr;
+            if (live_video && !resident_rack) {
                 studio::verify_live_video(*window,scene,worker,receipt);
                 return 0;
             }
@@ -10015,7 +11438,8 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_INVENTORY_UI")) {
-                studio::verify_inventory_hud(*window,scene,receipt);
+                studio::verify_inventory_hud(*window,scene,receipt,
+                    std::getenv("NODUS_VERIFY_PHONG_IMAGES") ? &worker : nullptr);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_LIGHT_PROFILES")) {
@@ -10036,6 +11460,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             const int result = studio::verify(*window, scene, renderer, receipt);
             if (result) return result;
+            if (resident_rack) {
+                if (live_video) studio::verify_live_video(*window,scene,worker,receipt.parent_path()/"live-video-verification.txt");
+                return 0;
+            }
             if (hdr.output.empty()) {
                 studio::verify_sampled_geometry(*window,scene,renderer,receipt);
                 studio::verify_camera_lens(scene,renderer,receipt.parent_path());
@@ -10150,7 +11578,8 @@ int run_studio_property(const std::filesystem::path& property,const std::filesys
                         bool benchmark_live) {
     studio::WallPressReload reload;
     if ((!receipt.empty() || !hdr.output.empty()) && !std::getenv("NODUS_VERIFY_WALL_PRESS") &&
-        !std::getenv("NODUS_VERIFY_GAME_IO"))
+        !std::getenv("NODUS_VERIFY_GAME_IO") && !std::getenv("NODUS_VERIFY_INVENTORY_CUSTODY") &&
+        !std::getenv("NODUS_VERIFY_CONSTRUCTION"))
         return run_studio_edition(property,receipt,hdr,benchmark_cull,safety,benchmark_render,benchmark_live,{},{},reload);
     const auto origin=std::filesystem::weakly_canonical(property);
     const auto editions=origin.parent_path()/"wall-edits";

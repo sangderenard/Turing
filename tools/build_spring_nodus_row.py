@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.compiler.native_law_kernels import law_kernel
 from src.compiler.spring_network_law import INPUT_NAMES, compile_spring_network_step
-from build_spring_network_shader import build as build_shader
+from tools.build_spring_network_shader import build as build_shader
 
 
 NETWORKS = 8
@@ -28,8 +28,8 @@ AXES = 3
 BATCH = NETWORKS * NODES * AXES
 
 
-def stage(directory: Path, nodus_root: Path | None = None, nodus_build: Path | None = None,
-          accept: bool = False, deploy_dir: Path | None = None) -> dict[str, str]:
+def stage_native_law(directory: Path) -> tuple[Path, str]:
+    """Stage the full fabric law only after validating the native buffer ABI."""
     directory.mkdir(parents=True, exist_ok=True)
     kernel = law_kernel(compile_spring_network_step(), "spring_network_step", BATCH, "llvm")
     artifact = kernel.artifact
@@ -54,6 +54,12 @@ def stage(directory: Path, nodus_root: Path | None = None, nodus_build: Path | N
         raise RuntimeError("spring law was not linked")
     dll = directory / artifact.library_path.name
     shutil.copy2(artifact.library_path, dll)
+    return dll, artifact.name
+
+
+def stage(directory: Path, nodus_root: Path | None = None, nodus_build: Path | None = None,
+          accept: bool = False, deploy_dir: Path | None = None) -> dict[str, str]:
+    dll, entry = stage_native_law(directory)
     shader_product = build_shader(directory / "shader")
     shader_path = directory / "shader" / shader_product["glsl_compiled_spirv"]
     scalar = compile_spring_network_step()
@@ -72,9 +78,9 @@ def stage(directory: Path, nodus_root: Path | None = None, nodus_build: Path | N
     runtime_shader = deploy_dir / shader_path.name if deploy_dir is not None else shader_path
     source.write_text(template.read_text(encoding="utf-8").replace("@DLL@", str(runtime_kernel).replace("\\", "\\\\"))
                       .replace("@SPV@", str(runtime_shader).replace("\\", "\\\\"))
-                      .replace("@ENTRY@", artifact.name), encoding="utf-8")
+                      .replace("@ENTRY@", entry), encoding="utf-8")
     receipt = {"schema": "nodus.spring-network-row.v1", "source": str(source),
-               "kernel": str(dll), "entry": artifact.name, "networks": NETWORKS,
+               "kernel": str(dll), "entry": entry, "networks": NETWORKS,
                "nodes_per_network": NODES, "axes": AXES, "batch": BATCH,
                "gpu_shader": str(shader_path),
                "gpu_glsl": str(directory / "shader" / shader_product["glsl"]),
