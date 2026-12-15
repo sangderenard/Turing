@@ -3014,9 +3014,19 @@ namespace {
 constexpr const char* slime_rows[]{"nodus.studio.slime.core", "nodus.studio.slime.geometry",
                                    "nodus.studio.slime.phong", "nodus.studio.slime.dvi"};
 constexpr std::array slime_ports{"x","y","vx","vy","fill","size","length","pointer_x","pointer_y","held","drop",
-    "dvx_dt","dvy_dt","dfill_dt","floor_y","break_length","drop_radius","reset_x","reset_y","reset_vx","reset_vy"};
+    "dvx_dt","dvy_dt","dfill_dt","floor_y","break_length","drop_radius","reset_x","reset_y","reset_vx","reset_vy",
+    "break_margin","drop_scale","drop_carry","reset_scale","reset_kick","refill_after_break",
+    "reset_fill","drop_vx","drop_vy"};
 constexpr std::array slime_dials{"initial_x","initial_y","initial_vx","initial_vy","initial_fill",
-                                 "size","length","pointer_x","pointer_y"};
+    "size","length","pointer_x","pointer_y","break_mode","break_margin","drop_scale","drop_carry",
+    "reset_scale","reset_kick","refill_after_break"};
+constexpr std::array slime_buttons{"hold","reset","run","step"};
+constexpr std::size_t slime_original_ports=21, slime_original_dials=9, slime_event_inputs=6;
+enum SlimeEventOutput : std::size_t {
+    slime_reset_fill=slime_original_ports+slime_event_inputs, slime_drop_vx, slime_drop_vy
+};
+enum class SlimeBreakMode { disabled, reset_only, detach_drop };
+constexpr std::array slime_break_modes{"Disabled", "Reset only", "Detach drop"};
 constexpr double slime_dt = 1./250.;
 struct SlimeCommand { double elapsed{}; int dial{-1}, steps{}; };
 struct SlimeParticle { double x{}, y{}, vx{}, vy{}, radius{}; };
@@ -3089,7 +3099,7 @@ struct MapMachine::Slime {
         int slots{};
     };
     std::array<Fiber,2> fibers;
-    std::array<std::string,slime_ports.size()> order;
+    std::vector<std::string> order;
     std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> object{nullptr,SDL_UnloadObject};
     Law law{};
     NodusHeadlessGraph* rack{};
@@ -3103,6 +3113,12 @@ struct MapMachine::Slime {
     std::uint64_t steps{}, splits{};
     std::array<std::size_t,slime_ports.size()> port_indices{};
     std::array<double,slime_ports.size()> fields{};
+
+    bool has_event_card() const { return order.size()==slime_ports.size(); }
+
+    SlimeBreakMode break_mode() const {
+        return has_event_card() ? SlimeBreakMode(int(dials[slime_original_dials].value)) : SlimeBreakMode::detach_drop;
+    }
 
     ~Slime() {
         for (std::size_t i=0;i<registered.size();++i)
@@ -3135,7 +3151,12 @@ struct MapMachine::Slime {
             dials[6].value,dials[7].value,dials[8].value,grabbed ? 1. : 0.,drop ? 1. : 0.};
         std::ranges::copy(inputs,fields.begin());
         std::array<void*,slime_ports.size()> buffers{};
-        for (std::size_t i=0;i<buffers.size();++i) buffers[i]=&fields[port_indices[i]];
+        if (has_event_card()) {
+            // The event settings follow the mode dial in the authored panel.
+            for (std::size_t i=0;i<slime_event_inputs;++i)
+                fields[slime_original_ports+i]=dials[slime_original_dials+1+i].value;
+        }
+        for (std::size_t i=0;i<order.size();++i) buffers[i]=&fields[port_indices[i]];
         const std::int32_t scalar_extent{};
         law(buffers.data(),&scalar_extent);
     }
@@ -3161,16 +3182,20 @@ struct MapMachine::Slime {
         strand.radius=dials[5].value;
         state.rest_length=dials[6].value;
         const auto refill=fields[13];
-        if (std::hypot(strand.x,strand.y)>fields[15]) {
-            // Reset coordinates use the updated strand. Drop radius uses the
-            // fill at the beginning of the step, including when a strand refills.
+        const auto mode=break_mode();
+        if (mode!=SlimeBreakMode::disabled && std::hypot(strand.x,strand.y)>fields[15]) {
+            // Evaluate the event at the integrated tip with the pre-step fill.
             evaluate(strand,held && held_drop<0,false);
-            std::size_t slot=next_drop;
-            if (held && int(slot)==held_drop) slot=(slot+1)%state.drops.size();
-            next_drop=(slot+1)%state.drops.size();
-            state.drops[slot]={strand.x,strand.y,strand.vx*.5,strand.vy*.5,fields[16]};
+            if (mode==SlimeBreakMode::detach_drop) {
+                std::size_t slot=next_drop;
+                if (held && int(slot)==held_drop) slot=(slot+1)%state.drops.size();
+                next_drop=(slot+1)%state.drops.size();
+                const auto drop_vx=has_event_card() ? fields[slime_drop_vx] : strand.vx*.5;
+                const auto drop_vy=has_event_card() ? fields[slime_drop_vy] : strand.vy*.5;
+                state.drops[slot]={strand.x,strand.y,drop_vx,drop_vy,fields[16]};
+            }
             strand={fields[17],fields[18],fields[19],fields[20],strand.radius};
-            fill=0.;
+            fill=has_event_card() ? fields[slime_reset_fill] : 0.;
             ++splits;
         } else fill=std::min(1.,fill+refill*slime_dt);
         ++steps;
@@ -3197,6 +3222,7 @@ struct MapMachine::Slime {
             }
         } else if (order.dial==int(dials.size()+1)) reset();
         else if (order.dial==int(dials.size()+2)) running=!running;
+        else if (order.dial==int(dials.size()+3) && !running) integrate();
         if (running && order.elapsed>0. && std::isfinite(order.elapsed)) {
             remainder+=std::min(order.elapsed,8.*slime_dt);
             for (int i=0;i<8 && remainder>=slime_dt;++i) {
@@ -3273,8 +3299,9 @@ void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,
     if (!slime_) return;
     auto& core=*slime_;
     auto* phong=compute ? compute->phong() : nullptr;
+    const auto dial_count=core.has_event_card() ? core.dials.size() : slime_original_dials;
     if (!rack || !matrix || !phong || !video_matrix_ || core.core.empty() || core.geometry.empty() ||
-        std::ranges::any_of(core.dials,[](const auto& dial) { return !dial.installed; }))
+        std::ranges::any_of(std::span(core.dials).first(dial_count),[](const auto& dial) { return !dial.installed; }))
         throw std::runtime_error("Incomplete Slime Core / Geometry / Phong assembly");
     core.rack=rack;
     const auto file=packaged_file(folder,core.library).u8string();
@@ -3284,9 +3311,10 @@ void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,
     std::set<std::string_view> seen;
     for (std::size_t i=0;i<core.order.size();++i) {
         const auto slot=std::ranges::find(slime_ports,core.order[i]);
-        if (slot==slime_ports.end() || !seen.insert(*slot).second)
+        const auto index=std::size_t(slot-slime_ports.begin());
+        if (index>=core.order.size() || !seen.insert(*slot).second)
             throw std::runtime_error("Invalid port in the Slime Core LLVM chip");
-        core.port_indices[i]=slot-slime_ports.begin();
+        core.port_indices[i]=index;
     }
     core.reset();
     const auto mount=[&](std::size_t kind,int table,std::uint32_t in,std::uint32_t out,SlimeRow::Run run,int outputs=1) {
@@ -3367,11 +3395,10 @@ bool MapMachine::slime_control(std::string_view action,int steps) {
     const auto dial=std::ranges::find(slime_dials,action);
     int pin=int(dial-slime_dials.begin());
     if (dial==slime_dials.end()) {
-        constexpr std::array buttons{"hold","reset","run"};
-        const auto button=std::ranges::find(buttons,action);
-        if (button==buttons.end() || steps) return false;
-        pin+=int(button-buttons.begin());
-    }
+        const auto button=std::ranges::find(slime_buttons,action);
+        if (button==slime_buttons.end() || steps) return false;
+        pin+=int(button-slime_buttons.begin());
+    } else if (!slime_->dials[pin].installed) return false;
     const SlimeCommand order{0.,pin,steps ? steps : 1};
     return nodus_headless_canvas_port_publish(slime_->rack,"slime_command",&order,sizeof(order)) &&
            nodus_headless_step(root.get(),0.);
@@ -3382,6 +3409,7 @@ std::optional<double> MapMachine::slime_position(std::string_view action) const 
     const auto dial=std::ranges::find(slime_dials,action);
     if (dial==slime_dials.end()) return std::nullopt;
     const auto& setting=slime_->dials[dial-slime_dials.begin()];
+    if (!setting.installed) return std::nullopt;
     return (setting.value-setting.low)/(setting.high-setting.low);
 }
 
@@ -3393,15 +3421,21 @@ std::string MapMachine::slime_readout(std::string_view action) const {
     if (!slime_) return {};
     if (action=="hold") return slime_->held ? "Held" : "Released";
     if (action=="run") return slime_->running ? "Running" : "Paused";
+    if (action=="step") return slime_->running ? "Pause to step" : "Advance 4 ms";
     const auto pin=std::ranges::find(slime_dials,action);
     if (pin==slime_dials.end()) return {};
+    const auto index=std::size_t(pin-slime_dials.begin());
+    const auto& dial=slime_->dials[index];
+    if (!dial.installed) return {};
+    if (action=="break_mode") return slime_break_modes[std::size_t(slime_->break_mode())];
+    constexpr std::array units{" px"," px"," px/s"," px/s","%"," px"," px"," px"," px",""," px","%","%","%"," px/s","%"};
     std::ostringstream out;
-    out << slime_->dials[pin-slime_dials.begin()].value;
-    if (action!="initial_fill") out << (action.ends_with("vx") || action.ends_with("vy") ? " px/s" : " px");
+    out << dial.value*(std::string_view(units[index])=="%" ? 100. : 1.) << units[index];
     return out.str();
 }
 
-void MapMachine::verify_slime(std::ostream& receipt) {
+void MapMachine::verify_slime(std::ostream& receipt,
+                              const std::function<void(std::string_view,int)>& use_control) {
     if (!slime_geometry()) throw std::runtime_error("The Slime Geometry board did not receive the LLVM core state");
     auto& core=*slime_;
     for (int tick=0;tick<8;++tick) idle(0.);
@@ -3432,9 +3466,68 @@ void MapMachine::verify_slime(std::ostream& receipt) {
     if (core.steps!=paused) throw std::runtime_error("Slime Core continued to step while paused");
     receipt << "Slime Core LLVM step, Geometry FIFO, drop break-off, refill reset and Pause verified.\n";
     if (!slime_control("hold",0) || !slime_control("size",17) || !slime_control("length",29) ||
-        !slime_control("pointer_y",14) || !slime_control("pointer_x",-16) || !slime_control("reset",0) ||
-        !slime_control("run",0))
+        !slime_control("pointer_y",14) || !slime_control("pointer_x",-16) || !slime_control("reset",0))
         throw std::runtime_error("Cannot restore the Slime Core defaults");
+    if (core.has_event_card()) {
+        const auto saved_dials=core.dials;
+        use_control("initial_x",4);
+        use_control("initial_fill",-5);
+        use_control("size",-100);
+        use_control("length",-100);
+        use_control("break_margin",-100);
+        use_control("drop_scale",-4);
+        use_control("drop_carry",-6);
+        use_control("reset_scale",-4);
+        use_control("reset_kick",4);
+        use_control("refill_after_break",6);
+        use_control("break_mode",-2);
+        use_control("reset",0);
+        const auto start=core.state.strand;
+        const auto start_fill=core.fill;
+        const auto event_count=core.splits;
+        use_control("step",0);
+        idle(.032);
+        const auto extended=core.state.strand;
+        if (start.x!=saved_dials[0].value+32. || std::abs(start_fill-.75)>1e-9 ||
+            core.steps!=paused+1 || extended.x==start.x || core.splits!=event_count)
+            throw std::runtime_error("Slime start dials, disabled break or single-step did not take effect");
+
+        const auto check_reset=[&] {
+            const auto& strand=core.state.strand;
+            if (std::abs(strand.x-.25*extended.x)>1e-9 || std::abs(strand.y-.25*extended.y)>1e-9 ||
+                strand.vx!=0. || strand.vy!=-300. || std::abs(core.fill-.30)>1e-9)
+                throw std::runtime_error("Slime Core did not apply the programmed reset");
+        };
+        use_control("break_mode",1);
+        use_control("reset",0);
+        use_control("step",0);
+        check_reset();
+        if (core.splits!=event_count+1 ||
+            std::ranges::any_of(core.state.drops,[](const auto& drop) { return drop.radius>0.; }))
+            throw std::runtime_error("Slime reset-only mode produced a drop");
+
+        use_control("break_mode",1);
+        use_control("reset",0);
+        use_control("step",0);
+        check_reset();
+        const auto& drop=core.state.drops.front();
+        if (core.splits!=event_count+2 || drop.x!=extended.x || drop.y!=extended.y ||
+            std::abs(drop.vx-.2*extended.vx)>1e-9 || std::abs(drop.vy-.2*extended.vy)>1e-9 ||
+            std::abs(drop.radius-.66*extended.radius*(.45+.55*start_fill))>1e-9)
+            throw std::runtime_error("Slime Core did not apply the programmed drop size and speed");
+
+        use_control("break_margin",15);
+        use_control("reset",0);
+        use_control("step",0);
+        if (core.splits!=event_count+2 || core.state.strand.x!=extended.x)
+            throw std::runtime_error("Slime break ignored the increased threshold");
+        core.dials=saved_dials;
+        use_control("reset",0);
+        receipt << "Slime faceplate reset applies the start dials. A paused Step advances 4 ms. "
+                << "All three break modes, the adjusted threshold, drop size and speed, "
+                << "and the programmed reset position, velocity and fill verified.\n";
+    }
+    use_control("run",0);
 }
 
 void MapMachine::record(const std::string& key, std::istream& row) {
@@ -3478,10 +3571,14 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (!slime_) slime_=std::make_shared<Slime>();
         else if (!slime_->core.empty()) throw std::runtime_error("Duplicate Slime Core");
         auto& slime=*slime_;
-        row >> std::quoted(slime.core) >> std::quoted(slime.geometry)
-            >> std::quoted(slime.library) >> std::quoted(slime.entry);
-        for (auto& pin:slime.order) row >> pin;
-        if (!row) throw std::runtime_error("Invalid Slime LLVM socket");
+        std::string pins;
+        if (!(row >> std::quoted(slime.core) >> std::quoted(slime.geometry)
+                  >> std::quoted(slime.library) >> std::quoted(slime.entry)) || !std::getline(row,pins))
+            throw std::runtime_error("Invalid Slime LLVM socket");
+        std::istringstream port_stream(pins);
+        for (std::string pin;port_stream >> pin;) slime.order.push_back(std::move(pin));
+        if (slime.order.size()!=slime_original_ports && !slime.has_event_card())
+            throw std::runtime_error("Invalid Slime LLVM socket pin count");
     } else if (key == "map_slime_fiber") {
         if (!slime_) slime_=std::make_shared<Slime>();
         std::size_t lane{};
@@ -3496,7 +3593,9 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (pin==slime_dials.end() || !slime_) throw std::runtime_error("Unknown Slime Core dial");
         auto& dial=slime_->dials[pin-slime_dials.begin()];
         row >> dial.value >> dial.low >> dial.high >> dial.step;
-        if (!row || dial.installed || !(dial.low<=dial.value && dial.value<=dial.high && dial.high>dial.low && dial.step>0.))
+        if (!row || dial.installed ||
+            !(dial.low<=dial.value && dial.value<=dial.high && dial.high>dial.low && dial.step>0.) ||
+            (name=="break_mode" && (dial.low!=0. || dial.high!=2. || dial.step!=1. || std::trunc(dial.value)!=dial.value)))
             throw std::runtime_error("Invalid Slime Core dial");
         dial.installed=true;
     } else if (key == "map_view_rack") {

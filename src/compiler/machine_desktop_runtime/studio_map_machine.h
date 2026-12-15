@@ -375,7 +375,7 @@ public:
     std::optional<double> slime_position(std::string_view action) const;
     const SlimeGeometry* slime_geometry() const;
     std::string slime_readout(std::string_view action) const;
-    void verify_slime(std::ostream& receipt);
+    void verify_slime(std::ostream& receipt, const std::function<void(std::string_view,int)>& use_control);
     VideoMatrix* video_matrix() const { return video_matrix_.get(); }
     ViewRack* views() const { return view_rack.get(); }
 

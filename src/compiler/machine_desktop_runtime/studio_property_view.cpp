@@ -9045,7 +9045,7 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         };
         aim_slime("initial_x",1);
         aim_slime("reset",0);
-        map.verify_slime(report);
+        map.verify_slime(report,aim_slime);
         select(0,VideoMatrix::slime_feed);
         select(1,VideoMatrix::slime_feed);
         std::uint64_t last{};
