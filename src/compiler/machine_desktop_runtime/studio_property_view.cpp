@@ -673,7 +673,13 @@ struct Renderer {
     uint64_t projected_video{};
     GLuint shadow_draws{};
     std::vector<Draw> caster_draws;
-    GLuint mesh_buffer{};
+    GLuint mesh_buffer{}, instances_buffer{};
+    GLuint lamp_pbr{};
+    std::array<float,3> lamp_radiance{};
+    struct KeyLamp { size_t source,instance; GLint off,last; std::array<double,3> rgb{}; };
+    std::vector<KeyLamp> key_lamps;
+    struct Throw { std::string branch; size_t instance; float center; int last{}; };
+    std::vector<Throw> transfer_throws;
     std::map<unsigned,std::string> sheet_revisions;
     GLuint live_shadow_texture{};
     const std::vector<Light>* live_shadow_sources{};
@@ -1109,7 +1115,6 @@ Renderer::Renderer(Scene& scene, PhongInputs* resident) : scene(scene), inputs(r
     shadow(gl, vertex, "#version 430 core\nvoid main() {}"), sun(sunlight_projection(scene)) {
     gl.GenVertexArrays(1, &vao);
     gl.BindVertexArray(vao);
-    GLuint instances_buffer{};
     {
         const auto local_mesh = scene.fiber_geometry ? std::vector<float>{}
                                                     : read_floats(scene.folder/"geometry.f32",scene.vertices*6);
@@ -1154,6 +1159,9 @@ Renderer::Renderer(Scene& scene, PhongInputs* resident) : scene(scene), inputs(r
                     ++alternate_opaque.back().instances;
                 else alternate_opaque.push_back(detail);
             }
+            if (const auto blade=scene.transfer_throws.find(p.source);blade!=scene.transfer_throws.end())
+                transfer_throws.push_back({blade->second,instances.size(),p.transform[13]});
+            if (scene.hal_indicators.contains(p.source)) key_lamps.push_back({p.source,instances.size(),p.material,p.material});
             instances.push_back({p.transform, p.material, p.pose, p.phong_segment, p.light_surface});
         }
     }
@@ -1212,6 +1220,15 @@ Renderer::Renderer(Scene& scene, PhongInputs* resident) : scene(scene), inputs(r
                                   : std::vector<float>(padded);
         bind_texture(gl, unit, GL_TEXTURE_2D);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, width, GLsizei(padded/width), 0, GL_RED, GL_FLOAT, values.data());
+        if (unit==0 && !key_lamps.empty()) {
+            GLint texture{};
+            glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
+            lamp_pbr=GLuint(texture);
+            for (const auto& [source,led]:scene.hal_indicators) {
+                const auto start=size_t(led.slot)*16+8;
+                for (int c=0;c<3;++c) lamp_radiance[c]=std::max(lamp_radiance[c],values.at(start+c));
+            }
+        }
         phong.integer((std::string("turing_ssbo_")+name).c_str(), unit);
     }
     for (const auto& [name, unit, texel] : {
@@ -1689,6 +1706,43 @@ void Renderer::upload_poses(int seek) {
 }
 
 void Renderer::upload_poses(std::span<const Mat> poses) {
+    for (auto& blade:transfer_throws) {
+        const int position=scene.house_power.backed(blade.branch)?1:-1;
+        if (position==blade.last) continue;
+        const float y=blade.center+position*.026f;
+        const auto offset=blade.instance*sizeof(Instance)+offsetof(Instance,transform)+13*sizeof(float);
+        if (inputs) inputs->buffers.update(PhongInputs::instances,offset,std::as_bytes(std::span(&y,1)));
+        else {
+            gl.BindBuffer(GL_ARRAY_BUFFER,instances_buffer);
+            gl.BufferSubData(GL_ARRAY_BUFFER,offset,sizeof(y),&y);
+        }
+        blade.last=position;
+    }
+    for (auto& lamp:key_lamps) {
+        const auto& led=scene.hal_indicators.at(lamp.source);
+        GLint material=lamp.off;
+        if (scene.map_machine && scene.map_machine->hal_active(led.key)) {
+            const auto rgb=scene.map_machine->hal_rgb(led.key);
+            if (std::ranges::max(rgb)>0.) material=led.slot;
+            if (material==led.slot && rgb!=lamp.rgb) {
+                std::array<float,3> radiance{};
+                for (int i=0;i<3;++i) radiance[i]=float(rgb[i])*lamp_radiance[i];
+                gl.ActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D,lamp_pbr);
+                const auto start=led.slot*16+8;
+                glTexSubImage2D(GL_TEXTURE_2D,0,start%256,start/256,3,1,GL_RED,GL_FLOAT,radiance.data());
+                lamp.rgb=rgb;
+            }
+        }
+        if (material==lamp.last) continue;
+        const auto offset=lamp.instance*sizeof(Instance)+offsetof(Instance,material);
+        if (inputs) inputs->buffers.update(PhongInputs::instances,offset,std::as_bytes(std::span(&material,1)));
+        else {
+            gl.BindBuffer(GL_ARRAY_BUFFER,instances_buffer);
+            gl.BufferSubData(GL_ARRAY_BUFFER,offset,sizeof(material),&material);
+        }
+        lamp.last=material;
+    }
     if (!inputs) {
         gl.BindBuffer(GL_TEXTURE_BUFFER,pose_buffer);
         gl.BufferSubData(GL_TEXTURE_BUFFER,0,poses.size()*sizeof(Mat),poses.data());
@@ -2736,7 +2790,8 @@ struct PhongWorkerGraphics {
         }
     }
 
-    bool present_video(const VideoFrame& frame,int width,int height) {
+    uint64_t tapped_sequence{};
+    bool present_video(const VideoFrame& frame,int width,int height,MapMachine* tap=nullptr) {
         if (!frame.sequence || !frame.texture) return false;
         auto& feed = live_slots.at(frame.feed);
         const auto slot = std::find_if(feed.begin(),feed.end(),[&](const auto& s) {
@@ -2747,6 +2802,15 @@ struct PhongWorkerGraphics {
         if (!read_target) gl.GenFramebuffers(1,&read_target);
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read_target);
         gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frame.texture,0);
+        // The installed reference chip has two RGB triples. Keep the complete
+        // texture on the matrix and read only those lanes from a ready slot.
+        if (tap && tap->hal_active("video") && frame.width>=2 && frame.height && frame.sequence!=tapped_sequence) {
+            MapMachine::HalSource source{frame.sequence,frame.texture,{},frame.width,frame.height};
+            std::array<float,6> rgb{};
+            glReadPixels(int(frame.width/2)-1,int(frame.height/2),2,1,GL_RGB,GL_FLOAT,rgb.data());
+            std::ranges::copy(rgb,source.values.begin());
+            if (tap->hal_input(0,source)) tapped_sequence=frame.sequence;
+        }
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
         gl.BlitFramebuffer(0,0,int(frame.width),int(frame.height),0,0,width,height,GL_COLOR_BUFFER_BIT,GL_LINEAR);
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
@@ -4520,6 +4584,8 @@ public:
         if (!rows_.empty()) {
             if (key==SDL_SCANCODE_UP) selected_=std::max(0,selected_-1);
             if (key==SDL_SCANCODE_DOWN) selected_=std::min(int(rows_.size())-1,selected_+1);
+            if (id_=="branch-transfer" && (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT))
+                power_.select_supply(*rows_[selected_],key==SDL_SCANCODE_RIGHT);
             if (key==SDL_SCANCODE_SPACE) power_.switch_branch(*rows_[selected_]);
             if (key==SDL_SCANCODE_C) power_.swap_card(*rows_[selected_]);
             if (key==SDL_SCANCODE_EQUALS || key==SDL_SCANCODE_KP_PLUS)
@@ -4585,7 +4651,7 @@ public:
             text_at(canvas,42,124,fmt(panel.rating,0)+" A main    "+
                 (panel.tripped?"Tripped":panel.closed?"Closed":"Open"),2,panel.tripped?trip:ink);
             if (id_=="utility-junction")
-                text_at(canvas,42,175,"UTILITY ONLY    Feeds the chip lab panel",2,accent);
+                text_at(canvas,42,175,"Feeds the chip lab panel",2,accent);
             const int first=std::max(0,selected_-rows+1);
             for (int i=first; i<std::min(int(rows_.size()),first+rows); ++i) {
                 const auto* branch=rows_[i];
@@ -4600,7 +4666,9 @@ public:
             }
             if (!rows_.empty() && rows_[selected_]->card_installed)
                 text_at(canvas,42,625,"Room card    "+fmt(rows_[selected_]->card_w,0)+" W demand",2,accent);
-            text_at(canvas,42,677,"Up/Down  Room    Space  Breaker    C  Card    +/-  Demand    B  Main    Esc  Close",2,ink);
+            text_at(canvas,42,677,id_=="branch-transfer"?
+                "Up/Down  Channel    Left  Utility    Right  Backed    Space  Breaker    B  Main":
+                "Up/Down  Room    Space  Breaker    C  Card    +/-  Demand    B  Main    Esc  Close",2,ink);
         }
         sheet_.upload();
     }
@@ -5097,7 +5165,7 @@ private:
     void refresh() {
         if (cover_) {
             const auto* map = scene_.inventory_machine();
-            tables_ = map ? map->machine_table_modes(cover_->booklet->machine) : decltype(tables_){};
+            tables_ = map ? map->machine_table_modes((cover_->booklet?cover_->booklet->machine:cover_->open_schedule)) : decltype(tables_){};
             table_labels_.clear();
             for (const auto& [table,mode] : tables_) table_labels_.push_back(table);
             return;
@@ -5170,7 +5238,7 @@ private:
         if (page_ || tables_.empty() || tables_[selected_].second < -1) return;
         const auto table = tables_[selected_].first;
         auto* map = cover_ ? scene_.inventory_machine() : scene_.map_machine.get();
-        const bool applied = map && (cover_ ? map->set_machine_table_mode(cover_->booklet->machine,table,requested_) :
+        const bool applied = map && (cover_ ? map->set_machine_table_mode((cover_->booklet?cover_->booklet->machine:cover_->open_schedule),table,requested_) :
                                     map->set_rack_table_mode(binder_->rack,table,requested_));
         refresh();
         result_ = applied ? table + " updated in Nodus" : "Nodus declined the change";
@@ -5208,7 +5276,7 @@ private:
         const bool inspection = page_ > 0 && page_ <= inspection_pages();
         text_at(canvas,54,50,cover_ ? "MACHINE TABLES" : !page_ ? "RACK SCHEDULE" :
                 inspection ? "RACK INSPECTION" : "BOARD REFERENCE",4,ink);
-        const auto title = cover_ ? scene_.inventory_parts.at(*cover_->bench_parent).label :
+        const auto title = cover_ ? (cover_->bench_parent?scene_.inventory_parts.at(*cover_->bench_parent).label:cover_->label) :
                            binder_->title.empty() ? binder_->rack : binder_->title;
         text_at(canvas,54,104,title,2,ink);
         if (!page_) {
@@ -6358,6 +6426,10 @@ public:
     static const Scene::PaperSheet* selected(const Scene& scene) {
         if (!scene.map_machine) return nullptr;
         if (const auto* matrix = scene.map_machine->video_matrix(); matrix && matrix->selected(0) != 0) return nullptr;
+        if (scene.shop_projecting && scene.house_power.volts_in("woodshop")>1.) {
+            const auto it=std::ranges::find(scene.paper_sheets,true,&Scene::PaperSheet::construction);
+            if (it!=scene.paper_sheets.end()) return &*it;
+        }
         if (scene.construction_site) return &scene.paper_sheets.at(scene.construction_site->recipe);
         const auto slots = scene.map_machine->inventory_slots();
         const int slot = scene.map_machine->inventory_selection();
@@ -6370,8 +6442,14 @@ public:
 
     void present(const Scene& scene,const Scene::PaperSheet& sheet,int width,int height) {
         if (height<1) return;
-        const auto site=scene.construction_site?scene.construction_site:
+        auto site=scene.construction_site?scene.construction_site:
             scene.construction_preview(&sheet-scene.paper_sheets.data());
+        double scale=1.;
+        if (scene.shop_projecting && scene.house_power.volts_in("woodshop")>1. && scene.learning_controls.contains("shop.frame")) {
+            site.emplace();
+            scale=.43;
+            site->origin=scene.learning_controls.at("shop.frame")+Vec{-.27,.16,-.79};
+        }
         if (!site) return;
         const auto yaw=site->yaw*std::numbers::pi/180.;
         const Vec normal{std::sin(yaw),0.,std::cos(yaw)},right{std::cos(yaw),0.,-std::sin(yaw)};
@@ -6381,9 +6459,9 @@ public:
         lines.reserve(sheet.boxes.size()*24);
         for (const auto& [center,half] : sheet.boxes) {
             const auto corner = [&](int bits) {
-                const auto at = local_origin+right*(center[0]+((bits&1) ? half[0] : -half[0]))+
-                    Vec{0.,center[1]+((bits&2) ? half[1] : -half[1]),0.}+
-                    normal*(center[2]+((bits&4) ? half[2] : -half[2]));
+                const auto at = local_origin+right*scale*(center[0]+((bits&1) ? half[0] : -half[0]))+
+                    Vec{0.,scale*(center[1]+((bits&2) ? half[1] : -half[1])),0.}+
+                    normal*scale*(center[2]+((bits&4) ? half[2] : -half[2]));
                 return std::array{float(at[0]),float(at[1]),float(at[2])};
             };
             for (int corner_index=0; corner_index<8; ++corner_index)
@@ -8560,7 +8638,7 @@ WalkFrame present_walk_frame(Window& window, Scene& scene, PhongWorkerGraphics& 
             if (!worker.context) worker.attach(window,scene);
             if (auto* matrix = scene.map_machine->video_matrix(); matrix && worker.buffered) {
                 worker.poll_video(*matrix);
-                if (worker.present_video(matrix->output(0),width,height)) {
+                if (worker.present_video(matrix->output(0),width,height,scene.map_machine.get())) {
                     scene.map_machine->phong_profile(worker.renderer->profile_sample);
                     render_error.clear();
                     return {*worker.renderer,true,false};
@@ -10413,6 +10491,41 @@ void verify_controller_receivers(Scene& scene) {
     scene.resume_after_wall_press(player_origin,player_heading);
 }
 
+void verify_hal_controls(Scene& scene,std::ostream& report) {
+    auto& map=*scene.map_machine;
+    const auto press=[&](const std::string& key) {
+        const auto at=scene.learning_controls.at(key);
+        for (const double step:{.88,1.14,1.36}) {
+            const Vec eye{at[0],key.starts_with("shop.")?4.55:WalkWorld::crouch_eye_height,at[2]+step};
+            scene.resume_after_wall_press(eye,unit(at-eye));
+            if (scene.aimed_learning()==key) break;
+        }
+        if (scene.aimed_learning()!=key || !scene.use_learning())
+            throw std::runtime_error("Cannot reach panel button "+key);
+        for(int i=0;i<3;++i) map.idle(.016);
+    };
+    for (std::string key:{"video","control","geometry","ethernet","fiber","mode"}) {
+        press("hal."+key);
+        if (!map.hal_active(key)) throw std::runtime_error("Unlit HAL button "+key);
+    }
+    press("hal.clear");
+    report<<"Aimed and pressed all seven rack buttons through the walk camera"<<std::endl;
+    press("shop.frame");
+    press("shop.frame");
+    press("shop.glue");
+    press("shop.clamp");
+    if (!scene.shop_reverse || !scene.shop_glue || !scene.shop_clamp || !ConstructionGhost::selected(scene))
+        throw std::runtime_error("Woodshop projector or joinery controls failed");
+    report<<scene.shop_status()<<std::endl;
+    const auto feeds=scene.house_power.breakers("branch-transfer");
+    if (scene.transfer_throws.size()!=3*feeds.size()) throw std::runtime_error("Missing paired blades or grips");
+    scene.house_power.switch_panel("branch-transfer");
+    const bool isolated=std::ranges::all_of(feeds,[](const auto* feed){return feed->volts==0.;});
+    scene.house_power.switch_panel("branch-transfer");
+    if (!isolated) throw std::runtime_error("Master isolation failed");
+    report<<feeds.size()<<" physical transfer handles and paired blades. Master isolated every branch."<<std::endl;
+}
+
 void verify_learning(Scene& scene,const std::filesystem::path& receipt) {
     auto& map=*scene.map_machine;
     const auto& rack=map.learning_state();
@@ -11032,6 +11145,11 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                         continue;
                     }
                     if (open_face_popup(choose_popup(face_popup()))) continue;
+                    if (const auto* sheet=scene.aimed_case_booklet(); sheet && !sheet->open_schedule.empty()) {
+                        capture(false);
+                        manual=std::make_unique<RackPage>(scene,*sheet);
+                        continue;
+                    }
                     if (scene.use_learning() || scene.use_inventory_part(true)) {
                         dirty = true;
                         continue;
@@ -11295,6 +11413,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                   <<std::setprecision(7)<<rack.weights[0];
             if (!rack.loaded) status<<" · "<<(rack.status.empty()?"No dataset":rack.status);
             title=status.str();
+            if (action.starts_with("hal.")) title="Marble Studio | E "+std::string(action.substr(4))+" | "+scene.map_machine->hal_status();
+            if (action.starts_with("shop.")) title=scene.shop_status()+" | E "+std::string(action.substr(5))+" | "+scene.inventory_feedback;
+            if (action.starts_with("feed.")) for (auto* b:scene.house_power.breakers("branch-transfer"))
+                if (b->id==action.substr(5)) title=b->label+(b->backed?" | Backed | E select utility":" | Utility | E select backup");
         }
         if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
@@ -11757,6 +11879,12 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (const auto* timing=std::getenv("NODUS_VERIFY_POND_TIMING")) {
                 studio::verify_pond_timing(scene,receipt,std::string_view(timing)=="restore");
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_HAL_PANEL")) {
+                std::ofstream report(receipt);
+                scene.map_machine->verify_hal(report);
+                studio::verify_hal_controls(scene,report);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_LEARNING")) {

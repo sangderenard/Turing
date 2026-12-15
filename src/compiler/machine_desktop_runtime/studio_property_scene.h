@@ -283,6 +283,7 @@ struct InventoryPart {
     std::vector<HarnessVariant> harness_variants;
     bool chassis{}, cover{}, rear_board{}, plate_mount{};
     std::optional<CaseBooklet> booklet;
+    std::string open_schedule;
     bool output_bin{}, output_item{}, workpiece{};
     bool office_parcel{};
     bool print_template{};
@@ -542,6 +543,11 @@ struct Scene {
     bool dig_pond_terrain();
     bool build_pond_aquarium(const std::filesystem::path& editions);
     std::map<std::string,Vec> learning_controls;
+    struct Indicator { std::string key; int slot{}; };
+    std::map<size_t,Indicator> hal_indicators;
+    std::map<size_t,std::string> transfer_throws;
+    bool shop_projecting{},shop_reverse{},shop_clamp{},shop_glue{},shop_baked{};
+    std::string shop_status() const;
     std::string_view aimed_learning() const;
     bool use_learning();
     bool use_pond_timing();
@@ -693,7 +699,7 @@ struct Scene {
         std::size_t recipe{};
         Vec origin{};
         double yaw{};
-        bool clamped{}, glued{};
+        bool clamped{}, glued{}, reverse_skins{};
         std::string adhesive;
         double clamp_pressure_pa{}, cure_seconds{};
         std::size_t tool{};

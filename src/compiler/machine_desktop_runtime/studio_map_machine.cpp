@@ -3069,6 +3069,15 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key == "map_inventory_board") {
         row >> std::quoted(inventory_board) >> std::quoted(inventory_tool)
             >> inventory_items >> inventory_width >> inventory_actors;
+    } else if (key == "map_hal_panel") {
+        if (!(row>>std::quoted(hal.board)>>std::quoted(hal.chip))) throw std::runtime_error("Invalid HAL panel");
+    } else if (key == "map_hal_route") {
+        if (!(row>>std::quoted(hal.nic)>>hal.address>>hal.port>>hal.local) || hal.nic.empty())
+            throw std::runtime_error("Invalid HAL network interface");
+    } else if (key == "map_hal_led") {
+        std::string button,encoding;
+        if (!(row>>std::quoted(button)>>std::quoted(encoding)) || (encoding!="rgb" && encoding!="hsl") ||
+            !hal.led.emplace(button,encoding).second) throw std::runtime_error("Invalid HAL lamp");
     } else if (key == "map_learning") {
         row >> std::quoted(nn.owner) >> std::quoted(nn.product);
         if (!row || nn.owner.empty() || nn.product.empty()) throw std::runtime_error("Invalid learning rack");
@@ -3252,7 +3261,8 @@ MapMachine::~MapMachine() {
         tool_registry_global().unregister_tool(event_dispatch);
     }
     root.reset();
-    for (auto token:nn.inputs) if (token) nodus_headless_tensor_destroy(token);
+    for (auto* machine:{&nn,&hal.policy})
+        for (auto token:machine->inputs) if (token) nodus_headless_tensor_destroy(token);
     for (const auto* tool:terrain_tools) tool_registry_global().unregister_tool(tool);
     for (const auto& tool:tone_tools) tool_registry_global().unregister_tool(tool);
     if (ai_walk_registered) tool_registry_global().unregister_tool(ai_motion_tool);
@@ -3942,6 +3952,7 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
     auto released = inventory_field("output_released",items);
     for (std::size_t i = 0; i < parts.size(); ++i) {
         // Inventory kind 1 is the Phillips driver. Framing tools cannot undo case screws.
+        if (!hal.chip.empty() && parts[i].identity==hal.chip) { hal.socket=i; installed[i]=i+1; }
         kind[i] = parts[i].tool ? (parts[i].fastening_tool.empty() ? 1 : 2) : 0;
         requires_tool[i] = parts[i].requires_tool;
         if ((parts[i].panel_cover && parts[i].chip_board.empty()) ||
@@ -4597,6 +4608,15 @@ std::size_t power_field_bytes(NodusHeadlessGraph* graph,int module,const std::st
 
 void MapMachine::boot_learning(NodusHeadlessGraph* house,const std::filesystem::path& folder) {
     if (nn.product.empty()) return;
+    mount_learning(nn,house,folder);
+    if (!hal.board.empty()) {
+        hal.policy.owner=hal.board.substr(0,hal.board.rfind('.'))+".card_bus";
+        hal.policy.product=nn.product;
+        mount_learning(hal.policy,house,folder);
+    }
+}
+
+void MapMachine::mount_learning(LearningRack& nn,NodusHeadlessGraph* house,const std::filesystem::path& folder) {
     nodus::machine::MachineTable design;
     std::string error;
     if (!nodus::machine::read_machine_table(packaged_file(folder,nn.product).string(),design,&error))
@@ -4614,7 +4634,7 @@ void MapMachine::boot_learning(NodusHeadlessGraph* house,const std::filesystem::
         const auto name="nodus.machine."+design.machine+suffix;
         if (!tool_registry_global().find(name)) tone_tools.push_back(name);
     }
-    if (!nodus::machine::register_machine_rows(design,&error)) throw std::runtime_error(nn.owner+": "+error);
+    if (&nn!=&hal.policy && !nodus::machine::register_machine_rows(design,&error)) throw std::runtime_error(nn.owner+": "+error);
     nn.graph=add_canvas(house,nn.owner.substr(0,nn.owner.rfind('/')),empty_canvas);
     const auto module=nodus::machine::add_machine_table(nn.graph,design,nn.owner,{},&error);
     if (module<0 || !nodus_headless_set_module_empty_input(nn.graph,module,1))
@@ -4666,6 +4686,15 @@ bool MapMachine::learning_batch(bool first) {
 }
 
 std::string MapMachine::learning_control(std::string_view action) {
+    if (action.starts_with("hal.")) {
+        const auto key=action.substr(4);
+        constexpr std::array<std::string_view,7> keys{"video","control","geometry","ethernet","fiber","clear","mode"};
+        const auto found=std::ranges::find(keys,key);
+        if (!hal.policy.graph || found==keys.end()) return "HAL panel absent";
+        const int64_t index=found-keys.begin();
+        return nodus_headless_canvas_port_publish(house_canvas,"hal_keys",&index,sizeof(index))?
+            "HAL key sent":"HAL input busy";
+    }
     if (!nn.graph) return "No learning rack";
     if (action=="learn" && nn.enabled) {
         nn.enabled=false;
@@ -4687,8 +4716,13 @@ std::string MapMachine::learning_control(std::string_view action) {
 }
 
 void MapMachine::feed_learning() {
+    feed_hal();
     if (!nn.graph || nn.pending || !nn.loaded || (!nn.enabled && !nn.request)) return;
     if (!learning_ready()) { nn.enabled=false; return; }
+    feed_learning(nn);
+}
+
+void MapMachine::feed_learning(LearningRack& nn) {
     nn.training=nn.enabled;
     nn.request=false;
     const double gate=nn.training?1.:0.;
@@ -4708,6 +4742,11 @@ void MapMachine::feed_learning() {
 }
 
 void MapMachine::receive_learning() {
+    receive_learning(nn);
+    receive_hal();
+}
+
+void MapMachine::receive_learning(LearningRack& nn) {
     if (!nn.pending) return;
     const auto receive=[&](unsigned bit,const char* name,auto& values) {
         if (!(nn.pending&bit)) return;
@@ -5890,6 +5929,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         }
     }
     if (!resident_rack.resident_board.empty()) boot_resident_rack(house,walk_endpoint.holder,walk_endpoint.row,folder);
+    if (!hal.board.empty()) boot_hal(house);
     if (video_matrix_ && video_matrix_->sources() > VideoMatrix::map_console_feed)
         BlueprintMachine::wire_map_console(house,walk_endpoint,compute_endpoint,matrix_endpoint,*video_matrix_);
     reset();
@@ -5943,6 +5983,292 @@ int resident_contact(NodusHeadlessGraph* graph, const char* name, bool input) {
     if (contact < 0) throw std::runtime_error(std::string("Cannot add Resident contact ")+name);
     return contact;
 }
+}
+
+namespace {
+constexpr char hal_frame_tool[]="nodus.studio.hal.frame";
+constexpr char hal_bus_tool[]="nodus.studio.hal.receiver";
+constexpr std::array hal_keys{"video","control","geometry","ethernet","fiber","clear","mode"};
+constexpr std::array hal_ports{"hal_video","hal_control","hal_geometry","hal_ethernet","hal_fiber"};
+class HalFrameTool final : public ITool {
+public:
+    using Run=std::function<void(ToolStackContext&)>;
+    HalFrameTool(bool receiver,Run run):receiver_(receiver),run_(std::move(run)) {}
+    const char* id_cstr() const noexcept override { return receiver_?hal_bus_tool:hal_frame_tool; }
+    const char* name_cstr() const noexcept override { return receiver_?"HAL NN input":"Frame multiplexer"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return receiver_?1:8; }
+    ToolRowPort row_port(int32_t pin) const override {
+        if (pin==7) return {ToolPortKind::Argument,7.f,.5f,"LED pins",sizeof(MapMachine::HalLampPins)};
+        const bool bus=receiver_ || pin==6;
+        return {pin==6?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,
+                bus?"DB25":pin?hal_ports[pin-1]:"Keys",uint32_t(bus?sizeof(MapMachine::HalPacket):
+                    pin?sizeof(MapMachine::HalSource):sizeof(int64_t))};
+    }
+    void execute_stack(ToolStackContext& ctx) override {
+        if (ctx.row_ports) { run_(ctx); ctx.succeeded=true; }
+    }
+private:
+    bool receiver_;
+    Run run_;
+};
+}
+
+void MapMachine::boot_hal(NodusHeadlessGraph* house) {
+    const auto mount=[&](bool receiver,const std::string& board,HalFrameTool::Run run) {
+        const auto* id=receiver?hal_bus_tool:hal_frame_tool;
+        if (!tool_registry_global().register_tool({id,receiver?"HAL NN receiver":"HAL source panel",ToolCaps::None,{},
+                [receiver,run] { return ToolRegistry::Factory::result_type(new HalFrameTool(receiver,run),
+                    [](ITool* tool){delete tool;}); }})) throw std::runtime_error("Cannot register HAL board");
+        tone_tools.emplace_back(id);
+        const int module=add_table(house,board);
+        const int row=nodus_headless_bind_plugin_tool(house,module,id);
+        if (row<0 || !nodus_headless_set_module_empty_input(house,module,1))
+            throw std::runtime_error("Cannot mount "+board);
+        return std::pair{module,row};
+    };
+    const auto [sender,mux]=mount(false,hal.board,[this](ToolStackContext& ctx) {
+        const auto& ports=*ctx.row_ports;
+        std::size_t got{};
+        HalLampPins lamp{};
+        while (ports.consume(ports.host,7,&lamp,sizeof(lamp),&got)) {
+            if (!hal.powered || got!=sizeof(lamp) || lamp.key<0 || lamp.key>=int(hal.pins.size())) continue;
+            if (!std::ranges::all_of(lamp.values,[](double v){return std::isfinite(v);})) continue;
+            const auto mode=hal.led.find(hal_keys[lamp.key]);
+            if (mode==hal.led.end()) continue;
+            for (int i=0;i<3;++i) lamp.values[i]=std::clamp(lamp.values[i],0.,i==0 && mode->second=="hsl"?360.:1.);
+            hal.pins[lamp.key]=lamp.values;
+        }
+        int64_t key{};
+        while (ports.consume(ports.host,0,&key,sizeof(key),&got)) {
+            if (!hal.powered || got!=sizeof(key) || key<0 || key>6) continue;
+            if (key==6) hal.enabled=!hal.enabled && hal.connected;
+            else if (key==5) { hal.order.clear(); hal.latest={}; hal.enabled=false; }
+            else if (std::erase(hal.order,int(key))==0) hal.order.push_back(int(key));
+            ++hal.revision;
+            hal.received={};
+            hal.dirty=true;
+        }
+        for (int i=0;i<5;++i) {
+            HalSource frame{};
+            while (ports.consume(ports.host,1+i,&frame,sizeof(frame),&got)) {
+                if (got!=sizeof(frame) || !hal.powered || !frame.sequence ||
+                    !std::ranges::all_of(frame.values,[](double v){return std::isfinite(v);})) continue;
+                frame.channel=i;
+                hal.latest[i]=frame;
+                if (std::ranges::find(hal.order,i)!=hal.order.end()) hal.dirty=true;
+            }
+        }
+        if (!hal.dirty || !hal.connected || !hal.powered || hal.order.empty() ||
+            !ports.can_publish(ports.host,6,1)) return;
+        HalPacket packet{hal.revision};
+        for (const auto i:hal.order) {
+            if (!hal.latest[i].sequence) return;
+            packet.frames[packet.count++]=hal.latest[i];
+        }
+        if (ports.publish(ports.host,6,&packet,sizeof(packet))) hal.dirty=false;
+    });
+    wire_control_input(house,sender,mux,7,"hal_led_pins",sizeof(HalLampPins));
+    wire_control_input(house,sender,mux,0,"hal_keys",sizeof(int64_t));
+    for (int i=0;i<5;++i) wire_control_input(house,sender,mux,1+i,hal_ports[i],sizeof(HalSource));
+    const auto [target,rx]=mount(true,resident_rack.resident_board+".nn_input",[this](ToolStackContext& ctx) {
+        const auto& ports=*ctx.row_ports;
+        HalPacket packet{};
+        std::size_t got{};
+        while (ports.consume(ports.host,0,&packet,sizeof(packet),&got))
+            if (hal.powered && hal.connected && got==sizeof(packet) && packet.revision==hal.revision)
+                hal.received=packet;
+    });
+    auto& link=resident_rack.cables.at("hal_nn");
+    link.contacts={sender,board_port(mux,6),target,board_port(rx)};
+    link.bytes=sizeof(HalPacket);
+    resident_wire(house,link.contacts,link.bytes);
+}
+
+bool MapMachine::hal_tensor(std::string_view source,uint64_t handle,std::string_view path) {
+    // Like the Phong spool, resolve the destination on the placed card. Optical
+    // sources enter their own FIFOs directly and never require a local port.
+    const auto it=std::ranges::find(hal_keys,source);
+    if (!hal.powered || it>=hal_keys.begin()+hal_ports.size()) return false;
+    if (source=="ethernet") {
+        if (!rest_route || path!="/frames" || !hal.local) return false;
+        const auto route=rest_route->query(hal.nic,hal.address,hal.port);
+        if (!route || (*route)[1]!=hal.local) return false;
+    } else if (!path.empty()) return false;
+    NodusTensorDesc desc{};
+    HalSource frame{};
+    if (nodus_tensor_describe(handle,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_F64 ||
+        desc.rank!=1 || desc.shape[0]!=frame.values.size() ||
+        nodus_tensor_read(handle,0,frame.values.data(),sizeof(frame.values))!=sizeof(frame.values)) return false;
+    frame.width=3;
+    frame.height=2;
+    return hal_input(int(it-hal_keys.begin()),frame);
+}
+
+bool MapMachine::hal_input(int channel, HalSource frame) {
+    if (hal.board.empty() || !house_canvas || channel<0 || channel>=5) return false;
+    frame.channel=channel;
+    if (!frame.sequence) frame.sequence=++hal.serial;
+    return nodus_headless_canvas_port_publish(house_canvas,hal_ports[channel],&frame,sizeof(frame));
+}
+
+bool MapMachine::hal_active(std::string_view key) const {
+    if (!hal.powered) return false;
+    if (key=="mode") return hal.enabled;
+    return std::ranges::any_of(hal.order,[&](int i){return hal_keys[i]==key;});
+}
+
+std::string MapMachine::hal_status() const {
+    if (!hal.powered) return "HAL panel unpowered";
+    if (!hal.connected) return "HAL DB-25 unplugged";
+    if (!hal.socket || !installed_panel_boards()[*hal.socket]) return "HAL NN socket empty";
+    std::string result=hal.enabled?"HAL NN":"HAL manual";
+    for (auto i:hal.order) result+=" | "+std::string(hal_keys[i])+(hal.latest[i].sequence?"":" (waiting)");
+    return result+" | "+std::to_string(hal.replies)+" NN replies";
+}
+
+std::array<double,3> MapMachine::hal_rgb(std::string_view key) const {
+    if (!hal_active(key)) return {};
+    const auto it=hal.led.find(key);
+    if (it==hal.led.end()) return {};
+    const auto index=std::ranges::find(hal_keys,key)-hal_keys.begin();
+    if (index==hal_keys.size()) return {};
+    if (it->second=="rgb") return hal.pins[index];
+    const auto [h,s,l]=hal.pins[index];
+    auto component=[&](int n) {
+        const double k=std::fmod(n+h/30.,12.);
+        return l-s*std::min(l,1.-l)*std::clamp(std::min(k-3.,9.-k),-1.,1.);
+    };
+    return {component(0),component(8),component(4)};
+}
+
+void MapMachine::verify_hal(std::ostream& report) {
+    auto check=[&](bool success,std::string_view step) {
+        if (!success) throw std::runtime_error(std::string(step)+" failed. "+hal_status());
+        report<<step<<std::endl;
+    };
+    auto tick=[&] { for (int i=0;i<4;++i) idle(.016); };
+    tick();
+    check(hal.powered && hal.policy.graph && hal.socket && installed_panel_boards()[*hal.socket],
+          "Powered HAL single-chip carrier and compiled policy");
+    auto press=[&](std::string_view key) {
+        if (learning_control("hal."+std::string(key))!="HAL key sent") throw std::runtime_error("HAL input refused");
+        tick();
+    };
+    press("fiber");
+    press("ethernet");
+    const auto ethernet=tensor(NODUS_DTYPE_F64,std::array{4.,5.,6.,0.,0.,0.});
+    const auto fiber=tensor(NODUS_DTYPE_F64,std::array{1.,2.,3.,0.,0.,0.});
+    const bool delivered=!hal_tensor("ethernet",ethernet,"/wrong") &&
+        hal_tensor("ethernet",ethernet,"/frames") && hal_tensor("fiber",fiber);
+    nodus_tensor_destroy(ethernet);
+    nodus_tensor_destroy(fiber);
+    check(delivered,"Published tensor samples through RestRoute /frames and direct fiber");
+    tick();
+    check(hal.received.count==2 && hal.received.frames[0].channel==4 &&
+          hal.received.frames[1].channel==3 && hal_rgb("fiber")[2]>.9 && hal_rgb("ethernet")[0]>.9,
+          "DB-25 delivered fiber before Ethernet with RGB and HSL lamps active");
+    HalLampPins lamp{3,{240.,1.,.5}};
+    check(nodus_headless_canvas_port_publish(house_canvas,"hal_led_pins",&lamp,sizeof(lamp)),
+          "Published hue, saturation and lightness on the panel pins");
+    tick();
+    check(hal_rgb("ethernet")[2]>.99 && hal_rgb("ethernet")[0]<.01,"Ethernet lamp changed to blue");
+    check(ai_walk_sequence!=nullptr,"Walk / Collide AI receiver is installed");
+    const auto previous=*ai_walk_sequence;
+    press("mode");
+    tick();
+    check(*ai_walk_sequence!=previous,"Walk / Collide consumed the NN controller order");
+    check(hal.enabled && hal.replies && hal.motions &&
+          std::equal(hal.policy.x.begin(),hal.policy.x.begin()+6,std::array{1.,2.,3.,4.,5.,6.}.begin()),
+          "Ordered inputs ran through the NN and published to the controller receiver");
+    const auto& link=resident_rack.cables.at("hal_nn");
+    const auto plug=std::ranges::find_if(resident_rack.plugs,[](const auto& p){return p.second=="hal_nn";});
+    auto edge=[&] {return gp_canvas_find_edge(nodus_headless_canvas_context(resident_rack.housing),&link.contacts);};
+    check(plug!=resident_rack.plugs.end() && edge()>=0 && use_inventory_part(plug->first)==1 &&
+          edge()<0 && !hal.enabled && !hal.connected,"Removing DB-25 removed the FIFO and dropped NN control");
+    check(use_inventory_part(plug->first)==2 && edge()>=0 && hal.connected,"Reseated DB-25 restored the FIFO");
+    press("clear");
+    check(hal.order.empty() && !hal.enabled && !hal_active("fiber"),"Clear released all inputs and lamps");
+    const auto socket=*hal.socket;
+    const auto removed=use_inventory_part(socket);
+    report<<"Socket removal result "<<removed<<std::endl;
+    check(!installed_panel_boards()[socket],"Open socket released the NN chip");
+    press("mode");
+    check(!hal.enabled,"Empty socket inhibited NN takeover");
+    check(equip_inventory_item(socket),"Equipped loose NN chip");
+    use_inventory_part(socket);
+    check(installed_panel_boards()[socket]==socket+1,"Reinstalled NN chip");
+    press("geometry");
+    tick();
+    check(hal.received.count==1 && hal.received.frames[0].height>0,"Received house geometry");
+    press("clear");
+    check(house_power_!=nullptr,"House power available");
+    const auto feeds=house_power_->breakers("branch-transfer");
+    for (std::string name:{"barn","woodshop"}) {
+        const auto found=std::ranges::find_if(feeds,[&](auto* branch){return branch->room==name;});
+        check(found!=feeds.end() && (*found)->backed,name+" starts on backup");
+        auto& branch=**found;
+        house_power_->select_supply(branch,false);
+        check(!branch.backed,name+" selected utility");
+        house_power_->select_supply(branch,true);
+    }
+    report<<hal_status()<<std::endl;
+}
+
+void MapMachine::feed_hal() {
+    if (!hal.policy.graph || !hal.socket || !house_canvas) return;
+    const auto powered=[&](const std::string& board) {
+        return !house_power_ || house_power_->rack_volts(board.substr(0,board.rfind('/'))).value_or(0.)>1.;
+    };
+    hal.powered=powered(hal.board) && powered(resident_rack.resident_board);
+    if (!hal.powered || !hal.connected || !installed_panel_boards()[*hal.socket]) {
+        if (hal.enabled) ++hal.revision;
+        hal.enabled=false;
+        hal.received={};
+        if (!hal.powered) {hal.latest={};hal.order.clear();}
+        return;
+    }
+    if (hal_active("geometry") && hal.geometry && hal.geometry->size()>=6 && !hal.latest[2].sequence) {
+        HalSource geometry{};
+        geometry.resource=hal.geometry_id;
+        geometry.width=6;
+        geometry.height=uint32_t(hal.geometry->size()/6);
+        std::copy_n(hal.geometry->begin(),6,geometry.values.begin());
+        hal_input(2,geometry);
+    }
+    auto& policy=hal.policy;
+    if (!hal.enabled || policy.pending || !hal.received.count || hal.received.revision!=hal.revision) return;
+    // The reference product accepts two triples. Keep the complete ordered packet
+    // on the bus and share its six scalar input lanes across the selected sources.
+    std::size_t lane{};
+    for (int i=0;i<hal.received.count;++i) {
+        const auto& source=hal.received.frames[i];
+        const int n=6/hal.received.count+(i<6%hal.received.count);
+        std::copy_n(source.values.begin(),n,policy.x.begin()+lane);
+        lane+=n;
+    }
+    hal.submitted=hal.received.revision;
+    hal.received={};
+    policy.enabled=false;
+    feed_learning(policy);
+}
+
+void MapMachine::receive_hal() {
+    auto& policy=hal.policy;
+    if (!policy.pending) return;
+    receive_learning(policy);
+    if (policy.pending || !hal.powered || !hal.connected || !hal.enabled || hal.submitted!=hal.revision) return;
+    ++hal.replies;
+    if (!canvas || !ai_walk_sequence || !has_ai_receivers() || (!inventory_items || !hal.socket ||
+        !installed_panel_boards()[*hal.socket]) || (ai_receivers_swapped && player_frozen())) return;
+    const auto& prediction=policy.prediction;
+    if (!std::isfinite(prediction[0]) || !std::isfinite(prediction[1])) return;
+    const double length=std::max(1.,std::hypot(prediction[0],prediction[1]));
+    WalkCommand motion{WalkOperation::walk,{1./120.,prediction[0]/length,prediction[1]/length,0.}};
+    if (nodus_headless_canvas_port_publish(canvas,ai_motion_port,&motion,sizeof(motion))) ++hal.motions;
 }
 
 void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, int map_row,
@@ -6043,6 +6369,13 @@ void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, i
 }
 
 void MapMachine::seat_resident_cable(std::string_view name, bool seated) {
+    if (name=="hal_nn") {
+        hal.connected=seated;
+        ++hal.revision;
+        hal.received={};
+        hal.dirty=true;
+        if (!seated) hal.enabled=false;
+    }
     const auto& cable = resident_rack.cables.find(name)->second;
     auto* graph = resident_rack.housing;
     const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(graph),&cable.contacts);
@@ -6528,6 +6861,13 @@ std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiv
     auto* result = static_cast<int64_t*>(nodus_headless_module_object_field(canvas, walk_table, "result", &count, &storage));
     if (!op || !parameters || !result) throw std::runtime_error("Invalid Walk / Collide table object");
     auto action=command;
+    if (!hal.board.empty() && route_receiver && (action.operation==WalkOperation::walk ||
+        action.operation==WalkOperation::look || action.operation==WalkOperation::use)) {
+        HalSource input{};
+        std::copy_n(action.parameters.begin(),4,input.values.begin());
+        input.values[4]=double(action.operation);
+        hal_input(1,input);
+    }
     if (command.operation!=WalkOperation::doors && !route_game_event(&action,sizeof(action))) return {};
     if (route_receiver && ai_receivers_swapped && (action.operation==WalkOperation::look ||
         action.operation==WalkOperation::walk || action.operation==WalkOperation::use)) {

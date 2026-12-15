@@ -855,6 +855,22 @@ void main() {""")
                 library,entry = stage_native_law(out/"curtain-fabric")
                 add("map_curtain_solver",quoted(library.relative_to(out).as_posix()),quoted(entry))
         _package_tone_tables(data, out, tone_table, add, quoted)
+        if hal := data.get("hal_panel"):
+            add("map_hal_panel",quoted(hal["board"]),quoted(hal["seat"]))
+            card=hal["board"].removesuffix(".main")+".net"
+            service,=(item for item in data["rest_routes"] if item["chip"]==card+"_rest")
+            endpoint=service["interface"]
+            add("map_hal_route",quoted(card),int(ipaddress.IPv4Address(endpoint["ip"])),
+                service["game_port"],int(endpoint["loopback"].rsplit(":",1)[1]))
+            add("map_resident_cable",quoted("hal_nn"),quoted(hal["lead"]))
+            for key,button in hal["keys"].items():
+                # The operator touches the outer face, not the middle of the lens.
+                x,y,z=button["at"]
+                add("learning_control",quoted("hal."+key),x,y,z+(.006 if key=="mode" else .005))
+                add("map_hal_led",quoted(key),quoted(button["mode"]))
+        for field,prefix in (("shop_controls","shop."),("source_handles","feed.")):
+            for key,at in data.get(field,{}).items():
+                add("learning_control",quoted(prefix+key),*at)
         if rack := data.get("learning_rack"):
             if learning_table is None:
                 turing = Path(__file__).resolve().parents[2]
@@ -1245,6 +1261,8 @@ void main() {""")
                 if producer := entry.get("output_producer"):
                     add("inventory_output_producer",index,quoted(producer),quoted(entry.get("output_recipe", "")))
             if entry.get("chassis"):
+                if schedule := entry.get("open_schedule"):
+                    add("inventory_open_schedule",index,quoted(schedule))
                 chassis_poses.append((index,next_pose,entry["members"]))
                 add("inventory_chassis", index, *entry["rest_origin"], *entry["target_half"],
                     *(indexes[part] for part in entry["release"]))
@@ -1754,6 +1772,22 @@ void main() {""")
         for name in names:
             if manifest.parent != out:
                 shutil.copy2(manifest.parent / name, out / name)
+    # Independent Studio records let the pin voltages change one lens without
+    # changing other instances of its stock material. The shader stays shared.
+    lamp_slots={}
+    for key in data.get("hal_panel",{}).get("keys",{}):
+        for name,table in assets["materials"].items():
+            stride=table["floats_per_record"]
+            records=table["data"]
+            slot=len(records)//stride
+            if lamp_slots.setdefault(key,slot)!=slot:
+                raise ValueError("Inconsistent Studio lamp material slots")
+            src=material_ids["rack_led_blue"]*stride
+            records.extend(records[src:src+stride])
+            if name=="pbr":
+                for i,colour in enumerate(("red","green","blue")):
+                    template=material_ids["rack_led_"+colour]*stride
+                    records[slot*stride+8+i]=records[template+8+i]
     for name, table in assets["materials"].items():
         np.asarray(table["data"], dtype="<f4").tofile(out / f"{name}.f32")
         add("material", name, len(table["data"]))
@@ -1800,6 +1834,10 @@ void main() {""")
                 vertex_count += reservation or len(vertices)
             return shapes[key]
 
+        handles={branch["selector"]+suffix:branch["id"]
+                 for branch in data.get("house_electrical",{}).get("branches",[]) if branch.get("selector")
+                 for suffix in (".grip",".blade_-1",".blade_1")}
+        keys={button["part"]:key for key,button in data.get("hal_panel",{}).get("keys",{}).items()}
         for placed, (offset, count, name, part, axes, translation, *readout) in enumerate(data["placements"]):
             if resident and part == resident and part not in owners:
                 continue
@@ -1823,6 +1861,10 @@ void main() {""")
             add("instance", first, count // 3, material, owners.get(part, 0),
                 int(opaque), *center, *translation,
                 *(value for axis in axes for value in axis), *readout[:2])
+            if part in handles:
+                add("transfer_throw",quoted(handles[part]))
+            if part in keys:
+                add("hal_indicator",quoted(keys[part]),lamp_slots[keys[part]])
             if sheet:
                 positions = coordinates[offset:offset + count].reshape(-1,3) @ np.asarray(sheet["axes"]).T
                 add("sheet_mesh", owners[part], first, sheet["capacity"],

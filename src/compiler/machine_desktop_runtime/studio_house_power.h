@@ -48,6 +48,8 @@ public:
     const Control* control(std::string_view id) const;
     std::vector<Breaker*> breakers(std::string_view panel);
     void switch_branch(Breaker& branch);
+    void select_supply(Breaker& branch, bool backed);
+    bool backed(std::string_view id) const;
     void switch_panel(std::string_view panel);
     void swap_card(Breaker& branch);
     void adjust_card(Breaker& branch, double delta);

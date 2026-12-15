@@ -520,7 +520,18 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (!row) throw std::runtime_error("Incomplete SDL property record " + key);
             continue;
         }
-        if (key=="learning_control") {
+        if (key=="inventory_open_schedule") {
+            size_t index{};
+            if (!(row>>index>>std::quoted(inventory_parts.at(index).open_schedule)))
+                throw std::runtime_error("Invalid open machine schedule");
+        } else if (key=="transfer_throw" && !placements.empty()) {
+            if (!(row>>std::quoted(transfer_throws[placements.back().source])))
+                throw std::runtime_error("Invalid transfer blade");
+        } else if (key=="hal_indicator" && !placements.empty()) {
+            auto& led=hal_indicators[placements.back().source];
+            if (!(row>>std::quoted(led.key)>>led.slot) || led.slot<0)
+                throw std::runtime_error("Invalid HAL indicator");
+        } else if (key=="learning_control") {
             std::string action;
             Vec at;
             if (!(row>>std::quoted(action)>>at) || !learning_controls.emplace(action,at).second)
@@ -1108,6 +1119,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (!projection || projection->width < 1 || projection->height < 1 || projection->controls.size() < 4)
                 throw std::runtime_error("Incomplete Blueprint projector panel");
             fiber_geometry = std::make_shared<const std::vector<float>>(blueprint->take_geometry());
+            map_machine->attach_hal_geometry(fiber_geometry);
             fiber_slide = blueprint->take_slide();
             if (fiber_geometry->size() != vertices*6) throw std::runtime_error("Blueprint mesh disagrees with its instances");
             if (auto* rack = map_machine->views()) {
@@ -1911,6 +1923,8 @@ std::optional<std::size_t> Scene::aimed_inventory_part() const {
 }
 
 const InventoryPart* Scene::aimed_case_booklet() const {
+    if (auto index=aimed_inventory_part();index && !inventory_parts[*index].open_schedule.empty() &&
+        aimed_learning().empty()) return &inventory_parts[*index];
     const auto& world = walking();
     const auto eye = world.eye(), facing = heading();
     for (std::size_t i=0; i<inventory_parts.size(); ++i) {
@@ -2417,13 +2431,49 @@ static bool aimed_workbench_surface(const WalkWorld& world, Vec forward, const s
 
 std::string_view Scene::aimed_learning() const {
     if (map_machine) for (const auto& [action,at]:learning_controls)
-        if (aimed_workbench_surface(walking(),heading(),at,.031)) return action;
+        if (aimed_workbench_surface(walking(),heading(),at,action.starts_with("shop.")?.084:
+            action.starts_with("feed.")?.052:action.starts_with("hal.")?.023:.031)) return action;
     return {};
+}
+
+std::string Scene::shop_status() const {
+    return std::string("Woodshop | ")+(shop_projecting?(shop_reverse?"Plaster front / stucco back":"Stucco front / plaster back"):"Projector off")+
+        (shop_clamp?" | clamped":" | free")+(shop_glue?" | glued":" | dry")+(shop_baked?" | saved":"");
 }
 
 bool Scene::use_learning() {
     const auto action=aimed_learning();
     if (action.empty()) return false;
+    if (action.starts_with("feed.")) {
+        for (auto* b:house_power.breakers("branch-transfer")) if (b->id==action.substr(5)) {
+            house_power.select_supply(*b,!b->backed);
+            inventory_feedback=b->label+(b->backed?" on backup bus":" on utility only");
+            step_house_power(0.);
+            return true;
+        }
+        return false;
+    }
+    if (action.starts_with("shop.")) {
+        if (house_power.volts_in("woodshop")<1.) { inventory_feedback="Woodshop breaker is off"; return true; }
+        if (action=="shop.frame") {
+            if (!shop_projecting) shop_projecting=true;
+            else if (!shop_reverse) shop_reverse=true;
+            else shop_projecting=shop_reverse=false;
+            shop_baked=false;
+        }
+        if (action=="shop.clamp") {shop_clamp=!shop_clamp;shop_baked=false;}
+        if (action=="shop.glue") {shop_glue=!shop_glue;shop_baked=false;}
+        if (action=="shop.bake") {
+            std::ostringstream args;
+            args<<shop_clamp<<' '<<shop_glue<<' '<<std::quoted(shop_glue?"PVA":"")<<" 0 0";
+            const bool previous=construction_site && construction_site->reverse_skins;
+            if (construction_site) construction_site->reverse_skins=shop_reverse;
+            inventory_feedback=set_wall_joint(args.str());
+            if (construction_site && !inventory_feedback.starts_with("Saved")) construction_site->reverse_skins=previous;
+            shop_baked=inventory_feedback.starts_with("Saved");
+        } else inventory_feedback=shop_status();
+        return true;
+    }
     inventory_feedback=map_machine->learning_control(action);
     return true;
 }
@@ -4296,6 +4346,7 @@ bool Scene::save_construction(const std::filesystem::path& destination,bool asse
     }
     if (construction_site && !assembled) {
         const auto& site=*construction_site;
+        if (site.reverse_skins) state << "skins reverse\n";
         state<<"joint "<<std::quoted(site.adhesive)<<' '<<site.clamped<<' '<<site.glued<<' '
              <<site.clamp_pressure_pa<<' '<<site.cure_seconds<<'\n';
     }
@@ -4335,6 +4386,8 @@ void Scene::restore_construction() {
                 !pack->fastener_json.starts_with("{") || !pack->fastener_json.ends_with("}") ||
                 pack->fastener_json.find_first_of("\r\n")!=std::string::npos)
                 throw std::runtime_error("Invalid saved fastener pack");
+        } else if (record=="skins" && construction_site && label=="reverse") {
+            construction_site->reverse_skins=true;
         } else if (record=="joint" && construction_site) {
             auto& site=*construction_site;
             site.adhesive=label;
@@ -4497,6 +4550,7 @@ bool Scene::use_construction(const std::filesystem::path& editions) {
                   equipped.fastening_tool.empty()?std::string("screwdriver"):equipped.fastening_tool)
            << ",\"head_standout_mm\":" << equipped.head_standout_mm;
     construction_site->tool=index;
+    packet << ",\"reverse_skins\":" << std::boolalpha << site.reverse_skins;
     packet << ",\"joint\":{\"clamped\":" << std::boolalpha << site.clamped << ",\"glued\":" << site.glued
            << ",\"adhesive\":" << std::quoted(site.adhesive) << ",\"clamp_pressure_pa\":" << site.clamp_pressure_pa
            << ",\"cure_seconds\":" << site.cure_seconds << "}";

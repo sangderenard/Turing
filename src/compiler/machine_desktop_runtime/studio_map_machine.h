@@ -320,6 +320,21 @@ public:
     bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
     bool has_office_stock() const { return panel_order.stock; }
     bool learning_ready() const;
+    struct HalSource {
+        uint64_t sequence{}, resource{};
+        std::array<double,6> values{};
+        uint32_t width{},height{};
+        int channel{};
+    };
+    struct HalLampPins { int key{}; std::array<double,3> values{}; };
+    struct HalPacket { uint64_t revision{}; int count{}; std::array<HalSource,5> frames{}; };
+    bool hal_input(int channel, HalSource frame);
+    bool hal_tensor(std::string_view source, uint64_t handle, std::string_view path={});
+    std::string hal_status() const;
+    bool hal_active(std::string_view key) const;
+    std::array<double,3> hal_rgb(std::string_view key) const;
+    void attach_hal_geometry(std::shared_ptr<const std::vector<float>> data) { hal.geometry=std::move(data); ++hal.geometry_id; hal.latest[2]={}; }
+    void verify_hal(std::ostream& report);
     std::string learning_control(std::string_view action);
     const auto& learning_state() const { return nn; }
     std::string stock_command(std::string_view request);
@@ -430,6 +445,28 @@ private:
         unsigned pending{}, inferences{}, updates{};
         std::string status;
     } nn;
+    struct Hal {
+        std::string board, chip, nic;
+        int64_t address{}, port{}, local{};
+        std::optional<size_t> socket;
+        std::shared_ptr<const std::vector<float>> geometry;
+        std::map<std::string,std::string,std::less<>> led;
+        std::array<std::array<double,3>,7> pins{{
+            {0.,0.,1.},{120.,1.,.5},{1.,0.,0.},{40.,1.,.5},{0.,0.,1.},{40.,1.,.5},{0.,1.,0.}
+        }};
+        std::vector<int> order;
+        std::array<HalSource,5> latest{};
+        HalPacket received{};
+        uint64_t geometry_id{}, serial{}, revision{1}, submitted{}, replies{}, motions{};
+        bool enabled{}, connected{true}, powered{}, dirty{};
+        LearningRack policy;
+    } hal;
+    void mount_learning(LearningRack& machine,NodusHeadlessGraph* house,const std::filesystem::path& folder);
+    void feed_learning(LearningRack& machine);
+    void receive_learning(LearningRack& machine);
+    void boot_hal(NodusHeadlessGraph* house);
+    void feed_hal();
+    void receive_hal();
     void boot_learning(NodusHeadlessGraph* house,const std::filesystem::path& folder);
     void feed_learning();
     void receive_learning();

@@ -133,6 +133,8 @@ double HousePower::read(std::string_view column) const {
 }
 
 bool HousePower::panel_closed(std::string_view panel) const {
+    if (auto it=panels_.find("branch-transfer"); it!=panels_.end() &&
+        (!it->second.closed || it->second.tripped)) return false;
     const auto& own=panels_.at(std::string(panel));
     if (!own.closed || own.tripped) return false;
     if (panel!="grotto-panel") return true;
@@ -208,6 +210,7 @@ void HousePower::step(double seconds) {
         if (branch.tripped) branch.amps=0.;
         if (branch.tripped) branch.volts=0.;
         panel_amps[branch.panel]+=branch.amps;
+        if (panels_.contains("branch-transfer")) panel_amps["branch-transfer"]+=branch.amps;
         if (branch.panel=="grotto-panel") panel_amps["utility-junction"]+=branch.amps;
     }
     for (auto& [id,panel]:panels_)
@@ -379,7 +382,7 @@ void HousePower::sample_rack_connections(const std::function<bool(std::string_vi
 
 std::vector<HousePower::Breaker*> HousePower::breakers(std::string_view panel) {
     std::vector<Breaker*> result;
-    for (auto& branch:branches_) if (branch.panel==panel) result.push_back(&branch);
+    for (auto& branch:branches_) if (branch.panel==panel || panel=="branch-transfer") result.push_back(&branch);
     return result;
 }
 
@@ -392,6 +395,21 @@ void HousePower::set_sunlight_fraction(double fraction) {
 void HousePower::switch_branch(Breaker& branch) {
     if (branch.tripped) { branch.tripped=false; branch.closed=true; }
     else branch.closed=!branch.closed;
+    apply();
+}
+
+bool HousePower::backed(std::string_view id) const {
+    const auto found=std::ranges::find(branches_,id,&Breaker::id);
+    return found!=branches_.end() && found->backed;
+}
+
+void HousePower::select_supply(Breaker& branch,bool backed) {
+    if (!panels_.contains("branch-transfer") || branch.backed==backed) return;
+    const bool was_closed=branch.closed;
+    branch.closed=false;
+    step(0.);
+    branch.backed=backed;
+    branch.closed=was_closed;
     apply();
 }
 
@@ -469,7 +487,7 @@ void HousePower::save() const {
         << "service " << utility_closed_ << ' ' << read("gen_mode") << ' ' << read("utility_kwh") << ' ' << read("battery_soc") << '\n';
     for (const auto& [id,panel]:panels_) out << "panel " << id << ' ' << panel.closed << ' ' << panel.tripped << '\n';
     for (const auto& row:branches_) out << "branch " << row.id << ' ' << row.closed << ' ' << row.tripped
-        << ' ' << row.card_installed << ' ' << row.card_w << '\n';
+        << ' ' << row.card_installed << ' ' << row.card_w << ' ' << row.backed << '\n';
     for (const auto& unit:transformers_) out << "transformer " << unit.id << ' ' << unit.card_installed << ' ' << unit.timing << '\n';
     out.close();
     if (!out) return;
@@ -513,6 +531,8 @@ void HousePower::restore() {
             if (!(row >> id >> closed >> tripped >> card >> demand)) continue;
             const auto branch=std::find_if(branches_.begin(),branches_.end(),[&](const auto& b){return b.id==id;});
             if (branch==branches_.end() || !std::isfinite(demand)) continue;
+            bool backed{};
+            if (row >> backed) branch->backed=backed;
             branch->closed=closed;
             branch->tripped=tripped;
             branch->card_installed=card && !branch->card.empty();
