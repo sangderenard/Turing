@@ -174,6 +174,7 @@ $("narrate").addEventListener("click", () => {
 });
 document.addEventListener("keydown", (ev) => {
   if (ev.target instanceof HTMLInputElement || ev.ctrlKey || ev.metaKey || ev.altKey || !state.doc) return;
+  if (ev.key === "Enter" && ev.target.closest("a, button")) return;
   if (ev.key === "j") { state.sel = Math.min(state.rows.length - 1, state.sel + 1); renderTable(); }
   else if (ev.key === "k") { state.sel = Math.max(0, state.sel - 1); renderTable(); }
   else if (ev.key === "Enter") { const e = state.rows[state.sel]; if (e) location.href = e.href; }
