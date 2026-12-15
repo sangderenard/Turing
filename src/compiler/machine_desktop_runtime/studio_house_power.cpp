@@ -258,32 +258,54 @@ void HousePower::install_generator(const std::filesystem::path& program,std::str
 
 void HousePower::step_engine(double seconds) {
     if (!generator_available() || engine_failed_) return;
+    const auto fail=[this](const std::string& reason) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"Engine Sim generator %s",reason.c_str());
+        engine_process_.reset();
+        engine_failed_=true;
+        state_["gen_rpm"]=state_["engine_running"]=0.;
+    };
     const bool start=read("gen_run")>.5;
     if (!engine_process_) {
         if (!start) return;
         const char* command[]{engine_program_.c_str(),engine_id_.c_str(),nullptr};
         engine_process_.reset(SDL_CreateProcess(command,true));
+        if (!engine_process_) { fail(std::string("could not launch: ")+SDL_GetError()); return; }
     }
-    const auto fail=[this] {
-        engine_process_.reset();
-        engine_failed_=true;
-        state_["gen_rpm"]=state_["engine_running"]=0.;
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"Engine Sim generator stopped responding");
-    };
-    if (!engine_process_ || SDL_WaitProcess(engine_process_.get(),false,nullptr)) { fail(); return; }
+    int exit_status{};
+    if (SDL_WaitProcess(engine_process_.get(),false,&exit_status)) {
+        fail("worker exited ("+std::to_string(exit_status)+")");
+        return;
+    }
 
     engine_pending_=std::min(.1,engine_pending_+seconds);
     if (engine_request_time_) {
         char buffer[128];
-        const auto received=SDL_ReadIO(SDL_GetProcessOutput(engine_process_.get()),buffer,sizeof(buffer));
+        auto* output=SDL_GetProcessOutput(engine_process_.get());
+        if (!output) { fail("worker has no response pipe"); return; }
+        const auto received=SDL_ReadIO(output,buffer,sizeof(buffer));
+        if (!received) {
+            const auto io=SDL_GetIOStatus(output);
+            if (io==SDL_IO_STATUS_EOF || io==SDL_IO_STATUS_ERROR) {
+                fail("worker closed its response pipe");
+                return;
+            }
+        }
         engine_response_.append(buffer,received);
-        if (engine_response_.size()>sizeof(buffer) || SDL_GetTicks()-engine_request_time_>5000) { fail(); return; }
-        if (!engine_response_.ends_with('\n')) return;
+        if (engine_response_.size()>sizeof(buffer)) { fail("worker sent an oversized response"); return; }
+        if (!engine_response_.ends_with('\n')) {
+            // The first valid frame acknowledges the packaged Engine Sim's cold library and model load.
+            constexpr Uint64 startup_ms=20000, reply_ms=5000;
+            if (SDL_GetTicks()-engine_request_time_>(engine_ready_?reply_ms:startup_ms))
+                fail(engine_ready_?"worker stopped responding":"worker did not become ready during startup");
+            return;
+        }
         std::istringstream reply(engine_response_);
         double rpm{}, angle{};
         int running{};
+        std::string trailing;
         if (!(reply>>rpm>>angle>>running) || !std::isfinite(rpm) || rpm<0. || !std::isfinite(angle) ||
-            (running!=0 && running!=1)) { fail(); return; }
+            (running!=0 && running!=1) || (reply>>trailing)) { fail("worker sent an invalid response"); return; }
+        engine_ready_=true;
         state_["gen_rpm"]=rpm;
         state_["engine_running"]=running;
         crank_angle_=angle;
@@ -294,7 +316,10 @@ void HousePower::step_engine(double seconds) {
     const auto request=std::to_string(engine_pending_)+" "+(start?"1 ":"0 ")+
                        std::to_string(read("gen_shaft_nm"))+"\n";
     auto* input=SDL_GetProcessInput(engine_process_.get());
-    if (!input || SDL_WriteIO(input,request.data(),request.size())!=request.size()) { fail(); return; }
+    if (!input || SDL_WriteIO(input,request.data(),request.size())!=request.size()) {
+        fail("worker rejected a shaft command");
+        return;
+    }
     engine_pending_=0.;
     engine_request_time_=SDL_GetTicks();
 }

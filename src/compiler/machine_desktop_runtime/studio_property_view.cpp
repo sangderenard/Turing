@@ -8946,11 +8946,18 @@ void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
         SDL_Delay(8);
     };
     const auto started=SDL_GetTicks();
-    while (power.read("source")!=1. && SDL_GetTicks()-started<26000) update();
+    while (!power.generator_ready() && SDL_GetTicks()-started<21000) update();
+    if (!power.generator_ready()) throw std::runtime_error("Engine Sim did not send its first shaft reading");
+    const auto ready=SDL_GetTicks();
+    while (power.read("source")!=1. && SDL_GetTicks()-ready<26000) update();
     const auto rpm=power.read("gen_rpm"), torque=power.read("gen_shaft_nm");
     if (!cranked || power.read("source")!=1. || rpm<3100. || torque<=0. ||
-        scene.generator_pose->angle==0. || scene.generator_pose->angle!=power.crank_angle())
-        throw std::runtime_error("Engine Sim did not drive the installed crank and take the transfer load");
+        scene.generator_pose->angle==0. || scene.generator_pose->angle!=power.crank_angle()) {
+        std::ostringstream failure;
+        failure << "Engine Sim did not drive the installed crank and take the transfer load (" << rpm
+                << " rpm, " << torque << " Nm, source " << power.read("source") << ", crank " << cranked << ')';
+        throw std::runtime_error(failure.str());
+    }
     while (power.read("gen_mode")!=0.) panel.key(SDL_SCANCODE_G);
     const auto stopped=SDL_GetTicks();
     while (power.read("engine_running")>.5 && SDL_GetTicks()-stopped<3500) update();
@@ -8959,6 +8966,7 @@ void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
     power.switch_utility();
     std::ofstream report(receipt);
     report << "Cold start, crank pose, shaft load, generator transfer and inverter return passed in the full property.\n"
+           << "First Engine Sim reading after " << ready-started << " ms.\n"
            << "Loaded crank " << rpm << " rpm, alternator torque " << torque << " Nm.\n";
     if (!report) throw std::runtime_error("Could not write the generator verification receipt");
 }

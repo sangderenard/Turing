@@ -70,6 +70,7 @@ public:
     double read(std::string_view column) const;
     bool utility_closed() const { return utility_closed_; }
     bool generator_available() const { return !engine_program_.empty(); }
+    bool generator_ready() const { return engine_ready_; }
     bool generator_failed() const { return engine_failed_; }
     double crank_angle() const { return crank_angle_; }
     const std::map<std::string,Panel>& panels() const { return panels_; }
@@ -120,7 +121,7 @@ private:
     std::string engine_program_, engine_id_, engine_response_;
     Uint64 engine_request_time_{};
     double engine_pending_{}, crank_angle_{};
-    bool engine_failed_{};
+    bool engine_failed_{}, engine_ready_{};
     double pending_{};
     double service_rating_{200.};
     double grid_voltage_{120.};
