@@ -109,6 +109,7 @@ private:
     std::array<VideoFrame,3> outputs_{};
     std::array<std::uint64_t,3> delivered_{};
     std::array<int,3> routes_{-1,-1,-1};
+    std::uint64_t slime_published_{}, slime_mixer_connected_after_{};
     friend class BlueprintMachine;
 };
 

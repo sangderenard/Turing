@@ -242,6 +242,7 @@ struct VideoMatrix::Switch final : FiberTool {
                     context.succeeded = false;
                     return;
                 }
+                if (feed==slime_feed && frame.sequence<=matrix_.slime_mixer_connected_after_) continue;
                 matrix_.inputs_[feed] = frame;
             }
         }
@@ -346,9 +347,13 @@ bool VideoMatrix::publish(VideoFrame frame) {
     if (frame.feed == map_console_feed)
         return map_dvi_seated() &&
             nodus_headless_canvas_port_publish(map_console_,"console_frame",&frame,sizeof(frame));
-    if (frame.feed == slime_feed)
-        return slime_routed() &&
-            nodus_headless_canvas_port_publish(slime_rack_,"slime_frame",&frame,sizeof(frame));
+    if (frame.feed == slime_feed) {
+        if (!slime_routed() ||
+            !nodus_headless_canvas_port_publish(slime_rack_,"slime_frame",&frame,sizeof(frame)))
+            return false;
+        slime_published_=frame.sequence;
+        return true;
+    }
     return frame.feed < unsigned(sources_) &&
         nodus_headless_canvas_port_publish(canvas_,video_inputs[frame.feed],&frame,sizeof(frame));
 }
@@ -405,9 +410,13 @@ bool VideoMatrix::slime_dvi_seated() const {
 bool VideoMatrix::seat_slime_dvi(bool seated) {
     if (!slime_rack_) return false;
     const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(slime_rack_),&slime_edge_);
-    if (seated && edge < 0)
+    if (seated && edge < 0) {
         connect_fifo(slime_rack_,slime_edge_.a_module,slime_edge_.a_contact_idx,
                      slime_edge_.b_module,slime_edge_.b_contact_idx,video_fifo);
+        // The replacement FIFO only owes the texture producer new frames.
+        // Earlier packets may still reach the VCR on its separate link.
+        slime_mixer_connected_after_=slime_published_;
+    }
     if (!seated && edge >= 0) {
         inputs_[slime_feed] = {};
         return nodus_headless_remove_edge(slime_rack_,edge) != 0;
@@ -529,7 +538,8 @@ void VideoMatrix::receive() {
 
 bool VideoMatrix::retains(VideoFrame frame) const {
     const auto same = [frame](VideoFrame current) { return current.sequence == frame.sequence; };
-    const bool mixer_pending=(frame.feed!=slime_feed || slime_dvi_seated()) &&
+    const bool mixer_pending=(frame.feed!=slime_feed ||
+        (slime_dvi_seated() && frame.sequence>slime_mixer_connected_after_)) &&
         inputs_.at(frame.feed).sequence<=frame.sequence;
     const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && vcr_seen_<frame.sequence;
     return frame.sequence && (mixer_pending || vcr_pending ||

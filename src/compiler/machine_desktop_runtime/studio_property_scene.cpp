@@ -1341,6 +1341,12 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         map_machine->sync_player(walking().position, WalkWorld::eye_height);
         restore_game_receivers();
         if (!standalone_still) {
+            const auto slime_panel=std::ranges::find_if(face_controls,[](const auto& control) {
+                return control.machine=="nodus.studio.slime.panel";
+            });
+            if (slime_panel!=face_controls.end())
+                for (auto& part:inventory_parts)
+                    if (part.override_interface=="slime.core") part.normal=slime_panel->normal;
             map_machine->boot_inventory(inventory_parts);
             if (!restore_inventory_custody()) {
                 for (const auto& product:map_machine->saved_socketed_cards(folder)) {
@@ -2331,8 +2337,10 @@ void Scene::sync_inventory_poses() {
     for (std::size_t i = 0; i < inventory_parts.size(); ++i) {
         const auto& part = inventory_parts[i];
         const auto& mount = part.knob_mount;
-        if (part.override_socket && installed[i])
-            positions[inventory_parts.at(installed[i]-1).pose] = part.override_offset;
+        if (part.override_socket && installed[i]) {
+            const auto& card=inventory_parts.at(installed[i]-1);
+            positions[card.pose]=part.override_interface=="slime.core" ? part.center-card.center : part.override_offset;
+        }
         if (!mount) continue;
         const auto parent = *part.bench_parent;
         const auto offset = mount->fitting ? positions.at(mount->fitting) :
