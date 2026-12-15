@@ -8648,6 +8648,11 @@ void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
     if (!scene.map_machine->route_game_event(&event,sizeof(event)) || event.type!=SDL_EVENT_KEY_DOWN ||
         event.key.scancode!=SDL_SCANCODE_W)
         throw std::runtime_error("The controller event did not cross the game event FIFO");
+    const auto offers=popup_offer(GamePopup::clock)|popup_offer(GamePopup::memory)|popup_offer(GamePopup::inventory);
+    if (scene.map_machine->request_game_popup(offers)!=GamePopup::memory ||
+        scene.map_machine->request_game_popup(popup_offer(GamePopup::geometry))!=GamePopup::geometry ||
+        scene.map_machine->request_game_popup(0)!=GamePopup::none)
+        throw std::runtime_error("Game Events did not resolve the available popup contexts");
     const auto before=scene.walking().yaw;
     scene.look(10.,0.);
     if (scene.walking().yaw==before) throw std::runtime_error("The routed event did not reach Walk / Collide");
@@ -8679,6 +8684,7 @@ void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
     report << "The controller packet crossed the event FIFO, Look changed the walk pose, "
               "and memory bay 1 saved the game state.\n";
     report << "The view rack consumed the camera pose returned through the Game Events machine.\n";
+    report << "Game Events selected the memory panel over competing popups and resolved the Geometry panel.\n";
     if (scene.map_machine->has_ai_walk())
         report << "The resident AI used its fiber to turn through Walk / Collide. The input rejected direct placement.\n";
 }
@@ -8752,23 +8758,119 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         return std::abs(value)<.12?0.:value;
     };
     bool pad_respawn = false;
-    const auto open_house_clock = [&] {
-        const auto* control=scene.aimed_face_control();
-        auto* map=scene.map_machine.get();
-        if (!control || !map || control->machine != "clock" || control->action != "open") return false;
-        capture(false);
-        house_clock=std::make_unique<HouseClockPage>(scene);
-        return true;
-    };
-    const auto open_geometry_groups = [&] {
+    const auto face_popup = [&] {
         const auto* control = scene.aimed_face_control();
-        auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
-        if (!control || !rack || rack->geometry_groups().empty() ||
-            control->machine != "nodus.studio.geometry.filter" ||
-            (control->action != "groups" && control->action != "group_scroll")) return false;
-        capture(false);
-        geometry_groups = std::make_unique<GeometryGroupsPage>(*rack);
-        return true;
+        if (!control || !scene.map_machine) return GamePopupOffers{};
+        if (control->machine=="clock" && control->action=="open") return popup_offer(GamePopup::clock);
+        const auto* rack=scene.map_machine->views();
+        if (rack && !rack->geometry_groups().empty() && control->machine=="nodus.studio.geometry.filter" &&
+            (control->action=="groups" || control->action=="group_scroll")) return popup_offer(GamePopup::geometry);
+        return GamePopupOffers{};
+    };
+    const auto choose_popup = [&](GamePopupOffers offered) {
+        return scene.map_machine ? scene.map_machine->request_game_popup(offered) : preferred_popup(offered);
+    };
+    const auto open_face_popup = [&](GamePopup popup) {
+        if (popup==GamePopup::clock) {
+            capture(false);
+            house_clock=std::make_unique<HouseClockPage>(scene);
+            return true;
+        }
+        if (popup==GamePopup::geometry) {
+            capture(false);
+            geometry_groups=std::make_unique<GeometryGroupsPage>(*scene.map_machine->views());
+            return true;
+        }
+        return false;
+    };
+    const auto use_context = [&] {
+        const auto garden=scene.aimed_garden_control();
+        const auto* power=scene.house_power.aimed(scene.walking().position,scene.heading());
+        const auto* cover=scene.aimed_case_booklet();
+        const auto chassis=scene.aimed_stock_rack();
+        auto offered=face_popup();
+        if (scene.aimed_game_io()) offered|=popup_offer(GamePopup::memory);
+        if (garden) offered|=popup_offer(GamePopup::irrigation);
+        if (power) offered|=popup_offer(GamePopup::power);
+        if (cover) offered|=popup_offer(GamePopup::booklet);
+        if (scene.aimed_fabricator_output()) offered|=popup_offer(GamePopup::output);
+        if (scene.aimed_office_catalogue()) offered|=popup_offer(GamePopup::catalogue);
+        if (chassis) offered|=popup_offer(GamePopup::rack_stock);
+        if (scene.map_machine && scene.map_machine->has_circuit_editor() && scene.aimed_circuit_sketchbook())
+            offered|=popup_offer(GamePopup::circuit);
+        if (scene.map_machine && scene.aimed_panel_sketchbook()) offered|=popup_offer(GamePopup::sketchbook);
+        const auto popup=choose_popup(offered);
+        switch (popup) {
+        case GamePopup::memory:
+            capture(false);
+            memory_cards=std::make_unique<MemoryCardPage>(scene,editions);
+            return;
+        case GamePopup::irrigation:
+            capture(false);
+            irrigation=std::make_unique<IrrigationPage>(scene,*garden);
+            return;
+        case GamePopup::power:
+            capture(false);
+            house_power=std::make_unique<HousePowerPage>(scene.house_power,*power);
+            return;
+        case GamePopup::booklet:
+            capture(false);
+            manual=std::make_unique<RackPage>(scene,*cover);
+            return;
+        case GamePopup::clock:
+        case GamePopup::geometry:
+            open_face_popup(popup);
+            return;
+        case GamePopup::output:
+            if (scene.office_stock && scene.aimed_inventory_part()==scene.office_stock->mail)
+                scene.refresh_office_mail();
+            capture(false);
+            manual=std::make_unique<RackPage>(scene);
+            return;
+        case GamePopup::catalogue:
+        case GamePopup::rack_stock:
+            capture(false);
+            stock=popup==GamePopup::catalogue ? std::make_unique<StockPage>(scene) :
+                                               std::make_unique<StockPage>(scene,chassis);
+            return;
+        case GamePopup::circuit: {
+            auto page=std::make_unique<CircuitPage>(*scene.map_machine,*scene.circuit_sketchbook);
+            if (!SDL_StartTextInput(window.window)) throw std::runtime_error(SDL_GetError());
+            capture(false);
+            circuit=std::move(page);
+            return;
+        }
+        case GamePopup::sketchbook:
+            try {
+                sketchbook=std::make_unique<PanelSketchPage>(scene,*scene.panel_sketchbook);
+                capture(false);
+            } catch (const std::exception& error) {
+                scene.inventory_feedback=error.what();
+            }
+            return;
+        default: break;
+        }
+        if (scene.dig_excavation() || scene.use_pond_control() || scene.use_engine_shop() || scene.edit_garden_soil(-1) ||
+            scene.place_inventory_part() || scene.use_inventory_part()) {
+            dirty=true;
+            return;
+        }
+        if (const auto* binder=scene.aimed_rack_binder(); binder && choose_popup(popup_offer(GamePopup::binder))==GamePopup::binder) {
+            capture(false);
+            manual=std::make_unique<RackPage>(scene,binder);
+            return;
+        }
+        if (scene.map_machine && scene.map_machine->has_notebook() && scene.aimed_notebook() &&
+            choose_popup(popup_offer(GamePopup::notebook))==GamePopup::notebook) {
+            auto page=std::make_unique<NotebookPage>(*scene.map_machine);
+            if (!SDL_StartTextInput(window.window)) throw std::runtime_error(SDL_GetError());
+            capture(false);
+            notebook=std::move(page);
+            return;
+        }
+        const bool used=scene.face_controls.empty() ? scene.use_blueprint() || scene.use_map_console() :
+                                                     scene.use_face_control();
+        if (!used) scene.use();
     };
     double exposure = 0, pending = 0;
     Uint64 last = SDL_GetTicksNS();
@@ -8780,6 +8882,22 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 (e.type>=SDL_EVENT_MOUSE_MOTION && e.type<=SDL_EVENT_MOUSE_WHEEL) ||
                 (e.type>=SDL_EVENT_GAMEPAD_AXIS_MOTION && e.type<=SDL_EVENT_GAMEPAD_BUTTON_UP);
             if (controller_event && scene.map_machine && !scene.map_machine->route_game_event(&e,sizeof(e))) continue;
+            if (e.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN && std::ranges::any_of(pads,[&](auto* pad) {
+                    return pad && SDL_GetGamepadID(pad)==e.gbutton.which;
+                })) {
+                const bool popup=memory_cards || irrigation || house_power || house_clock || geometry_groups ||
+                                 manual || stock || circuit || sketchbook || notebook;
+                const auto key=e.gbutton.button==SDL_GAMEPAD_BUTTON_WEST && captured && !popup ? SDL_SCANCODE_E :
+                               e.gbutton.button==SDL_GAMEPAD_BUTTON_EAST && popup ? SDL_SCANCODE_ESCAPE :
+                               e.gbutton.button==SDL_GAMEPAD_BUTTON_START && !popup ? SDL_SCANCODE_I :
+                               SDL_SCANCODE_UNKNOWN;
+                if (key!=SDL_SCANCODE_UNKNOWN) {
+                    e={};
+                    e.type=SDL_EVENT_KEY_DOWN;
+                    e.key.windowID=id;
+                    e.key.scancode=key;
+                }
+            }
             if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == id)) {
                 if ((!notebook || notebook->save()) && (!sketchbook || sketchbook->save()) &&
                     (!circuit || circuit->save())) quit();
@@ -8973,7 +9091,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             }
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id && e.button.button == SDL_BUTTON_LEFT) {
                 if (captured) {
-                    if (open_house_clock() || open_geometry_groups()) continue;
+                    if (open_face_popup(choose_popup(face_popup()))) continue;
                     if (scene.use_inventory_part(true)) {
                         dirty = true;
                         continue;
@@ -9080,7 +9198,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                             scene.inventory_feedback = "Aim at the top of the case and press E";
                     }
                 } else if (e.key.scancode == SDL_SCANCODE_I && scene.map_machine &&
-                           !scene.map_machine->inventory_slots().empty()) {
+                           !scene.map_machine->inventory_slots().empty() &&
+                           choose_popup(popup_offer(GamePopup::inventory))==GamePopup::inventory) {
                     resume_after_manual = captured;
                     capture(false);
                     manual = std::make_unique<RackPage>(scene,nullptr,true);
@@ -9090,80 +9209,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 } else if (captured && e.key.scancode == SDL_SCANCODE_F) {
                     dirty=scene.edit_garden_soil((e.key.mod&SDL_KMOD_SHIFT)?0:1) || dirty;
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
-                    if (scene.aimed_game_io()) {
-                        capture(false);
-                        memory_cards=std::make_unique<MemoryCardPage>(scene,editions);
-                        continue;
-                    }
-                    if (const auto target=scene.aimed_garden_control()) {
-                        capture(false);
-                        irrigation=std::make_unique<IrrigationPage>(scene,*target);
-                        continue;
-                    }
-                    if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading())) {
-                        capture(false);
-                        house_power=std::make_unique<HousePowerPage>(scene.house_power,*control);
-                        continue;
-                    }
-                    if (const auto* cover = scene.aimed_case_booklet()) {
-                        capture(false);
-                        manual = std::make_unique<RackPage>(scene,*cover);
-                        continue;
-                    }
-                    if (open_house_clock() || open_geometry_groups()) continue;
-                    if (scene.aimed_fabricator_output()) {
-                        if (scene.office_stock && scene.aimed_inventory_part() == scene.office_stock->mail)
-                            scene.refresh_office_mail();
-                        capture(false);
-                        manual = std::make_unique<RackPage>(scene);
-                        continue;
-                    }
-                    if (scene.aimed_office_catalogue()) {
-                        capture(false);
-                        stock = std::make_unique<StockPage>(scene);
-                        continue;
-                    }
-                    if (const auto chassis = scene.aimed_stock_rack()) {
-                        capture(false);
-                        stock = std::make_unique<StockPage>(scene,chassis);
-                        continue;
-                    }
-                    if (scene.map_machine && scene.map_machine->has_circuit_editor() && scene.aimed_circuit_sketchbook()) {
-                        auto page = std::make_unique<CircuitPage>(*scene.map_machine,*scene.circuit_sketchbook);
-                        if (!SDL_StartTextInput(window.window)) throw std::runtime_error(SDL_GetError());
-                        capture(false);
-                        circuit = std::move(page);
-                        continue;
-                    }
-                    if (scene.map_machine && scene.aimed_panel_sketchbook()) {
-                        try {
-                            sketchbook = std::make_unique<PanelSketchPage>(scene,*scene.panel_sketchbook);
-                            capture(false);
-                        } catch (const std::exception& error) {
-                            scene.inventory_feedback = error.what();
-                        }
-                        continue;
-                    }
-                    if (scene.dig_excavation() || scene.use_pond_control() || scene.use_engine_shop() || scene.edit_garden_soil(-1) ||
-                        scene.place_inventory_part() || scene.use_inventory_part()) {
-                        dirty = true;
-                        continue;
-                    }
-                    if (const auto* binder = scene.aimed_rack_binder()) {
-                        capture(false);
-                        manual = std::make_unique<RackPage>(scene,binder);
-                        continue;
-                    }
-                    if (scene.map_machine && scene.map_machine->has_notebook() && scene.aimed_notebook()) {
-                        auto page = std::make_unique<NotebookPage>(*scene.map_machine);
-                        if (!SDL_StartTextInput(window.window)) throw std::runtime_error(SDL_GetError());
-                        capture(false);
-                        notebook = std::move(page);
-                        continue;
-                    }
-                    const bool used = scene.face_controls.empty() ? scene.use_blueprint() || scene.use_map_console() :
-                                      scene.use_face_control();
-                    if (!used) scene.use();
+                    use_context();
                 }
                 else if (captured && e.key.scancode == SDL_SCANCODE_R) respawn = true;
                 else if (captured && e.key.scancode == SDL_SCANCODE_SPACE) jump = true;

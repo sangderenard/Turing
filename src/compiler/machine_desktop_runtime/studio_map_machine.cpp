@@ -858,10 +858,10 @@ constexpr char controller_input[]="nodus.studio.game.controllers";
 constexpr char event_dispatch[]="nodus.studio.game.events";
 constexpr char float_contact[]="nodus.studio.pond.float";
 constexpr char fill_coil[]="nodus.studio.pond.fill";
-enum class SignalKind : unsigned char { contact, controller, pose };
+enum class SignalKind : unsigned char { contact, controller, pose, popup };
 constexpr std::size_t signal_header_bytes=8;
 using GamePacket=std::array<std::byte,signal_header_bytes+sizeof(SDL_Event)>;
-using SignalSink=std::function<void(const GamePacket&)>;
+using SignalSink=std::function<void(GamePacket&)>;
 
 class GameEventTool final : public ITool {
 public:
@@ -5003,11 +5003,24 @@ bool MapMachine::submit_ai_walk(const WalkCommand& command) {
 bool MapMachine::boot_game_io() {
     game_io_graph.reset(nodus_headless_create());
     return game_io_graph && wire_signal_pair(game_io_graph.get(),controller_input,event_dispatch,
-                                            game_io_part,"Game events",[this](const GamePacket& packet) {
-        if (packet[0]!=static_cast<std::byte>(SignalKind::pose)) return;
-        ViewPose pose;
-        std::memcpy(&pose,packet.data()+signal_header_bytes,sizeof(pose));
-        event_view=pose;
+                                            game_io_part,"Game events",[this](GamePacket& packet) {
+        auto* payload=packet.data()+signal_header_bytes;
+        switch (static_cast<SignalKind>(packet[0])) {
+        case SignalKind::pose: {
+            ViewPose pose;
+            std::memcpy(&pose,payload,sizeof(pose));
+            event_view=pose;
+            break;
+        }
+        case SignalKind::popup: {
+            GamePopupOffers offered{};
+            std::memcpy(&offered,payload,sizeof(offered));
+            const auto selected=static_cast<GamePopupOffers>(preferred_popup(offered));
+            std::memcpy(payload,&selected,sizeof(selected));
+            break;
+        }
+        default: break;
+        }
     });
 }
 
@@ -5015,6 +5028,15 @@ bool MapMachine::route_game_event(void* event,std::size_t size) {
     if (game_io_part.empty()) return true;
     return (game_io_graph || boot_game_io()) &&
         exchange_signal(game_io_graph.get(),event,size,SignalKind::controller);
+}
+
+GamePopup MapMachine::request_game_popup(GamePopupOffers offered) {
+    if (!offered || game_io_part.empty()) return preferred_popup(offered);
+    if (!(game_io_graph || boot_game_io()) ||
+        !exchange_signal(game_io_graph.get(),&offered,sizeof(offered),SignalKind::popup) ||
+        offered>=static_cast<GamePopupOffers>(GamePopup::none))
+        return GamePopup::none;
+    return static_cast<GamePopup>(offered);
 }
 
 void MapMachine::update_event_view() {

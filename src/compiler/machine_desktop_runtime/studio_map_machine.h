@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <bit>
 #include <iosfwd>
 #include <functional>
 #include <memory>
@@ -23,6 +24,20 @@ class RestRouteService;
 class BlueprintMachine;
 class VideoMatrix;
 class ViewRack;
+
+// The Game Events board resolves simultaneously reachable panels in this order.
+enum class GamePopup : std::uint8_t {
+    memory, irrigation, power, booklet, clock, geometry, output,
+    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, none
+};
+using GamePopupOffers = std::uint32_t;
+constexpr GamePopupOffers popup_offer(GamePopup popup) {
+    return GamePopupOffers{1} << static_cast<unsigned>(popup);
+}
+constexpr GamePopup preferred_popup(GamePopupOffers offered) {
+    const auto eligible=offered & (popup_offer(GamePopup::none)-1);
+    return eligible ? static_cast<GamePopup>(std::countr_zero(eligible)) : GamePopup::none;
+}
 
 struct MapOccupant {
     enum Control : std::int64_t { frozen = 1, muted = 2, banned = 4 };
@@ -167,6 +182,7 @@ public:
     std::optional<SoilResult> edit_soil(const std::array<double,6>& work);
     bool edit_clearance(double margin);
     bool route_game_event(void* event,std::size_t size);
+    GamePopup request_game_popup(GamePopupOffers offered);
     std::optional<double> pond_card_output(std::string_view board,std::span<const double> work);
     std::optional<double> pond_tone_hz() const;
     bool pond_fill_contact(bool closed);
