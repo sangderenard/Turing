@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -391,16 +392,16 @@ def _package_tone_tables(data, out, table, add, quoted):
     lines = []
     for line in table.read_text(encoding="utf-8").splitlines():
         if line.startswith("class "):
-            source = Path(line.removeprefix("class "))
+            source = table.parent / line.removeprefix("class ")
             shutil.copy2(source, package / source.name)
             line = f"class ./{source.name}"
         elif line.startswith("stage "):
             stage, clock, steps, batch, law = line.split(maxsplit=4)
-            source = Path(law)
+            source = table.parent / law
             law_rows = []
             for record in source.read_text(encoding="utf-8").splitlines():
                 if record.startswith("dll "):
-                    binary = Path(record.removeprefix("dll "))
+                    binary = source.parent / record.removeprefix("dll ")
                     shutil.copy2(binary, package / binary.name)
                     record = f"dll ./{binary.name}"
                 law_rows.append(record)
@@ -506,13 +507,15 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    compute_programs: tuple[Path, Path] | None = None,
                    ray_receipt: Path | None = None,
                    rest_route: tuple[Path, Path] | None = None,
-                   tone_table: Path | None = None,
+                   tone_table: Path | None = None, learning_table: Path | None = None,
                    generator_engine_product: Path | None = None,
                    standalone_walk: bool = False) -> Path:
     import numpy as np
 
     manifest, assets_dir, out = (path.resolve() for path in (manifest, assets_dir, out))
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    if tone_table is None and data.get("tone_table"):
+        tone_table=manifest.parent/data["tone_table"]
     shop = data.get("property_services", {}).get("engine_shop")
     if shop:
         data["placements"].extend(shop["output_mesh"])
@@ -841,6 +844,8 @@ void main() {""")
     lines = ["nodus.machine-studio-property.v1"]
     if data.get("map_machine"):
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
+        if clearance := data.get("edit_clearance"):
+            add("map_edit_clearance",quoted(clearance))
         if curtains := data.get("curtain_poses"):
             with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
                 has_fabric_card = any(key.startswith("config-") for key in archive.files)
@@ -850,6 +855,25 @@ void main() {""")
                 library,entry = stage_native_law(out/"curtain-fabric")
                 add("map_curtain_solver",quoted(library.relative_to(out).as_posix()),quoted(entry))
         _package_tone_tables(data, out, tone_table, add, quoted)
+        if rack := data.get("learning_rack"):
+            if learning_table is None:
+                turing = Path(__file__).resolve().parents[2]
+                engine = Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "engine_toy"))
+                sys.path.insert(0, str(engine))
+                try:
+                    from learning_chips import reference_product
+                    product = reference_product(out/"learning-build",
+                        Path(os.environ.get("NODUS_ROOT", turing.parent/"nodus")), turing)
+                    learning_table = Path(product["machine_table"])
+                finally:
+                    sys.path.pop(0)
+            package = out/"learning"
+            shutil.copytree(learning_table.parent, package, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("module_library", "*.pdb", "*.lib"))
+            add("map_learning",quoted(rack["owner"]),quoted("learning/"+learning_table.name))
+            for action,position in rack["actions"].items():
+                # The two front keys extend 6 mm in front of the actuator centre.
+                add("learning_control",quoted(action),*position[:2],position[2]+.006)
         if programmer := data.get("chip_programmer"):
             canvas = programmer["canvas"]
             if Path(canvas).name != canvas:
@@ -943,6 +967,23 @@ void main() {""")
             card, = walking["circuit"]["boards"]
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")
             add("map_walk_board", quoted(walking["board"]), quoted(chip["source"]))
+            if ai := walking.get("ai"):
+                source = ai["board"].removesuffix(".main") + ".control_out."
+                target = walking["board"].removesuffix(".walk_board") + ".ai_input."
+                receiver = ai.get("receiver_board")
+                links = [(ai["fiber"], source, target)]
+                if receiver:
+                    owner = data["game_io"]["part"].rsplit("/", 1)[0]
+                    if receiver != f"{owner}/game-io.board":
+                        raise ValueError("The AI receiver must be on the placed Game I/O board")
+                    panel = receiver.removesuffix(".board")
+                    links = [(ai["fiber"], source, panel + ".ai_in."),
+                             (ai["receiver_fiber"], panel + ".ai_out.", target)]
+                for link, origin, destination in links:
+                    if (link["transport"] != "nodus-fifo" or not link["from"].startswith(origin) or
+                            not link["to"].startswith(destination)):
+                        raise ValueError("AI control fibers must connect the authored AI, Game I/O and Walk ports")
+                add("map_walk_ai", quoted(ai["board"]), *((quoted(receiver),) if receiver else ()))
             if resident_rack := data.get("resident_rack"):
                 resident, avatar = (resident_rack[key] for key in ("resident", "avatar_projector"))
                 bridge = resident_rack["bridge"]
@@ -1050,13 +1091,31 @@ void main() {""")
     service_pointer_poses = {}
     next_pose = 1  # pose 0 is the identity for every static object
     if shop:
-        owners[shop["bay"]] = next_pose
-        add("engine_shop_output", next_pose, quoted(shop["output"]))
-        next_pose += 1
+        recipes = shop.get("recipes")
+        for recipe in recipes or [shop]:
+            owners[recipe["bay"]] = next_pose
+            if recipes:
+                if not any(row[3] == recipe["bay"] and "engine-sim-bake" in row[12] for row in shop["output_mesh"]):
+                    raise ValueError(f"Engine shop recipe {recipe['engine']} is missing its Engine Sim mesh")
+                add("engine_shop_recipe", next_pose, quoted(recipe["engine"]), quoted(recipe["label"]), quoted(recipe["output"]))
+            else:
+                add("engine_shop_output", next_pose, quoted(recipe["output"]))
+            next_pose += 1
         for machine in shop["stations"]:
-            add("engine_shop_station", quoted(machine["label"]), *machine["position"], *machine["normal"],
-                *machine["half"], len(machine["requires"]), *(quoted(part) for part in machine["requires"]),
-                len(machine["produces"]), *(quoted(part) for part in machine["produces"]))
+            station = (quoted(machine["label"]), *machine["position"], *machine["normal"], *machine["half"])
+            if not recipes:
+                add("engine_shop_station", *station, len(machine["requires"]), *(quoted(part) for part in machine["requires"]),
+                    len(machine["produces"]), *(quoted(part) for part in machine["produces"]))
+                continue
+            if not machine["work"]:
+                add("engine_shop_selector", *station)
+                continue
+            add("engine_shop_station", *station, 0, 0)
+            for recipe in recipes:
+                work = machine["work"][recipe["engine"]]
+                add("engine_shop_work", quoted(recipe["engine"]), len(work["requires"]),
+                    *(quoted(part) for part in work["requires"]), len(work["produces"]),
+                    *(quoted(part) for part in work["produces"]))
     generator=data.get("property_services",{}).get("generator",{})
     if generator.get("engine") or generator_engine_product is not None:
         if not generator.get("engine") or not generator.get("bake"):
@@ -1162,13 +1221,21 @@ void main() {""")
                 offset = entry.get("override_socket",{}).get("card_offset_m",(0.,0.,0.))
                 add("inventory_override",index,quoted(entry["override_interface"]),quoted(entry.get("fabrication_key","")),
                     int(bool(entry.get("override_socket"))),*offset)
+            if material := entry.get("construction_material"):
+                count = entry["construction_quantity"]
+                if type(count) is not int or count <= 0:
+                    raise ValueError(f"Invalid construction stock for {entry['part']}")
+                add("construction_material", index, quoted(material), count)
+                if fastener := entry.get("fastener"):
+                    add("construction_fastener",index,quoted(json.dumps(fastener)))
+            if tool := entry.get("construction_tool"):
+                add("construction_tool",index,quoted(tool["kind"]),tool["head_standout_mm"])
             if entry.get("workpiece"):
                 add("inventory_workpiece", index, *entry["rest_origin"])
-            if stock := entry.get("construction_stock"):
-                add("inventory_construction_stock",index,quoted(stock["material"]),stock["count"],
-                    quoted(json.dumps(stock["fastener"]) if "fastener" in stock else ""))
-            if tool := entry.get("tool_profile"):
-                add("inventory_tool_profile",index,quoted(tool["kind"]),tool["head_standout_mm"])
+            if bounds := entry.get("portable_bounds"):
+                add("inventory_portable",index,*bounds[0],*bounds[1],quoted(entry.get("interaction_tool","")))
+                if wall := entry.get("portable_wall"):
+                    add("inventory_portable_wall",index,*wall)
             if entry.get("output_item") and entry.get("programmer_socket"):
                 add("inventory_programmer_socket",index,entry["programmer_socket"],indexes[entry["pickup_bin"]])
             elif entry.get("output_item"):
@@ -1187,7 +1254,8 @@ void main() {""")
                     add("inventory_service", index, indexes[parent], int(entry.get("cover", False)),
                         *(indexes[part] for part in entry.get("release", ())))
                 if board := entry.get("chip_board"):
-                    add("inventory_chip_seat",index,indexes[entry["panel_cover"]],quoted(board),quoted(entry["machine_owner"]))
+                    add("inventory_chip_seat",index,indexes[entry["panel_cover"]] if entry.get("panel_cover") else -1,
+                        quoted(board),quoted(entry["machine_owner"]))
                 elif cover := entry.get("panel_cover"):
                     add("inventory_panel_board",index,indexes[cover],quoted(entry["fabrication_key"]),
                         quoted(entry["machine_owner"]),int(entry.get("rear_board",False)))
@@ -1315,12 +1383,24 @@ void main() {""")
                                 raise ValueError("Invalid printable schematic")
                             add("paper_sheet",quoted(sheet["label"]),quoted((Path("blueprint-library") / document).as_posix()),
                                 int("construction" in sheet))
-                            for part in sheet.get("construction",{}).get("parts",()):
-                                add("paper_ghost_box",*part["at_m"],*part["half_m"])
-                            for material,count in sheet.get("construction",{}).get("materials",{}).items():
-                                add("paper_material",quoted(material),count)
-                            if fasteners := sheet.get("construction",{}).get("framing_fasteners"):
-                                add("paper_fasteners",fasteners)
+                            if construction := sheet.get("construction"):
+                                for material, count in construction["materials"].items():
+                                    if not material or type(count) is not int or count <= 0:
+                                        raise ValueError("Invalid construction sheet material requirement")
+                                    add("paper_material", quoted(material), count)
+                                add("paper_tool", quoted(construction["required_tool"]))
+                                for part in construction["parts"]:
+                                    add("paper_ghost_box", *part["at_m"], *part["half_m"])
+    receivers = data.get("game_io", {}).get("ai_receivers", ()) if data.get("map_machine") else ()
+    if receivers:
+        if len(receivers) != 2 or {plug["actor"] for plug in receivers} != {"resident", "player"}:
+            raise ValueError("Game I/O needs distinct resident and player receiver plugs")
+        for plug in receivers:
+            part = plug["part"]
+            if not plug["inserted"] or part in owners:
+                raise ValueError("Game I/O receiver plugs must have unique seated parts")
+            owners[part] = next_pose
+            next_pose += 1
     for index,pose,members in chassis_poses:
         poses = sorted({owners.setdefault(part,pose) for part in members})
         if pose in poses:
@@ -1343,6 +1423,8 @@ void main() {""")
             for name, profile in soil["profiles"].items():
                 add("irrigation_profile", quoted(name), profile["capacity_mm"], profile["infiltration_mm_s"],
                     profile["drain_mm_s"])
+            for slot, board in soil.get("boards", {}).items():
+                add("irrigation_soil_board", int(slot), quoted(board))
             for number, region in garden["regions"].items():
                 if region["identity"] in meter["regions"]:
                     add("irrigation_region", int(number), region["nozzle_l_s_at_100_kpa"])
@@ -1392,9 +1474,14 @@ void main() {""")
                 (sys.executable,(engine / "house_wall_press.py").resolve(),assets_dir,turing,nodus,
                  os.environ.get("NODUS_HEADLESS_LIB",""))),walk["site"]["grade_y_m"])
             (out / "wall-press-authoring.json").write_text(json.dumps(press.get("authoring_inputs",{})), encoding="utf-8")
+            (out / "wall-press-layout.json").write_text(json.dumps(press["controls"]),encoding="utf-8")
             for control in press["controls"]:
                 add("wall_press_target", quoted(control["key"]), quoted(control["label"]),
-                    control["axis"], control["plane"], *control["low"], *control["high"])
+                    control["axis"], control["plane"], *control["low"], *control["high"], control["sign"],
+                    control["forward"], control["inward"], int(control.get("has_opening",False)))
+                if runtime := control.get("runtime"):
+                    add("wall_press_soil",runtime["speed"],runtime["soil_start"],runtime["cavity"],
+                        runtime["saved_heave"],runtime["area"],*(runtime["lawn"] or (0.,0.,0.,0.)))
                 for part, anchor, mode in itertools.chain(
                     ((part,0.,0) for part in control["members"]),
                     ((part,anchor,1) for part, anchor in control["slabs"].items()),
@@ -1413,6 +1500,171 @@ void main() {""")
                 add("surface", -.5,.5,-.5, .5,.5,-.5, -.5,.5,.5, next_pose)
                 add("box", next_pose, 1, 0,0,0, .5,.5,.5, 1,0,0,0,1,0,0,0,1, 1, 1)
                 next_pose += 1
+        for site in press.get("excavations", ()):
+            axis,sign,plane=site["axis"],site["sign"],site["plane"]
+            cross=2-axis
+            across=site["across"]/site["columns"]
+            height=site["rise"]*site["layers"]
+            add("excavation_site",quoted(site["wall"]),site["layers"],site["packing"],site["cavity"],site["grade"])
+
+            def part(name, center, size, *, moving=False, turf=False, support=False):
+                nonlocal next_pose
+                mesh=list(press["tile" if turf else "excavation_tile"])
+                if moving:
+                    mesh[3]=f'@excavation/{site["wall"]}/{name}'
+                    pose=owners[mesh[3]]=next_pose
+                    next_pose+=1
+                    add("box",pose,int(support),0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+                else:
+                    pose=0
+                    mesh[4]=[[s if i==j else 0. for j in range(3)] for i,s in enumerate(size)]
+                    mesh[5]=center
+                    add("box",0,int(support),*center,*(s*.5 for s in size),1,0,0,0,1,0,0,0,1,1,1)
+                if support:
+                    x,y,z=(0.,.5,0.) if moving else (center[0],center[1]+size[1]*.5,center[2])
+                    a,b=(.5,.5) if moving else (size[0]*.5,size[2]*.5)
+                    add("surface",x-a,y,z-b,x+a,y,z-b,x-a,y,z+b,pose)
+                data["placements"].append(mesh)
+                return pose
+
+            def box_at(along,y,side,d,h,w):
+                center,size=[0.]*3,[0.]*3
+                center[axis],center[1],center[cross]=plane+sign*along,y,site["left"]+side
+                size[axis],size[1],size[cross]=d,h,w
+                return center,size
+
+            depth=site["depth"]*site["depth_cells"]
+            floor=site["floor"]
+            part("floor",*box_at(depth*.5,floor-.12,site["across"]*.5,depth,.24,site["across"]),support=True)
+            part("ceiling",*box_at(depth*.5,floor+height+.16,site["across"]*.5,depth,.32,site["across"]+.48))
+            part("end",*box_at(depth+.12,floor+height*.5,site["across"]*.5,.24,height,site["across"]+.48))
+            for index,side in enumerate((-.12,site["across"]+.12)):
+                part(f"side-{index}",*box_at(depth*.5,floor+height*.5,side,depth,height,.24))
+            for depth_index in range(site["depth_cells"]):
+                for column in range(site["columns"]):
+                    for level in range(site["layers"]):
+                        center,size=box_at((depth_index+.5)*site["depth"],floor+(level+.5)*site["rise"],
+                                           (column+.5)*across,site["depth"],site["rise"],across)
+                        pose=part(f"cell-{depth_index}-{column}-{level}",center,size,moving=True)
+                        add("excavation_cell",pose,*center,*size)
+            left,right,back,front=site["lawn"]
+            dx,dz=(right-left)/3,(front-back)/3
+            for i in range(3):
+                for j in range(3):
+                    x,z=left+(i+.5)*dx,back+(j+.5)*dz
+                    pose=part(f"spoil-{i}-{j}",(x,0.,z),(dx,1.,dz),moving=True,turf=True,support=True)
+                    add("excavation_spoil",pose,x,z,dx,dz,min(i+1,3-i)*min(j+1,3-j))
+    if (game_io := data.get("game_io")) and data.get("map_machine"):
+        add("map_game_io",quoted(game_io["part"]))
+        for card in game_io["cards"]:
+            owners[card]=next_pose
+            next_pose+=1
+        add("game_io",*game_io["at"],*(owners[card] for card in game_io["cards"]))
+        for plug in receivers:
+            add("game_receiver", quoted(plug["actor"]), owners[plug["part"]], *plug["at"])
+    if (weather := data.get("property_services", {}).get("weather")) and data.get("map_machine"):
+        boards=weather.get("boards", {})
+        if boards:
+            access=weather["access"]
+            add("roof_weather", *access["bottom"], *access["top"], *access["from"], *access["to"],
+                *(quoted(boards[stage]) for stage in ("cloud","sun","season","moon")))
+    if data.get("map_machine") and not standalone_walk:
+        terrain_links = [fiber for fiber in data.get("fiber_backbone", ()) if fiber.get("updates")]
+        if terrain_links:
+            updates = [fiber["updates"] for fiber in terrain_links]
+            publishers = {record["publisher"] for record in updates}
+            if (len(publishers) != 1 or not all(publishers) or len(updates) != 3 or
+                {record["service"] for record in updates} != {"pond", "irrigation", "soil"} or
+                len({record["receiver"] for record in updates}) != 3):
+                raise ValueError("Terrain geometry needs one publisher and three placed receivers")
+            add("map_terrain_geometry", quoted(publishers.pop()))
+            for fiber, record in zip(terrain_links, updates, strict=True):
+                if (fiber.get("transport") != "nodus-fifo" or not fiber.get("from") or not fiber.get("to") or
+                    record.get("payload") != "terrain-region-v1" or record.get("bytes") != 192 or
+                    type(record.get("slots")) is not int or not 1 <= record["slots"] <= 16 or
+                    record.get("keep") != record["slots"] or not record["receiver"]):
+                    raise ValueError("Terrain geometry must use a drop-oldest inline snapshot FIFO")
+                add("map_terrain_fiber", quoted(record["service"]), quoted(record["receiver"]), record["slots"])
+    if (pond := data.get("pond")) and data.get("map_machine"):
+        for name in (pond["water"],pond["jet"]):
+            owners[name]=next_pose
+            next_pose+=1
+        add("pond_service",owners[pond["water"]],owners[pond["jet"]],*pond["origin"],pond["length"],
+            pond["initial"],pond["capacity"],pond["area"],pond["angle"],
+            *pond["controls"]["shutoff"],*pond["controls"]["program"])
+        if clock := pond.get("clock_input"):
+            add("map_pond_clock",quoted(clock["part"]))
+            add("pond_clock_input",*clock["at"])
+        fields={"valve":("gate","angle"),"pipe":("pressure","aperture","length"),
+                "water":("volume","flow","dt","capacity")}
+        if level := pond.get("float"):
+            owners[level["ball"]]=next_pose
+            next_pose+=1
+            add("map_pond_float",quoted(level["source"]),quoted(level["coil"]))
+            add("pond_float",owners[level["ball"]],level["low"],level["high"],level["length"])
+            fields["float"]=("volume","low","high","closed_loop")
+        for index,(stage,inputs) in enumerate(fields.items()):
+            kernel=pond["kernels"][stage]
+            name=Path(kernel["library"]).name
+            shutil.copyfile(manifest.parent/"native"/name,out/name)
+            add("pond_kernel",index,quoted(name),quoted(kernel["entry"]),quoted(pond["boards"].get(stage,"")),
+                *(kernel["inputs"].index(field) for field in inputs))
+    pond_terrain = data.get("pond_excavation") if data.get("map_machine") and not standalone_walk else None
+    if pond_terrain:
+        region = pond_terrain
+        origin, dimensions, spacing = region["origin"], region["dimensions"], region["spacing"]
+        if (not all(type(n) is int and n > 0 for n in dimensions) or len(dimensions) != 3 or
+            math.prod(dimensions) > 512 or not .1 <= spacing <= 2.):
+            raise ValueError("Invalid pond excavation lattice")
+        floor_pose = owners[region["floor_part"]] = next_pose
+        next_pose += 1
+        add("pond_terrain", region["site"], floor_pose, *origin, *dimensions, spacing, *region["center"],
+            region["intake_radius"], region["pore_fraction"], region["spill_steps"], region["terrain_strength_pa"])
+        if spill := region.get("spill_control"):
+            add("pond_spill_control", *spill["position"])
+        for kind in ("water", "soil"):
+            timing = region.get("timing", {}).get(kind, {})
+            interval, step = timing.get("interval_s", .125), timing.get("step_s", .125)
+            if not .125 <= interval <= 10. or not 0. <= step <= .5:
+                raise ValueError(f"Invalid {kind} terrain update cadence or numerical step")
+            add("pond_timing", kind, interval, step)
+            if button := region.get("timing_controls", {}).get(kind):
+                add("pond_timing_control",kind,*button["position"])
+        x,y,z = region["center"]
+        reach = region["intake_radius"] * .7071
+        add("box",floor_pose,1,x,y-.02,z,reach,.02,reach,1,0,0,0,1,0,0,0,1,1,1)
+        add("surface",x-reach,y,z-reach,x+reach,y,z-reach,x-reach,y,z+reach,floor_pose)
+        for kind, inputs, outputs in (
+            ("balance", ("pore_water_l","free_water_l","pore_capacity_l","incoming_l","infiltration_limit_l",
+                         "drainage_limit_l","free_capacity_l"),("pore_next_l","free_next_l","spill_l","drained_l")),
+            ("collapse", ("donor_mass","donor_water_l","donor_pore_capacity_l","receiver_mass","gravity_open",
+                          "exposed","saturation_limit","motion_limit","packing"),
+                         ("moved_mass","moved_water_l","packed_height")),
+        ):
+            law = region["laws"][kind]
+            library = Path(law["library"]).name
+            shutil.copyfile(manifest.parent/"native"/library,out/library)
+            add("pond_terrain_law",kind,quoted(library),quoted(law["entry"]),
+                *(law["inputs"].index(name) for name in inputs),*(law["outputs"].index(name) for name in outputs))
+        tile = data["wall_press"]["excavation_tile"]
+        for i in range(math.prod(dimensions)):
+            for layer, material in (("soil",tile[2]),("water","marble_clear_glass")):
+                mesh = list(tile)
+                mesh[2], mesh[3] = material, f"@pond-terrain/{i}/{layer}"
+                owners[mesh[3]] = next_pose
+                data["placements"].append(mesh)
+                next_pose += 1
+            add("pond_terrain_cell",next_pose-2,next_pose-1)
+            add("box",next_pose-2,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+        if layout := data.get("pond_aquarium_layout"):
+            add("pond_aquarium", int(layout["installed"]), layout.get("shell_allowable_pa", 80000.),
+                *(value for corner in layout["chamber_clearance_m"] for value in corner),
+                *(value for corner in layout["entrance_clearance_m"] for value in corner),
+                *layout["anchor_m"], *layout["approach_m"], owners.get("pond_aquarium/entry_hatch/leaf", 0))
+    if blueprint and (cards := blueprint.get("structural_cards")):
+        if set(cards) != {"integrity", "breakage"} or not all(cards.values()):
+            raise ValueError("Invalid Blueprint Desk structural card sockets")
+        add("pond_structure_cards",quoted(cards["integrity"]),quoted(cards["breakage"]))
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
@@ -1423,8 +1675,17 @@ void main() {""")
         add("box", owners.get(box["part"], 0), int(box["part"] in surface_parts),
             *box["center_m"], *box["half_extent_m"], *(x for axis in box["axes"] for x in axis),
             box.get("walk_radius_scale", 1), int(box.get("walk_support", True)))
+    if data.get("map_machine"):
+        for i, entry in enumerate(data.get("inventory_parts",())):
+            if bounds := entry.get("portable_bounds"):
+                low, high = bounds
+                add("box",part_poses[i],0,*((a+b)*.5 for a,b in zip(low,high)),
+                    *((b-a)*.5 for a,b in zip(low,high)),1,0,0,0,1,0,0,0,1,1,1)
     lot = walk["site"]["lot_m"]
-    add("minimum", min(p[0] for p in lot), min(s["polygon_m"][0][1] for s in surfaces) - .30,
+    lowest = min(s["polygon_m"][0][1] for s in surfaces)
+    if pond_terrain:
+        lowest = min(lowest, pond_terrain["origin"][1])
+    add("minimum", min(p[0] for p in lot), lowest - .30,
         min(p[1] for p in lot))
     add("maximum", max(p[0] for p in lot),
         max(b["center_m"][1] + sum(abs(a[1]) * r for a, r in zip(b["axes"], b["half_extent_m"]))
@@ -1749,6 +2010,7 @@ def main() -> None:
     parser.add_argument("--compute-spring", type=Path, nargs=2, metavar=("CPU_LIBRARY", "VULKAN_SPIRV"))
     parser.add_argument("--compute-ray-bvh", type=Path, metavar="SPECTRAL_RECEIPT")
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
+    parser.add_argument("--learning-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--generator-engine-product", type=Path, metavar="ENGINE_SIM_EXECUTABLE")
     parser.add_argument("--standalone-walk", action="store_true")
@@ -1756,7 +2018,7 @@ def main() -> None:
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
                                   map_origin=args.map_origin, map_product=args.map_product,
                                   compute_programs=args.compute_spring, ray_receipt=args.compute_ray_bvh,
-                                  rest_route=args.rest_route, tone_table=args.tone_table,
+                                  rest_route=args.rest_route, tone_table=args.tone_table, learning_table=args.learning_table,
                                   generator_engine_product=args.generator_engine_product,
                                   standalone_walk=args.standalone_walk)))
 

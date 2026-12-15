@@ -42,11 +42,11 @@ public:
               BlueprintMachine::Endpoint walk, BlueprintMachine::Endpoint camera, BlueprintMachine::Endpoint filter,
               const std::filesystem::path& folder, const std::string& camera_board, const std::string& filter_board,
               BlueprintMachine::Endpoint phong, int phong_input);
-    const Plan& update(const WalkWorld& walk, double fov, double aspect, double exposure, std::size_t lights,
+    const Plan& update(const ViewPose& walk, double fov, double aspect, double exposure, std::size_t lights,
                        std::span<const Mat> poses = {}, int width = 0, int height = 0,
                        const StillCamera* still = nullptr);
-    StillCamera still_camera(const WalkWorld& walk, double fov, double aspect) const;
-    std::optional<StillCamera> video_camera(const WalkWorld& walk,double fov,double aspect,int feed) const;
+    StillCamera still_camera(const ViewPose& walk, double fov, double aspect) const;
+    std::optional<StillCamera> video_camera(const ViewPose& walk,double fov,double aspect,int feed) const;
     bool has_sampled_visibility() const;
     bool sampled_visibility_enabled() const;
     bool adjust_sampled_visibility(int steps);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "studio_terrain.h"
+
 #include "studio_house_power.h"
 
 #include <SDL3/SDL.h>
@@ -22,6 +24,11 @@ class MapMachine;
 using Vec = std::array<double, 3>;
 using Mat = std::array<float, 16>;  // OpenGL column order
 using Point2 = std::array<double, 2>;
+
+struct ViewPose {
+    Vec eye, heading;
+    bool operator==(const ViewPose&) const = default;
+};
 
 Vec operator+(const Vec& a, const Vec& b);
 Vec operator-(const Vec& a, const Vec& b);
@@ -254,14 +261,10 @@ struct InventoryPart {
         bool requires_revised_plate{};
     };
     std::string identity, label;
+    std::string interaction_tool;
     std::string power_target;
     std::filesystem::path image_mesh;
     std::filesystem::path paper_document;
-    bool construction_sheet{};
-    std::string construction_material;
-    std::string construction_fastener, tool_profile;
-    int construction_count{};
-    double tool_head_standout_mm{};
     std::string fabrication_key, machine_owner, output_producer, output_recipe;
     std::string chip_board;
     bool override_socket{}, override_card{};
@@ -270,6 +273,11 @@ struct InventoryPart {
     int pose{};
     bool tool{}, requires_tool{}, lead{};
     Vec center, normal;
+    std::optional<std::array<Vec,2>> portable_bounds;
+    std::optional<Vec> portable_wall;
+    std::string construction_material, fastener_json, fastening_tool;
+    double head_standout_mm{};
+    int construction_quantity{};
     double radius{};
     std::vector<Grip> grips;
     std::vector<HarnessVariant> harness_variants;
@@ -388,7 +396,11 @@ struct Scene {
     struct Irrigation {
         struct Slot { int pose{}, region{}; };
         struct Profile { double capacity{}, infiltration{}, drain{}; };
-        struct SoilCard { int region{}; std::string profile{"loam"}; };
+        struct SoilCard {
+            int region{};
+            std::string profile{"loam"}, board;
+            std::optional<Profile> programmed;
+        };
         struct Region {
             double nozzle{}, area{}, phase{}, soil{}, surface{}, applied{}, runoff{}, flow{}, pressure{};
             bool waiting{};
@@ -412,46 +424,190 @@ struct Scene {
     bool exchange_irrigation_card(std::size_t slot, int region);
     void run_irrigation_card(std::size_t slot);
     bool set_soil_card(std::size_t slot, int region, const std::string& profile);
+    void update_soil_cards();
     void step_irrigation(double elapsed);
     struct WallPress {
         struct Member { int pose{}, mode{}; double anchor{}; };
         struct Target {
             std::string key, label;
             int axis{};
-            double plane{};
+            int sign{1};
+            bool has_opening{};
+            double plane{}, forward{}, inward{}, speed{}, soil_start{}, cavity{}, saved_heave{}, area{};
+            std::array<double,4> lawn{};
             Vec low{}, high{};
             std::vector<Member> members;
         };
-        enum class Request { idle, press, release };
         std::array<std::string,6> command;
         std::vector<Target> targets;
         std::vector<int> tiles;
         std::unique_ptr<SDL_Process,decltype(&SDL_DestroyProcess)> process{nullptr,SDL_DestroyProcess};
         const Target* active{};
-        double elapsed{}, distance{}, grade{};
+        double distance{}, grade{};
         int direction{};
-        Request request{};
-        bool releasing{};
         Uint64 requested_at{};
         std::string response, feedback;
         std::filesystem::path ready;
     };
     WallPress wall_press;
     const WallPress::Target* aimed_wall_press() const;
+    std::array<int,3> opening_settings{};
+    std::string opening_hint() const;
+    bool edit_wall_opening(bool remove, const std::filesystem::path& editions);
+    bool queue_property_edit(const WallPress::Target* wall, std::string_view packet,
+                             std::string_view status, const std::filesystem::path& editions);
     bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
-    bool start_wall_authoring(const std::filesystem::path& editions);
     void preview_wall_press(double distance, const std::vector<Mat>& tiles);
+    struct GameIo {
+        struct Receiver { int pose{}; Vec at{}; };
+        Vec position;
+        std::array<int,4> cards{};
+        std::array<Receiver,2> receivers{};
+        bool swapped{};
+    };
+    std::optional<GameIo> game_io;
+    bool aimed_game_io() const;
+    bool aimed_game_receiver() const;
+    bool swap_game_receivers();
+    void restore_game_receivers();
+    struct RoofWeather {
+        Vec bottom{}, top{}, ground_eye{}, roof_eye{}, daylight_direction{};
+        std::array<std::string,4> boards;
+        double elapsed{}, rain_mm_h{};
+    };
+    std::optional<RoofWeather> roof_weather;
+    bool aimed_weather_ladder() const;
+    bool use_weather_control();
+    bool step_weather(double elapsed);
+    struct Pond {
+        struct Kernel {
+            std::string library, entry, board;
+            std::array<int,4> inputs{};
+            std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> object{nullptr,SDL_UnloadObject};
+            PhysicsLaw law{};
+        };
+        std::array<Kernel,4> kernels;
+        int water_pose{}, jet_pose{}, float_pose{};
+        Vec jet_origin{}, shutoff{}, program{};
+        std::optional<Vec> clock_contact;
+        std::string clock_source;
+        double length{}, initial{}, capacity{}, area{}, angle{};
+        double liters{}, flow{}, phase{}, elapsed{}, save_elapsed{};
+        double fill_length{}, fill_low{}, fill_high{}, fill_flow{};
+        bool supply{true}, float_contact{};
+    };
+    std::optional<Pond> pond;
+    bool aimed_pond_clock() const;
+    bool use_pond_control();
+    bool step_pond(double dt);
+    bool save_pond() const;
+    void restore_pond_settings();
+    void restore_pond(WalkWorld& world);
+    struct PondTerrain {
+        struct Cell {
+            int soil_pose{}, water_pose{};
+            double mass{1.}, height{1.}, pore{}, standing{};
+        };
+        struct Law {
+            std::string library, entry;
+            std::vector<std::size_t> inputs, outputs;
+            std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> object{nullptr,SDL_UnloadObject};
+            PhysicsLaw run{};
+            void evaluate(std::span<const double> input,std::span<double> output) const;
+        };
+        struct Aquarium {
+            bool installed{};
+            double allowable{};
+            std::array<std::array<Vec,2>,2> clearance{};
+            Vec anchor{}, approach{};
+            int hatch_pose{};
+            bool intersects(const Vec& center,double half) const;
+        };
+        TerrainGeometry geometry;
+        std::vector<Cell> cells;
+        std::array<Law,2> laws;
+        int floor_pose{}, spill_steps{};
+        Vec center{};
+        std::optional<Vec> spill_control;
+        std::array<std::optional<Vec>,2> timing_controls;
+        std::array<TerrainClock,2> clocks;
+        std::optional<Aquarium> aquarium;
+        double intake_radius{}, porosity{}, strength{}, spoil{}, damage{}, shell_damage{};
+        bool open{}, pending{true};
+        std::size_t index(std::size_t x,std::size_t y,std::size_t z) const;
+        Vec cell_center(std::size_t index) const;
+    };
+    std::optional<PondTerrain> pond_terrain;
+    std::array<std::string,2> pond_structure_cards;
+    bool dig_pond_terrain();
+    bool build_pond_aquarium(const std::filesystem::path& editions);
+    std::map<std::string,Vec> learning_controls;
+    std::string_view aimed_learning() const;
+    bool use_learning();
+    bool use_pond_timing();
+    void load_pond_terrain(WalkWorld& world);
+    bool save_pond_terrain() const;
+    bool step_pond_terrain(double elapsed);
+    void update_pond_cell(std::size_t index,WalkWorld* initial=nullptr);
+    struct Excavation {
+        struct Cell {
+            int pose{};
+            Vec center{}, size{};
+            double mass{1.}, height{1.}, falling{};
+        };
+        struct Spoil { int pose{}; double x{},z{},width{},depth{},weight{}; };
+        std::string wall;
+        std::size_t layers{};
+        double packing{}, cavity{}, grade{}, mound{}, cadence{};
+        bool open{};
+        std::vector<Cell> cells;
+        std::vector<Spoil> spoil;
+    };
+    std::vector<Excavation> excavations;
+    bool open_excavation();
+    bool dig_excavation();
+    bool step_excavation(double dt);
+    bool save_excavations() const;
+    void restore_excavations(WalkWorld& world);
+    void update_excavation(Excavation& site,WalkWorld* initial=nullptr);
+    struct ObjectPlacement {
+        std::optional<std::size_t> item;
+        Vec center{}, normal{};
+        Mat rotation=identity;
+        Mat transform=identity;
+        double margin{-1.};
+        bool hit{}, valid{}, locked{};
+    };
+    ObjectPlacement placement_tool;
+    std::map<std::size_t,std::optional<Mat>> portable_state;
+    std::string_view equipped_edit_tool() const;
+    bool cycle_placement_item(int direction);
+    void aim_placement();
+    bool target_placement_item();
+    void rotate_placement(int axis,double radians);
+    bool confirm_placement();
+    void load_portable_items();
+    bool save_portable_items() const;
+    struct ShopWork {
+        std::vector<std::string> requires_parts, produces;
+    };
     struct ShopStation {
         std::string label;
         Vec position{}, normal{}, half{};
-        std::vector<std::string> requires_parts, produces;
+        std::map<std::string,ShopWork> work;
+        bool selector{};
+    };
+    struct ShopRecipe {
+        std::string engine, label, output;
+        int pose{};
+        std::set<std::string> parts;
     };
     std::vector<ShopStation> engine_shop;
-    std::set<std::string> engine_shop_parts;
-    int shop_output_pose{};
-    std::string shop_output;
+    std::vector<ShopRecipe> shop_recipes;
+    std::size_t active_shop_recipe{};
     const ShopStation* aimed_engine_shop() const;
     bool use_engine_shop();
+    bool save_engine_shop(std::size_t selected,const std::set<std::string>& selected_parts) const;
     const FaceControl* aimed_face_control() const;
     bool face_control_available(const FaceControl& control) const;
     const RackBinder* aimed_rack_binder() const;
@@ -469,6 +625,8 @@ struct Scene {
     void refresh_fabricator_pickup();
     void refresh_print_pickup();
     void refresh_programmed_pickup();
+    bool save_inventory_custody() const;
+    bool restore_inventory_custody();
     std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
     bool use_inventory_part(bool precise = false);
     bool place_inventory_part();
@@ -525,30 +683,30 @@ struct Scene {
         bool construction{};
         std::vector<std::pair<Vec,Vec>> boxes;
         std::map<std::string,int> materials;
-        int framing_fasteners{};
+        std::string tool;
     };
-    struct WallSheetPose { Vec origin, right, normal; };
-    struct WallSite {
-        WallSheetPose pose;
-        std::string paper;
-        std::vector<std::string> stock;
-        std::map<std::string,int> materials;
-        bool building{};
-        std::string fastener, tool, adhesive;
-        bool clamped{}, glued{};
-        double clamp_pressure_pa{}, cure_seconds{};
-        std::int64_t work_seconds{}, wear{};
-    };
-    std::optional<WallSite> wall_site;
-    const PaperSheet* equipped_wall_sheet() const;
-    const PaperSheet* active_wall_sheet() const;
-    std::optional<WallSheetPose> wall_sheet_pose(const PaperSheet& sheet) const;
-    bool aimed_wall_sheet() const;
-    bool use_wall_sheet(const std::filesystem::path& editions);
-    bool cancel_wall_sheet();
-    std::string set_wall_joint(std::string_view settings);
-    std::string set_construction_fastener(std::string_view settings);
     std::vector<PaperSheet> paper_sheets;
+    std::string set_construction_fastener(std::string_view settings);
+    std::string set_wall_joint(std::string_view settings);
+    struct ConstructionSite {
+        // Treatment is entered before construction and belongs to this site.
+        std::size_t recipe{};
+        Vec origin{};
+        double yaw{};
+        bool clamped{}, glued{};
+        std::string adhesive;
+        double clamp_pressure_pa{}, cure_seconds{};
+        std::size_t tool{};
+    };
+    std::optional<ConstructionSite> construction_site;
+    std::vector<std::string> construction_escrow,construction_spent;
+    std::size_t construction_serial{};
+    bool construction_building{};
+    std::optional<ConstructionSite> construction_preview(std::size_t recipe) const;
+    bool use_construction(const std::filesystem::path& editions);
+    bool cancel_construction();
+    bool save_construction(const std::filesystem::path& destination,bool assembled=false) const;
+    void restore_construction();
     std::string paper_output;
     std::size_t paper_serial{};
     int printer_antenna_pose{-1};
@@ -568,6 +726,7 @@ struct Scene {
     bool can_resume_machines() const { return bool(paused_machines); }
     void set_safety_mode(bool enabled);
     bool using_walk_recovery() const { return walk_recovery; }
+    ViewPose view_pose() const;
     void retry_machine_walk();
 
     Vec sun_direction;
@@ -607,7 +766,7 @@ private:
     bool dispatch_control(const FaceControl& control, int steps);
     void sync_inventory_poses();
     std::uint64_t inventory_output_revision{};
-    int send(WalkCommand command);
+    int send(WalkCommand command,bool route_receiver=true);
     std::shared_ptr<WalkWorld> local_walk = std::make_shared<WalkWorld>();
 };
 } // namespace studio

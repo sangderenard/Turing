@@ -1,11 +1,13 @@
 #pragma once
 
 #include "studio_property_scene.h"
+#include "studio_terrain.h"
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
 
 #include <cstdint>
 #include <atomic>
+#include <bit>
 #include <iosfwd>
 #include <functional>
 #include <memory>
@@ -23,6 +25,20 @@ class RestRouteService;
 class BlueprintMachine;
 class VideoMatrix;
 class ViewRack;
+
+// The Game Events board resolves simultaneously reachable panels in this order.
+enum class GamePopup : std::uint8_t {
+    memory, irrigation, power, booklet, clock, geometry, output,
+    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, none
+};
+using GamePopupOffers = std::uint32_t;
+constexpr GamePopupOffers popup_offer(GamePopup popup) {
+    return GamePopupOffers{1} << static_cast<unsigned>(popup);
+}
+constexpr GamePopup preferred_popup(GamePopupOffers offered) {
+    const auto eligible=offered & (popup_offer(GamePopup::none)-1);
+    return eligible ? static_cast<GamePopup>(std::countr_zero(eligible)) : GamePopup::none;
+}
 
 struct MapOccupant {
     enum Control : std::int64_t { frozen = 1, muted = 2, banned = 4 };
@@ -122,13 +138,19 @@ public:
     void record(const std::string& key, std::istream& row);
     void boot(const std::filesystem::path& folder);
     bool boot_walk(std::shared_ptr<WalkWorld> state, int avatar_pose = 0);
-    std::optional<int> walk(const WalkCommand& command);
+    std::optional<int> walk(const WalkCommand& command,bool route_receiver=true);
+    bool has_ai_walk() const { return !walk_ai_board.empty(); }
+    bool has_ai_receivers() const { return !walk_ai_receiver_board.empty(); }
+    void set_ai_receivers_swapped(bool swapped) { ai_receivers_swapped=swapped; }
+    bool submit_ai_walk(const WalkCommand& command);
+    const std::optional<ViewPose>& event_view_pose() const { return event_view; }
     std::shared_ptr<WalkWorld> release_walk();
     void resume_walk(std::shared_ptr<WalkWorld> state);
     const WalkWorld& walking() const;
     const std::string& walk_identity() const { return walk_board; }
     std::uint64_t walk_commands() const { return walk_count; }
     bool resident_installed() const { return resident_rack.graph != nullptr; }
+    int resident_avatar_pose() const { return resident_rack.avatar_pose; }
     bool resident_submit(const WalkCommand& command);
     std::optional<std::array<double,8>> resident_receipt();
     bool resident_service_submit(std::string_view request);
@@ -163,6 +185,29 @@ public:
     bool equip_inventory_item(std::size_t index);
     int use_inventory_part(std::size_t index);
     int place_inventory_part();
+    bool place_portable_item(std::size_t item);
+    using EditWork=std::array<double,11>;
+    using EditResult=std::array<double,4>;
+    std::optional<EditResult> edit_property(const EditWork& work);
+    struct SoilResult {
+        double mass, overhead, packed_height, mound, cavity;
+    };
+    bool excavation_ready() const { return excavation_card; }
+    std::optional<SoilResult> edit_soil(const std::array<double,6>& work);
+    bool edit_clearance(double margin);
+    bool route_game_event(void* event,std::size_t size);
+    GamePopup request_game_popup(GamePopupOffers offered);
+    std::optional<double> pond_card_output(std::string_view board,std::span<const double> work);
+    bool socket_card_outputs(std::string_view board,std::span<const double> work,std::span<double> outputs);
+    bool socket_card_active(std::string_view board) const;
+    std::string next_pond_clock_source(const std::string& current) const;
+    std::optional<double> pond_clock_hz(const std::string& source);
+    bool pond_fill_contact(bool closed);
+    bool publish_terrain_geometry(const TerrainGeometry& geometry);
+    const TerrainGeometry* terrain_geometry(TerrainReceiver receiver) const;
+    bool room_edit_card_ready() const { return bool(edit_machine); }
+    bool save_socketed_cards(const std::filesystem::path& folder) const;
+    bool mounted_room_edit_card(std::size_t item) const;
     int collect_fabricator_output(std::size_t index);
     struct FabricatorPickup { int64_t number; std::string identity, name, revision; };
     std::optional<FabricatorPickup> next_fabricator_pickup() const;
@@ -180,14 +225,13 @@ public:
     const std::optional<ProgrammedPickup>& next_programmed_pickup() const;
     void register_programmed_pickup(std::size_t index);
     std::optional<std::size_t> programmed_chip_in_socket(int site) const;
+    std::vector<ProgrammedPickup> saved_socketed_cards(const std::filesystem::path& folder) const;
+    void stage_saved_card(const ProgrammedPickup& product);
+    void register_restored_programmed_card(const ProgrammedPickup& product,std::size_t index,bool in_programmer);
+    void register_restored_workpiece(std::size_t index,std::string revision);
+    void reattach_restored_fabricator_pickup(const FabricatorPickup& pickup,std::size_t index);
+    void restore_saved_card_slot(std::size_t item);
     const ProgrammedPickup* programmed_chip(std::size_t index) const;
-    struct InventoryProduct {
-        std::string revision, parcel;
-        std::optional<ProgrammedPickup> programmed;
-        std::optional<std::int64_t> fabricator_offer;
-    };
-    InventoryProduct inventory_product(std::size_t index) const;
-    void restore_inventory_product(std::size_t index, InventoryProduct product);
     bool dimmer_control(std::string_view owner, std::string_view pin, int steps);
     std::optional<double> dimmer_voltage(std::string_view board, std::size_t channel) const;
     int prints_in_tray(std::size_t part) const;
@@ -201,14 +245,13 @@ public:
     std::span<const int64_t> inventory_slots() const;
     int inventory_selection() const;
     bool inventory_carried_here(std::size_t index) const;
-    bool hold_wall_site_item(std::size_t index);
-    bool return_wall_site_item(std::size_t index);
-    std::int64_t wall_tool_wear(std::size_t index) const;
-    void add_wall_tool_wear(std::size_t index, std::int64_t wear);
     std::span<const int64_t> inventory_owners() const;
     using InventoryReload = std::map<std::string,std::vector<int64_t>>;
     InventoryReload inventory_for_reload() const;
     void restore_inventory_for_reload(const InventoryReload& state);
+    bool deposit_construction_part(std::size_t index);
+    bool withdraw_construction_part(std::size_t index);
+    void restore_construction_part(std::size_t index);
     std::span<const int64_t> installed_panel_boards() const;
     bool player_frozen() const;
     int seek_turn() const;
@@ -276,6 +319,9 @@ public:
     bool has_fabricator_jobs() const { return panel_order.period != nullptr; }
     bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
     bool has_office_stock() const { return panel_order.stock; }
+    bool learning_ready() const;
+    std::string learning_control(std::string_view action);
+    const auto& learning_state() const { return nn; }
     std::string stock_command(std::string_view request);
     enum class PaperResult { offline, printed, jammed, open, empty, cleared, ready };
     PaperResult office_paper_request(std::int64_t order, bool cover_open);
@@ -352,6 +398,11 @@ private:
         double increment{};
         int positions{};
     };
+    struct CardPowerMetrics {
+        std::size_t field_bytes{};
+        double timed_seconds{};
+        bool timing_sampled{};
+    };
     struct ToneGenerator {
         std::string board, product;
         std::map<std::string, ToneControl> controls;
@@ -361,15 +412,32 @@ private:
         std::uint64_t silence{};
         std::size_t next_input{};
         double period{}, elapsed{}, rate{};
-        std::size_t field_bytes{};
-        double timed_seconds{};
-        bool timing_sampled{};
+        CardPowerMetrics power;
         double* scalar(const std::string& field) const;
         bool request_mode(int mode) const;
     };
+    struct LearningRack {
+        std::string owner, product;
+        NodusHeadlessGraph* graph{};
+        std::map<std::string,std::size_t> seats;
+        std::array<double,12> x{};
+        std::array<double,8> target{};
+        std::array<std::uint64_t,4> inputs{};
+        std::array<double,6> weights{};
+        std::array<double,2> bias{};
+        std::array<double,4> prediction{};
+        bool loaded{}, enabled{}, request{}, training{};
+        unsigned pending{}, inferences{}, updates{};
+        std::string status;
+    } nn;
+    void boot_learning(NodusHeadlessGraph* house,const std::filesystem::path& folder);
+    void feed_learning();
+    void receive_learning();
+    bool learning_batch(bool first);
     void boot_tones(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void feed_tones(double dt);
     std::map<std::string, ToneGenerator> tones;
+    std::vector<std::string> tone_tools;
 
     struct SocketedBoard {
         std::string product;
@@ -377,9 +445,7 @@ private:
         NodusHeadlessGraph* graph{};
         int table{-1};
         std::optional<std::size_t> seat, chassis, active_chip;
-        std::size_t field_bytes{};
-        double timed_seconds{};
-        bool timing_sampled{};
+        CardPowerMetrics power;
         std::span<double> field(const char* name) const;
     };
     std::map<std::string,SocketedBoard,std::less<>> socketed_boards;
@@ -402,6 +468,7 @@ private:
         std::vector<Job> jobs;
         NodusHeadlessGraph* graph{};
         int table{-1};
+        CardPowerMetrics power;
         template<class T> std::span<T> field(const char* name, std::string_view type) const;
         std::size_t selected() const;
         std::size_t slot(std::string_view name) const;
@@ -474,6 +541,7 @@ private:
         std::string board, schema, descriptor, manifest;
         NodusHeadlessGraph* graph{};
         int table{-1};
+        CardPowerMetrics power;
         double* period{};
         const int32_t* completed{};
         int64_t* pickup_after{};
@@ -564,7 +632,10 @@ private:
         double sequence{};
         bool registered{}, bridge_registered{}, end_registered{};
     } resident_rack;
-    std::string walk_board, walk_tool;
+    std::string walk_board, walk_tool, walk_ai_board, walk_ai_receiver_board;
+    std::int64_t* ai_walk_sequence{};
+    bool ai_walk_registered{}, ai_receiver_registered{}, ai_receivers_swapped{};
+    std::optional<std::array<double,8>> ai_resident_receipt;
     std::uint64_t walk_count{};
     std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};
     NodusHeadlessGraph* canvas{};
@@ -584,6 +655,32 @@ private:
     std::map<std::string,std::vector<std::size_t>> panel_boards;
     std::span<int64_t> inventory_field(const char* name, std::size_t size) const;
     std::string inventory_class(std::size_t items) const;
+    std::array<std::string,2> pond_float_endpoints;
+    struct TerrainFiber {
+        std::string receiver;
+        int slots{};
+        std::optional<TerrainGeometry> latest;
+    };
+    std::string terrain_geometry_board;
+    std::array<TerrainFiber,std::size_t(TerrainReceiver::count)> terrain_fibers;
+    std::vector<const char*> terrain_tools;
+    NodusHeadlessGraph* terrain_canvas{};
+    void boot_terrain_fibers(NodusHeadlessGraph* house);
+    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_wire{nullptr,nodus_headless_destroy};
+    std::string pond_clock_terminal{"Pond valve sequencer"}, pond_clock_source;
+    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_clock_wire{nullptr,nodus_headless_destroy};
+    void unplug_pond_clock();
+    std::string game_io_part;
+    std::optional<ViewPose> event_view;
+    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> game_io_graph{nullptr,nodus_headless_destroy};
+    bool boot_game_io();
+    void update_event_view();
+    std::string edit_clearance_board;
+    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> edit_machine{nullptr,nodus_headless_destroy};
+    bool excavation_ports{}, excavation_card{};
+    bool exchange_edit_work(std::span<const double> work,std::span<double> result);
+    void mount_edit_card(const nodus::machine::MachineTable& socket, const std::filesystem::path& receipt);
+    void unmount_edit_card();
     void append_inventory_pickup(std::size_t index, std::string revision);
     int collect_inventory_pickup(std::size_t index, const std::function<bool()>& accept);
     std::map<std::size_t,std::string> office_parcels;

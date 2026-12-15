@@ -235,7 +235,17 @@ void library_request(ITool& library, const std::array<uint64_t, 12>& request, ui
 
 constexpr char walk_schema[] =
     "nodus.table-class.v1\nclass WalkCollide\n"
-    "field operation int64 1\nfield parameters float64 4\nfield result int64 1\n";
+    "field operation int64 1\nfield parameters float64 4\nfield result int64 1\nfield ai_sequence int64 1\n";
+constexpr char ai_motion_port[]="ai_motion";
+constexpr char ai_motion_tool[]="nodus.studio.ai.control";
+constexpr char ai_receiver_tool[]="nodus.studio.game.ai_receiver";
+constexpr auto ai_motion_bytes=sizeof(WalkCommand);
+static_assert(ai_motion_bytes==5*sizeof(int64_t));
+struct AiMotion {
+    WalkCommand command;
+    int64_t resident;
+};
+static_assert(sizeof(AiMotion)==6*sizeof(int64_t));
 
 class InventoryTool final : public ITool {
 public:
@@ -252,6 +262,7 @@ public:
                   std::map<std::size_t,std::vector<std::size_t>> rack_mounts,
                   std::shared_ptr<const std::vector<std::string>> fabrication_keys,std::map<std::size_t,std::size_t> panel_cover,
                   std::vector<bool> output_items,std::vector<bool> workpieces,std::vector<bool> fixed_bins,
+                  std::vector<bool> portable,
                   std::map<std::size_t,Mount> mounts,std::map<std::size_t,std::vector<std::size_t>> harness_plates,
                   std::map<std::size_t,InventoryPart::KnobMount> knobs,
                   std::map<std::size_t,std::optional<std::size_t>> covers,
@@ -260,7 +271,7 @@ public:
           bench_parent_(std::move(bench_parent)), cover_of_fastener_(std::move(cover_of_fastener)),
           rack_mounts_(std::move(rack_mounts)), fabrication_keys_(std::move(fabrication_keys)),
           panel_cover_(std::move(panel_cover)), output_items_(std::move(output_items)), workpieces_(std::move(workpieces)),
-          fixed_bins_(std::move(fixed_bins)), mounts_(std::move(mounts)), harness_plates_(std::move(harness_plates)),
+          fixed_bins_(std::move(fixed_bins)), portable_(std::move(portable)), mounts_(std::move(mounts)), harness_plates_(std::move(harness_plates)),
           knobs_(std::move(knobs)), covers_(std::move(covers)), override_sockets_(std::move(override_sockets)),
           override_cards_(std::move(override_cards)) {}
     const char* id_cstr() const noexcept override { return "nodus.studio.inventory"; }
@@ -302,6 +313,29 @@ public:
         auto installed = field("installed",items);
         const auto equipped = selected ? slots[selected-1] : 0;
         auto& workbench = field("workbench",1)[0];
+        if (action==8 || action==9) {
+            if (static_cast<std::size_t>(target)>=items || installed[target] || workbench==target+1) return;
+            if (action==8 && owners[target]==actor+1) {
+                owners[target]=-1;
+                for (auto& slot:slots) if (slot==target+1) slot=0;
+                if (equipped==target+1) selected=0;
+                result[0]=1;
+            } else if (action==9 && owners[target]==-1) {
+                owners[target]=actor+1;
+                if (const auto free=std::ranges::find(slots,0); free!=slots.end()) *free=target+1;
+                result[0]=1;
+            }
+            return;
+        }
+        if (action == 7) {
+            if (static_cast<std::size_t>(target)>=portable_.size() || !portable_[target] ||
+                owners[target]!=actor+1 || installed[target] || workbench==target+1) return;
+            owners[target]=0;
+            for (auto& slot:slots) if (slot==target+1) slot=0;
+            if (equipped==target+1) selected=0;
+            result[0]=1;
+            return;
+        }
         if (action == 3) {
             if (!equipped || owners[equipped-1] != actor+1 ||
                 !(is_workpiece(equipped-1) || (release_.contains(equipped-1) && !bench_parent_.contains(equipped-1)))) return;
@@ -316,7 +350,7 @@ public:
             result[0] = 1;
             return;
         }
-        if ((action != 1 && action != 4 && action != 5 && action != 6 && action != 7 && action != 8) ||
+        if ((action != 1 && action != 4 && action != 5 && action != 6) ||
             static_cast<std::size_t>(target) >= items) return;
         const auto kind = field("tool",items);
         const bool live = static_cast<std::size_t>(target) >= output_items_.size();
@@ -329,21 +363,6 @@ public:
             });
             return spare == slots.rend() ? slots.end()-1 : spare.base()-1;
         };
-        if (action == 7) {
-            if (owners[target] != actor+1 || equipped != target+1) return;
-            owners[target] = -1;
-            slots[selected-1] = 0;
-            selected = 0;
-            result[0] = 1;
-            return;
-        }
-        if (action == 8) {
-            if (owners[target] != -1) return;
-            owners[target] = actor+1;
-            if (const auto slot = hotbar_slot(false); slot != slots.end()) *slot = target+1;
-            result[0] = 1;
-            return;
-        }
         if (action == 5) {
             if (owners[target] != actor+1) return;
             auto slot = std::find(slots.begin(),slots.end(),target+1);
@@ -426,7 +445,7 @@ public:
             return;
         }
         if (const auto cover = panel_cover_.find(target); cover != panel_cover_.end()) {
-            if (installed[cover->second]) {
+            if (cover->second!=static_cast<std::size_t>(target) && installed[cover->second]) {
                 result[0] = -7;
                 return;
             }
@@ -533,6 +552,7 @@ private:
     const std::vector<bool> output_items_;
     const std::vector<bool> workpieces_;
     const std::vector<bool> fixed_bins_;
+    const std::vector<bool> portable_;
     const std::map<std::size_t,Mount> mounts_;
     const std::map<std::size_t,std::vector<std::size_t>> harness_plates_;
     const std::map<std::size_t,InventoryPart::KnobMount> knobs_;
@@ -545,16 +565,17 @@ public:
     using Order = std::array<double,6>;
     using Receipt = std::array<double,8>;
     using Resident = std::function<Receipt(const Order&)>;
-    WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident)
-        : world_(std::move(world)), resident_(std::move(resident)) {}
+    WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident, Resident controller)
+        : world_(std::move(world)), resident_(std::move(resident)), controller_(std::move(controller)) {}
     const char* id_cstr() const noexcept override { return "nodus.studio.walk_collide"; }
     const char* name_cstr() const noexcept override { return "Walk / Collide"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 3; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==3) return {ToolPortKind::Argument,0.f,.7f,"AI motion",sizeof(AiMotion)};
         constexpr const char* names[]{"resident_order","resident_receipt","avatar_pose"};
         return {pin ? ToolPortKind::Return : ToolPortKind::Argument, pin ? 1.f : 0.f,
                 pin == 2 ? .7f : .3f, names[pin], pin ? sizeof(Receipt) : sizeof(Order)};
@@ -579,7 +600,26 @@ public:
         uint64_t count{};
         const char* storage{};
         auto* op = static_cast<int64_t*>(object.field(object.host, "operation", &count, &storage));
-        if (!op || !*op) return;
+        if (!op) return;
+        if (!*op) {
+            AiMotion motion{};
+            const auto* ports=context.row_ports;
+            std::size_t used{};
+            if (ports && (!controller_ || ports->can_publish(ports->host,2,1)) &&
+                ports->consume(ports->host,3,&motion,sizeof(motion),&used) && used==sizeof(motion)) {
+                if (motion.resident && controller_) {
+                    Order order{0.,static_cast<double>(motion.command.operation)};
+                    std::copy(motion.command.parameters.begin(),motion.command.parameters.end(),order.begin()+2);
+                    const auto receipt=controller_(order);
+                    if (!ports->publish(ports->host,2,&receipt,sizeof(receipt)))
+                        throw std::runtime_error("Cannot update the Resident Avatar Projector");
+                } else if (!motion.resident) world->apply(motion.command);
+                if (auto* sequence=static_cast<int64_t*>(object.field(object.host,"ai_sequence",&count,&storage)))
+                    ++*sequence;
+            }
+            context.succeeded=true;
+            return;
+        }
         const auto* parameters = static_cast<const double*>(object.field(object.host, "parameters", &count, &storage));
         auto* result = static_cast<int64_t*>(object.field(object.host, "result", &count, &storage));
         if (!parameters || !result) return;
@@ -591,6 +631,7 @@ public:
 private:
     std::weak_ptr<WalkWorld> world_;
     Resident resident_;
+    Resident controller_;
 };
 
 constexpr char avatar_projector_tool[] = "nodus.studio.avatar_projector";
@@ -915,6 +956,141 @@ void compute_wire(NodusHeadlessGraph* canvas, int source, int output, int sink, 
 }
 constexpr int board_port(int row, int pin = 0) {
     return GP_CANVAS_ROW_PORT_CONTACT_BASE + row*GP_CANVAS_ROW_PORT_STRIDE + pin;
+}
+
+constexpr char controller_input[]="nodus.studio.game.controllers";
+constexpr char event_dispatch[]="nodus.studio.game.events";
+constexpr char float_contact[]="nodus.studio.pond.float";
+constexpr char fill_coil[]="nodus.studio.pond.fill";
+constexpr char music_clock_out[]="nodus.studio.pond.music_clock_out";
+constexpr char pond_clock_in[]="nodus.studio.pond.clock_in";
+enum class SignalKind : unsigned char { contact, controller, pose, popup, clock };
+constexpr std::size_t signal_header_bytes=8;
+using GamePacket=std::array<std::byte,signal_header_bytes+sizeof(SDL_Event)>;
+using SignalSink=std::function<void(GamePacket&)>;
+
+class GameEventTool final : public ITool {
+public:
+    explicit GameEventTool(const char* name,uint32_t size=sizeof(GamePacket),SignalSink sink={},
+                           uint32_t output_size=0)
+        : name_(name),size_(size),output_size_(output_size?output_size:size),sink_(std::move(sink)) {}
+    const char* id_cstr() const noexcept override { return name_; }
+    const char* name_cstr() const noexcept override { return name_; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return 2; }
+    ToolRowPort row_port(int32_t port) const override {
+        return {port?ToolPortKind::Return:ToolPortKind::Argument,float(port),.5f,
+                port?"event out":"event in",port?output_size_:size_};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        if (!context.row_ports) return;
+        const auto& port=*context.row_ports;
+        if (port.can_publish(port.host,1,1)) {
+            GamePacket bytes{};
+            std::size_t used{};
+            if (!pending_ && port.consume(port.host,0,&bytes,size_,&used) && used==size_) {
+                if (sink_) sink_(bytes);
+                pending_=bytes;
+            }
+            if (pending_ && port.publish(port.host,1,&*pending_,output_size_)) pending_.reset();
+        }
+        context.succeeded=true;
+    }
+private:
+    const char* name_;
+    uint32_t size_;
+    uint32_t output_size_;
+    SignalSink sink_;
+    std::optional<GamePacket> pending_;
+};
+
+class TerrainGeometryTool final : public ITool {
+public:
+    using Receive=std::function<void(const TerrainGeometry&)>;
+    TerrainGeometryTool(const char* name,Receive receive):name_(name),receive_(std::move(receive)) {}
+    const char* id_cstr() const noexcept override { return name_; }
+    const char* name_cstr() const noexcept override { return "Terrain geometry"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return receive_?1:4; }
+    ToolRowPort row_port(int32_t pin) const override {
+        constexpr const char* names[]{"Topology in","Pond","Irrigation","Soil"};
+        return {pin?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,
+                names[pin],sizeof(TerrainGeometry)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        if (!context.row_ports) return;
+        const auto& ports=*context.row_ports;
+        TerrainGeometry packet{}, newest{};
+        std::size_t size{};
+        while (ports.consume(ports.host,0,&packet,sizeof(packet),&size)) {
+            if (size!=sizeof(packet)) throw std::runtime_error("Invalid terrain geometry frame");
+            if (packet.revision>newest.revision) newest=packet;
+        }
+        if (newest.revision) {
+            if (receive_) receive_(newest);
+            else for (int pin=1;pin<row_port_count();++pin) {
+                if (!ports.publish(ports.host,pin,&newest,sizeof(newest)))
+                    throw std::runtime_error("The terrain fiber rejected its latest geometry frame");
+            }
+        }
+        context.succeeded=true;
+    }
+private:
+    const char* name_;
+    Receive receive_;
+};
+
+bool wire_signal_pair(NodusHeadlessGraph* graph,
+                      const char* source_tool,const char* target_tool,
+                      const std::string& source_name,const std::string& target_name,SignalSink sink={}) {
+    if (!nodus_headless_set_scheduler_mode(graph,1)) return false;
+    auto& registry=tool_registry_global();
+    for (const auto* id:{source_tool,target_tool})
+        if (!registry.register_tool({id,id,ToolCaps::None,{},[id,receive=id==target_tool?sink:SignalSink{}] {
+            return ToolRegistry::Factory::result_type(new GameEventTool(id,sizeof(GamePacket),receive),
+                                                      [](ITool* t) { delete t; });
+        }})) return false;
+    const auto source=add_table(graph,source_name), target=add_table(graph,target_name);
+    const auto input=nodus_headless_bind_plugin_tool(graph,source,source_tool);
+    const auto dispatch=nodus_headless_bind_plugin_tool(graph,target,target_tool);
+    if (input<0 || dispatch<0) return false;
+    const auto request=nodus_headless_declare_canvas_port(graph,"source",1,1);
+    const auto reply=nodus_headless_declare_canvas_port(graph,"target",0,1);
+    const auto root=nodus_headless_canvas_root_module(graph);
+    const NodusHeadlessFifoConfig fifo{sizeof(GamePacket),4,0,-1,2,0,0};
+    if (request<0 || reply<0) return false;
+    for (const auto& connection:std::array<GP_CanvasEdgeDesc,3>{{
+        {root,request,source,board_port(input,0)},
+        {source,board_port(input,1),target,board_port(dispatch,0)},
+        {target,board_port(dispatch,1),root,reply}}}) {
+        const auto edge=nodus_headless_add_edge(graph,&connection,0);
+        if (edge<0 || !nodus_headless_configure_edge_fifo(graph,edge,&fifo)) return false;
+    }
+    return true;
+}
+
+bool exchange_signal(NodusHeadlessGraph* graph,void* payload,std::size_t size,SignalKind kind=SignalKind::contact) {
+    if (size>GamePacket{}.size()-signal_header_bytes) return false;
+    GamePacket bytes{};
+    bytes[0]=static_cast<std::byte>(kind);
+    std::memcpy(bytes.data()+signal_header_bytes,payload,size);
+    if (!nodus_headless_canvas_port_publish(graph,"source",&bytes,sizeof(bytes))) return false;
+    for (int tick=0;tick<4;++tick) {
+        std::size_t used{};
+        if (!nodus_headless_step(graph,1./120.)) return false;
+        if (nodus_headless_canvas_port_consume(graph,"target",&bytes,sizeof(bytes),&used) && used==sizeof(bytes)
+            && bytes[0]==static_cast<std::byte>(kind)) {
+            std::memcpy(payload,bytes.data()+signal_header_bytes,size);
+            return true;
+        }
+    }
+    return false;
 }
 
 void wire_control_input(NodusHeadlessGraph* canvas, int table, int row, int pin,
@@ -2870,6 +3046,11 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         initial_table_modes.push_back(std::move(setting));
     } else if (key == "map_walk_board") {
         row >> std::quoted(walk_board) >> std::quoted(walk_tool);
+    } else if (key == "map_walk_ai") {
+        row >> std::quoted(walk_ai_board);
+        if (!row.eof()) row >> std::ws;
+        if (!row.eof() && !(row>>std::quoted(walk_ai_receiver_board)))
+            throw std::runtime_error("Invalid Game I/O AI receiver board");
     } else if (key == "map_resident_rack") {
         auto& rack = resident_rack;
         if (!(row >> std::quoted(rack.resident_board) >> std::quoted(rack.projector_board) >>
@@ -2888,6 +3069,9 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key == "map_inventory_board") {
         row >> std::quoted(inventory_board) >> std::quoted(inventory_tool)
             >> inventory_items >> inventory_width >> inventory_actors;
+    } else if (key == "map_learning") {
+        row >> std::quoted(nn.owner) >> std::quoted(nn.product);
+        if (!row || nn.owner.empty() || nn.product.empty()) throw std::runtime_error("Invalid learning rack");
     } else if (key == "map_tone") {
         std::string owner, board, product;
         row >> std::quoted(owner) >> std::quoted(board) >> std::quoted(product);
@@ -3013,6 +3197,30 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         auto& occupant = occupant_spawns.emplace_back();
         row >> std::quoted(occupant.identity) >> std::quoted(occupant.room) >> occupant.local;
         vector(occupant.eye);
+    } else if (key=="map_pond_float") {
+        for (auto& endpoint:pond_float_endpoints) row >> std::quoted(endpoint);
+    } else if (key=="map_pond_clock") {
+        if (!(row >> std::quoted(pond_clock_terminal)) || pond_clock_terminal.empty())
+            throw std::runtime_error("Invalid pond clock contact");
+    } else if (key=="map_terrain_geometry") {
+        if (!terrain_geometry_board.empty() || !(row>>std::quoted(terrain_geometry_board)) || terrain_geometry_board.empty())
+            throw std::runtime_error("Invalid terrain Geometry board");
+    } else if (key=="map_terrain_fiber") {
+        std::string service,board;
+        int slots{};
+        if (!(row>>std::quoted(service)>>std::quoted(board)>>slots) || board.empty() || slots<1 || slots>16)
+            throw std::runtime_error("Invalid terrain geometry fiber");
+        constexpr std::array<std::string_view,3> names{"pond","irrigation","soil"};
+        const auto found=std::ranges::find(names,service);
+        if (found==names.end()) throw std::runtime_error("Unknown terrain receiver "+service);
+        auto& fiber=terrain_fibers[found-names.begin()];
+        if (!fiber.receiver.empty()) throw std::runtime_error("Duplicate terrain receiver "+service);
+        fiber.receiver=std::move(board);
+        fiber.slots=slots;
+    } else if (key=="map_game_io") {
+        row >> std::quoted(game_io_part);
+    } else if (key=="map_edit_clearance") {
+        row >> std::quoted(edit_clearance_board);
     } else if (key == "map_place") {
         row >> std::quoted(places.emplace_back().name);
     } else if (key == "map_surface" && !places.empty()) {
@@ -3032,7 +3240,24 @@ void MapMachine::record(const std::string& key, std::istream& row) {
 MapMachine::MapMachine() = default;
 
 MapMachine::~MapMachine() {
+    unplug_pond_clock();
+    if (pond_wire) {
+        pond_wire.reset();
+        tool_registry_global().unregister_tool(float_contact);
+        tool_registry_global().unregister_tool(fill_coil);
+    }
+    if (game_io_graph) {
+        game_io_graph.reset();
+        tool_registry_global().unregister_tool(controller_input);
+        tool_registry_global().unregister_tool(event_dispatch);
+    }
     root.reset();
+    for (auto token:nn.inputs) if (token) nodus_headless_tensor_destroy(token);
+    for (const auto* tool:terrain_tools) tool_registry_global().unregister_tool(tool);
+    for (const auto& tool:tone_tools) tool_registry_global().unregister_tool(tool);
+    if (ai_walk_registered) tool_registry_global().unregister_tool(ai_motion_tool);
+    if (ai_receiver_registered) tool_registry_global().unregister_tool(ai_receiver_tool);
+    unmount_edit_card();
     if (programmer.acquired)
         nodus_headless_release_contract_pair(programmer.prefix.c_str());
     for (const auto& [_, card] : sheet_motion)
@@ -3619,6 +3844,8 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
         if (part.bench_parent) bench_parent.emplace(i,*part.bench_parent);
         (*inventory_revisions)[i] = part.fabrication_key;
         if (part.override_socket) override_sockets.emplace(i,part.override_interface);
+        if (part.override_socket && part.override_interface.starts_with("nn."))
+            nn.seats.emplace(part.override_interface.substr(3),i);
         if (part.override_card) override_cards.emplace(i,part.override_interface);
         output_items[i] = part.output_item;
         workpieces[i] = part.workpiece;
@@ -3644,6 +3871,7 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
             if (!part.rear_board && !part.plate_mount && part.chip_board.empty())
                 panel_boards[part.machine_owner].push_back(i);
         }
+        if (!part.chip_board.empty() && !part.panel_cover) panel_cover.emplace(i,i);
         if (part.pcb_plate) {
             const auto plate = *part.pcb_plate;
             if (!part.mount_variant || !parts[plate].plate_mount || !parts[plate].mount_variant ||
@@ -3686,17 +3914,19 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
                     throw std::runtime_error("Invalid cover fastener");
         }
     }
+    std::vector<bool> portable;
+    for (const auto& part:parts) portable.push_back(part.portable_bounds.has_value());
     inventory_registered = tool_registry_global().register_tool({inventory_tool, "Living Map inventory",
         ToolCaps::None, {}, [width,actors,release=std::move(release),
                             bench_parent=std::move(bench_parent),cover_of_fastener=std::move(cover_of_fastener),
                             rack_mounts=std::move(rack_mounts),fabrication_keys=inventory_revisions,
                             panel_cover=std::move(panel_cover),output_items=std::move(output_items),
-                            workpieces=std::move(workpieces),fixed_bins=std::move(fixed_bins),mounts=std::move(mounts),
+                            workpieces=std::move(workpieces),fixed_bins=std::move(fixed_bins),portable=std::move(portable),mounts=std::move(mounts),
                             harness_plates=std::move(harness_plates),knobs=std::move(knobs),covers=std::move(covers),
                             override_sockets=std::move(override_sockets),override_cards=std::move(override_cards)] {
             return std::unique_ptr<ITool, std::function<void(ITool*)>>(
                 new InventoryTool(width,actors,release,bench_parent,cover_of_fastener,rack_mounts,
-                                  fabrication_keys,panel_cover,output_items,workpieces,fixed_bins,mounts,harness_plates,
+                                  fabrication_keys,panel_cover,output_items,workpieces,fixed_bins,portable,mounts,harness_plates,
                                   knobs,covers,override_sockets,override_cards),
                 [](ITool* firmware) { delete firmware; });
         }});
@@ -3711,13 +3941,14 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
     auto installed = inventory_field("installed",items);
     auto released = inventory_field("output_released",items);
     for (std::size_t i = 0; i < parts.size(); ++i) {
-        kind[i] = parts[i].tool ? (parts[i].tool_profile.empty() || parts[i].tool_profile=="phillips" ? 1 : 2) : 0;
+        // Inventory kind 1 is the Phillips driver. Framing tools cannot undo case screws.
+        kind[i] = parts[i].tool ? (parts[i].fastening_tool.empty() ? 1 : 2) : 0;
         requires_tool[i] = parts[i].requires_tool;
         if ((parts[i].panel_cover && parts[i].chip_board.empty()) ||
             (parts[i].knob_mount && !parts[i].knob_mount->requires_revised_plate) || parts[i].cover)
             installed[i] = i+1;
         if (const auto board = socketed_boards.find(parts[i].chip_board); board != socketed_boards.end()) {
-            if (board->second.seat || !parts[i].bench_parent || !parts[i].panel_cover)
+            if (board->second.seat || bool(parts[i].bench_parent)!=bool(parts[i].panel_cover))
                 throw std::runtime_error("Invalid board chip seat " + board->first);
             board->second.seat = i;
             board->second.chassis = parts[i].bench_parent;
@@ -3765,12 +3996,12 @@ std::string MapMachine::inventory_class(std::size_t items) const {
     return std::string("nodus.table-class.v1\nclass EntityInventory\n")
         + "field command int64 3\nfield result int64 1\n"
         + "field workbench int64 1\n"
+        + "field tool_wear int64 " + std::to_string(items) + "\n"
         + "field tool int64 " + std::to_string(items) + "\n"
         + "field requires_tool int64 " + std::to_string(items) + "\n"
         + "field held_by int64 " + std::to_string(items) + "\n"
         + "field output_released int64 " + std::to_string(items) + "\n"
         + "field installed int64 " + std::to_string(items) + "\n"
-        + "field tool_wear int64 " + std::to_string(items) + "\n"
         + "field selected int64 " + std::to_string(inventory_actors) + "\n"
         + "field slots int64 " + std::to_string(inventory_width*inventory_actors) + "\n";
 }
@@ -3842,26 +4073,6 @@ std::optional<std::size_t> MapMachine::programmed_chip_in_socket(int site) const
 const MapMachine::ProgrammedPickup* MapMachine::programmed_chip(std::size_t index) const {
     const auto item = programmer.products.find(index);
     return item == programmer.products.end() ? nullptr : &item->second;
-}
-
-MapMachine::InventoryProduct MapMachine::inventory_product(std::size_t index) const {
-    InventoryProduct result;
-    result.revision = inventory_revisions->at(index);
-    if (const auto* chip = programmed_chip(index)) result.programmed = *chip;
-    if (const auto parcel = office_parcels.find(index); parcel != office_parcels.end()) result.parcel = parcel->second;
-    if (const auto offer = live_pickups.find(index); offer != live_pickups.end())
-        result.fabricator_offer = offer->second;
-    return result;
-}
-
-void MapMachine::restore_inventory_product(std::size_t index,InventoryProduct product) {
-    append_inventory_pickup(index,std::move(product.revision));
-    if (product.programmed) programmer.products.emplace(index,std::move(*product.programmed));
-    if (!product.parcel.empty()) office_parcels.emplace(index,std::move(product.parcel));
-    if (product.fabricator_offer && panel_order.pickup_after) {
-        live_pickups.emplace(index,*product.fabricator_offer);
-        *panel_order.pickup_after = std::max(*panel_order.pickup_after,*product.fabricator_offer);
-    }
 }
 
 void MapMachine::register_office_parcel(std::size_t index, std::string identity) {
@@ -3943,23 +4154,213 @@ int MapMachine::place_inventory_part() {
     return inventory_request(3,0);
 }
 
-bool MapMachine::hold_wall_site_item(std::size_t index) {
-    return inventory_request(7,static_cast<int64_t>(index)) == 1;
+bool MapMachine::place_portable_item(std::size_t item) {
+    return inventory_request(7,static_cast<int64_t>(item))==1;
 }
 
-bool MapMachine::return_wall_site_item(std::size_t index) {
-    return inventory_request(8,static_cast<int64_t>(index)) == 1;
+namespace {
+constexpr std::array edit_inputs{"previous","direction","speed","elapsed","inward","forward",
+    "soil_start","cavity","saved_heave","area","margin","soil_mass","soil_overhead","soil_dig",
+    "soil_packing","soil_cell_m3","soil_void_m3"};
+constexpr std::array edit_outputs{"distance","frontier","heave","allowed","soil_remaining",
+    "soil_overhead_remaining","soil_packed_height","soil_mound_m3","soil_void_remaining","soil_response"};
 }
 
-std::int64_t MapMachine::wall_tool_wear(std::size_t index) const {
-    return inventory_field("tool_wear",inventory_items)[index];
+void MapMachine::unmount_edit_card() {
+    if (!edit_machine) return;
+    edit_machine.reset();
+    excavation_ports=excavation_card=false;
+    auto& registry=tool_registry_global();
+    registry.unregister_tool("nodus.machine.edit-clearance.feed.write");
+    registry.unregister_tool("nodus.machine.edit-clearance.feed.read");
 }
 
-void MapMachine::add_wall_tool_wear(std::size_t index,std::int64_t wear) {
-    auto& current = inventory_field("tool_wear",inventory_items)[index];
-    if (wear < 0 || current > std::numeric_limits<std::int64_t>::max()-wear)
-        throw std::runtime_error("Invalid construction tool wear");
-    current += wear;
+void MapMachine::mount_edit_card(const nodus::machine::MachineTable& socket,const std::filesystem::path& receipt) {
+    unmount_edit_card();
+    if (receipt.empty()) return;
+    std::string error;
+    auto design=socket;
+    design.stages.front().socketed=false;
+    design.stages.front().receipt=receipt.string();
+    edit_machine.reset(nodus_headless_create());
+    if (!edit_machine || !nodus::machine::register_machine_rows(design,&error))
+        throw std::runtime_error("Cannot register the fabricated Room edit card: "+error);
+    const auto module=nodus::machine::add_machine_table(edit_machine.get(),design,edit_clearance_board,{},&error);
+    if (module<0) throw std::runtime_error("Cannot mount the fabricated Room edit card: "+error);
+    const NodusHeadlessFifoConfig fifo{8,2,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    excavation_ports=nodus::machine::machine_contact(design,"soil_response")>=0;
+    for (const auto name:std::span(edit_inputs).first(excavation_ports?edit_inputs.size():EditWork{}.size()))
+        if (!nodus_headless_declare_input_port_ex(edit_machine.get(),name,module,
+                nodus::machine::machine_contact(design,name),&fifo))
+            throw std::runtime_error("Cannot wire Room edit input "+std::string(name));
+    for (const auto name:std::span(edit_outputs).first(excavation_ports?edit_outputs.size():EditResult{}.size()))
+        if (!nodus_headless_declare_output_port_ex(edit_machine.get(),name,module,
+                nodus::machine::machine_contact(design,name),&fifo,1))
+            throw std::runtime_error("Cannot wire Room edit output "+std::string(name));
+    if (excavation_ports) {
+        const std::array<double,edit_inputs.size()> work{};
+        std::array<double,edit_outputs.size()> result{};
+        excavation_card=exchange_edit_work(work,result) && result.back()==1.;
+    }
+}
+
+bool MapMachine::exchange_edit_work(std::span<const double> work,std::span<double> result) {
+    if (!edit_machine) return false;
+    std::array<uint64_t,edit_inputs.size()> storage{};
+    auto handles=std::span(storage).first(work.size());
+    for (std::size_t i=0;i<work.size();++i) handles[i]=tensor(NODUS_DTYPE_F64,std::array{work[i]});
+    bool accepted=true;
+    for (std::size_t i=0;i<handles.size();++i)
+        accepted=nodus_headless_push_token(edit_machine.get(),edit_inputs[i],&handles[i],sizeof(handles[i])) && accepted;
+    const auto stepped=accepted && nodus_headless_step(edit_machine.get(),0.);
+    for (auto handle:handles) nodus_tensor_destroy(handle);
+    if (!stepped) return false;
+    for (std::size_t i=0;i<result.size();++i) {
+        uint64_t handle{};
+        std::size_t bytes{};
+        if (!nodus_headless_pull_token(edit_machine.get(),edit_outputs[i],&handle,sizeof(handle),&bytes) ||
+            bytes!=sizeof(handle)) return false;
+        const auto read=nodus_tensor_read(handle,0,&result[i],sizeof(double));
+        nodus_tensor_destroy(handle);
+        if (read!=sizeof(double) || !std::isfinite(result[i])) return false;
+    }
+    return true;
+}
+
+std::optional<MapMachine::EditResult> MapMachine::edit_property(const EditWork& work) {
+    EditResult result{};
+    if (!excavation_ports) {
+        if (!exchange_edit_work(work,result)) return {};
+        return result;
+    }
+    std::array<double,edit_inputs.size()> request{};
+    std::ranges::copy(work,request.begin());
+    std::array<double,edit_outputs.size()> response{};
+    if (!exchange_edit_work(request,response)) return {};
+    std::ranges::copy(std::span(response).first(result.size()),result.begin());
+    return result;
+}
+
+std::optional<MapMachine::SoilResult> MapMachine::edit_soil(const std::array<double,6>& work) {
+    if (!excavation_card) return {};
+    std::array<double,edit_inputs.size()> request{};
+    std::ranges::copy(work,request.begin()+EditWork{}.size());
+    std::array<double,edit_outputs.size()> result{};
+    if (!exchange_edit_work(request,result) || result.back()!=1.) return {};
+    return SoilResult{result[4],result[5],result[6],result[7],result[8]};
+}
+
+bool MapMachine::mounted_room_edit_card(std::size_t item) const {
+    const auto board=socketed_boards.find(edit_clearance_board);
+    return board!=socketed_boards.end() && board->second.seat &&
+           installed_panel_boards()[*board->second.seat]==item+1;
+}
+
+bool MapMachine::save_socketed_cards(const std::filesystem::path& folder) const {
+    const auto path=folder/"room-edit-card.txt", pending=folder/"room-edit-card.txt.tmp";
+    if (socketed_boards.empty()) return true;
+    const auto installed=installed_panel_boards();
+    std::vector<std::size_t> cards;
+    for (const auto& [_,board]:socketed_boards)
+        if (board.seat && installed[*board.seat] && programmed_chip(installed[*board.seat]-1))
+            cards.push_back(installed[*board.seat]-1);
+    std::error_code error;
+    if (cards.empty()) {
+        std::filesystem::remove(path,error);
+        return !error;
+    }
+    std::ranges::sort(cards);
+    std::ofstream file(pending);
+    file << "studio-socketed-cards-v2\n";
+    for (const auto index:cards) {
+        const auto& product=*programmed_chip(index);
+        file << std::quoted(product.board) << ' ' << std::quoted(product.label) << ' '
+             << product.job << ' ' << product.site << ' ' << std::quoted(product.receipt.string()) << '\n';
+    }
+    file.close();
+    if (!file) return false;
+    std::filesystem::rename(pending,path,error);
+    return !error;
+}
+
+std::vector<MapMachine::ProgrammedPickup> MapMachine::saved_socketed_cards(const std::filesystem::path& folder) const {
+    std::ifstream file(folder/"room-edit-card.txt");
+    std::string schema;
+    if (!(file>>schema)) return {};
+    std::vector<ProgrammedPickup> cards;
+    std::set<std::string> placed;
+    const auto append=[&](const std::string& board,const std::string& label,uint64_t job,int site,const std::string& receipt) {
+        const auto found=socketed_boards.find(board);
+        if (found!=socketed_boards.end() && found->second.seat && job && programmer.sockets.contains(site) &&
+            std::filesystem::is_regular_file(receipt) && placed.insert(board).second)
+            cards.push_back({job,site,programmer.sockets.at(site).part,label,board,receipt});
+    };
+    if (schema=="studio-room-edit-card-v1") {
+        uint64_t job{};
+        int site{};
+        std::string receipt;
+        if (file>>job>>site>>std::quoted(receipt)) append(edit_clearance_board,"Room edit card",job,site,receipt);
+    } else if (schema=="studio-socketed-cards-v2") {
+        std::string board,label,receipt;
+        uint64_t job{};
+        int site{};
+        while (file>>std::quoted(board)>>std::quoted(label)>>job>>site>>std::quoted(receipt))
+            append(board,label,job,site,receipt);
+    }
+    return cards;
+}
+
+static void adopt_saved_programmed_card(const MapMachine::ProgrammedPickup& product) {
+    const auto receipt=product.receipt.string();
+    const auto library=(product.receipt.parent_path()/"module_library").string();
+    char tool[1024]{};
+    if (!gp_turing_product_loaded_tool(receipt.c_str(),tool,sizeof(tool)) &&
+        !gp_turing_product_adopt_and_load(receipt.c_str(),NODUS_REPO_ROOT,library.c_str(),nullptr,
+                                          tool,sizeof(tool),nullptr,0))
+        throw std::runtime_error("Cannot adopt the saved "+product.label);
+}
+
+void MapMachine::stage_saved_card(const ProgrammedPickup& product) {
+    adopt_saved_programmed_card(product);
+    programmer.completed=product;
+}
+
+void MapMachine::register_restored_programmed_card(const ProgrammedPickup& product,std::size_t index,bool in_programmer) {
+    auto& socket=programmer.sockets.at(product.site);
+    if (!product.job || socket.part!=product.part || (in_programmer && socket.item))
+        throw std::runtime_error("Invalid saved programmer target");
+    adopt_saved_programmed_card(product);
+    const auto [entry,inserted]=programmer.products.emplace(index,product);
+    if (!inserted) throw std::runtime_error("Saved programmer card already registered");
+    try { append_inventory_pickup(index,product.board); }
+    catch (...) { programmer.products.erase(entry); throw; }
+    if (in_programmer) socket.item=index;
+}
+
+void MapMachine::register_restored_workpiece(std::size_t index,std::string revision) {
+    append_inventory_pickup(index,std::move(revision));
+}
+
+void MapMachine::reattach_restored_fabricator_pickup(const FabricatorPickup& pickup,std::size_t index) {
+    if (index>=inventory_items || !panel_order.offered || pickup.number!=*panel_order.offered ||
+        pickup.number<=*panel_order.pickup_after || inventory_revisions->at(index)!=pickup.revision)
+        throw std::runtime_error("Rebuilt property received a different Fabricator workpiece");
+    if (fabrication_output_ready(index)) live_pickups.insert_or_assign(index,pickup.number);
+    *panel_order.pickup_after=pickup.number;
+}
+
+void MapMachine::restore_saved_card_slot(std::size_t item) {
+    const auto& board=socketed_boards.at(programmer.products.at(item).board);
+    inventory_field("installed",inventory_items)[*board.seat]=item+1;
+    inventory_field("output_released",inventory_items)[item]=0;
+    refresh_socketed_boards(0.);
+}
+
+bool MapMachine::edit_clearance(double margin) {
+    EditWork work{};
+    work.back()=margin;
+    const auto result=edit_property(work);
+    return result && (*result)[3]>=1.-1e-8;
 }
 
 int MapMachine::collect_fabricator_output(std::size_t index) {
@@ -4121,6 +4522,19 @@ void MapMachine::restore_inventory_for_reload(const InventoryReload& state) {
             throw std::runtime_error("Cannot restore compute cable "+cable);
 }
 
+bool MapMachine::deposit_construction_part(std::size_t index) {
+    return inventory_request(8,static_cast<int64_t>(index))==1;
+}
+
+bool MapMachine::withdraw_construction_part(std::size_t index) {
+    return inventory_request(9,static_cast<int64_t>(index))==1;
+}
+
+void MapMachine::restore_construction_part(std::size_t index) {
+    if (index>=inventory_items) throw std::runtime_error("Unknown construction inventory part");
+    inventory_field("held_by",inventory_items)[index]=-1;
+}
+
 std::span<const int64_t> MapMachine::installed_panel_boards() const {
     return inventory_field("installed",inventory_items);
 }
@@ -4160,19 +4574,14 @@ bool MapMachine::ToneGenerator::request_mode(int mode) const {
 namespace {
 std::string_view power_room(std::string_view owner) { return owner.substr(0,owner.find('/')); }
 
-std::size_t power_field_bytes(NodusHeadlessGraph* graph,int module,const nodus::machine::MachineTable& design) {
-    std::set<std::string> fields;
-    for (const auto& law:design.stages) {
-        for (const auto* list:{&law.inputs,&law.outputs}) for (const auto& column:*list) {
-            const auto binding=law.bind.find(column.name);
-            fields.insert(binding==law.bind.end()?column.name:binding->second);
-        }
-    }
-    for (const auto& [name,_]:design.values) fields.insert(name);
-    for (const auto& [name,_]:design.vectors) fields.insert(name);
+std::size_t power_field_bytes(NodusHeadlessGraph* graph,int module,const std::string& schema) {
+    std::istringstream lines(schema);
     std::set<const void*> seen;
     std::size_t bytes=0;
-    for (const auto& name:fields) {
+    for (std::string line;std::getline(lines,line);) {
+        std::istringstream field(line);
+        std::string key,name;
+        if (!(field>>key>>name) || key!="field") continue;
         uint64_t count{};
         const char* type{};
         const auto* data=nodus_headless_module_object_field(graph,module,name.c_str(),&count,&type);
@@ -4186,6 +4595,149 @@ std::size_t power_field_bytes(NodusHeadlessGraph* graph,int module,const nodus::
 }
 }
 
+void MapMachine::boot_learning(NodusHeadlessGraph* house,const std::filesystem::path& folder) {
+    if (nn.product.empty()) return;
+    nodus::machine::MachineTable design;
+    std::string error;
+    if (!nodus::machine::read_machine_table(packaged_file(folder,nn.product).string(),design,&error))
+        throw std::runtime_error(nn.owner+": "+error);
+    for (const auto* name:{"learning","inference_x","training_x","training_target",
+                           "prediction","weight_updates.weight","weight_updates.bias"})
+        if (nodus::machine::machine_contact(design,name)<0)
+            throw std::runtime_error(nn.owner+": missing "+name);
+    if (design.inputs.size()!=4 || design.outputs.size()!=3 ||
+        design.vectors.at("weight").size()!=6 || design.vectors.at("bias").size()!=2)
+        throw std::runtime_error("Learning rack needs the certified 3x2 carrier");
+    std::ranges::copy(design.vectors.at("weight"),nn.weights.begin());
+    std::ranges::copy(design.vectors.at("bias"),nn.bias.begin());
+    for (auto suffix:{".feed.write",".feed.read"}) {
+        const auto name="nodus.machine."+design.machine+suffix;
+        if (!tool_registry_global().find(name)) tone_tools.push_back(name);
+    }
+    if (!nodus::machine::register_machine_rows(design,&error)) throw std::runtime_error(nn.owner+": "+error);
+    nn.graph=add_canvas(house,nn.owner.substr(0,nn.owner.rfind('/')),empty_canvas);
+    const auto module=nodus::machine::add_machine_table(nn.graph,design,nn.owner,{},&error);
+    if (module<0 || !nodus_headless_set_module_empty_input(nn.graph,module,1))
+        throw std::runtime_error("Cannot mount "+nn.owner+": "+error);
+    const NodusHeadlessFifoConfig fifo{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    for (const auto& [name,field]:design.inputs)
+        if (!nodus_headless_declare_input_port_ex(nn.graph,name.c_str(),module,
+                nodus::machine::machine_contact(design,name),&fifo))
+            throw std::runtime_error("Cannot connect learning input "+name);
+    for (const auto& [name,field]:design.outputs)
+        if (!nodus_headless_declare_output_port_ex(nn.graph,name.c_str(),module,
+                nodus::machine::machine_contact(design,name),&fifo,1))
+            throw std::runtime_error("Cannot connect learning output "+name);
+}
+
+bool MapMachine::learning_ready() const {
+    if (!nn.graph || nn.seats.size()!=4) return false;
+    const auto installed=installed_panel_boards();
+    for (const auto& [name,index]:nn.seats)
+        if (index>=installed.size() || installed[index]<=0) return false;
+    return true;
+}
+
+bool MapMachine::learning_batch(bool first) {
+    const auto response=stock_command(first?"dataset load":"dataset next");
+    std::istringstream data(response);
+    std::string status;
+    data>>status;
+    if (status!="OK") {
+        nn.status=response=="END"?"Dataset complete":response;
+        return false;
+    }
+    std::string hex;
+    if (!(data>>hex) || hex.size()!=16*(nn.x.size()+nn.target.size()))
+        throw std::runtime_error("Invalid dataset reply length");
+    std::size_t at{};
+    const auto read=[&](double& value) {
+        std::uint64_t bits{};
+        const auto* begin=hex.data()+at;
+        const auto parsed=std::from_chars(begin,begin+16,bits,16);
+        value=std::bit_cast<double>(bits);
+        if (parsed.ec!=std::errc{} || parsed.ptr!=begin+16 || !std::isfinite(value))
+            throw std::runtime_error("Invalid dataset value");
+        at+=16;
+    };
+    for (auto& v:nn.x) read(v);
+    for (auto& v:nn.target) read(v);
+    return true;
+}
+
+std::string MapMachine::learning_control(std::string_view action) {
+    if (!nn.graph) return "No learning rack";
+    if (action=="learn" && nn.enabled) {
+        nn.enabled=false;
+        return nn.status="Learning off";
+    }
+    if (nn.pending) return "Waiting for the current batch";
+    if (action=="load") {
+        nn.loaded=nn.enabled=nn.request=false;
+        try { nn.loaded=learning_batch(true); }
+        catch (const std::exception& e) { return nn.status=e.what(); }
+        if (!nn.loaded) return nn.status;
+        nn.request=true;
+        return nn.status="Dataset loaded from drive. Learning off";
+    }
+    if (!learning_ready()) return "Seat FORWARD, BACKWARD, LOSS and OPTIMIZER";
+    if (!nn.loaded) return "Press LOAD on DATASET";
+    nn.enabled=true;
+    return nn.status="Learning on";
+}
+
+void MapMachine::feed_learning() {
+    if (!nn.graph || nn.pending || !nn.loaded || (!nn.enabled && !nn.request)) return;
+    if (!learning_ready()) { nn.enabled=false; return; }
+    nn.training=nn.enabled;
+    nn.request=false;
+    const double gate=nn.training?1.:0.;
+    const auto send=[&](int i,const char* name,const double* values,std::uint64_t count) {
+        auto& id=nn.inputs[i];
+        id=nodus_headless_tensor_create(NODUS_DTYPE_F64,1,&count);
+        const auto bytes=count*sizeof(double);
+        if (!id || nodus_headless_tensor_write(id,0,values,bytes)!=bytes ||
+            !nodus_headless_push_token(nn.graph,name,&id,sizeof(id)))
+            throw std::runtime_error(std::string("Cannot publish learning input ")+name);
+    };
+    send(0,"learning",&gate,1);
+    send(1,"inference_x",nn.x.data(),6);
+    send(2,"training_x",nn.x.data(),nn.x.size());
+    send(3,"training_target",nn.target.data(),nn.target.size());
+    nn.pending=7;
+}
+
+void MapMachine::receive_learning() {
+    if (!nn.pending) return;
+    const auto receive=[&](unsigned bit,const char* name,auto& values) {
+        if (!(nn.pending&bit)) return;
+        std::uint64_t id{};
+        std::size_t got{};
+        if (!nodus_headless_pull_token(nn.graph,name,&id,sizeof(id),&got)) return;
+        const auto bytes=values.size()*sizeof(double);
+        if (got!=sizeof(id) || !id) throw std::runtime_error("Invalid learning tensor handle");
+        const auto read=nodus_headless_tensor_read(id,0,values.data(),bytes);
+        nodus_headless_tensor_destroy(id);
+        if (read!=bytes) throw std::runtime_error(std::string("Short learning tensor on ")+name);
+        nn.pending&=~bit;
+    };
+    receive(1,"prediction",nn.prediction);
+    receive(2,"weight_updates.weight",nn.weights);
+    receive(4,"weight_updates.bias",nn.bias);
+    if (nn.pending) return;
+    for (auto& id:nn.inputs) { nodus_headless_tensor_destroy(id); id=0; }
+    if (!nn.training) { ++nn.inferences; return; }
+    ++nn.updates;
+    if (!nn.enabled) return;
+    try {
+        if (!learning_batch(false) && (nn.status!="Dataset complete" || !learning_batch(true)))
+            nn.loaded=nn.enabled=false;
+    } catch (const std::exception& e) {
+        nn.status=e.what();
+        nn.loaded=nn.enabled=false;
+    }
+}
+
 void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
     std::map<std::string, NodusHeadlessGraph*> racks;
     std::map<std::string, nodus::machine::MachineTable> products;
@@ -4197,15 +4749,27 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
         auto [product, loaded] = products.try_emplace(tone.product);
         const auto& table = product->second;
         std::string error;
-        if (loaded && (!nodus::machine::read_machine_table(packaged_file(folder,tone.product).string(),product->second,&error) ||
-                       !nodus::machine::register_machine_rows(table,&error)))
-            throw std::runtime_error(tone.board + ": " + error);
+        if (loaded) {
+            if (!nodus::machine::read_machine_table(packaged_file(folder,tone.product).string(),product->second,&error))
+                throw std::runtime_error(tone.board + ": " + error);
+            // Machine-table rows live in the process registry. Editions reopen in this same process.
+            const auto prefix="nodus.machine."+table.machine;
+            const auto remember=[&](const std::string& name) {
+                if (!tool_registry_global().find(name)) tone_tools.push_back(name);
+            };
+            remember(prefix+".feed.write");
+            remember(prefix+".feed.read");
+            if (!table.previous.empty()) remember(prefix+".feed.previous");
+            for (const auto& stage:table.stages) if (stage.receipt.empty()) remember(prefix+"."+stage.name);
+            if (!nodus::machine::register_machine_rows(table,&error))
+                throw std::runtime_error(tone.board + ": " + error);
+        }
 
         tone.graph = canvas;
         tone.table = nodus::machine::add_machine_table(canvas,table,tone.board,{},&error);
         if (tone.table < 0 || !nodus_headless_set_module_empty_input(canvas,tone.table,1))
             throw std::runtime_error("Cannot mount " + tone.board + ": " + error);
-        tone.field_bytes=power_field_bytes(canvas,tone.table,table);
+        tone.power.field_bytes=power_field_bytes(canvas,tone.table,table.class_text);
         for (const auto& [pin, control] : tone.controls)
             if (!tone.scalar(control.field)) throw std::runtime_error(tone.board + ": no field for " + pin);
         const auto* dt = tone.scalar("dt");
@@ -4228,8 +4792,14 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
 void MapMachine::feed_tones(double dt) {
     for (auto& [owner, tone] : tones) {
         if (!tone_powered(owner)) continue;
-        if (house_power_) if (const auto volts=house_power_->rack_volts(owner))
-            if (auto* inlet=tone.scalar("mains_inlet_v")) *inlet=*volts;
+        if (house_power_) {
+            const auto rack_room=house_power_->rack_room(owner);
+            const auto room=rack_room.empty()?power_room(owner):rack_room;
+            if (auto* inlet=tone.scalar("mains_inlet_v"))
+                *inlet=house_power_->rack_volts(owner).value_or(house_power_->volts_in(room));
+            if (const auto* supply=house_power_->transformer_for(room))
+                if (auto* inlet=tone.scalar("analog_supply_v")) *inlet=supply->secondary_v;
+        }
         tone.elapsed += dt;
         while (tone.elapsed >= tone.period) {
             for (; tone.next_input < tone.inputs.size(); ++tone.next_input) {
@@ -4255,6 +4825,11 @@ std::span<double> MapMachine::SocketedBoard::field(const char* name) const {
     return {data,static_cast<std::size_t>(count)};
 }
 
+static bool self_powered_socket(std::string_view name) {
+    return name.starts_with("pond-") || name.starts_with("weather-") || name.starts_with("structure-") ||
+           name=="soil-wheelbarrow";
+}
+
 void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder) {
     std::map<std::string,NodusHeadlessGraph*> racks;
     for (auto& [identity,board] : socketed_boards) {
@@ -4267,7 +4842,8 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         if (!nodus::machine::read_machine_table(packaged_file(folder,board.product).string(),board.design,&error) ||
             (board.table = nodus::machine::add_socketed_machine_table(graph,board.design,identity,&error)) < 0)
             throw std::runtime_error(identity + ": " + error);
-        board.field_bytes=power_field_bytes(graph,board.table,board.design);
+        board.power.field_bytes=power_field_bytes(graph,board.table,board.design.class_text);
+        if (identity==edit_clearance_board || self_powered_socket(board.design.machine)) continue;
         for (const auto* field : {"dt","level","mode","reset","output_v"})
             if (board.field(field).empty()) throw std::runtime_error(identity + ": missing board field " + field);
     }
@@ -4289,23 +4865,99 @@ void MapMachine::refresh_socketed_boards(double dt) {
         const auto* supply=house_power_?house_power_->transformer_for(studio_lights?"photo_studio":room):nullptr;
         const double mains=house_power_?house_power_->rack_volts(owner).value_or(
             studio_lights?house_power_->volts_at("studio-lighting"):house_power_->volts_in(room)):120.;
-        if (board.seat && installed[*board.seat] && !owners[*board.chassis] && bench != board.chassis &&
-            plugged && mains>=85. && (!supply || supply->secondary_v>=8.)) active = installed[*board.seat]-1;
+        if (board.seat && installed[*board.seat] &&
+            (!board.chassis || (!owners[*board.chassis] && bench!=board.chassis)) &&
+            (self_powered_socket(board.design.machine) || (plugged && mains>=85. && (!supply || supply->secondary_v>=8.))))
+            active=installed[*board.seat]-1;
         if (active != board.active_chip) {
             const auto* product = active ? programmed_chip(*active) : nullptr;
             if (active && (!product || product->board != identity)) throw std::runtime_error("Wrong chip fitted to " + identity);
             std::string error;
-            if (!nodus::machine::bind_machine_socket(board.graph,board.table,board.design,
-                                                     product ? product->receipt.string() : std::string{},&error))
+            if (identity==edit_clearance_board)
+                mount_edit_card(board.design,product ? product->receipt : std::filesystem::path{});
+            else if (!nodus::machine::bind_machine_socket(board.graph,board.table,board.design,
+                                                          product ? product->receipt.string() : std::string{},&error))
                 throw std::runtime_error(identity + ": " + error);
             board.active_chip = active;
         }
-        if (active) {
+        if (active && identity!=edit_clearance_board) {
             std::ranges::fill(board.field("dt"),dt);
-            if (house_power_) std::ranges::fill(board.field("line_v"),mains);
+            if (house_power_) {
+                std::ranges::fill(board.field("mains_inlet_v"),mains);
+                const auto line=board.design.machine=="dimmer-pack" && !studio_lights?
+                    house_power_->volts_at("studio-lighting"):mains;
+                std::ranges::fill(board.field("line_v"),line);
+            }
             if (supply) std::ranges::fill(board.field("analog_supply_v"),supply->secondary_v);
         }
     }
+}
+
+std::optional<double> MapMachine::pond_card_output(std::string_view identity,std::span<const double> work) {
+    std::array<double,1> result{};
+    if (!socket_card_outputs(identity,work,result)) return {};
+    return result.front();
+}
+
+bool MapMachine::socket_card_active(std::string_view identity) const {
+    const auto found=socketed_boards.find(identity);
+    return found!=socketed_boards.end() && found->second.active_chip.has_value();
+}
+
+bool MapMachine::socket_card_outputs(std::string_view identity,std::span<const double> work,
+                                     std::span<double> outputs) {
+    const auto found=socketed_boards.find(identity);
+    if (found==socketed_boards.end() || !found->second.active_chip) return false;
+    const auto& board=found->second;
+    if (!self_powered_socket(board.design.machine) || board.design.inputs.size()!=work.size() ||
+        board.design.outputs.size()!=outputs.size()) return false;
+    for (std::size_t i=0;i<work.size();++i) {
+        const auto field=board.field(board.design.inputs[i].second.c_str());
+        if (field.empty()) return false;
+        field[0]=work[i];
+    }
+    if (!nodus_headless_step(root.get(),0.)) return false;
+    for (std::size_t i=0;i<outputs.size();++i) {
+        const auto field=board.field(board.design.outputs[i].second.c_str());
+        if (field.empty() || !std::isfinite(field[0])) return false;
+        outputs[i]=field[0];
+    }
+    return true;
+}
+
+std::string MapMachine::next_pond_clock_source(const std::string& current) const {
+    const auto next=current.empty() || !tones.contains(current)?tones.begin():tones.upper_bound(current);
+    return next==tones.end()?std::string{}:next->first;
+}
+
+void MapMachine::unplug_pond_clock() {
+    if (!pond_clock_wire) return;
+    pond_clock_wire.reset();
+    pond_clock_source.clear();
+    tool_registry_global().unregister_tool(music_clock_out);
+    tool_registry_global().unregister_tool(pond_clock_in);
+}
+
+std::optional<double> MapMachine::pond_clock_hz(const std::string& source) {
+    if (pond_clock_source!=source) unplug_pond_clock();
+    if (!tones.contains(source) || !tone_powered(source) || !tone_panel_connected(source)) return {};
+    const auto frequency=tone_frequency(source);
+    if (!frequency || !std::isfinite(*frequency) || *frequency<=0.) return {};
+    if (!pond_clock_wire) {
+        pond_clock_wire.reset(nodus_headless_create());
+        if (!pond_clock_wire || !wire_signal_pair(pond_clock_wire.get(),music_clock_out,pond_clock_in,
+                                                tones.at(source).board+"/clock_out",pond_clock_terminal)) {
+            unplug_pond_clock();
+            return {};
+        }
+        pond_clock_source=source;
+    }
+    auto delivered=*frequency;
+    if (!exchange_signal(pond_clock_wire.get(),&delivered,sizeof(delivered),SignalKind::clock)) {
+        unplug_pond_clock();
+        return {};
+    }
+    return delivered;
 }
 
 bool MapMachine::dimmer_control(std::string_view owner,std::string_view pin,int steps) {
@@ -4395,15 +5047,15 @@ void MapMachine::sample_house_power() {
         if (!unit || !board.graph) return;
         samples[board.graph] |= unit->timing;
         auto& metrics=readings[std::string(room)];
-        if (present) metrics[1]+=double(board.field_bytes);
+        if (present) metrics[1]+=double(board.power.field_bytes);
         uint64_t count{};
         double total{};
         const bool measured=unit->timing &&
             nodus_headless_get_module_timing(board.graph,board.table,&count,&total);
-        if (measured && board.timing_sampled && present && elapsed>0.)
-            metrics[0]+=std::max(0.,total-board.timed_seconds)/elapsed;
-        board.timed_seconds=total;
-        board.timing_sampled=measured;
+        if (measured && board.power.timing_sampled && present && elapsed>0.)
+            metrics[0]+=std::max(0.,total-board.power.timed_seconds)/elapsed;
+        board.power.timed_seconds=total;
+        board.power.timing_sampled=measured;
     };
     for (auto& [owner,tone]:tones) {
         const auto rack_room=house_power_->rack_room(owner);
@@ -4417,6 +5069,15 @@ void MapMachine::sample_house_power() {
         const auto room=rack_room.empty()?power_room(owner):rack_room;
         add(board,room=="dark_studio"?"photo_studio":room,board.active_chip.has_value());
     }
+    const auto sample_fabricator=[&](auto& card,std::string_view part) {
+        const auto owner=part.substr(0,part.rfind('/'));
+        const auto rack_room=house_power_->rack_room(owner);
+        const auto room=rack_room.empty()?power_room(owner):rack_room;
+        const auto mains=house_power_->rack_volts(owner).value_or(house_power_->volts_in(room));
+        add(card,room,mains>=85.);
+    };
+    for (auto& [part,card]:sheet_motion) sample_fabricator(card,part);
+    if (panel_order.graph) sample_fabricator(panel_order,panel_order.board);
     for (const auto& [room,metrics]:readings) house_power_->sample_transformer(room,metrics[0],metrics[1]);
     for (const auto& [graph,enabled]:samples) {
         bool& timing=power_timing_[graph];
@@ -4595,20 +5256,14 @@ void MapMachine::SheetMotion::load_job(std::size_t index) const {
     std::memcpy(field<uint8_t>("pos","uint8").data(),origin.data(),origin.size());
 }
 
-static std::string load_board_row(const std::filesystem::path& abi_path, const std::string& board) {
-    const auto library = abi_path.parent_path() / "module_library";
+static std::string load_board_row(const std::filesystem::path& abi_path, const std::string& board,
+                                  bool isolate_build=false) {
+    auto library=abi_path.parent_path()/"module_library";
+    if (isolate_build) library/=abi_path.filename();
     nodus::python_row::Descriptor abi;
     std::string error;
     if (!nodus::python_row::read_descriptor(abi_path.string(),&abi,&error))
         throw std::runtime_error(board + ": " + error);
-#ifdef _WIN32
-    constexpr const char* suffix = ".dll";
-#elif defined(__APPLE__)
-    constexpr const char* suffix = ".dylib";
-#else
-    constexpr const char* suffix = ".so";
-#endif
-    const auto binary = library / "bin" / (abi.module_name + "_cpython" + suffix);
     const auto sources = library / "source/tools";
     const auto retained = sources / (abi.module_name + ".py");
     nodus::python_row::Descriptor deployed;
@@ -4617,8 +5272,7 @@ static std::string load_board_row(const std::filesystem::path& abi_path, const s
         (sources / (abi.module_name + ".pyabi")).string(),&deployed,nullptr) &&
         std::filesystem::equivalent(std::filesystem::u8path(deployed.source_path),retained,path_error);
     char tool[1024]{};
-    if (!(installed_source && std::filesystem::is_regular_file(binary) &&
-          gp_plugin_load_from_path(binary.string().c_str(),tool,sizeof(tool)))) {
+    if (!(installed_source && load_packaged_tool(library,abi.module_name + "_cpython",tool,sizeof(tool)))) {
         GP_PythonRowDeploymentReport report{};
         if (!nodus_headless_deploy_python_row(abi_path.string().c_str(),"cpython",nullptr,nullptr,nullptr,nullptr,
                 NODUS_REPO_ROOT,library.string().c_str(),&report,tool,sizeof(tool),nullptr,0,nullptr,0))
@@ -4636,6 +5290,7 @@ void MapMachine::boot_panel_order(NodusHeadlessGraph* house, const std::filesyst
     if (panel_order.table < 0 || !nodus_headless_set_module_class(panel_order.graph,panel_order.table,schema.c_str()) ||
         nodus_headless_bind_plugin_tool(panel_order.graph,panel_order.table,tool.c_str()) < 0)
         throw std::runtime_error("Cannot boot the placed Fabricator Server panel order card");
+    panel_order.power.field_bytes=power_field_bytes(panel_order.graph,panel_order.table,schema);
     const auto copy = [&](const char* name, std::string_view text) {
         auto field = panel_order.field(name);
         if (text.size() >= field.size()) throw std::runtime_error(std::string("Fabricator order field too small: ")+name);
@@ -4695,6 +5350,7 @@ void MapMachine::boot_sheet_motion(NodusHeadlessGraph* house, const std::filesys
         if (card.table < 0 || !nodus_headless_set_module_class(card.graph,card.table,table_class.c_str()) ||
             nodus_headless_bind_plugin_tool(card.graph,card.table,card.tool.c_str()) < 0)
             throw std::runtime_error("Cannot boot the placed sheet motion card " + board);
+        card.power.field_bytes=power_field_bytes(card.graph,card.table,table_class);
         if (card.jobs.empty() || (!card.source.empty() &&
             (card.source == board || !sheet_motion.contains(card.source))))
             throw std::runtime_error("Invalid prepared job for " + board);
@@ -4771,7 +5427,7 @@ void MapMachine::boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,c
     std::array<int,2> radios{};
     for (std::size_t i = 0; i < radios.size(); ++i) {
         const auto& [board,descriptor] = wifi.boards[i];
-        wifi.firmware[i] = load_board_row(packaged_file(folder,descriptor),board);
+        wifi.firmware[i] = load_board_row(packaged_file(folder,descriptor),board,true);
         const auto table = add_table(wifi.graph,board);
         if (table < 0 || !nodus_headless_set_module_stack_contract(wifi.graph,table,1) ||
             !nodus_headless_set_module_empty_input(wifi.graph,table,1))
@@ -4786,7 +5442,7 @@ void MapMachine::boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,c
     wifi.radio = {radios[0],1,radios[1],0};
     wifi.reply = {radios[1],1,port,to};
     if (!wifi.laser_descriptor.empty()) {
-        wifi.laser_firmware = load_board_row(packaged_file(folder,wifi.laser_descriptor),wifi.laser_owner);
+        wifi.laser_firmware = load_board_row(packaged_file(folder,wifi.laser_descriptor),wifi.laser_owner,true);
         const auto laser = add_table(wifi.graph,wifi.laser_owner+"/laser-engine");
         if (laser < 0 ||
             !nodus_headless_set_module_stack_contract(wifi.graph,laser,1) ||
@@ -5058,6 +5714,56 @@ void MapMachine::step_sheet_for_verification(double dt) {
     publish_sheet_motion();
 }
 
+void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
+    constexpr const char* sender="nodus.studio.terrain.geometry";
+    constexpr std::array<const char*,3> receivers{"nodus.studio.terrain.pond", "nodus.studio.terrain.irrigation",
+                                                  "nodus.studio.terrain.soil"};
+    terrain_canvas=add_canvas(house,"Terrain Geometry fibers",empty_canvas);
+    if (!nodus_headless_set_scheduler_mode(terrain_canvas,1))
+        throw std::runtime_error("Cannot schedule the terrain fibers");
+    const auto board=[&](const char* name,const std::string& placement,TerrainGeometryTool::Receive receive={}) {
+        if (!tool_registry_global().register_tool({name,name,ToolCaps::None,{},[name,receive=std::move(receive)] {
+            return ToolRegistry::Factory::result_type(new TerrainGeometryTool(name,receive),[](ITool* tool) { delete tool; });
+        }})) throw std::runtime_error("Cannot register the terrain geometry row");
+        terrain_tools.push_back(name);
+        const auto module=add_table(terrain_canvas,placement);
+        const auto row=nodus_headless_bind_plugin_tool(terrain_canvas,module,name);
+        if (row<0) throw std::runtime_error("Cannot bind the terrain row to "+placement);
+        return std::pair{module,row};
+    };
+    const auto wire=[&](GP_CanvasEdgeDesc ends,int slots) {
+        const auto edge=nodus_headless_add_edge(terrain_canvas,&ends,0);
+        NodusHeadlessFifoConfig fifo{sizeof(TerrainGeometry),slots,slots,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(terrain_canvas,edge,&fifo))
+            throw std::runtime_error("Cannot configure the terrain geometry FIFO");
+    };
+    const auto [geometry,source]=board(sender,terrain_geometry_board);
+    const auto ingress=nodus_headless_declare_canvas_port(terrain_canvas,"geometry-snapshot",1,1);
+    const auto root_module=nodus_headless_canvas_root_module(terrain_canvas);
+    if (ingress<0) throw std::runtime_error("Cannot expose the Geometry terrain output");
+    wire({root_module,ingress,geometry,board_port(source,0)},1);
+    for (std::size_t i=0;i<terrain_fibers.size();++i) {
+        auto& fiber=terrain_fibers[i];
+        if (fiber.receiver.empty()) continue;
+        const auto [receiver,row]=board(receivers[i],fiber.receiver,[this,i](const TerrainGeometry& frame) {
+            auto& latest=terrain_fibers[i].latest;
+            if (!latest || latest->revision<frame.revision) latest=frame;
+        });
+        wire({geometry,board_port(source,int(i)+1),receiver,board_port(row,0)},fiber.slots);
+    }
+}
+
+bool MapMachine::publish_terrain_geometry(const TerrainGeometry& geometry) {
+    return terrain_canvas && geometry.revision && geometry.spacing>0. && geometry.cells()>0 &&
+        geometry.cells()<=TerrainGeometry::max_cells &&
+        nodus_headless_canvas_port_publish(terrain_canvas,"geometry-snapshot",&geometry,sizeof(geometry));
+}
+
+const TerrainGeometry* MapMachine::terrain_geometry(TerrainReceiver receiver) const {
+    const auto& frame=terrain_fibers.at(std::size_t(receiver)).latest;
+    return frame?&*frame:nullptr;
+}
+
 void MapMachine::boot(const std::filesystem::path& folder) {
     if (machine.empty() || placement.empty() || chip.empty() || places.empty() || crossings.empty() ||
         service_port <= 0 || loopback.empty() || reads.empty())
@@ -5087,7 +5793,9 @@ void MapMachine::boot(const std::filesystem::path& folder) {
                    !tones.empty() || !socketed_boards.empty() || !sheet_motion.empty() || !programmer.board.empty() || !panel_order.board.empty()) ?
         add_canvas(root.get(), "House", empty_canvas) : root.get();
     house_canvas = house;
+    if (!terrain_geometry_board.empty()) boot_terrain_fibers(house);
     if (!curtain_library.empty()) curtain_library = packaged_file(folder,curtain_library).string();
+    boot_learning(house,folder);
     boot_tones(house,folder);
     boot_socketed_boards(house,folder);
     boot_sheet_motion(house,folder);
@@ -5371,7 +6079,7 @@ std::optional<std::array<double,8>> MapMachine::resident_receipt() {
     std::size_t size{};
     if (!resident_installed() ||
         !nodus_headless_canvas_port_consume(resident_rack.graph,"local_receipt",&result,sizeof(result),&size))
-        return std::nullopt;
+        return std::exchange(ai_resident_receipt,std::nullopt);
     if (size != sizeof(result)) throw std::runtime_error("Invalid Resident receipt");
     return result;
 }
@@ -5659,24 +6367,158 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     resident_rack.avatar_pose = avatar_pose;
     if (resident_installed()) project_resident(run_resident({}));
     walk_registered = tool_registry_global().register_tool({walk_tool, "Walk / Collide", ToolCaps::None, {}, [this,weak] {
-        WalkCollideTool::Resident resident;
+        WalkCollideTool::Resident resident,controller;
         if (resident_installed()) resident = [this](const auto& order) { return run_resident(order); };
+        if (resident && has_ai_receivers()) controller=[this](auto order) {
+            order[0]=++resident_rack.sequence;
+            const auto receipt=run_resident(order);
+            ai_resident_receipt=receipt;
+            return receipt;
+        };
         return std::unique_ptr<ITool, std::function<void(ITool*)>>(
-            new WalkCollideTool(weak,std::move(resident)), [](ITool* tool) { delete tool; });
+            new WalkCollideTool(weak,std::move(resident),std::move(controller)), [](ITool* tool) { delete tool; });
     }});
     if (!walk_registered) throw std::runtime_error("Cannot register Walk / Collide firmware");
     walk_table = add_table(canvas, walk_board);
     if (walk_table < 0 || !nodus_headless_set_module_class(canvas, walk_table, walk_schema))
         throw std::runtime_error("Cannot install the placed Walk / Collide board");
-    const auto row = nodus_headless_bind_plugin_tool(canvas, walk_table, walk_tool.c_str());
-    if (row < 0) throw std::runtime_error("Cannot bind the Walk / Collide firmware");
-    if (resident_installed()) wire_resident_walk(row);
+    const auto walk_row=nodus_headless_bind_plugin_tool(canvas,walk_table,walk_tool.c_str());
+    if (walk_row<0)
+        throw std::runtime_error("Cannot install the placed Walk / Collide board");
+    if (resident_installed()) wire_resident_walk(walk_row);
+    if (!walk_ai_board.empty()) {
+        if (has_ai_receivers() && !resident_installed())
+            throw std::runtime_error("The Game I/O AI receiver needs the independent Resident rack");
+        const SignalSink route=[this](GamePacket& bytes) {
+            WalkCommand command{};
+            std::memcpy(&command,bytes.data(),sizeof(command));
+            const AiMotion motion{command,has_ai_receivers() && !ai_receivers_swapped};
+            std::memcpy(bytes.data(),&motion,sizeof(motion));
+        };
+        ai_walk_registered=tool_registry_global().register_tool(
+            {ai_motion_tool,"AI control",ToolCaps::None,{},[route,split=has_ai_receivers()] {
+                return ToolRegistry::Factory::result_type(
+                    new GameEventTool(ai_motion_tool,ai_motion_bytes,split?SignalSink{}:route,
+                                      split?ai_motion_bytes:sizeof(AiMotion)),
+                                                          [](ITool* tool) { delete tool; });
+            }});
+        const auto ai_table=ai_walk_registered?add_table(canvas,walk_ai_board):-1;
+        const auto ai_row=ai_table<0?-1:nodus_headless_bind_plugin_tool(canvas,ai_table,ai_motion_tool);
+        if (ai_row<0) throw std::runtime_error("Cannot mount the AI control transmitter");
+        wire_control_input(canvas,ai_table,ai_row,0,ai_motion_port,ai_motion_bytes);
+        int sender=ai_table, output=board_port(ai_row,1);
+        if (has_ai_receivers()) {
+            ai_receiver_registered=tool_registry_global().register_tool(
+                {ai_receiver_tool,"Game I/O controller board",ToolCaps::None,{},[route] {
+                    return ToolRegistry::Factory::result_type(
+                        new GameEventTool(ai_receiver_tool,ai_motion_bytes,route,sizeof(AiMotion)),
+                        [](ITool* tool) { delete tool; });
+                }});
+            sender=ai_receiver_registered?add_table(canvas,walk_ai_receiver_board):-1;
+            const auto receiver=sender<0?-1:nodus_headless_bind_plugin_tool(canvas,sender,ai_receiver_tool);
+            if (receiver<0) throw std::runtime_error("Cannot mount the Game I/O AI receiver");
+            resident_wire(canvas,{ai_table,output,sender,board_port(receiver,0)},ai_motion_bytes);
+            output=board_port(receiver,1);
+        }
+        resident_wire(canvas,{sender,output,walk_table,board_port(walk_row,3)},sizeof(AiMotion));
+        uint64_t count{};
+        const char* type{};
+        ai_walk_sequence=static_cast<int64_t*>(nodus_headless_module_object_field(
+            canvas,walk_table,"ai_sequence",&count,&type));
+        if (!ai_walk_sequence)
+            throw std::runtime_error("Cannot connect the AI control fiber to Walk / Collide");
+    }
     if (walk({WalkOperation::stop})) return true;
     release_walk();
     return false;
 }
 
-std::optional<int> MapMachine::walk(const WalkCommand& command) {
+bool MapMachine::submit_ai_walk(const WalkCommand& command) {
+    const bool resident=has_ai_receivers() && !ai_receivers_swapped;
+    if (!ai_walk_sequence || !walk_world || (!resident && player_frozen())) return false;
+    if (command.operation!=WalkOperation::look && command.operation!=WalkOperation::walk
+        && command.operation!=WalkOperation::stop) return false;
+    if (!std::ranges::all_of(command.parameters,[](double value) { return std::isfinite(value); })) return false;
+    auto motion=command;
+    auto& args=motion.parameters;
+    if (motion.operation==WalkOperation::walk) {
+        args[0]=std::clamp(args[0],1./1000.,1./30.);
+        const auto length=std::max(1.,std::hypot(args[1],args[2]));
+        args[1]/=length;
+        args[2]/=length;
+        args[3]=std::clamp(std::floor(args[3]),0.,15.);
+    }
+    const auto before=*ai_walk_sequence;
+    if (!nodus_headless_canvas_port_publish(canvas,ai_motion_port,&motion,sizeof(motion))) return false;
+    for (int tick=0;tick<4 && before==*ai_walk_sequence;++tick)
+        if (!nodus_headless_step(root.get(),1./120.)) return false;
+    if (before==*ai_walk_sequence) return false;
+    if (!resident) update_event_view();
+    if (!resident && motion.operation==WalkOperation::walk)
+        observe(walk_world->position,walk_world->height(),args[0],true);
+    return true;
+}
+
+bool MapMachine::boot_game_io() {
+    game_io_graph.reset(nodus_headless_create());
+    return game_io_graph && wire_signal_pair(game_io_graph.get(),controller_input,event_dispatch,
+                                            game_io_part,"Game events",[this](GamePacket& packet) {
+        auto* payload=packet.data()+signal_header_bytes;
+        switch (static_cast<SignalKind>(packet[0])) {
+        case SignalKind::pose: {
+            ViewPose pose;
+            std::memcpy(&pose,payload,sizeof(pose));
+            event_view=pose;
+            break;
+        }
+        case SignalKind::popup: {
+            GamePopupOffers offered{};
+            std::memcpy(&offered,payload,sizeof(offered));
+            const auto selected=static_cast<GamePopupOffers>(preferred_popup(offered));
+            std::memcpy(payload,&selected,sizeof(selected));
+            break;
+        }
+        default: break;
+        }
+    });
+}
+
+bool MapMachine::route_game_event(void* event,std::size_t size) {
+    if (game_io_part.empty()) return true;
+    return (game_io_graph || boot_game_io()) &&
+        exchange_signal(game_io_graph.get(),event,size,SignalKind::controller);
+}
+
+GamePopup MapMachine::request_game_popup(GamePopupOffers offered) {
+    if (!offered || game_io_part.empty()) return preferred_popup(offered);
+    if (!(game_io_graph || boot_game_io()) ||
+        !exchange_signal(game_io_graph.get(),&offered,sizeof(offered),SignalKind::popup) ||
+        offered>=static_cast<GamePopupOffers>(GamePopup::none))
+        return GamePopup::none;
+    return static_cast<GamePopup>(offered);
+}
+
+void MapMachine::update_event_view() {
+    if (game_io_part.empty() || !walk_world) return;
+    ViewPose current{walk_world->eye(),walk_world->heading()};
+    if (event_view==current) return;
+    if (!(game_io_graph || boot_game_io()) ||
+        !exchange_signal(game_io_graph.get(),&current,sizeof(current),SignalKind::pose)) event_view.reset();
+}
+
+bool MapMachine::pond_fill_contact(bool closed) {
+    if (pond_float_endpoints[0].empty() || pond_float_endpoints[1].empty()) return false;
+    if (!pond_wire) {
+        pond_wire.reset(nodus_headless_create());
+        if (!pond_wire || !wire_signal_pair(pond_wire.get(),float_contact,fill_coil,
+                                            pond_float_endpoints[0],pond_float_endpoints[1]))
+            return false;
+    }
+    int64_t contact=closed;
+    return exchange_signal(pond_wire.get(),&contact,sizeof(contact)) && contact==1;
+}
+
+std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiver) {
     if (!walk_world) return std::nullopt;
     uint64_t count{};
     const char* storage{};
@@ -5685,12 +6527,32 @@ std::optional<int> MapMachine::walk(const WalkCommand& command) {
         nodus_headless_module_object_field(canvas, walk_table, "parameters", &count, &storage));
     auto* result = static_cast<int64_t*>(nodus_headless_module_object_field(canvas, walk_table, "result", &count, &storage));
     if (!op || !parameters || !result) throw std::runtime_error("Invalid Walk / Collide table object");
-    std::copy(command.parameters.begin(), command.parameters.end(), parameters);
-    *op = static_cast<int64_t>(command.operation);
+    auto action=command;
+    if (command.operation!=WalkOperation::doors && !route_game_event(&action,sizeof(action))) return {};
+    if (route_receiver && ai_receivers_swapped && (action.operation==WalkOperation::look ||
+        action.operation==WalkOperation::walk || action.operation==WalkOperation::use)) {
+        if (action.operation==WalkOperation::walk) {
+            auto& p=action.parameters;
+            const auto length=std::max(1.,std::hypot(p[1],p[2]));
+            p[1]/=length;
+            p[2]/=length;
+        }
+        if (!resident_submit(action)) return action.operation==WalkOperation::use?-1:0;
+        const auto sequence=resident_rack.sequence;
+        for (int tick=0;tick<4;++tick) {
+            if (!nodus_headless_step(root.get(),1./120.)) break;
+            while (auto receipt=resident_receipt())
+                if ((*receipt)[0]==sequence) return static_cast<int>((*receipt)[1]);
+        }
+        return action.operation==WalkOperation::use?-1:0;
+    }
+    std::copy(action.parameters.begin(),action.parameters.end(),parameters);
+    *op=static_cast<int64_t>(action.operation);
     const bool timed = command.operation == WalkOperation::walk || command.operation == WalkOperation::doors;
     const double dt = timed ? command.parameters[0] : 1. / 120.;
     refresh_socketed_boards(command.operation == WalkOperation::doors ? dt : 0.);
     if (command.operation == WalkOperation::doors) {
+        feed_learning();
         feed_curtain_cards(dt);
         feed_tones(dt);
         feed_sheet_motion(dt);
@@ -5701,6 +6563,7 @@ std::optional<int> MapMachine::walk(const WalkCommand& command) {
     nodus_headless_step(root.get(), dt);
     refresh_socketed_boards(0.);
     if (command.operation == WalkOperation::doors) {
+        receive_learning();
         receive_curtain_cards();
         if (panel_order.period) *panel_order.period = 0.;
         publish_sheet_motion();
@@ -5711,6 +6574,7 @@ std::optional<int> MapMachine::walk(const WalkCommand& command) {
         return std::nullopt;
     }
     ++walk_count;
+    if (command.operation!=WalkOperation::doors) update_event_view();
     if (command.operation == WalkOperation::walk)
         observe(walk_world->position, walk_world->height(), dt, true);
     return static_cast<int>(*result);
@@ -5958,15 +6822,18 @@ std::optional<double> MapMachine::hdr_position(std::string_view action) const {
 }
 
 void MapMachine::idle(double dt) {
+    feed_learning();
     refresh_socketed_boards(dt);
     feed_tones(dt);
     feed_sheet_motion(dt);
     if (panel_order.period) *panel_order.period = dt;
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
-    if ((compute || blueprint_machine || !tones.empty() || !socketed_boards.empty() || !sheet_motion.empty() || programmer.acquired || panel_order.period) &&
+    if ((compute || blueprint_machine || terrain_canvas || !tones.empty() || !socketed_boards.empty() ||
+         !sheet_motion.empty() || programmer.acquired || panel_order.period) &&
         !nodus_headless_step(root.get(), dt))
         throw std::runtime_error("Cannot step the house canvas");
+    receive_learning();
     refresh_socketed_boards(0.);
     if (panel_order.period) *panel_order.period = 0.;
     publish_sheet_motion();
