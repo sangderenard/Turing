@@ -1164,6 +1164,11 @@ void main() {""")
                     int(bool(entry.get("override_socket"))),*offset)
             if entry.get("workpiece"):
                 add("inventory_workpiece", index, *entry["rest_origin"])
+            if stock := entry.get("construction_stock"):
+                add("inventory_construction_stock",index,quoted(stock["material"]),stock["count"],
+                    quoted(json.dumps(stock["fastener"]) if "fastener" in stock else ""))
+            if tool := entry.get("tool_profile"):
+                add("inventory_tool_profile",index,quoted(tool["kind"]),tool["head_standout_mm"])
             if entry.get("output_item") and entry.get("programmer_socket"):
                 add("inventory_programmer_socket",index,entry["programmer_socket"],indexes[entry["pickup_bin"]])
             elif entry.get("output_item"):
@@ -1312,6 +1317,10 @@ void main() {""")
                                 int("construction" in sheet))
                             for part in sheet.get("construction",{}).get("parts",()):
                                 add("paper_ghost_box",*part["at_m"],*part["half_m"])
+                            for material,count in sheet.get("construction",{}).get("materials",{}).items():
+                                add("paper_material",quoted(material),count)
+                            if fasteners := sheet.get("construction",{}).get("framing_fasteners"):
+                                add("paper_fasteners",fasteners)
     for index,pose,members in chassis_poses:
         poses = sorted({owners.setdefault(part,pose) for part in members})
         if pose in poses:

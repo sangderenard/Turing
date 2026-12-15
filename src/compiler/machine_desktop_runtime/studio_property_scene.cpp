@@ -364,6 +364,33 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (!(row >> center >> half) || std::ranges::any_of(half,[](double value) { return !(value > 0.); }))
                 throw std::runtime_error("Invalid build sheet part");
         }
+        else if (key == "paper_material") {
+            std::string material;
+            int count{};
+            if (paper_sheets.empty() || !paper_sheets.back().construction ||
+                !(row >> std::quoted(material) >> count) || count <= 0 ||
+                !paper_sheets.back().materials.emplace(material,count).second)
+                throw std::runtime_error("Invalid build sheet material");
+        }
+        else if (key == "paper_fasteners") {
+            if (paper_sheets.empty() || !paper_sheets.back().construction ||
+                !(row >> paper_sheets.back().framing_fasteners) || paper_sheets.back().framing_fasteners <= 0)
+                throw std::runtime_error("Invalid build sheet fastening schedule");
+        }
+        else if (key == "inventory_construction_stock") {
+            std::size_t index{};
+            if (!(row >> index) || index >= inventory_parts.size() ||
+                !(row >> std::quoted(inventory_parts[index].construction_material) >>
+                          inventory_parts[index].construction_count) || inventory_parts[index].construction_count <= 0)
+                throw std::runtime_error("Invalid construction stock");
+            row >> std::quoted(inventory_parts[index].construction_fastener);
+        }
+        else if (key == "inventory_tool_profile") {
+            std::size_t index{};
+            if (!(row >> index) || index >= inventory_parts.size() || !inventory_parts[index].tool ||
+                !(row >> std::quoted(inventory_parts[index].tool_profile) >> inventory_parts[index].tool_head_standout_mm))
+                throw std::runtime_error("Invalid inventory tool profile");
+        }
         else if (key == "inventory_workbench") {
             Vec mount;
             if (!(row >> mount)) throw std::runtime_error("Invalid workbench mount");
@@ -1730,7 +1757,10 @@ void Scene::refresh_print_pickup() {
     while (const auto offer = map_machine->next_print_pickup()) {
         const auto& profile = inventory_parts.at(offer->part);
         InventoryPart part;
-        part.identity = profile.identity + "/print/" + std::to_string(offer->serial);
+        auto serial = offer->serial;
+        do {
+            part.identity = profile.identity + "/print/" + std::to_string(serial++);
+        } while (std::ranges::find(inventory_parts,part.identity,&InventoryPart::identity) != inventory_parts.end());
         part.label = profile.label;
         part.pose = -1;
         part.output_item = true;
@@ -2058,7 +2088,7 @@ bool Scene::use_inventory_part(bool precise) {
         } else if (part.workpiece) {
             inventory_feedback = part.label + " carried";
         } else if (part.lead) inventory_feedback = part.label + " disconnected";
-        else inventory_feedback = part.tool ? "Driver picked up" : "Screw removed";
+        else inventory_feedback = part.tool ? part.label+" picked up" : "Screw removed";
     } else if (result == 2) {
         sync_inventory_poses();
         if (part.override_socket) {
@@ -2182,6 +2212,7 @@ std::string Scene::print_paper_sheet(std::size_t number) {
     paper.pose = -1;
     paper.output_item = true;
     paper.paper_document = sheet.document;
+    paper.construction_sheet = sheet.construction;
     paper.pickup_bin = std::size_t(tray-inventory_parts.begin());
     inventory_parts.reserve(inventory_parts.size()+1);
     using Result = MapMachine::PaperResult;
@@ -2199,6 +2230,241 @@ std::string Scene::print_paper_sheet(std::size_t number) {
     inventory_parts.push_back(std::move(paper));
     ++paper_serial;
     return "Printed "+sheet.label+". Pick it up at the office printer.";
+}
+
+const Scene::PaperSheet* Scene::equipped_wall_sheet() const {
+    if (!map_machine) return nullptr;
+    const auto selected = map_machine->inventory_selection();
+    const auto slots = map_machine->inventory_slots();
+    if (!selected || !slots[selected-1]) return nullptr;
+    const auto& item = inventory_parts.at(slots[selected-1]-1);
+    const auto sheet = std::ranges::find_if(paper_sheets,[&](const auto& paper) {
+        return paper.construction && !paper.boxes.empty() &&
+               (paper.document == item.paper_document || (item.construction_sheet && paper.label == item.label));
+    });
+    return sheet == paper_sheets.end() ? nullptr : &*sheet;
+}
+
+const Scene::PaperSheet* Scene::active_wall_sheet() const {
+    if (!wall_site) return nullptr;
+    const auto item = std::ranges::find(inventory_parts,wall_site->paper,&InventoryPart::identity);
+    if (item == inventory_parts.end()) return nullptr;
+    const auto sheet = std::ranges::find_if(paper_sheets,[&](const auto& paper) {
+        return paper.construction && paper.label == item->label;
+    });
+    return sheet == paper_sheets.end() ? nullptr : &*sheet;
+}
+
+std::optional<Scene::WallSheetPose> Scene::wall_sheet_pose(const PaperSheet& sheet) const {
+    const auto& world = walking();
+    const auto eye = world.eye();
+    const auto forward = heading();
+    if (forward[1] >= -.04 || std::hypot(forward[0],forward[2]) < .01) return {};
+    double distance = 5.;
+    for (const auto& floor : world.surfaces) {
+        const auto& pose = world.poses.at(floor.pose);
+        const Support flat{point(pose,floor.origin),direction(pose,floor.u),direction(pose,floor.v)};
+        const auto n = cross(flat.u,flat.v);
+        if (std::abs(n[1]) < .99*std::sqrt(dot(n,n))) continue;
+        const auto along = (flat.origin[1]-eye[1])/forward[1];
+        const auto hit = eye+forward*along;
+        if (along >= .40 && along < distance && flat.contains(hit[0],hit[2])) distance = along;
+    }
+    if (distance == 5.) return {};
+    const auto normal = unit(Vec{forward[0],0.,forward[2]});
+    const auto right = cross(Vec{0.,1.,0.},normal);
+    double width{};
+    for (const auto& [center,half] : sheet.boxes) width = std::max(width,center[0]+half[0]);
+    return WallSheetPose{eye+forward*distance-right*(width*.5),right,normal};
+}
+
+bool Scene::aimed_wall_sheet() const {
+    const auto* sheet = active_wall_sheet();
+    if (!sheet) return false;
+    const auto& pose = wall_site->pose;
+    const auto eye = walking().eye();
+    const auto forward = heading();
+    const auto along = dot(forward,pose.normal);
+    if (std::abs(along) < .01) return false;
+    const auto hit = dot(pose.origin-eye,pose.normal)/along;
+    if (hit < .05 || hit > 3.) return false;
+    const auto delta = eye+forward*hit-pose.origin;
+    double width{},height{};
+    for (const auto& [center,half] : sheet->boxes) {
+        width = std::max(width,center[0]+half[0]);
+        height = std::max(height,center[1]+half[1]);
+    }
+    const auto x = dot(delta,pose.right);
+    return x >= -.10 && x <= width+.10 && delta[1] >= -.10 && delta[1] <= height+.10;
+}
+
+bool Scene::use_wall_sheet(const std::filesystem::path& editions) {
+    if (!map_machine) return false;
+    const auto slot = map_machine->inventory_selection();
+    const auto item = slot ? map_machine->inventory_slots()[slot-1] : 0;
+    if (!wall_site) {
+        const auto* sheet = equipped_wall_sheet();
+        if (!sheet || sheet->materials.empty()) return false;
+        const auto pose = wall_sheet_pose(*sheet);
+        if (!pose) {
+            inventory_feedback = "Aim at a level floor to place this build sheet";
+            return true;
+        }
+        if (map_machine->hold_wall_site_item(item-1)) {
+            wall_site = WallSite{*pose,inventory_parts[item-1].identity,{},{},false};
+            inventory_feedback = "Wall sheet placed. Bring timber, finish and a fastener pack from the garden shed.";
+        }
+        return true;
+    }
+    if (!aimed_wall_sheet()) return false;
+    if (wall_site->building) return true;
+    const auto* sheet = active_wall_sheet();
+    const auto* part = item ? &inventory_parts.at(item-1) : nullptr;
+    if (part && !part->construction_fastener.empty()) {
+        if (!wall_site->fastener.empty() || part->construction_count < sheet->framing_fasteners) {
+            inventory_feedback = "This site takes one pack with enough fasteners for its framing schedule";
+            return true;
+        }
+        if (map_machine->hold_wall_site_item(item-1)) {
+            wall_site->stock.push_back(part->identity);
+            wall_site->fastener=part->construction_fastener;
+            sync_inventory_poses();
+            inventory_feedback=part->label+" delivered to the wall";
+        }
+        return true;
+    }
+    if (part && !part->construction_material.empty()) {
+        const auto& material = part->construction_material;
+        const auto needed = sheet->materials.find(material);
+        const int stored = wall_site->materials.contains(material) ? wall_site->materials.at(material) : 0;
+        if (needed == sheet->materials.end() || stored+part->construction_count > needed->second) {
+            inventory_feedback = "This sheet does not need that bundle";
+            return true;
+        }
+        if (map_machine->hold_wall_site_item(item-1)) {
+            wall_site->stock.push_back(part->identity);
+            wall_site->materials[material] = stored+part->construction_count;
+            sync_inventory_poses();
+            inventory_feedback = wall_site->materials == sheet->materials
+                ? "Frame stock ready. Fit the fastening tool to the selected fastener pack."
+                : part->label+" delivered to the wall";
+        }
+        return true;
+    }
+    if (wall_site->materials != sheet->materials) {
+        std::string outstanding = "Still needed";
+        for (const auto& [material,count] : sheet->materials) {
+            const int missing = count-(wall_site->materials.contains(material) ? wall_site->materials.at(material) : 0);
+            if (missing) outstanding += " · "+std::to_string(missing)+" "+material;
+        }
+        inventory_feedback = std::move(outstanding);
+        return true;
+    }
+    if (wall_site->fastener.empty()) {
+        inventory_feedback = "Bring a framing fastener pack to the sheet";
+        return true;
+    }
+    if (!part || !part->tool || part->tool_profile.empty()) {
+        inventory_feedback = "Equip a hammer, nailer or compatible screwdriver";
+        return true;
+    }
+    if (wall_press.active || wall_press.request != WallPress::Request::idle ||
+        !start_wall_authoring(editions)) {
+        inventory_feedback = "The house authoring worker is unavailable";
+        return true;
+    }
+    const auto& [origin,right,normal] = wall_site->pose;
+    std::ostringstream request;
+    request << std::setprecision(17) << "assemble {\"origin\":[" << origin[0] << ',' << origin[1] << ','
+            << origin[2] << "],\"yaw_deg\":" << std::atan2(normal[0],normal[2])*180/std::numbers::pi
+            << ",\"materials\":{";
+    bool comma=false;
+    for (const auto& [material,count] : wall_site->materials) {
+        if (std::exchange(comma,true)) request << ',';
+        request << std::quoted(material) << ':' << count;
+    }
+    request << "},\"fastener\":" << wall_site->fastener << ",\"tool\":" << std::quoted(part->tool_profile)
+            << ",\"head_standout_mm\":" << part->tool_head_standout_mm << ",\"joint\":{\"clamped\":"
+            << std::boolalpha << wall_site->clamped << ",\"glued\":" << wall_site->glued
+            << ",\"adhesive\":" << std::quoted(wall_site->adhesive) << ",\"clamp_pressure_pa\":"
+            << wall_site->clamp_pressure_pa << ",\"cure_seconds\":" << wall_site->cure_seconds << "}}\n";
+    const auto bytes = request.str();
+    auto* input = SDL_GetProcessInput(wall_press.process.get());
+    if (!input || SDL_WriteIO(input,bytes.data(),bytes.size()) != bytes.size()) {
+        wall_press.process.reset();
+        inventory_feedback = "Could not send the wall build order";
+        return true;
+    }
+    SDL_FlushIO(input);
+    wall_site->building = true;
+    wall_site->tool = part->identity;
+    wall_press.request = WallPress::Request::release;
+    wall_press.requested_at = SDL_GetTicks();
+    inventory_feedback = "Building the wall and preparing the next house edition";
+    return true;
+}
+
+std::string Scene::set_wall_joint(std::string_view settings) {
+    if (!wall_site || wall_site->building) return "Place a wall sheet before setting its joints";
+    bool clamped{}, glued{};
+    std::string adhesive;
+    double pressure{}, cure{};
+    std::istringstream input{std::string(settings)};
+    if (!(input >> clamped >> glued >> std::quoted(adhesive) >> pressure >> cure) ||
+        !std::isfinite(pressure) || pressure < 0 || !std::isfinite(cure) || cure < 0 ||
+        (!clamped && pressure) || (!glued && (cure || !adhesive.empty())) ||
+        adhesive.find_first_of("\r\n\t") != std::string::npos)
+        return "Use joint CLAMPED GLUED \"ADHESIVE\" PRESSURE_PA CURE_SECONDS with 0 or 1 for each flag";
+    wall_site->clamped = clamped;
+    wall_site->glued = glued;
+    wall_site->adhesive = std::move(adhesive);
+    wall_site->clamp_pressure_pa = pressure;
+    wall_site->cure_seconds = cure;
+    return "Saved clamp and glue properties for this wall";
+}
+
+std::string Scene::set_construction_fastener(std::string_view settings) {
+    if (!map_machine) return "The house inventory is unavailable";
+    const auto selected = map_machine->inventory_selection();
+    const auto index = selected ? map_machine->inventory_slots()[selected-1] : 0;
+    if (!index || inventory_parts.at(index-1).construction_fastener.empty())
+        return "Equip a fastener pack to assign its measured profile";
+    std::string drive,profile,collation;
+    std::array<double,7> dimensions{};
+    std::istringstream input{std::string(settings)};
+    if (!(input >> drive >> profile >> dimensions[0] >> dimensions[1] >> dimensions[2] >> dimensions[3] >>
+          dimensions[4] >> dimensions[5] >> dimensions[6] >> std::quoted(collation)))
+        return "Use fastener DRIVE PROFILE LENGTH DIA ROOT HEAD PROFILED PITCH POINT \"COLLATION\" (mm)";
+    const auto [length,diameter,root,head,profiled,pitch,point] = dimensions;
+    if (!std::ranges::all_of(dimensions,[](double d) { return std::isfinite(d) && d >= 0.; }) ||
+        (drive!="impact" && drive!="phillips") || (profile!="smooth" && profile!="ring" && profile!="helical") ||
+        !(length > 0. && root > 0. && root <= diameter && diameter <= head && profiled+point <= length) ||
+        (profile!="smooth" && !(profiled>0. && pitch>0. && root<diameter)) ||
+        (collation!="" && collation!="framing-strip"))
+        return "Fastener dimensions, profile or collation are inconsistent";
+    auto& stock = inventory_parts.at(index-1);
+    std::ostringstream record;
+    record << std::setprecision(17) << "{\"label\":\"Custom measured fasteners\",\"drive\":" << std::quoted(drive)
+           << ",\"profile\":" << std::quoted(profile) << ",\"length_mm\":" << length << ",\"diameter_mm\":" << diameter
+           << ",\"root_mm\":" << root << ",\"head_mm\":" << head << ",\"profiled_mm\":" << profiled
+           << ",\"pitch_mm\":" << pitch << ",\"point_mm\":" << point << ",\"collation\":" << std::quoted(collation) << '}';
+    stock.construction_fastener = record.str();
+    stock.label = "Custom measured fasteners";
+    return "Saved the fastener geometry on the equipped pack";
+}
+
+bool Scene::cancel_wall_sheet() {
+    if (!aimed_wall_sheet() || wall_site->building) return false;
+    wall_site->stock.push_back(wall_site->paper);
+    for (const auto& identity : wall_site->stock) {
+        const auto part = std::ranges::find(inventory_parts,identity,&InventoryPart::identity);
+        if (part == inventory_parts.end() || !map_machine->return_wall_site_item(part-inventory_parts.begin()))
+            throw std::runtime_error("Cannot return construction inventory");
+    }
+    wall_site.reset();
+    sync_inventory_poses();
+    inventory_feedback = "Build sheet and materials returned to inventory";
+    return true;
 }
 
 bool Scene::aimed_panel_sketchbook() const {
@@ -2668,8 +2934,22 @@ void Scene::preview_wall_press(double distance,const std::vector<Mat>& tiles) {
     job.distance=distance;
 }
 
+bool Scene::start_wall_authoring(const std::filesystem::path& editions) {
+    auto& job = wall_press;
+    if (job.process) return true;
+    const auto current=folder.string(), destination=editions.string();
+    const auto& cmd=job.command;
+    if (cmd[0].empty() || !std::filesystem::is_regular_file(cmd[0]) ||
+        !std::filesystem::is_regular_file(cmd[1])) return false;
+    const char* argv[]{cmd[0].c_str(),cmd[1].c_str(),current.c_str(),destination.c_str(),
+                       cmd[2].c_str(),cmd[3].c_str(),cmd[4].c_str(),cmd[5].c_str(),nullptr};
+    job.process.reset(SDL_CreateProcess(argv,true));
+    return bool(job.process);
+}
+
 bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path& editions) {
     auto& job=wall_press;
+    const bool assembling = wall_site && wall_site->building;
     const auto fail=[&](std::string message) {
         preview_wall_press(0.,{});
         job.active=nullptr;
@@ -2677,30 +2957,23 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         job.elapsed=0.;
         job.releasing=false;
         job.response.clear();
-        job.feedback=std::move(message);
+        if (assembling) {
+            wall_site->building = false;
+            inventory_feedback = std::move(message);
+        } else job.feedback=std::move(message);
         if (job.process) SDL_KillProcess(job.process.get(),true);
         job.process.reset();
         return true;
     };
-    if (!job.active && direction) {
+    if (!assembling && !job.active && direction) {
         job.active=aimed_wall_press();
         if (!job.active) return false;
-        if (!job.process) {
-            const auto current=folder.string(), destination=editions.string();
-            const auto& cmd=job.command;
-            if (cmd[0].empty() || !std::filesystem::is_regular_file(cmd[0]) ||
-                !std::filesystem::is_regular_file(cmd[1]))
-                return fail("Wall press needs the Studio authoring toolchain");
-            const char* argv[]{cmd[0].c_str(),cmd[1].c_str(),current.c_str(),destination.c_str(),
-                               cmd[2].c_str(),cmd[3].c_str(),cmd[4].c_str(),cmd[5].c_str(),nullptr};
-            job.process.reset(SDL_CreateProcess(argv,true));
-            if (!job.process) return fail(SDL_GetError());
-        }
+        if (!start_wall_authoring(editions)) return fail("Wall press needs the Studio authoring toolchain");
         job.direction=direction;
         job.feedback="Wall press engaged";
     }
-    if (!job.active || !job.process || !job.ready.empty()) return false;
-    if (!job.releasing) {
+    if ((!job.active && !assembling) || !job.process || !job.ready.empty()) return false;
+    if (!assembling && !job.releasing) {
         if (direction==job.direction) job.elapsed+=dt;
         else job.releasing=true;
     }
@@ -2728,10 +3001,13 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
             if (verb=="ready") {
                 std::string path;
                 if (!(reply >> std::quoted(path))) return fail("Incomplete rebuilt property path");
+                if (assembling && (!(reply >> wall_site->work_seconds >> wall_site->wear) ||
+                                  wall_site->work_seconds <= 0 || wall_site->wear < 0))
+                    return fail("Incomplete construction work report");
                 job.ready=std::filesystem::u8path(path);
                 return true;
             }
-            if (verb!="unchanged") return fail("Invalid property rebuild response");
+            if (verb!="unchanged" || assembling) return fail("Invalid property rebuild response");
             job.active=nullptr;
             job.releasing=false;
             return true;

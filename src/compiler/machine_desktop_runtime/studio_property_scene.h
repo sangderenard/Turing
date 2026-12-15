@@ -257,6 +257,11 @@ struct InventoryPart {
     std::string power_target;
     std::filesystem::path image_mesh;
     std::filesystem::path paper_document;
+    bool construction_sheet{};
+    std::string construction_material;
+    std::string construction_fastener, tool_profile;
+    int construction_count{};
+    double tool_head_standout_mm{};
     std::string fabrication_key, machine_owner, output_producer, output_recipe;
     std::string chip_board;
     bool override_socket{}, override_card{};
@@ -434,6 +439,7 @@ struct Scene {
     WallPress wall_press;
     const WallPress::Target* aimed_wall_press() const;
     bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
+    bool start_wall_authoring(const std::filesystem::path& editions);
     void preview_wall_press(double distance, const std::vector<Mat>& tiles);
     struct ShopStation {
         std::string label;
@@ -518,7 +524,30 @@ struct Scene {
         std::filesystem::path document;
         bool construction{};
         std::vector<std::pair<Vec,Vec>> boxes;
+        std::map<std::string,int> materials;
+        int framing_fasteners{};
     };
+    struct WallSheetPose { Vec origin, right, normal; };
+    struct WallSite {
+        WallSheetPose pose;
+        std::string paper;
+        std::vector<std::string> stock;
+        std::map<std::string,int> materials;
+        bool building{};
+        std::string fastener, tool, adhesive;
+        bool clamped{}, glued{};
+        double clamp_pressure_pa{}, cure_seconds{};
+        std::int64_t work_seconds{}, wear{};
+    };
+    std::optional<WallSite> wall_site;
+    const PaperSheet* equipped_wall_sheet() const;
+    const PaperSheet* active_wall_sheet() const;
+    std::optional<WallSheetPose> wall_sheet_pose(const PaperSheet& sheet) const;
+    bool aimed_wall_sheet() const;
+    bool use_wall_sheet(const std::filesystem::path& editions);
+    bool cancel_wall_sheet();
+    std::string set_wall_joint(std::string_view settings);
+    std::string set_construction_fastener(std::string_view settings);
     std::vector<PaperSheet> paper_sheets;
     std::string paper_output;
     std::size_t paper_serial{};

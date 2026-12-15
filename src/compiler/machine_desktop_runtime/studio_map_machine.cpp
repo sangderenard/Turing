@@ -316,7 +316,7 @@ public:
             result[0] = 1;
             return;
         }
-        if ((action != 1 && action != 4 && action != 5 && action != 6) ||
+        if ((action != 1 && action != 4 && action != 5 && action != 6 && action != 7 && action != 8) ||
             static_cast<std::size_t>(target) >= items) return;
         const auto kind = field("tool",items);
         const bool live = static_cast<std::size_t>(target) >= output_items_.size();
@@ -329,6 +329,21 @@ public:
             });
             return spare == slots.rend() ? slots.end()-1 : spare.base()-1;
         };
+        if (action == 7) {
+            if (owners[target] != actor+1 || equipped != target+1) return;
+            owners[target] = -1;
+            slots[selected-1] = 0;
+            selected = 0;
+            result[0] = 1;
+            return;
+        }
+        if (action == 8) {
+            if (owners[target] != -1) return;
+            owners[target] = actor+1;
+            if (const auto slot = hotbar_slot(false); slot != slots.end()) *slot = target+1;
+            result[0] = 1;
+            return;
+        }
         if (action == 5) {
             if (owners[target] != actor+1) return;
             auto slot = std::find(slots.begin(),slots.end(),target+1);
@@ -463,7 +478,7 @@ public:
                 result[0] = -6;
                 return;
             }
-            if (needs_driver && (!equipped || !kind[equipped-1])) {
+            if (needs_driver && (!equipped || kind[equipped-1]!=1)) {
                 result[0] = -1;
                 return;
             }
@@ -498,7 +513,7 @@ public:
             // The displaced item stays in the same player's inventory.
             if (slot == slots.end()) slot = hotbar_slot(true);
         }
-        if (needs_driver && (!equipped || !kind[equipped-1])) {
+        if (needs_driver && (!equipped || kind[equipped-1]!=1)) {
             result[0] = -1;
             return;
         }
@@ -3696,7 +3711,7 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
     auto installed = inventory_field("installed",items);
     auto released = inventory_field("output_released",items);
     for (std::size_t i = 0; i < parts.size(); ++i) {
-        kind[i] = parts[i].tool;
+        kind[i] = parts[i].tool ? (parts[i].tool_profile.empty() || parts[i].tool_profile=="phillips" ? 1 : 2) : 0;
         requires_tool[i] = parts[i].requires_tool;
         if ((parts[i].panel_cover && parts[i].chip_board.empty()) ||
             (parts[i].knob_mount && !parts[i].knob_mount->requires_revised_plate) || parts[i].cover)
@@ -3755,6 +3770,7 @@ std::string MapMachine::inventory_class(std::size_t items) const {
         + "field held_by int64 " + std::to_string(items) + "\n"
         + "field output_released int64 " + std::to_string(items) + "\n"
         + "field installed int64 " + std::to_string(items) + "\n"
+        + "field tool_wear int64 " + std::to_string(items) + "\n"
         + "field selected int64 " + std::to_string(inventory_actors) + "\n"
         + "field slots int64 " + std::to_string(inventory_width*inventory_actors) + "\n";
 }
@@ -3828,6 +3844,26 @@ const MapMachine::ProgrammedPickup* MapMachine::programmed_chip(std::size_t inde
     return item == programmer.products.end() ? nullptr : &item->second;
 }
 
+MapMachine::InventoryProduct MapMachine::inventory_product(std::size_t index) const {
+    InventoryProduct result;
+    result.revision = inventory_revisions->at(index);
+    if (const auto* chip = programmed_chip(index)) result.programmed = *chip;
+    if (const auto parcel = office_parcels.find(index); parcel != office_parcels.end()) result.parcel = parcel->second;
+    if (const auto offer = live_pickups.find(index); offer != live_pickups.end())
+        result.fabricator_offer = offer->second;
+    return result;
+}
+
+void MapMachine::restore_inventory_product(std::size_t index,InventoryProduct product) {
+    append_inventory_pickup(index,std::move(product.revision));
+    if (product.programmed) programmer.products.emplace(index,std::move(*product.programmed));
+    if (!product.parcel.empty()) office_parcels.emplace(index,std::move(product.parcel));
+    if (product.fabricator_offer && panel_order.pickup_after) {
+        live_pickups.emplace(index,*product.fabricator_offer);
+        *panel_order.pickup_after = std::max(*panel_order.pickup_after,*product.fabricator_offer);
+    }
+}
+
 void MapMachine::register_office_parcel(std::size_t index, std::string identity) {
     const auto [registered,inserted] = office_parcels.emplace(index,std::move(identity));
     if (!inserted) throw std::runtime_error("The office parcel is already registered");
@@ -3840,7 +3876,7 @@ void MapMachine::append_inventory_pickup(std::size_t index, std::string revision
         throw std::runtime_error("Invalid pickup place in the House Map inventory");
     const auto old_count = inventory_items;
     const auto enlarged = inventory_class(old_count+1);
-    constexpr std::array item_fields{"tool","requires_tool","held_by","output_released","installed"};
+    constexpr std::array item_fields{"tool","requires_tool","held_by","output_released","installed","tool_wear"};
     const std::array actor_fields{std::pair{"selected",inventory_actors},
                                   std::pair{"slots",inventory_width*inventory_actors},
                                   std::pair{"workbench",std::size_t(1)}};
@@ -3905,6 +3941,25 @@ int MapMachine::use_inventory_part(std::size_t index) {
 
 int MapMachine::place_inventory_part() {
     return inventory_request(3,0);
+}
+
+bool MapMachine::hold_wall_site_item(std::size_t index) {
+    return inventory_request(7,static_cast<int64_t>(index)) == 1;
+}
+
+bool MapMachine::return_wall_site_item(std::size_t index) {
+    return inventory_request(8,static_cast<int64_t>(index)) == 1;
+}
+
+std::int64_t MapMachine::wall_tool_wear(std::size_t index) const {
+    return inventory_field("tool_wear",inventory_items)[index];
+}
+
+void MapMachine::add_wall_tool_wear(std::size_t index,std::int64_t wear) {
+    auto& current = inventory_field("tool_wear",inventory_items)[index];
+    if (wear < 0 || current > std::numeric_limits<std::int64_t>::max()-wear)
+        throw std::runtime_error("Invalid construction tool wear");
+    current += wear;
 }
 
 int MapMachine::collect_fabricator_output(std::size_t index) {
@@ -4047,7 +4102,7 @@ MapMachine::InventoryReload MapMachine::inventory_for_reload() const {
         const auto field=inventory_field(name,count);
         snapshot.emplace(name,std::vector<int64_t>(field.begin(),field.end()));
     };
-    for (const auto* name:{"held_by","installed","output_released"}) copy(name,inventory_items);
+    for (const auto* name:{"held_by","installed","output_released","tool_wear"}) copy(name,inventory_items);
     copy("slots",inventory_actors*inventory_width);
     copy("selected",inventory_actors);
     copy("workbench",1);

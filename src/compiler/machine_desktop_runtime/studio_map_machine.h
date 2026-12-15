@@ -181,6 +181,13 @@ public:
     void register_programmed_pickup(std::size_t index);
     std::optional<std::size_t> programmed_chip_in_socket(int site) const;
     const ProgrammedPickup* programmed_chip(std::size_t index) const;
+    struct InventoryProduct {
+        std::string revision, parcel;
+        std::optional<ProgrammedPickup> programmed;
+        std::optional<std::int64_t> fabricator_offer;
+    };
+    InventoryProduct inventory_product(std::size_t index) const;
+    void restore_inventory_product(std::size_t index, InventoryProduct product);
     bool dimmer_control(std::string_view owner, std::string_view pin, int steps);
     std::optional<double> dimmer_voltage(std::string_view board, std::size_t channel) const;
     int prints_in_tray(std::size_t part) const;
@@ -194,6 +201,10 @@ public:
     std::span<const int64_t> inventory_slots() const;
     int inventory_selection() const;
     bool inventory_carried_here(std::size_t index) const;
+    bool hold_wall_site_item(std::size_t index);
+    bool return_wall_site_item(std::size_t index);
+    std::int64_t wall_tool_wear(std::size_t index) const;
+    void add_wall_tool_wear(std::size_t index, std::int64_t wear);
     std::span<const int64_t> inventory_owners() const;
     using InventoryReload = std::map<std::string,std::vector<int64_t>>;
     InventoryReload inventory_for_reload() const;

@@ -5533,6 +5533,8 @@ public:
             if (command.starts_with("fab ")) run("fabrication queue "+command.substr(4));
             else if (command.starts_with("print ")) print(command.substr(6));
             else if (command == "sheets") log(scene_.list_paper_sheets(1));
+            else if (command.starts_with("joint ")) log(scene_.set_wall_joint(command.substr(6)));
+            else if (command.starts_with("fastener ")) log(scene_.set_construction_fastener(command.substr(9)));
             else if (command.starts_with("sheets ") || command.starts_with("sheet ")) {
                 std::istringstream argument(command.substr(command.find(' ')+1));
                 std::size_t number{};
@@ -6320,38 +6322,15 @@ public:
     static const Scene::PaperSheet* selected(const Scene& scene) {
         if (!scene.map_machine) return nullptr;
         if (const auto* matrix = scene.map_machine->video_matrix(); matrix && matrix->selected(0) != 0) return nullptr;
-        const auto slots = scene.map_machine->inventory_slots();
-        const int slot = scene.map_machine->inventory_selection();
-        if (slot < 1 || std::size_t(slot)>slots.size() || !slots[slot-1]) return nullptr;
-        const auto& document = scene.inventory_parts.at(slots[slot-1]-1).paper_document;
-        if (document.empty()) return nullptr;
-        const auto paper = std::ranges::find(scene.paper_sheets,document,&Scene::PaperSheet::document);
-        return paper == scene.paper_sheets.end() || paper->boxes.empty() ? nullptr : &*paper;
+        return scene.wall_site ? scene.active_wall_sheet() : scene.equipped_wall_sheet();
     }
 
     void present(const Scene& scene,const Scene::PaperSheet& sheet,int width,int height) {
-        const auto& world = scene.walking();
         const auto forward = scene.heading();
-        if (forward[1] >= -.04 || height < 1) return;
-        const auto eye = world.eye();
-        double distance = 5.;
-        std::optional<Vec> origin;
-        for (const auto& floor : world.surfaces) {
-            const auto& pose = world.poses.at(floor.pose);
-            const Support world_floor{point(pose,floor.origin),direction(pose,floor.u),direction(pose,floor.v)};
-            const double along = (world_floor.origin[1]-eye[1])/forward[1];
-            if (along < .40 || along >= distance) continue;
-            const auto hit = eye+forward*along;
-            if (!world_floor.contains(hit[0],hit[2])) continue;
-            origin = hit;
-            distance = along;
-        }
-        if (!origin) return;
-        const auto normal = unit(Vec{forward[0],0.,forward[2]});
-        const auto right = cross(normal,Vec{0.,1.,0.});
-        auto width_m = 0.;
-        for (const auto& [center,half] : sheet.boxes) width_m = std::max(width_m,center[0]+half[0]);
-        const auto local_origin = *origin-right*(width_m*.5);
+        const auto eye = scene.walking().eye();
+        const auto pose = scene.wall_site ? std::optional(scene.wall_site->pose) : scene.wall_sheet_pose(sheet);
+        if (!pose || height < 1) return;
+        const auto& [local_origin,right,normal] = *pose;
         std::vector<std::array<float,3>> lines;
         lines.reserve(sheet.boxes.size()*24);
         for (const auto& [center,half] : sheet.boxes) {
@@ -9167,6 +9146,10 @@ struct WallPressReload {
     Vec eye{}, heading{};
     MapMachine::InventoryReload inventory;
     std::vector<std::string> items;
+    std::vector<std::pair<InventoryPart,MapMachine::InventoryProduct>> pickups;
+    std::map<std::string,std::pair<std::string,std::string>> fastener_profiles;
+    std::optional<Scene::WallSite> site;
+    std::size_t paper_serial{};
     bool quit{};
 };
 
@@ -9178,8 +9161,77 @@ WallPressReload wall_press_reload(Scene& scene,const std::filesystem::path& path
     reload.heading=scene.heading();
     reload.quit=quit;
     if (scene.map_machine) reload.inventory=scene.map_machine->inventory_for_reload();
-    for (const auto& item:scene.inventory_parts) reload.items.push_back(item.identity);
+    for (const auto& item:scene.inventory_parts) {
+        if (!item.construction_fastener.empty())
+            reload.fastener_profiles.emplace(item.identity,std::pair{item.label,item.construction_fastener});
+        if (scene.map_machine && item.output_item && item.pose == -1)
+            reload.pickups.emplace_back(item,scene.map_machine->inventory_product(reload.items.size()));
+        reload.items.push_back(item.identity);
+    }
+    reload.paper_serial = scene.paper_serial;
+    reload.site = scene.wall_site;
     return reload;
+}
+
+void restore_wall_inventory(Scene& scene,const WallPressReload& reload) {
+    auto* map = scene.map_machine.get();
+    if (!map) {
+        if (!reload.inventory.empty()) throw std::runtime_error("The rebuilt house lost its inventory board");
+        return;
+    }
+    std::map<std::string,std::size_t> index;
+    for (std::size_t i=0; i<scene.inventory_parts.size(); ++i) index.emplace(scene.inventory_parts[i].identity,i);
+    for (const auto& [key,profile] : reload.fastener_profiles) {
+        if (const auto item=index.find(key); item!=index.end()) {
+            auto& stock = scene.inventory_parts[item->second];
+            stock.label = profile.first;
+            stock.construction_fastener = profile.second;
+        }
+    }
+    for (const auto& [pickup,product] : reload.pickups) {
+        auto item = pickup;
+        auto fitted = product;
+        const auto remap = [&](std::size_t old) { return index.at(reload.items.at(old)); };
+        if (item.pickup_bin) item.pickup_bin = remap(*item.pickup_bin);
+        if (item.printed_from) item.printed_from = remap(*item.printed_from);
+        if (fitted.programmed) fitted.programmed->part = remap(fitted.programmed->part);
+        const auto at = scene.inventory_parts.size();
+        if (!index.emplace(item.identity,at).second) throw std::runtime_error("Duplicate restored pickup identity");
+        map->restore_inventory_product(at,std::move(fitted));
+        scene.inventory_parts.push_back(std::move(item));
+    }
+    const auto remap_ref = [&](std::int64_t old) -> std::int64_t {
+        return old ? index.at(reload.items.at(old-1))+1 : 0;
+    };
+    auto state = map->inventory_for_reload();
+    for (const auto* field : {"slots","workbench"}) {
+        auto& target = state.at(field);
+        const auto& source = reload.inventory.at(field);
+        if (target.size() != source.size()) throw std::runtime_error("The house changed its inventory capacity");
+        std::ranges::transform(source,target.begin(),remap_ref);
+    }
+    if (state.at("selected").size()!=reload.inventory.at("selected").size())
+        throw std::runtime_error("The house changed its inventory actors");
+    state.at("selected") = reload.inventory.at("selected");
+    for (std::size_t old=0; old<reload.items.size(); ++old) {
+        const auto owner = reload.inventory.at("held_by").at(old);
+        const auto installed = reload.inventory.at("installed").at(old);
+        const auto released = reload.inventory.at("output_released").at(old);
+        const auto found = index.find(reload.items[old]);
+        if (found == index.end()) {
+            if (owner || released || (installed && installed!=old+1))
+                throw std::runtime_error("The rebuilt house lost an item in use: "+reload.items[old]);
+            continue;
+        }
+        const auto at = found->second;
+        state.at("held_by")[at] = owner;
+        state.at("installed")[at] = remap_ref(installed);
+        state.at("output_released")[at] = released;
+        state.at("tool_wear")[at] = reload.inventory.at("tool_wear").at(old);
+    }
+    map->restore_inventory_for_reload(state);
+    if (map->inventory_for_reload()!=state) throw std::runtime_error("The rebuilt property did not restore the inventory board");
+    scene.paper_serial = reload.paper_serial;
 }
 
 std::filesystem::path wall_edition(const std::filesystem::path& editions,const std::filesystem::path& candidate) {
@@ -9210,6 +9262,79 @@ void save_for_wall_reload(Scene& scene,const std::filesystem::path& target) {
         if (std::filesystem::is_regular_file(file))
             std::filesystem::copy_file(file,target.parent_path()/name,std::filesystem::copy_options::overwrite_existing);
     }
+}
+
+void verify_wall_sheet(Scene& scene,const std::filesystem::path& receipt,
+                       const std::filesystem::path& editions,WallPressReload& reload) {
+    auto& map = *scene.map_machine;
+    const auto sheet = std::ranges::find(scene.paper_sheets,true,&Scene::PaperSheet::construction);
+    if (sheet == scene.paper_sheets.end() || sheet->materials.empty())
+        throw std::runtime_error("Missing the wall construction recipe");
+    const auto aim = [&](const Vec& target,const Vec& offset) {
+        const auto forward = unit(offset*-1.);
+        scene.place_for_verification(target+offset);
+        const auto& walk = scene.walking();
+        scene.look((std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+                   (walk.pitch-std::asin(forward[1]))/walk.sensitivity);
+    };
+    const auto print = [&] {
+        const auto index = scene.inventory_parts.size();
+        if (!scene.print_paper_sheet(sheet-scene.paper_sheets.begin()+1).starts_with("Printed "))
+            throw std::runtime_error("The printer did not release the build sheet");
+        const auto& tray = scene.inventory_parts.at(*scene.inventory_parts.back().pickup_bin);
+        aim(tray.center,tray.normal*.52+Vec{0.,.38,0.});
+        if (!scene.take_fabricator_output(index)) throw std::runtime_error("Could not collect the build sheet");
+        return index;
+    };
+    const auto spare = print();
+    const auto placed = print();
+    if (!map.equip_inventory_item(placed)) throw std::runtime_error("Could not equip the build sheet");
+    aim({4.71,3.,.885},{0.,1.65,-1.});
+    if (!scene.use_wall_sheet(editions) || !scene.wall_site || map.inventory_carried_here(placed))
+        throw std::runtime_error("Could not place the wall sheet");
+    const auto site = scene.wall_site->pose.origin+scene.wall_site->pose.right*1.68+Vec{0.,1.,0.};
+    for (std::size_t i=0;i<scene.inventory_parts.size();++i) {
+        if (scene.inventory_parts[i].construction_material.empty()) continue;
+        if (map.use_inventory_part(i)!=1 || !map.equip_inventory_item(i))
+            throw std::runtime_error("Could not equip "+scene.inventory_parts[i].label);
+        aim(site,{0.,.15,-1.});
+        if (!scene.use_wall_sheet(editions) || map.inventory_carried_here(i))
+            throw std::runtime_error("Could not deposit wall construction stock");
+    }
+    if (scene.wall_site->materials!=sheet->materials)
+        throw std::runtime_error("The wall site did not receive its complete material bill");
+    const auto nails = std::ranges::find(scene.inventory_parts,std::string("75 mm framing nails"),&InventoryPart::label);
+    if (nails == scene.inventory_parts.end()) throw std::runtime_error("The shed has no framing nails");
+    const auto pack = static_cast<std::size_t>(nails-scene.inventory_parts.begin());
+    if (map.use_inventory_part(pack)!=1 || !map.equip_inventory_item(pack) ||
+        !scene.use_wall_sheet(editions) || scene.wall_site->fastener.empty())
+        throw std::runtime_error("Could not deposit the framing nail pack");
+    if (!scene.use_wall_sheet(editions) || scene.wall_site->building)
+        throw std::runtime_error("The wall assembled without a tool");
+    if (!scene.set_wall_joint("1 1 \"PVA\" 10000 3600").starts_with("Saved"))
+        throw std::runtime_error("Could not specify glue and clamp readings");
+    const auto hammer = std::ranges::find(scene.inventory_parts,std::string("hammer"),&InventoryPart::tool_profile);
+    if (hammer == scene.inventory_parts.end()) throw std::runtime_error("The shed has no hammer");
+    const auto tool = static_cast<std::size_t>(hammer-scene.inventory_parts.begin());
+    if (map.use_inventory_part(tool)!=1 || !map.equip_inventory_item(tool) ||
+        !scene.use_wall_sheet(editions) || !scene.wall_site->building)
+        throw std::runtime_error("The equipped hammer could not start wall assembly");
+    const auto until = SDL_GetTicks()+900000;
+    while (scene.wall_site->building && scene.wall_press.ready.empty() && SDL_GetTicks()<until) {
+        scene.step_wall_press(.01,0,editions);
+        SDL_Delay(10);
+    }
+    if (scene.wall_press.ready.empty()) throw std::runtime_error("Wall assembly failed: "+scene.inventory_feedback);
+    if (!map.inventory_carried_here(spare) || !map.inventory_carried_here(tool))
+        throw std::runtime_error("Assembly changed unrelated inventory before reload");
+    const auto edition=wall_edition(editions,scene.wall_press.ready);
+    save_for_wall_reload(scene,edition);
+    reload=wall_press_reload(scene,edition,true);
+    if (scene.wall_site->work_seconds < 7*3600 || scene.wall_site->work_seconds > 9*3600 || scene.wall_site->wear <= 0)
+        throw std::runtime_error("The framing job did not report its hammer time and wear");
+    std::ofstream(receipt) << "Placed a printed studio wall sheet and delivered the three stock bundles and framing nails. "
+        "The claw hammer built the wall with clamp and glue records and reported " << scene.wall_site->work_seconds
+        << " seconds of game work and " << scene.wall_site->wear << " wear units.\n";
 }
 
 void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const std::filesystem::path& editions,
@@ -9297,8 +9422,6 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     std::optional<HotbarOverlay> hotbar;
     std::optional<ConstructionGhost> construction_ghost;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false, quit_after_press = false;
-    bool apply_after_exit=false;
-    const auto authored_items=scene.inventory_parts.size();
     bool resume_after_manual = true;
     bool render_status = false;
     std::array<double,120> present_intervals{};
@@ -9319,7 +9442,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     };
     if (resume) capture(true);
     const auto quit=[&] {
-        if (scene.wall_press.active && !apply_after_exit) {
+        if (scene.wall_press.active) {
             quit_after_press=true;
             capture(false);
         } else running=false;
@@ -9644,7 +9767,13 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     manual = std::make_unique<RackPage>(scene,nullptr,true);
                 } else if (captured && e.key.scancode == SDL_SCANCODE_F) {
                     dirty=scene.edit_garden_soil((e.key.mod&SDL_KMOD_SHIFT)?0:1) || dirty;
+                } else if (captured && e.key.scancode == SDL_SCANCODE_BACKSPACE && scene.cancel_wall_sheet()) {
+                    dirty = true;
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
+                    if (scene.use_wall_sheet(editions)) {
+                        dirty = true;
+                        continue;
+                    }
                     if (const auto target=scene.aimed_garden_control()) {
                         capture(false);
                         irrigation=std::make_unique<IrrigationPage>(scene,*target);
@@ -9738,20 +9867,12 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             scene.step_irrigation(dt);
             const int press=captured && !scene.safety_mode()?keys[SDL_SCANCODE_PAGEUP]-keys[SDL_SCANCODE_PAGEDOWN]:0;
             dirty=scene.step_wall_press(dt,press,editions) || dirty;
-            if (!apply_after_exit && !scene.wall_press.ready.empty()) {
+            if (!scene.wall_press.ready.empty()) {
                 const auto edition=wall_edition(editions,scene.wall_press.ready);
-                if (scene.inventory_parts.size()==authored_items) {
-                    reload=wall_press_reload(scene,edition,quit_after_press);
-                    running=false;
-                    break;
-                }
-                // The live workshop has pickup meshes created after this edition opened.
-                // Keep their current session running and select the saved house for its next launch.
                 save_for_wall_reload(scene,edition);
-                commit_wall_edition(editions,edition);
-                scene.wall_press.feedback="House saved. Reopen to apply the rebuilt property after this workshop session.";
-                apply_after_exit=true;
-                if (quit_after_press) { running=false; break; }
+                reload=wall_press_reload(scene,edition,quit_after_press);
+                running=false;
+                break;
             }
             if (quit_after_press && !scene.wall_press.active) {
                 running=false;
@@ -9836,7 +9957,13 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (captured) if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading()))
             title="Marble Studio | "+control->label+" · E open";
         std::string_view wall_hint;
-        if (scene.wall_press.active) {
+        if (scene.wall_site && scene.wall_site->building) {
+            wall_hint=scene.inventory_feedback;
+        } else if (captured && scene.aimed_wall_sheet()) {
+            wall_hint="E add equipped stock or use the fastening tool · Backspace recover materials";
+        } else if (captured && !scene.wall_site && scene.equipped_wall_sheet()) {
+            wall_hint="E place the build sheet on the aimed floor";
+        } else if (scene.wall_press.active) {
             title="Marble Studio | "+scene.wall_press.active->label+" · "+scene.wall_press.feedback;
             wall_hint=scene.wall_press.feedback;
         } else if (captured) {
@@ -10051,20 +10178,33 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
         window.emplace(!receipt.empty() || !hdr.output.empty());
         if (scene.map_machine && scene.map_machine->phong_worker_connected()) worker.attach(*window,scene);
         const auto* verify_press=receipt.empty()?nullptr:std::getenv("NODUS_VERIFY_WALL_PRESS");
-        if ((receipt.empty() && hdr.output.empty()) || verify_press) {
+        const bool verify_sheet=!receipt.empty() && std::getenv("NODUS_VERIFY_WALL_SHEET");
+        if ((receipt.empty() && hdr.output.empty()) || verify_press || verify_sheet) {
             if (resume) {
-                std::vector<std::string> items;
-                for (const auto& item:scene.inventory_parts) items.push_back(item.identity);
-                if (items!=resume->items) throw std::runtime_error("The rebuilt house changed the inventory layout");
-                if (scene.map_machine) {
-                    scene.map_machine->restore_inventory_for_reload(resume->inventory);
-                    if (scene.map_machine->inventory_for_reload()!=resume->inventory)
-                        throw std::runtime_error("The rebuilt property did not restore the inventory board");
+                studio::restore_wall_inventory(scene,*resume);
+                const bool wall_built = resume->site && resume->site->building && !resume->path.empty();
+                if (wall_built && scene.map_machine) {
+                    const auto& site = *resume->site;
+                    const auto tool = std::ranges::find(scene.inventory_parts,site.tool,&studio::InventoryPart::identity);
+                    if (tool == scene.inventory_parts.end() || !scene.map_machine->inventory_carried_here(
+                            tool-scene.inventory_parts.begin()))
+                        throw std::runtime_error("Cannot apply wear to the restored construction tool");
+                    scene.map_machine->add_wall_tool_wear(tool-scene.inventory_parts.begin(),site.wear);
+                }
+                if (!wall_built) {
+                    scene.wall_site = resume->site;
+                    if (scene.wall_site) scene.wall_site->building = false;
                 }
                 scene.resume_after_wall_press(resume->eye,resume->heading);
                 if (!resume->path.empty()) {
                     studio::commit_wall_edition(editions,property);
-                    scene.inventory_feedback="House saved. Plumbing and wiring rebuilt.";
+                    if (wall_built) {
+                        std::ostringstream result;
+                        result << "Wall built · " << std::fixed << std::setprecision(1)
+                               << double(resume->site->work_seconds)/3600. << " game hours · Tool wear +"
+                               << resume->site->wear;
+                        scene.inventory_feedback=result.str();
+                    } else scene.inventory_feedback="House saved. Plumbing and wiring rebuilt.";
                 } else scene.inventory_feedback="Could not open the rebuilt house. The previous layout was restored.";
                 if (verify_press) {
                     if (resume->path.empty()) return 1;
@@ -10073,10 +10213,34 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                            << "with the equipped shovel still in the same selected slot.\n";
                     return report?0:1;
                 }
+                if (verify_sheet) {
+                    if (!wall_built) return 1;
+                    const auto& world=scene.walking();
+                    if (std::ranges::none_of(world.colliders,[&](const auto& box) {
+                        return std::hypot(box.center[0]-3.11,box.center[1]-4.15,box.center[2]-.885)<.75 &&
+                               box.radius[1]>.45 && box.radius[2]<.10;
+                    })) throw std::runtime_error("The assembled wall is missing its structural collision");
+                    const auto& map = *scene.map_machine;
+                    const auto selected = map.inventory_selection();
+                    const auto driver = selected ? map.inventory_slots()[selected-1] : 0;
+                    if (!driver || scene.inventory_parts.at(driver-1).tool_profile!="hammer" ||
+                        map.wall_tool_wear(driver-1)!=resume->site->wear ||
+                        std::ranges::count_if(scene.inventory_parts,[&](const auto& item) {
+                            return item.construction_sheet && map.inventory_carried_here(&item-scene.inventory_parts.data());
+                        })!=1)
+                        throw std::runtime_error("The restored hotbar lost the hammer, its wear, or the spare printed sheet");
+                    std::ofstream(receipt,std::ios::app) << "Reopened the rebuilt house. The wall had collision, "
+                        "the spare physical sheet stayed in inventory, and the same hammer slot carried the job wear.\n";
+                    return 0;
+                }
                 if (resume->quit) return 0;
             }
             if (verify_press) {
                 studio::verify_wall_press(scene,receipt,editions,reload,verify_press);
+                return 0;
+            }
+            if (verify_sheet) {
+                studio::verify_wall_sheet(scene,receipt,editions,reload);
                 return 0;
             }
             studio::interact(*window,scene,worker,editions,reload,resume.has_value());
@@ -10326,10 +10490,12 @@ int run_studio_property(const std::filesystem::path& property,const std::filesys
                         const StudioHdrCapture& hdr,bool benchmark_cull,bool safety,bool benchmark_render,
                         bool benchmark_live) {
     studio::WallPressReload reload;
-    if ((!receipt.empty() || !hdr.output.empty()) && !std::getenv("NODUS_VERIFY_WALL_PRESS"))
+    const bool verify_sheet=!receipt.empty() && std::getenv("NODUS_VERIFY_WALL_SHEET");
+    if ((!receipt.empty() || !hdr.output.empty()) && !std::getenv("NODUS_VERIFY_WALL_PRESS") && !verify_sheet)
         return run_studio_edition(property,receipt,hdr,benchmark_cull,safety,benchmark_render,benchmark_live,{},{},reload);
     const auto origin=std::filesystem::weakly_canonical(property);
-    const auto editions=origin.parent_path()/"wall-edits";
+    const auto editions=verify_sheet ? std::filesystem::temp_directory_path()/"wall-check"
+                                     : origin.parent_path()/"wall-edits";
     std::optional<studio::WallPressReload> resume;
     auto current=origin, previous=origin;
     try {
