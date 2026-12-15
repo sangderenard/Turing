@@ -73,6 +73,7 @@ public:
     std::span<const double> geometry_group_mask() const;
     std::uint64_t geometry_group_revision() const;
     std::vector<std::uint32_t> shadow_casters(std::span<const Mat> views, bool standalone_still = false);
+    void invalidate_view();
     void translate_geometry(int pose, const Vec& translation);
     void attach_walk(const std::shared_ptr<WalkWorld>& world);
     void enable_guidance(bool enabled);

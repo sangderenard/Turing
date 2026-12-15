@@ -916,6 +916,7 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
             if (receive(p,1,c.walk_override) && c.links.at("walk_override").seated) {
                 if (c.walk_override.size() <= c.instances+10 || c.walk_override.back() > double(c.request))
                     throw std::runtime_error("Walk / Collide received an invalid geometry override");
+                if (c.walk_override.back() < double(c.minimum_plan)) return;
                 c.walk_revision = static_cast<uint64_t>(c.walk_override.back());
                 if (auto world = c.walk_world.lock()) {
                     world->geometry_override.assign(c.walk_override.begin(),c.walk_override.begin()+c.instances);
@@ -1238,6 +1239,19 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     if (!nodus_headless_step(c.root,1./120.)) throw std::runtime_error("Cannot submit Camera view");
     if (!c.error.empty()) throw std::runtime_error(c.error);
     return c.plan;
+}
+
+void ViewRack::invalidate_view() {
+    // A discontinuous placement is a different view. Never reuse the mask of
+    // the room we left, even if its reply arrives after the teleport.
+    auto& c = *circuit_;
+    c.last_view.clear();
+    c.minimum_plan = c.request+1;
+    c.walk_revision = 0;
+    if (auto world = c.walk_world.lock()) {
+        world->geometry_override.clear();
+        world->geometry_override_revision = 0;
+    }
 }
 
 void ViewRack::translate_geometry(int pose,const Vec& translation) {

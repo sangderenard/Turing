@@ -3883,6 +3883,11 @@ void verify_view_fibers(Scene& scene, Renderer& renderer, const std::filesystem:
     const auto before = view();
     if (before.visible == std::vector<double>(rack.geometry_group_mask().begin(),rack.geometry_group_mask().end()))
         throw std::runtime_error("No camera culling before unplug");
+    scene.place_for_verification(scene.walking().position);
+    const auto& placed = view();
+    if (!rack.guidance_current() && !std::ranges::equal(placed.visible,rack.geometry_group_mask()))
+        throw std::runtime_error("Teleport retained the previous room's visibility");
+    settle_view(scene,width,height,0.);
     change("shadow_masks",false);
     const auto& lights = scene.light_sources(studio_light_slots);
     std::vector<Mat> faces;
@@ -4271,7 +4276,14 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
                 throw std::runtime_error("Phong shadow filter dial did not update the raster board");
             const auto center = (ev->center+radius->center)*.5+ev->up*.12;
             aim(center,center+ev->normal*.57+ev->right*.065);
-            const auto fast = capture_projector("rack-render-panel.bmp",true,.55);
+            capture_projector("rack-render-panel.bmp",true,.55);
+            // The annex lamp is behind the faceplate. Compare the rack's
+            // shadow on the floor in front, where that lamp actually shines.
+            const auto aim_floor = [&] {
+                aim(center-ev->up*.96+ev->normal*.25,center+ev->normal*1.15+ev->right*.31+ev->up*.34);
+            };
+            aim_floor();
+            const auto fast = capture_projector("rack-shadow-fast.bmp",true,.55);
             // Read the isolated depth reference before allocating the large live atlas.
             const auto& lights = scene.light_sources(studio_light_slots);
             const auto first_point = std::span(lights).subspan(renderer.wall ? 2 : 1,1);
@@ -4286,7 +4298,9 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             if (!scene.use_face_control(1) || !map->phong_panel().full_shadows)
                 throw std::runtime_error("Phong shadow selector did not reach the raster board");
             aim(center,center+ev->normal*.57+ev->right*.065);
-            const auto full = capture_projector("rack-render-panel-full.bmp",true,.55);
+            capture_projector("rack-render-panel-full.bmp",true,.55);
+            aim_floor();
+            const auto full = capture_projector("rack-shadow-full.bmp",false,.55);
             if (!renderer.frame_phong || !renderer.live_shadow_texture)
                 throw std::runtime_error("The Phong board did not build live point-light shadow maps");
             const auto brightness = [](Uint32 color) {

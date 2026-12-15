@@ -7421,6 +7421,8 @@ std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiv
         return std::nullopt;
     }
     ++walk_count;
+    if (view_rack && (action.operation == WalkOperation::place || action.operation == WalkOperation::spawn ||
+                      action.operation == WalkOperation::reset)) view_rack->invalidate_view();
     if (command.operation!=WalkOperation::doors) update_event_view();
     if (command.operation == WalkOperation::walk)
         observe(walk_world->position, walk_world->height(), dt, true);
