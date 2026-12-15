@@ -5049,20 +5049,14 @@ void MapMachine::SheetMotion::load_job(std::size_t index) const {
     std::memcpy(field<uint8_t>("pos","uint8").data(),origin.data(),origin.size());
 }
 
-static std::string load_board_row(const std::filesystem::path& abi_path, const std::string& board) {
-    const auto library = abi_path.parent_path() / "module_library";
+static std::string load_board_row(const std::filesystem::path& abi_path, const std::string& board,
+                                  bool isolate_build=false) {
+    auto library=abi_path.parent_path()/"module_library";
+    if (isolate_build) library/=abi_path.filename();
     nodus::python_row::Descriptor abi;
     std::string error;
     if (!nodus::python_row::read_descriptor(abi_path.string(),&abi,&error))
         throw std::runtime_error(board + ": " + error);
-#ifdef _WIN32
-    constexpr const char* suffix = ".dll";
-#elif defined(__APPLE__)
-    constexpr const char* suffix = ".dylib";
-#else
-    constexpr const char* suffix = ".so";
-#endif
-    const auto binary = library / "bin" / (abi.module_name + "_cpython" + suffix);
     const auto sources = library / "source/tools";
     const auto retained = sources / (abi.module_name + ".py");
     nodus::python_row::Descriptor deployed;
@@ -5071,8 +5065,7 @@ static std::string load_board_row(const std::filesystem::path& abi_path, const s
         (sources / (abi.module_name + ".pyabi")).string(),&deployed,nullptr) &&
         std::filesystem::equivalent(std::filesystem::u8path(deployed.source_path),retained,path_error);
     char tool[1024]{};
-    if (!(installed_source && std::filesystem::is_regular_file(binary) &&
-          gp_plugin_load_from_path(binary.string().c_str(),tool,sizeof(tool)))) {
+    if (!(installed_source && load_packaged_tool(library,abi.module_name + "_cpython",tool,sizeof(tool)))) {
         GP_PythonRowDeploymentReport report{};
         if (!nodus_headless_deploy_python_row(abi_path.string().c_str(),"cpython",nullptr,nullptr,nullptr,nullptr,
                 NODUS_REPO_ROOT,library.string().c_str(),&report,tool,sizeof(tool),nullptr,0,nullptr,0))
@@ -5227,7 +5220,7 @@ void MapMachine::boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,c
     std::array<int,2> radios{};
     for (std::size_t i = 0; i < radios.size(); ++i) {
         const auto& [board,descriptor] = wifi.boards[i];
-        wifi.firmware[i] = load_board_row(packaged_file(folder,descriptor),board);
+        wifi.firmware[i] = load_board_row(packaged_file(folder,descriptor),board,true);
         const auto table = add_table(wifi.graph,board);
         if (table < 0 || !nodus_headless_set_module_stack_contract(wifi.graph,table,1) ||
             !nodus_headless_set_module_empty_input(wifi.graph,table,1))
@@ -5242,7 +5235,7 @@ void MapMachine::boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,c
     wifi.radio = {radios[0],1,radios[1],0};
     wifi.reply = {radios[1],1,port,to};
     if (!wifi.laser_descriptor.empty()) {
-        wifi.laser_firmware = load_board_row(packaged_file(folder,wifi.laser_descriptor),wifi.laser_owner);
+        wifi.laser_firmware = load_board_row(packaged_file(folder,wifi.laser_descriptor),wifi.laser_owner,true);
         const auto laser = add_table(wifi.graph,wifi.laser_owner+"/laser-engine");
         if (laser < 0 ||
             !nodus_headless_set_module_stack_contract(wifi.graph,laser,1) ||
