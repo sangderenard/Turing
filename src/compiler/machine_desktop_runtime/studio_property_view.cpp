@@ -3801,6 +3801,120 @@ void verify_office_studio_door(Scene& scene, Renderer& renderer, const std::file
                                           "the card restored the baked track.\n";
 }
 
+// Only proofs wait for the exact revision being compared. Play takes the last available snapshot.
+void settle_view(Scene& scene, int width, int height, double exposure) {
+    auto& map = *scene.map_machine;
+    auto& rack = *map.views();
+    rack.update(scene.view_pose(),scene.fov,double(width)/height,exposure,scene.lights.size());
+    const auto deadline = SDL_GetTicksNS()+10'000'000'000ULL;
+    while (!rack.guidance_current() || rack.override_revision() != rack.revision()) {
+        if (SDL_GetTicksNS() >= deadline)
+            throw std::runtime_error("Geometry proof missed Camera or Walk revision " + std::to_string(rack.revision()) +
+                " (walk " + std::to_string(rack.override_revision()) + ")");
+        map.idle(1./120.);
+        SDL_Delay(1);
+    }
+}
+
+std::size_t verify_shadow_depth(Renderer& renderer, std::span<const Mat> shadow_views,
+                                std::span<const std::uint32_t> masks) {
+    // Compare the exact production shadow pass without overwriting the live point-light atlas.
+    auto& gl = renderer.gl;
+    GLuint proof_texture{};
+    glGenTextures(1,&proof_texture);
+    shadow_atlas(gl,proof_texture,live_shadow_unit,mesh_shadow_size,1);
+    const auto read_depth = [&] {
+        std::vector<float> depth(mesh_shadow_size*mesh_shadow_size);
+        glGetTexImage(GL_TEXTURE_2D_ARRAY,0,GL_DEPTH_COMPONENT,GL_FLOAT,depth.data());
+        if (glGetError() != GL_NO_ERROR) throw std::runtime_error("Cannot read verification depth texture");
+        return depth;
+    };
+    std::size_t verified_shadow_casters{};
+    bool compared_shadow{};
+    glEnable(GL_DEPTH_TEST);
+    for (int face = 0; face < int(shadow_views.size()); ++face) {
+        const auto mask = renderer.caster_mask(masks,face);
+        if (mask.empty()) throw std::runtime_error("The shadow view missed the Geometry Filter fiber");
+        renderer.shadow_pass(shadow_views[face],0,mask,proof_texture,mesh_shadow_size);
+        const auto filtered = read_depth();
+        const auto casters = std::accumulate(renderer.caster_draws.begin(),renderer.caster_draws.end(),
+            std::size_t{},[](std::size_t count,const Draw& draw) { return count+draw.instances; });
+        renderer.shadow_pass(shadow_views[face],0,{},proof_texture,mesh_shadow_size);
+        if (filtered != read_depth()) throw std::runtime_error("Geometry Filter changed point-shadow depth");
+        if (casters < renderer.opaque_instances.size() &&
+            std::any_of(filtered.begin(),filtered.end(),[](float depth) { return depth < 1.f; })) {
+            compared_shadow = true;
+            verified_shadow_casters = casters;
+        }
+    }
+    if (!compared_shadow) throw std::runtime_error("The test light did not exercise filtered shadow casters");
+    glBindTexture(GL_TEXTURE_2D_ARRAY,renderer.live_shadow_texture);
+    glDeleteTextures(1,&proof_texture);
+    return verified_shadow_casters;
+}
+
+void verify_view_fibers(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
+    auto& map = *scene.map_machine;
+    auto& rack = *map.views();
+    constexpr int width=640, height=360;
+    const auto output = capture_target(renderer,width,height);
+    const auto change = [&](const std::string& name, bool seat) {
+        const auto plug = std::ranges::find_if(scene.inventory_parts,[&](const auto& p) {
+            return p.identity == "house_fiber/"+name+".tx";
+        });
+        if (plug == scene.inventory_parts.end() ||
+            map.use_inventory_part(plug-scene.inventory_parts.begin()) != (seat ? 2 : 1) || rack.connected(name) != seat)
+            throw std::runtime_error("Cannot change inventory lead "+name);
+    };
+    const auto view = [&]() -> const ViewRack::Plan& {
+        return rack.update(scene.view_pose(),scene.fov,double(width)/height,0.,scene.lights.size());
+    };
+    settle_view(scene,width,height,0.);
+    const auto before = view();
+    if (before.visible == std::vector<double>(rack.geometry_group_mask().begin(),rack.geometry_group_mask().end()))
+        throw std::runtime_error("No camera culling before unplug");
+    change("shadow_masks",false);
+    const auto& lights = scene.light_sources(studio_light_slots);
+    std::vector<Mat> faces;
+    renderer.append_point_shadow_views(faces,std::span(lights).subspan(renderer.wall ? 2 : 1,1));
+    const auto fallback = rack.shadow_casters(faces);
+    if (fallback.empty() || rack.shadow_filtered()) throw std::runtime_error("Missing Blueprint shadow fallback");
+    for (int i=0;i<4;++i) {
+        scene.look(.035/scene.walking().sensitivity,0.);
+        const auto& moving = view();
+        if (!moving.from_filter || moving.direction == before.direction)
+            throw std::runtime_error("A missing shadow cable stopped Camera movement");
+        renderer.draw(width,height,true,0.,output);
+    }
+    settle_view(scene,width,height,0.);
+    const auto pixels = read_camera(width,height,{});
+    change("shadow_masks",true);
+    const auto masks = rack.shadow_casters(faces,true);
+    if (!rack.shadow_filtered() || masks == fallback || masks.size() != fallback.size())
+        throw std::runtime_error("No fresh filtered shadow after reconnection");
+    const auto casters = verify_shadow_depth(renderer,faces,masks);
+    const auto reused = rack.shadow_casters(faces);
+    if (!rack.shadow_filtered() || masks != reused) throw std::runtime_error("Lost held shadow mask");
+    std::swap(faces.front(),faces.back());
+    if (rack.shadow_casters(faces) != fallback || rack.shadow_filtered())
+        throw std::runtime_error("A stale shadow face reached the wrong light");
+    change("camera_plan",false);
+    scene.look(.1/scene.walking().sensitivity,0.);
+    const auto& backup = view();
+    if (backup.from_filter || !std::ranges::equal(backup.visible,rack.geometry_group_mask()))
+        throw std::runtime_error("No Blueprint fallback after plan unplug");
+    renderer.draw(width,height,true,0.,output);
+    if (pixels == read_camera(width,height,{})) throw std::runtime_error("Unplugged camera stopped drawing");
+    change("camera_plan",true);
+    settle_view(scene,width,height,0.);
+    renderer.draw(width,height,true,0.,output);
+    if (!renderer.frame_filtered || !renderer.frame_phong) throw std::runtime_error("Missing restored Phong frame");
+    std::ofstream(receipt) << "Camera and Walk matched revision " << rack.revision()
+        << ". Six depth faces matched full geometry, " << casters << " / " << renderer.opaque_instances.size()
+        << " casters on a culled face. Four moving Phong draws without shadow masks. Blueprint backup, six filtered faces, held mask, "
+           "reordered-face rejection, plan unplug and restored filtered Phong draw passed.\n";
+}
+
 int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
     constexpr double dt = 1.0/120;
     int width{}, height{};
@@ -4078,6 +4192,8 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
         constexpr int projector_width = 1920, projector_height = 1080;
         const auto projector_framebuffer = capture_target(renderer, projector_width, projector_height);
         const auto capture_projector = [&](const char* name, bool changed, double exposure = 0.) {
+            // A screenshot taken immediately after a test teleport must use that pose's visibility.
+            settle_view(scene,projector_width,projector_height,exposure+map->phong_panel().exposure_trim);
             renderer.draw(projector_width, projector_height, changed, exposure, projector_framebuffer);
             return read_camera(projector_width, projector_height, receipt.parent_path()/name);
         };
@@ -4146,6 +4262,16 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             const auto center = (ev->center+radius->center)*.5+ev->up*.12;
             aim(center,center+ev->normal*.57+ev->right*.065);
             const auto fast = capture_projector("rack-render-panel.bmp",true,.55);
+            // Read the isolated depth reference before allocating the large live atlas.
+            const auto& lights = scene.light_sources(studio_light_slots);
+            const auto first_point = std::span(lights).subspan(renderer.wall ? 2 : 1,1);
+            std::vector<Mat> shadow_views;
+            renderer.append_point_shadow_views(shadow_views,first_point);
+            const auto masks = map->views()->shadow_casters(shadow_views,true);
+            if (!map->views()->shadow_filtered()) throw std::runtime_error("No exact proof shadow reply");
+            verified_shadow_casters = verify_shadow_depth(renderer,shadow_views,masks);
+            std::fprintf(stderr,"Verified all six shadow depths, %zu / %zu casters on a culled face.\n",
+                         verified_shadow_casters,renderer.opaque_instances.size());
             aim(coverage->center,coverage->center+coverage->normal*.44);
             if (!scene.use_face_control(1) || !map->phong_panel().full_shadows)
                 throw std::runtime_error("Phong shadow selector did not reach the raster board");
@@ -4153,34 +4279,6 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             const auto full = capture_projector("rack-render-panel-full.bmp",true,.55);
             if (!renderer.frame_phong || !renderer.live_shadow_texture)
                 throw std::runtime_error("The Phong board did not build live point-light shadow maps");
-            const auto& lights = scene.light_sources(studio_light_slots);
-            const auto first_point = std::span(lights).subspan(renderer.wall ? 2 : 1,1);
-            std::vector<Mat> shadow_views;
-            renderer.append_point_shadow_views(shadow_views,first_point);
-            const auto masks = renderer.shadow_masks(shadow_views);
-            const auto read_depth = [&] {
-                std::vector<float> depth(mesh_shadow_size*mesh_shadow_size);
-                glReadPixels(0,0,mesh_shadow_size,mesh_shadow_size,GL_DEPTH_COMPONENT,GL_FLOAT,depth.data());
-                return depth;
-            };
-            bool compared_shadow{};
-            glEnable(GL_DEPTH_TEST);
-            for (int face = 0; face < int(shadow_views.size()); ++face) {
-                const auto mask = renderer.caster_mask(masks,face);
-                if (mask.empty()) throw std::runtime_error("The shadow view missed the Geometry Filter fiber");
-                renderer.shadow_pass(shadow_views[face],face,mask,renderer.live_shadow_texture,mesh_shadow_size);
-                const auto filtered = read_depth();
-                const auto casters = std::accumulate(renderer.caster_draws.begin(),renderer.caster_draws.end(),
-                    std::size_t{},[](std::size_t count,const Draw& draw) { return count+draw.instances; });
-                renderer.shadow_pass(shadow_views[face],face,{},renderer.live_shadow_texture,mesh_shadow_size);
-                if (filtered != read_depth()) throw std::runtime_error("Geometry Filter changed point-shadow depth");
-                if (casters < renderer.opaque_instances.size() &&
-                    std::any_of(filtered.begin(),filtered.end(),[](float depth) { return depth < 1.f; })) {
-                    compared_shadow = true;
-                    verified_shadow_casters = casters;
-                }
-            }
-            if (!compared_shadow) throw std::runtime_error("The test light did not exercise filtered shadow casters");
             const auto brightness = [](Uint32 color) {
                 return int(color & 255u)+int(color>>8 & 255u)+int(color>>16 & 255u);
             };
@@ -4364,6 +4462,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
     }
     if (map && map->views()) {
         renderer.hold_profile_digits = true;
+        settle_view(scene,width,height,0.);
         const auto selected = capture(receipt.parent_path()/"geometry-filter-view.bmp", true);
         const auto& plan = map->views()->update(scene.view_pose(), scene.fov, double(width)/height, 0, scene.lights.size());
         visible_instances = std::count(plan.visible.begin(), plan.visible.end(), 1.);
@@ -4379,6 +4478,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
         const auto previous_mask = plan.visible;
         const auto previous_heading = plan.direction;
         scene.look(.73/scene.walking().sensitivity, 0.);
+        settle_view(scene,width,height,0.);
         const auto turned = capture(receipt.parent_path()/"geometry-filter-turned.bmp", false);
         if (plan.direction == previous_heading || plan.visible == previous_mask)
             throw std::runtime_error("Geometry Filter did not follow the Walk / Collide orientation");
@@ -8491,7 +8591,7 @@ void verify_sampled_geometry(Window& window,Scene& scene,Renderer& renderer,
         const auto deadline = SDL_GetTicksNS()+45'000'000'000ULL;
         for (;;) {
             const auto& plan = filter->update(scene.view_pose(),scene.fov,double(width)/height,0.,scene.lights.size(),poses,width,height);
-            if (plan.sampled || SDL_GetTicksNS() >= deadline) return plan;
+            if ((plan.sampled && filter->guidance_current()) || SDL_GetTicksNS() >= deadline) return plan;
             SDL_Delay(3);
         }
     };
@@ -12877,6 +12977,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (std::getenv("NODUS_VERIFY_LIGHT_PROFILES")) {
                 studio::verify_light_profiles(scene,renderer,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_VIEW_FIBERS")) {
+                studio::verify_view_fibers(scene,renderer,receipt);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_RENDER_FIBER")) {

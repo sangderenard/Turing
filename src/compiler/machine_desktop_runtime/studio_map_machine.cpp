@@ -807,7 +807,7 @@ constexpr const char* phong_chips[]{"nodus.studio.phong.scene","nodus.studio.pho
 
 struct PhongCircuit {
     NodusHeadlessGraph* canvas{};
-    int table{-1}, view_contact{-1}, work_row{-1};
+    int table{-1}, scene_row{-1}, work_row{-1};
     int64_t camera_revision{};
     std::array<int,10> glyphs{};
     std::array<bool,4> installed{};
@@ -866,8 +866,9 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return chip_ == 0 ? 1 : chip_ == 2 ? 3 : 0; }
+    int32_t row_port_count() const override { return chip_ == 0 ? 2 : chip_ == 2 ? 3 : 0; }
     ToolRowPort row_port(int32_t index) const override {
+        if (chip_ == 0 && index == 1) return {ToolPortKind::Argument,0.f,.7f,"importance",8};
         if (index > 0) return {ToolPortKind::Argument,0.f,index*.3f,index == 1 ? "image 2" : "image 3",8};
         return chip_ == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"view",8}
                           : ToolRowPort{ToolPortKind::Return,1.f,.5f,"gpu_work",8};
@@ -878,14 +879,15 @@ public:
                 const auto& port = *context.row_ports;
                 uint64_t handle{};
                 std::size_t size{};
-                if (port.consume(port.host,0,&handle,sizeof(handle),&size)) {
+                for (int pin : {0,1}) {
+                    if (!port.consume(port.host,pin,&handle,sizeof(handle),&size)) continue;
                     NodusTensorDesc desc{};
                     const bool shape_valid = size == sizeof(handle) && nodus_tensor_describe(handle,&desc) == NODUS_OK &&
                         desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1 && desc.shape[0] >= 2 && desc.shape[0] <= (1u<<20);
                     double tag{};
                     const bool valid = shape_valid && nodus_tensor_read(handle,(desc.shape[0]-1)*sizeof(tag),
                                                                        &tag,sizeof(tag)) == sizeof(tag);
-                    if (valid && tag == emissive_importance_packet) {
+                    if (pin == 1 && valid && tag == emissive_importance_packet) {
                         std::vector<double> packet(desc.shape[0]);
                         const auto bytes = packet.size()*sizeof(double);
                         const bool complete = nodus_tensor_read(handle,0,packet.data(),bytes) == int64_t(bytes);
@@ -903,7 +905,7 @@ public:
                         return;
                     }
                     std::array<double,10> view{};
-                    const bool camera = valid && desc.shape[0] == view.size() &&
+                    const bool camera = pin == 0 && valid && desc.shape[0] == view.size() &&
                         nodus_tensor_read(handle,0,view.data(),sizeof(view)) == sizeof(view);
                     nodus_tensor_destroy(handle);
                     if (!camera || !std::isfinite(view.back()) || view.back() < 1)
@@ -2632,10 +2634,7 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                     throw std::runtime_error("Cannot bind the placed Phong circuit chip");
             }
             phong.work_row = rows[2];
-            phong.view_contact = nodus_headless_canvas_port_count(canvas);
-            const auto input = nodus_headless_declare_canvas_port(canvas,"phong_view",1,1);
-            if (input < 0) throw std::runtime_error("Cannot expose the Phong Camera fiber");
-            compute_wire(canvas,nodus_headless_canvas_root_module(canvas),input,table,board_port(rows[0]),4);
+            phong.scene_row = rows[0];
             for (int lane = 0; lane < 2; ++lane) {
                 const auto name = lane == 0 ? "phong_image_2" : "phong_image_3";
                 const auto contact = nodus_headless_declare_canvas_port(canvas,name,1,1);
@@ -3442,6 +3441,13 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (!row || dial.installed || !(dial.low<=dial.value && dial.value<=dial.high && dial.high>dial.low && dial.step>0.))
             throw std::runtime_error("Invalid Slime Core dial");
         dial.installed=true;
+    } else if (key == "map_view_fiber") {
+        std::string name;
+        ViewRack::Fiber fiber;
+        row >> std::quoted(name) >> std::quoted(fiber.plug) >> fiber.slots >> fiber.keep;
+        if (!row || fiber.plug.empty() || fiber.slots < 1 || fiber.keep < 0 || fiber.keep > fiber.slots ||
+            !view_fibers.emplace(name,fiber).second)
+            throw std::runtime_error("Invalid Camera fiber " + name);
     } else if (key == "map_view_rack") {
         row >> std::quoted(camera_board) >> std::quoted(filter_board);
     } else if (key == "map_table_mode") {
@@ -4398,6 +4404,9 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
         if (parts[i].lead)
             for (const auto& [name,cable] : resident_rack.cables)
                 if (cable.plug == parts[i].identity) resident_rack.plugs.emplace(i,name);
+        if (parts[i].lead)
+            for (const auto& [name,cable] : view_fibers)
+                if (cable.plug == parts[i].identity) view_plugs.emplace(i,name);
         if (parts[i].lead && parts[i].identity == map_dvi_plug_) map_dvi_part_ = i;
         if (parts[i].lead && parts[i].identity == slime_dvi_plug_) slime_dvi_part_ = i;
         if (parts[i].lead && parts[i].identity == lab_tv_plug_) lab_tv_part_ = i;
@@ -4410,6 +4419,8 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
     }
     if (compute && !compute->render_cable.empty() && !render_cable_part)
         throw std::runtime_error("The Phong render fiber is missing its inventory plug");
+    if (view_plugs.size() != view_fibers.size())
+        throw std::runtime_error("A Camera fiber has no physical inventory lead");
     if (resident_rack.plugs.size() != resident_rack.cables.size())
         throw std::runtime_error("A Resident rack fiber is missing its inventory plug");
     if (!lab_tv_plug_.empty() && !lab_tv_part_)
@@ -4569,6 +4580,8 @@ int MapMachine::use_inventory_part(std::size_t index) {
     const auto cable = compute_cable_parts.find(index);
     if (cable != compute_cable_parts.end() && !compute->seat_cable(cable->second,result == 2))
         throw std::runtime_error("The compute cable could not update its Nodus FIFO: "+cable->second);
+    if (const auto plug = view_plugs.find(index); plug != view_plugs.end())
+        view_rack->seat_fiber(plug->second,result == 2);
     if (const auto plug = resident_rack.plugs.find(index); plug != resident_rack.plugs.end())
         seat_resident_cable(plug->second,result == 2);
     if (slime_) for (auto& fiber:slime_->fibers)
@@ -4949,6 +4962,8 @@ void MapMachine::restore_inventory_for_reload(const InventoryReload& state) {
         auto field=inventory_field(name.c_str(),values.size());
         std::ranges::copy(values,field.begin());
     }
+    for (const auto& [index,name]:view_plugs)
+        view_rack->seat_fiber(name,!inventory_owners()[index]);
     if (compute) for (const auto& [index,cable]:compute_cable_parts)
         if (!compute->seat_cable(cable,!inventory_owners()[index]))
             throw std::runtime_error("Cannot restore compute cable "+cable);
@@ -6358,7 +6373,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             view_rack = std::make_unique<ViewRack>();
             const auto* phong = compute ? compute->phong() : nullptr;
             view_rack->boot(root.get(), house, producer, walk_endpoint, camera, filter, folder, camera_board, filter_board,
-                            compute_endpoint, phong ? phong->view_contact : -1);
+                            compute_endpoint, phong ? phong->table : -1, phong ? phong->scene_row : -1, view_fibers);
         }
         if (blueprint_machine->map_identity() != blueprint_map)
             throw std::runtime_error("Blueprint fiber is serving a different map from the Walk / Collide topology");
@@ -7426,7 +7441,7 @@ void MapMachine::verify_compute(std::ostream& receipt) {
 
 bool MapMachine::run_phong(const std::function<void(const PhongView&)>& draw) {
     auto* board = compute ? compute->phong() : nullptr;
-    if (!board || !view_rack || !board->scalar("powered")) return false;
+    if (!board || !view_rack || !view_rack->connected("phong_view") || !board->scalar("powered")) return false;
     if (board->draw) throw std::runtime_error("Phong raster chip already has a frame");
     board->camera_revision = static_cast<int64_t>(view_rack->revision());
     board->draw = draw;

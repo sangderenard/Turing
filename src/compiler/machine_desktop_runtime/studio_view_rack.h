@@ -2,6 +2,7 @@
 
 #include "studio_blueprint_machine.h"
 #include <functional>
+#include <map>
 #include <span>
 
 namespace studio {
@@ -36,12 +37,21 @@ public:
         bool last{};
     };
 
+    struct Fiber {
+        std::string plug;
+        int slots{}, keep{};
+    };
+    using Fibers = std::map<std::string,Fiber>;
+    void seat_fiber(const std::string& name, bool seated);
+    bool connected(const std::string& name) const;
+    bool shadow_filtered() const;
+    bool guidance_current() const;
     ViewRack();
     ~ViewRack();
     void boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, BlueprintMachine::Endpoint desk,
               BlueprintMachine::Endpoint walk, BlueprintMachine::Endpoint camera, BlueprintMachine::Endpoint filter,
               const std::filesystem::path& folder, const std::string& camera_board, const std::string& filter_board,
-              BlueprintMachine::Endpoint phong, int phong_input);
+              BlueprintMachine::Endpoint phong, int phong_table, int scene_row, const Fibers& fibers);
     const Plan& update(const ViewPose& walk, double fov, double aspect, double exposure, std::size_t lights,
                        std::span<const Mat> poses = {}, int width = 0, int height = 0,
                        const StillCamera* still = nullptr);

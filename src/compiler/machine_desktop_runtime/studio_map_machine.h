@@ -3,6 +3,7 @@
 #include "studio_property_scene.h"
 #include "studio_terrain.h"
 #include "studio_slime.h"
+#include "studio_view_rack.h"
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
 
@@ -25,7 +26,6 @@ class ComputeRack;
 class RestRouteService;
 class BlueprintMachine;
 class VideoMatrix;
-class ViewRack;
 
 // The Game Events board resolves simultaneously reachable panels in this order.
 enum class GamePopup : std::uint8_t {
@@ -650,6 +650,8 @@ private:
                     const std::filesystem::path& folder);
     void feed_slime(double dt);
     std::string camera_board, filter_board;
+    ViewRack::Fibers view_fibers;
+    std::map<std::size_t,std::string> view_plugs;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;
     struct CurtainCard {

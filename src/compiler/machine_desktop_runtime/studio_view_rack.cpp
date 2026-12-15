@@ -23,7 +23,7 @@ namespace {
 constexpr const char* names[]{"nodus.studio.geometry.bounds", "nodus.studio.geometry.pose",
                              "nodus.studio.geometry.camera", "nodus.studio.geometry.filter",
                              "nodus.studio.geometry.emissive_input", "nodus.studio.geometry.emissive_output"};
-constexpr std::array<int,6> board_ports{2,2,5,7,1,1};
+constexpr std::array<int,6> board_ports{2,2,10,11,1,1};
 constexpr std::size_t emissive_batch = 512;
 constexpr std::array<const char*,6> importance_fields{
     "delta_x","delta_y","delta_z","light_radius","viewer_radius","overlap_margin_m2"};
@@ -58,26 +58,31 @@ int contact(int row, int ordinal) {
     return GP_CANVAS_ROW_PORT_CONTACT_BASE + row*GP_CANVAS_ROW_PORT_STRIDE + ordinal;
 }
 
-int connect(NodusHeadlessGraph* canvas, int from, int output, int to, int input) {
+int connect(NodusHeadlessGraph* canvas, int from, int output, int to, int input,
+            const ViewRack::Fiber& policy = {"",4,0}) {
     GP_CanvasEdgeDesc edge{from,output,to,input};
-    const NodusHeadlessFifoConfig fifo{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    const NodusHeadlessFifoConfig fifo{8,policy.slots,policy.keep,nodus_headless_abstract_tensor_type_id(),2,16,0};
     const auto link = nodus_headless_add_edge(canvas, &edge, 0);
     if (link < 0 || !nodus_headless_configure_edge_fifo(canvas, link, &fifo))
         throw std::runtime_error("Cannot wire a view rack optical FIFO");
+    NodusHeadlessFifoConfig actual{};
+    if (!nodus_headless_get_edge_fifo_config(canvas,link,&actual) ||
+        actual.slots != policy.slots || actual.top_k != policy.keep)
+        throw std::runtime_error("View FIFO contract mismatch for " + policy.plug);
     return link;
 }
 
 struct Port {
     BlueprintMachine::Endpoint endpoint;
     int table, row, pin;
-    int expose(const char* name, bool input) const {
+    int expose(const char* name, bool input, const ViewRack::Fiber& policy) const {
         auto* graph = endpoint.canvas;
         const auto ordinal = nodus_headless_canvas_port_count(graph);
         const auto link = nodus_headless_declare_canvas_port(graph, name, input ? 1 : 0, 1);
         const auto root = nodus_headless_canvas_root_module(graph);
         if (link < 0) throw std::runtime_error("Cannot expose a view rack optical port");
-        if (input) connect(graph, root, link, table, contact(row,pin));
-        else connect(graph, table, contact(row,pin), root, link);
+        if (input) connect(graph, root, link, table, contact(row,pin),policy);
+        else connect(graph, table, contact(row,pin), root, link,policy);
         return contact(endpoint.row, ordinal);
     }
 };
@@ -127,13 +132,14 @@ public:
     void render(RenderContext&) override {}
     int32_t row_port_count() const override { return board_ports[kind_]; }
     ToolRowPort row_port(int32_t pin) const override {
-        static constexpr const char* ports[][7]{{"bounds","backup"},{"pose","override"},
-            {"view","plan","backup","phong","head_pose"},
-            {"bounds","pose","view","plan","override","emissive_result","emissive_view"},
+        static constexpr const char* ports[][11]{{"bounds","backup"},{"pose","override"},
+            {"view","plan","backup","phong","head_pose","groups","shadow_views","shadow_masks","importance","phong_importance"},
+            {"bounds","pose","view","plan","override","emissive_result","emissive_view",
+             "group_mask","shadow_views","shadow_masks","importance"},
             {"emissive_view"},{"emissive_result"}};
-        const bool input = (kind_ == 1 && pin == 1) || (kind_ == 2 && (pin == 1 || pin == 2 || pin == 4)) ||
-                           (kind_ == 3 && (pin < 3 || pin == 5)) || kind_ == 4;
-        return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .3f+.16f*pin,
+        const bool input = (kind_ == 1 && pin == 1) || (kind_ == 2 && (pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8)) ||
+                           (kind_ == 3 && (pin < 3 || pin == 5 || pin == 7 || pin == 8)) || kind_ == 4;
+        return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .1f+.8f*pin/board_ports[kind_],
                 ports[kind_][pin], 8};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -172,8 +178,8 @@ public:
 
 constexpr double near_plane = .055, far_plane = 175.; // Studio camera clip planes.
 constexpr std::size_t box_values = 12;
-// These packets share the Camera's view and plan fiber with ordinary view
-// guidance. The final lane is negative so it cannot be a view revision.
+// Negative tags distinguish layout and pose payloads on their ordered fibers
+// and validate the dedicated shadow and group snapshot inputs.
 constexpr double shadow_packet = -1.;
 constexpr double layout_packet = -2.;
 constexpr double rendered_poses_packet = -3.;
@@ -300,7 +306,6 @@ std::vector<double> shadow_masks(std::span<const double> bounds, std::span<const
             reply.push_back(word);
         }
     }
-    reply.push_back(shadow_packet);
     return reply;
 }
 
@@ -358,6 +363,20 @@ std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std:
 
 struct ViewRack::Circuit {
     NodusHeadlessGraph* root{};
+    NodusHeadlessGraph* house{};
+    struct Link { GP_CanvasEdgeDesc ends; Fiber policy; bool seated{}; };
+    std::map<std::string,Link> links;
+    bool guidance_connected() const {
+        for (const auto* name : {"geometry_bounds","geometry_pose","camera_view","camera_groups","camera_plan"})
+            if (!links.at(name).seated) return false;
+        return true;
+    }
+    uint64_t minimum_plan{}, filter_revision{}, shadow_serial{}, shadow_received{}, shadow_groups{};
+    std::vector<double> shadow_key;
+    bool filtered_shadow{};
+    uint64_t filter_groups{}, view_groups{};
+    std::vector<double> shadow_input;
+
     NodusHeadlessGraph* camera{};
     NodusHeadlessGraph* geometry_filter{};
     int camera_table{};
@@ -396,7 +415,7 @@ struct ViewRack::Circuit {
     bool has_phong{};
     std::weak_ptr<WalkWorld> walk_world;
     std::vector<double> last_pose, last_view;
-    std::map<int,Vec> pending_geometry, geometry_translations;
+    std::map<int,Vec> pending_geometry, geometry_translations, current_geometry;
     std::size_t instances{};
     uint64_t revision{}, request{}, walk_revision{}, rendered_revision{};
     bool desk_sent{}, backup_sent{};
@@ -434,7 +453,7 @@ struct ViewRack::Circuit {
         for (std::size_t i=0; i<group_members.size(); ++i) group_mask[i] = group_enabled(group_members[i]);
         ++group_revision;
         group_source = group_mask;
-        group_source.push_back(group_packet);
+        group_source.insert(group_source.end(),{double(group_revision),group_packet});
     }
 
     void load_groups(const std::filesystem::path& folder) {
@@ -543,29 +562,27 @@ struct ViewRack::Circuit {
             }
         }
         bool settings = false;
+        if (receive(ports,7,incoming)) {
+            if (incoming.size() != instances+2 || incoming.back() != group_packet)
+                throw std::runtime_error("Invalid Geometry Filter group mask");
+            filter_groups = uint64_t(incoming[instances]);
+            incoming.resize(instances);
+            allowed_groups = std::move(incoming);
+            dirty = true;
+        }
+        receive(ports,8,shadow_input);
         if (receive(ports,2,incoming)) {
-            if (incoming.back() == shadow_packet) {
-                if (incoming.size() < 17 || (incoming.size()-1)%16 || bounds.size() < instances*5)
-                    throw std::runtime_error("Geometry Filter received an invalid shadow view");
-                shadow_reply = shadow_masks(std::span(bounds).first(instances*5),
-                    std::span(incoming).first(incoming.size()-1),geometry_translations,allowed_groups);
-            } else if (incoming.back() == group_packet) {
-                incoming.pop_back();
-                if (incoming.size() != instances) throw std::runtime_error("Invalid Geometry Filter group mask");
-                allowed_groups = std::move(incoming);
-                dirty = true;
-            } else {
-                if (incoming.size() < 7) throw std::runtime_error("Incomplete Camera view request");
-                const auto revision = incoming.back();
-                view_high = incoming[incoming.size()-3] != 0.;
-                const int flags = int(incoming[incoming.size()-2]);
-                view_guidance = flags & 1;
-                view_occlusion = flags & 2;
-                incoming.resize(incoming.size()-3);
-                incoming.push_back(revision);
-                view = std::move(incoming);
-                settings = true;
-            }
+            if (incoming.size() < 8) throw std::runtime_error("Incomplete Camera view request");
+            const auto revision = incoming.back();
+            view_groups = uint64_t(incoming[incoming.size()-4]);
+            view_high = incoming[incoming.size()-3] != 0.;
+            const int flags = int(incoming[incoming.size()-2]);
+            view_guidance = flags & 1;
+            view_occlusion = flags & 2;
+            incoming.resize(incoming.size()-4);
+            incoming.push_back(revision);
+            view = std::move(incoming);
+            settings = true;
         }
         if (movement) {
             if (pose.size() < 7 || (pose.size()-7)%4)
@@ -575,6 +592,18 @@ struct ViewRack::Circuit {
                 geometry_translations[id] = {pose[i+1],pose[i+2],pose[i+3]};
             }
         }
+        if (!shadow_input.empty() && bounds.size() >= instances*5 && !allowed_groups.empty()) {
+            const auto n = shadow_input.size();
+            if (n < 19 || (n-3)%16 || shadow_input.back() != shadow_packet)
+                throw std::runtime_error("Geometry Filter received an invalid shadow view");
+            if (shadow_input[n-3] == double(filter_groups)) {
+                shadow_reply = shadow_masks(std::span(bounds).first(instances*5),
+                    std::span(shadow_input).first(n-3),geometry_translations,allowed_groups);
+                shadow_reply.push_back(shadow_input[n-2]);
+                shadow_input.clear();
+            } else if (shadow_input[n-3] < double(filter_groups)) shadow_input.clear();
+        }
+        if (!shadow_reply.empty() && publish(ports,9,shadow_reply)) shadow_reply.clear();
         if (!emitters.empty()) {
             if (movement) {
                 const Vec eye{pose[0],pose[1],pose[2]};
@@ -585,20 +614,15 @@ struct ViewRack::Circuit {
             }
             if (!importance_view.empty() && publish(ports,6,importance_view)) importance_view.clear();
             receive(ports,5,importance_relay);
-            if (!importance_relay.empty() && shadow_reply.empty() &&
-                publish(ports,3,importance_relay)) importance_relay.clear();
+            if (!importance_relay.empty() && publish(ports,10,importance_relay)) importance_relay.clear();
         }
         dirty = dirty || geometry || movement || settings;
-        if (!shadow_reply.empty()) {
-            if (publish(ports,3,shadow_reply)) shadow_reply.clear();
-            return;
-        }
         if (!sampled_reply.empty()) {
-            if (sampled_reply.back() != view.back() || publish(ports,3,sampled_reply)) sampled_reply.clear();
+            if (publish(ports,3,sampled_reply)) sampled_reply.clear();
             else return;
         }
         if (!view_guidance || !dirty || bounds.empty() || allowed_groups.empty() || pose.empty() || view.empty() ||
-            !ports.can_publish(ports.host, 3, 1) || !ports.can_publish(ports.host, 4, 1)) return;
+            !ports.can_publish(ports.host, 3, 1)) return;
         const bool sampled = view.size() == 7 || view.size() == 13;
         const bool mounted = view.size() == 11 || view.size() == 13;
         const auto instance_values = instances*5;
@@ -606,7 +630,7 @@ struct ViewRack::Circuit {
             (!mounted && !sampled && view.size() != 5) ||
             view[3] < 1 || view[3] > LightBudget::max_sources)
             throw std::runtime_error("Geometry Filter inputs disagree with the installed camera and map");
-        if (pose.back() != view.back()) return;
+        if (pose.back() != view.back() || filter_groups != view_groups) return;
         if (sampled && (layout.empty() || rendered_poses_revision != std::uint64_t(view.back()))) return;
         const auto active_pose = mounted ? std::vector<double>(view.begin()+4,view.begin()+10) : pose;
         const auto instance_bounds = std::span(bounds).first(instance_values);
@@ -627,12 +651,11 @@ struct ViewRack::Circuit {
         auto walk_data = data;
         for (std::size_t i=0; i<instances; ++i)
             if (!allowed_groups[i]) data[i] = 0.;
-        const bool camera_sent = publish(ports,3,data);
+        if (!publish(ports,3,data)) return;
         // The camera's occlusion result does not remove solids from walking.
         if (mounted) std::fill_n(walk_data.begin(),instances,1.);
         else for (const auto index : hidden) walk_data[index] = 1.;
-        if (!camera_sent || !publish(ports,4,walk_data))
-            throw std::runtime_error("Could not publish the camera plan and Walk / Collide override");
+        publish(ports,4,walk_data);
         dirty = false;
         if (sampled) {
             try {
@@ -658,12 +681,18 @@ struct ViewRack::Circuit {
                 head_pose = std::move(incoming_pose);
         }
         if (!phong_view.empty() && publish(ports,3,phong_view)) phong_view.clear();
-        if (phong_view.empty() && !importance_phong.empty() && publish(ports,3,importance_phong))
-            importance_phong.clear();
-        if (!group_source.empty() && publish(ports,0,group_source)) group_source.clear();
-        if (group_source.empty() && !view_source.empty() && publish(ports,0,view_source)) view_source.clear();
-        if (group_source.empty() && view_source.empty() && !shadow_request.empty() && publish(ports,0,shadow_request))
-            shadow_request.clear();
+        if (receive(ports,8,importance_phong) && importance_phong.back() != emissive_importance_packet)
+            throw std::runtime_error("Invalid emissive importance on Camera fiber");
+        if (has_phong && !importance_phong.empty() && publish(ports,9,importance_phong)) importance_phong.clear();
+        if (!group_source.empty() && publish(ports,5,group_source)) group_source.clear();
+        if (!view_source.empty() && publish(ports,0,view_source)) view_source.clear();
+        if (!shadow_request.empty() && publish(ports,6,shadow_request)) shadow_request.clear();
+        std::vector<double> masks;
+        if (receive(ports,7,masks) && masks.back() == double(shadow_serial)) {
+            masks.pop_back();
+            shadow_frame = std::move(masks);
+            shadow_received = shadow_serial;
+        }
         if (receive(ports, 2, backup) && backup.size() != instances*5)
             throw std::runtime_error("Blueprint backup geometry differs from the loaded scene");
         if (shot && !shot->issued && shot->y < shot->height) {
@@ -687,45 +716,34 @@ struct ViewRack::Circuit {
             } else s.pass += first < 0 ? 1 : count;
         }
         if (!receive(ports, 1, plan_frame)) return;
-        if (plan_frame.back() == emissive_importance_packet) {
-            if (has_phong) importance_phong = std::move(plan_frame);
-            return;
-        }
-        if (plan_frame.back() == shadow_packet) {
-            shadow_frame = std::move(plan_frame);
-            return;
-        }
         constexpr std::size_t camera_values = 12;
         const auto first_light = instances+camera_values;
         if (plan_frame.size() <= first_light+1 || plan_frame.size() > first_light+LightBudget::max_sources+1 ||
             plan_frame.back() > double(request))
             throw std::runtime_error("Player Camera received an invalid geometry and exposure plan");
-        if (plan_frame.back() != double(request)) return;
+        if (!guidance_enabled || !guidance_connected() || plan_frame.back() < double(minimum_plan) ||
+            plan_frame.back() < double(filter_revision)) return;
+        filter_revision = uint64_t(plan_frame.back());
         plan.visible.assign(plan_frame.begin(), plan_frame.begin()+instances);
         auto camera = plan_frame.begin()+instances;
-        std::copy_n(camera, 3, plan.eye.begin());
-        std::copy_n(camera+3, 3, plan.direction.begin());
-        plan.fov = camera[6];
-        plan.aspect = camera[7];
-        plan.exposure = camera[8];
+        // Late guidance changes visibility only. Never rewind a moving player's camera.
         if (camera[9] != 0. && camera[9] != 1.)
             throw std::runtime_error("Player Camera received an invalid mesh detail detent");
-        plan.high_detail = camera[9] == 1.;
+
         if (!std::isfinite(camera[10]) || camera[10] < 0 || camera[10] > double(instances) ||
             std::floor(camera[10]) != camera[10])
             throw std::runtime_error("Player Camera received an invalid scene cull count");
         plan.scene_occluded = static_cast<std::size_t>(camera[10]);
         plan.from_filter = true;
         plan.sampled = camera[11] != 0.;
-        plan.linear_passes.clear();
+        std::vector<unsigned> passes;
         for (auto it = plan_frame.begin()+first_light; it != plan_frame.end()-1; ++it) {
             if (!std::isfinite(*it) || *it < 0 || *it >= LightBudget::max_sources || std::floor(*it) != *it)
                 throw std::runtime_error("Player Camera received an invalid light index");
-            plan.linear_passes.push_back(static_cast<unsigned>(*it));
+            passes.push_back(static_cast<unsigned>(*it));
         }
-        revision = request;
+        if (filter_revision == request) plan.linear_passes = std::move(passes);
         ++rendered_revision;
-        stage_phong_view();
     }
 
     void stage_phong_view() {
@@ -844,9 +862,10 @@ ViewRack::~ViewRack() {
 void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, BlueprintMachine::Endpoint desk,
                     BlueprintMachine::Endpoint walk, BlueprintMachine::Endpoint camera, BlueprintMachine::Endpoint filter,
                     const std::filesystem::path& folder, const std::string& camera_board, const std::string& filter_board,
-                    BlueprintMachine::Endpoint phong, int phong_input) {
+                    BlueprintMachine::Endpoint phong, int phong_table, int scene_row, const Fibers& fibers) {
     auto& c = *circuit_;
     c.root = root;
+    c.house = house;
     c.camera = camera.canvas;
     c.geometry_filter = filter.canvas;
     std::ifstream file(folder/"blueprint-geometry-bounds.f64", std::ios::binary | std::ios::ate);
@@ -888,10 +907,13 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
             if (c.desk_sent && !c.layout_source.empty() && publish(p,0,c.layout_source)) c.layout_source.clear();
         },
         [&c](const ToolRowPortAccess& p) {
-            if (!c.pose_source.empty() && publish(p,0,c.pose_source)) c.pose_source.clear();
+            if (!c.pose_source.empty() && publish(p,0,c.pose_source)) {
+                c.pose_source.clear();
+                c.pending_geometry.clear();
+            }
             if (c.pose_source.empty() && !c.rendered_poses_source.empty() &&
                 publish(p,0,c.rendered_poses_source)) c.rendered_poses_source.clear();
-            if (receive(p,1,c.walk_override)) {
+            if (receive(p,1,c.walk_override) && c.links.at("walk_override").seated) {
                 if (c.walk_override.size() <= c.instances+10 || c.walk_override.back() > double(c.request))
                     throw std::runtime_error("Walk / Collide received an invalid geometry override");
                 c.walk_revision = static_cast<uint64_t>(c.walk_override.back());
@@ -990,11 +1012,17 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     c.detail() = 1;
     c.load_optics(folder/"camera-optics.txt");
     c.load_heads(folder/"camera-heads.txt",rows[2]);
+    const auto patch = [&](Port tx, Port rx, const char* name) {
+        const auto& policy = fibers.at(name);
+        const auto output = tx.expose(name,false,policy);
+        const auto input = rx.expose(name,true,policy);
+        for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(house,lane.holder,lane.row);
+        connect(house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy);
+        c.links.emplace(name,Circuit::Link{{tx.endpoint.holder,output,rx.endpoint.holder,input},policy,true});
+    };
     const auto wire = [&](int source, int out, int sink, int in, const char* name) {
-        const auto output = Port{endpoints[source],tables[source],rows[source],out}.expose(name,false);
-        const auto input = Port{endpoints[sink],tables[sink],rows[sink],in}.expose(name,true);
-        for (int lane : {source, sink}) nodus_headless_row_canvas(house, endpoints[lane].holder, endpoints[lane].row);
-        connect(house, endpoints[source].holder, output, endpoints[sink].holder, input);
+        patch({endpoints[source],tables[source],rows[source],out},
+              {endpoints[sink],tables[sink],rows[sink],in},name);
     };
     wire(0,0,3,0,"geometry_bounds");
     wire(1,0,3,1,"geometry_pose");
@@ -1002,15 +1030,70 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     wire(3,3,2,1,"camera_plan");
     wire(0,1,2,2,"camera_backup");
     wire(3,4,1,1,"walk_override");
+    wire(2,5,3,7,"camera_groups");
+    wire(2,6,3,8,"shadow_views");
+    wire(3,9,2,7,"shadow_masks");
+    wire(3,10,2,8,"emissive_importance");
     if (c.visibility_chip && !nodus_headless_set_module_exec_mode(filter.canvas,tables[3],3))
         throw std::runtime_error("Cannot set the placed Geometry Filter table to Free");
-    if (phong.canvas && phong_input >= 0) {
-        const auto output = Port{camera,tables[2],rows[2],3}.expose("phong_view",false);
-        nodus_headless_row_canvas(house,camera.holder,camera.row);
-        nodus_headless_row_canvas(house,phong.holder,phong.row);
-        connect(house,camera.holder,output,phong.holder,contact(phong.row,phong_input));
+    if (phong.canvas && scene_row >= 0) {
+        patch({camera,tables[2],rows[2],3},{phong,phong_table,scene_row,0},"phong_view");
+        patch({camera,tables[2],rows[2],9},{phong,phong_table,scene_row,1},"phong_importance");
         c.has_phong = true;
     }
+}
+
+bool ViewRack::connected(const std::string& name) const {
+    const auto& c = *circuit_;
+    const auto found = c.links.find(name);
+    return found != c.links.end() && found->second.seated;
+}
+
+void ViewRack::seat_fiber(const std::string& name, bool seated) {
+    auto& c = *circuit_;
+    auto& link = c.links.at(name);
+    const auto& e = link.ends;
+    auto* canvas = nodus_headless_canvas_context(c.house);
+    const int edge = gp_canvas_find_edge(canvas,&e);
+    if ((edge >= 0) == seated) return;
+    if (seated) connect(c.house,e.a_module,e.a_contact_idx,e.b_module,e.b_contact_idx,link.policy);
+    else if (!nodus_headless_remove_edge(c.house,edge))
+        throw std::runtime_error("Cannot unplug " + name);
+    if ((gp_canvas_find_edge(canvas,&e) >= 0) != seated)
+        throw std::runtime_error("Camera fiber state disagrees with its canvas edge");
+    link.seated = seated;
+    if (name == "walk_override" && !seated) {
+        c.walk_revision = 0;
+        if (auto world = c.walk_world.lock()) {
+            world->geometry_override.clear();
+            world->geometry_override_revision = 0;
+        }
+    }
+    if (name == "shadow_views" || name == "shadow_masks" || name == "camera_groups" ||
+        name == "geometry_bounds" || name == "geometry_pose") {
+        c.shadow_key.clear();
+        c.shadow_request.clear();
+        c.filtered_shadow = false;
+    }
+    if (name == "camera_groups" && seated) {
+        c.group_source = c.group_mask;
+        c.group_source.insert(c.group_source.end(),{double(c.group_revision),group_packet});
+    }
+    if (name == "geometry_pose" && seated) {
+        c.pending_geometry = c.current_geometry;
+        c.last_rendered_poses.clear();
+    }
+    if (name == "phong_view" && seated) c.stage_phong_view();
+    if (name == "camera_plan" || name == "camera_groups" || name == "geometry_bounds" ||
+        name == "geometry_pose" || name == "camera_view" || name == "walk_override") {
+        c.last_view.clear();
+        c.minimum_plan = c.request+1;
+    }
+}
+
+bool ViewRack::shadow_filtered() const { return circuit_->filtered_shadow; }
+bool ViewRack::guidance_current() const {
+    return circuit_->plan.from_filter && circuit_->filter_revision == circuit_->request;
 }
 
 bool ViewRack::has_sampled_visibility() const { return bool(circuit_->visibility_chip); }
@@ -1099,19 +1182,25 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     if (sampled) view.insert(view.end(),{double(width),double(height)});
     if (pose == c.last_pose && view == c.last_view && c.pending_geometry.empty() && !changed_poses &&
         c.last_group_revision == c.group_revision) {
-        if (sampled && !c.plan.sampled && !nodus_headless_step(c.root,1./120.))
+        if ((!c.shadow_request.empty() || c.shadow_received != c.shadow_serial ||
+             (c.guidance_enabled && c.guidance_connected() && (!guidance_current() || (sampled && !c.plan.sampled)))) &&
+            !nodus_headless_step(c.root,1./120.))
             throw std::runtime_error("Cannot poll the Camera fiber");
+        if (!c.error.empty()) throw std::runtime_error(c.error);
         return c.plan;
     }
+    if (c.last_group_revision != c.group_revision || c.last_view.empty() || c.last_view.size() != view.size())
+        c.minimum_plan = c.request+1;
     c.last_group_revision = c.group_revision;
     c.plan.optics = optics;
     c.last_pose = c.pose_source = pose;
     for (const auto& [id,translation] : c.pending_geometry)
         c.pose_source.insert(c.pose_source.end(),{double(id),translation[0],translation[1],translation[2]});
-    c.pending_geometry.clear();
     c.pose_source.push_back(double(++c.request));
     if (sampled) {
+        if (!c.rendered_poses_source.empty()) c.rendered_poses_source.resize(c.rendered_poses_source.size()-2);
         if (changed_poses) {
+            c.rendered_poses_source.clear();
             c.last_rendered_poses.assign(poses.begin(),poses.end());
             for (const auto& matrix : poses)
                 c.rendered_poses_source.insert(c.rendered_poses_source.end(),matrix.begin(),matrix.end());
@@ -1123,61 +1212,80 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     c.camera_field("exposure") = exposure;
     c.last_view = view;
     c.view_source = view;
+    c.view_source.push_back(double(c.group_revision));
     c.view_source.push_back(double(c.detail()));
     c.view_source.push_back((c.guidance_enabled ? 1. : 0.)+(c.scene_occlusion_enabled ? 2. : 0.));
     c.view_source.push_back(double(c.request));
-    const auto revision = c.revision;
-    const int ticks = sampled ? 1 : 24;
-    for (int tick = 0; tick < ticks && (c.revision == revision || c.walk_revision < c.request); ++tick)
-        if (!nodus_headless_step(c.root, 1./120.)) break;
-    if (!c.error.empty()) throw std::runtime_error(c.error);
-    if (c.revision == revision) {
-        if (c.backup.size() != c.instances*5) throw std::runtime_error("Player Camera has no filter guidance or Blueprint backup");
-        c.plan.eye = mounted ? Vec{c.head_pose[0],c.head_pose[1],c.head_pose[2]} : eye;
-        c.plan.direction = mounted ? Vec{c.head_pose[3],c.head_pose[4],c.head_pose[5]} : heading;
-        c.plan.fov = fov;
-        c.plan.aspect = aspect;
-        c.plan.exposure = exposure;
-        c.plan.high_detail = c.detail() != 0;
+    c.plan.eye = mounted ? Vec{c.head_pose[0],c.head_pose[1],c.head_pose[2]} : eye;
+    c.plan.direction = mounted ? Vec{c.head_pose[3],c.head_pose[4],c.head_pose[5]} : heading;
+    c.plan.fov = fov;
+    c.plan.aspect = aspect;
+    c.plan.exposure = exposure;
+    c.plan.high_detail = c.detail() != 0;
+    if (still || !c.guidance_enabled || !c.guidance_connected() || c.filter_revision < c.minimum_plan) {
         c.plan.from_filter = false;
         c.plan.sampled = false;
         c.plan.scene_occluded = 0;
         c.plan.visible = c.group_mask;
+    }
+    if (c.plan.linear_passes.size() != lights) {
         c.plan.linear_passes.clear();
         for (unsigned i = 0; i < lights; ++i) c.plan.linear_passes.push_back(i);
-        c.revision = c.request;
-        ++c.rendered_revision;
-        c.stage_phong_view();
     }
+    c.revision = c.request;
+    ++c.rendered_revision;
+    c.stage_phong_view();
+    if (!nodus_headless_step(c.root,1./120.)) throw std::runtime_error("Cannot submit Camera view");
+    if (!c.error.empty()) throw std::runtime_error(c.error);
     return c.plan;
 }
 
 void ViewRack::translate_geometry(int pose,const Vec& translation) {
-    circuit_->pending_geometry[pose] = translation;
+    circuit_->current_geometry[pose] = circuit_->pending_geometry[pose] = translation;
 }
 
 std::vector<std::uint32_t> ViewRack::shadow_casters(std::span<const Mat> views, bool standalone_still) {
     if (views.empty()) return {};
     auto& c = *circuit_;
-    c.shadow_frame.clear();
-    c.shadow_request.clear();
-    c.shadow_request.reserve(views.size()*16+1);
-    for (const auto& view : views) c.shadow_request.insert(c.shadow_request.end(),view.begin(),view.end());
-    c.shadow_request.push_back(shadow_packet);
-    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
-    for (int tick = 0; c.shadow_frame.empty(); ++tick) {
-        if (standalone_still ? std::chrono::steady_clock::now() >= deadline : tick >= 24) break;
-        if (!nodus_headless_step(c.root,1./120.)) break;
-        if (standalone_still && c.shadow_frame.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    c.filtered_shadow = false;
+    const auto stride = (c.instances+31)/32;
+    const auto words = views.size()*stride;
+    if (connected("shadow_views") && connected("shadow_masks") && connected("geometry_bounds") &&
+        connected("geometry_pose") && connected("camera_groups")) {
+        std::vector<double> key;
+        key.reserve(views.size()*16);
+        for (const auto& view : views) key.insert(key.end(),view.begin(),view.end());
+        if (c.shadow_key != key || c.shadow_groups != c.group_revision) {
+            c.shadow_key = std::move(key);
+            c.shadow_groups = c.group_revision;
+            c.shadow_request = c.shadow_key;
+            c.shadow_request.insert(c.shadow_request.end(),{double(c.shadow_groups),double(++c.shadow_serial),shadow_packet});
+        }
+        // Only an explicit offline still may wait for the exact light matrices.
+        if (standalone_still) {
+            const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
+            while (c.shadow_received != c.shadow_serial && std::chrono::steady_clock::now() < deadline) {
+                if (!nodus_headless_step(c.root,1./120.)) break;
+                if (!c.error.empty()) throw std::runtime_error(c.error);
+                if (c.shadow_received != c.shadow_serial) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if (c.shadow_received == c.shadow_serial) {
+            if (c.shadow_frame.size() != words) throw std::runtime_error("Invalid shadow mask length");
+            c.filtered_shadow = true;
+            std::vector<std::uint32_t> masks;
+            masks.reserve(words);
+            for (double word : c.shadow_frame) masks.push_back(static_cast<std::uint32_t>(word));
+            return masks;
+        }
     }
-    if (!c.error.empty()) throw std::runtime_error(c.error);
-    const auto words = views.size()*((c.instances+31)/32);
-    if (c.shadow_frame.size() != words+1)
-        throw std::runtime_error("Player Camera did not receive shadow casters from the Geometry Filter");
-    std::vector<std::uint32_t> masks;
-    masks.reserve(words);
-    for (const double word : std::span(c.shadow_frame).first(words))
-        masks.push_back(static_cast<std::uint32_t>(word));
+    // Never apply a stale cube face to another light. The Desk supplies all eligible casters.
+    if (!connected("camera_backup") || c.backup.size() != c.instances*5) return {};
+    std::vector<std::uint32_t> masks(words);
+    for (std::size_t i=0; i<c.instances; ++i)
+        if (c.group_mask[i]) masks[i/32] |= std::uint32_t{1} << (i%32);
+    for (std::size_t i=1; i<views.size(); ++i)
+        std::copy_n(masks.begin(),stride,masks.begin()+i*stride);
     return masks;
 }
 

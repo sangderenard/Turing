@@ -1106,13 +1106,32 @@ void main() {""")
             boards = (blueprint["board"], data["walk_machine"]["board"], view_rack["camera"], view_rack["geometry-filter"])
             desk, walk_box, camera, filter_box = (board.rsplit("/", 1)[0]+"/" for board in boards)
             fiber = {x["jacket"].split("/")[-1]: x for x in data["fiber_backbone"]}
-            for line, tx, rx in (("geometry_bounds",desk,filter_box), ("geometry_pose",walk_box,filter_box),
-                                 ("camera_view",camera,filter_box), ("camera_plan",filter_box,camera),
-                                 ("camera_backup",desk,camera), ("walk_override",filter_box,walk_box)):
+            leads = {part["part"]: part for part in data["inventory_parts"] if part.get("lead")}
+
+            def view_fiber(line, tx, out_pin, rx, in_pin):
                 link = fiber[line]
+                plug = link["jacket"] + ".tx"
+                fifo = link["fifo"]
+                latest = line not in ("geometry_bounds", "geometry_pose")
                 if (link["transport"] != "nodus-fifo" or not link["from"].startswith(tx) or
-                        not link["to"].startswith(rx)):
+                        not link["to"].startswith(rx) or not link["from"].endswith(f".{out_pin}.flange") or
+                        not link["to"].endswith(f".{in_pin}.flange") or
+                        link["jacket"] not in leads[plug]["members"] or
+                        fifo["slots"] < 1 or (latest and fifo["slots"] != 1) or
+                        fifo["keep"] != int(latest)):
                     raise ValueError(f"Incorrect resident rack optical link {line}")
+                add("map_view_fiber", quoted(line), quoted(plug), fifo["slots"], fifo["keep"])
+
+            view_fiber("geometry_bounds", desk, "bounds", filter_box, "bounds")
+            view_fiber("geometry_pose", walk_box, "view_pose", filter_box, "pose")
+            view_fiber("camera_view", camera, "view", filter_box, "view")
+            view_fiber("camera_plan", filter_box, "plan", camera, "plan")
+            view_fiber("camera_backup", desk, "backup", camera, "backup")
+            view_fiber("walk_override", filter_box, "override", walk_box, "geometry_override")
+            view_fiber("camera_groups", camera, "groups", filter_box, "group_mask")
+            view_fiber("shadow_views", camera, "shadow_views", filter_box, "shadow_views")
+            view_fiber("shadow_masks", filter_box, "shadow_masks", camera, "shadow_masks")
+            view_fiber("emissive_importance", filter_box, "importance", camera, "importance")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
@@ -1138,6 +1157,9 @@ void main() {""")
                 if (not link["from"].startswith(camera) or link["transport"] != "nodus-fifo" or
                     not any(link["to"] == board.removesuffix(".main")+".view.flange" for board in rack["boards"])):
                     raise ValueError("The Camera fiber must terminate on the placed Phong renderer")
+                renderer = link["to"].rsplit(".", 2)[0] + "."
+                view_fiber("phong_view", camera, "phong", renderer, "view")
+                view_fiber("phong_importance", camera, "phong_importance", renderer, "importance")
                 add("map_compute_phong_glyphs", *phong_glyphs)
                 images = [(route, endpoint) for route in data.get("rest_routes", ())
                           for endpoint in route["manifest"]["endpoints"]
