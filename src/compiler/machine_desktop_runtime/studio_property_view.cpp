@@ -1682,6 +1682,8 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
         if (const auto* video = map->video_matrix()) {
             if (knob.action == "shell_source") position = double(video->selected(0))/(video->source_positions(0)-1);
             if (knob.action == "projector_source") position = double(video->selected(1))/(video->source_positions(1)-1);
+            if (knob.action=="codec" && video->recorder())
+                position=video->recorder()->codec_position();
             if (knob.action == "tv_source" && video->sink_count()>VideoMatrix::tv_sink)
                 position = double(video->selected(VideoMatrix::tv_sink))/(video->source_positions(VideoMatrix::tv_sink)-1);
         }
@@ -2847,12 +2849,20 @@ struct PhongWorkerGraphics {
     void poll_video(VideoMatrix& matrix) {
         const Gl gl;
         matrix.receive();
+        if (const auto frame=matrix.take_vcr_frame(); frame.texture) {
+            if (!read_target) gl.GenFramebuffers(1,&read_target);
+            gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read_target);
+            gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frame.texture,0);
+            const auto pixels=read_camera(frame.width,frame.height,{});
+            gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+            matrix.recorder()->append(frame,std::as_bytes(std::span(pixels)));
+        }
         if (!matrix.map_dvi_seated()) {
             sent_console = 0;
             for (auto& slot : live_slots[VideoMatrix::map_console_feed])
                 if (slot.ready) gl.DeleteSync(std::exchange(slot.ready,nullptr));
         }
-        if (!matrix.slime_dvi_seated()) {
+        if (!matrix.slime_routed()) {
             sent_slime = 0;
             for (auto& slot : live_slots[VideoMatrix::slime_feed])
                 if (slot.ready) gl.DeleteSync(std::exchange(slot.ready,nullptr));
@@ -3098,7 +3108,7 @@ private:
             const bool console = feed == VideoMatrix::map_console_feed;
             const bool slime = feed == VideoMatrix::slime_feed;
             const auto* geometry = slime ? scene.map_machine->slime_geometry() : nullptr;
-            if (slime && (!matrix.slime_dvi_seated() || !geometry || graphics_.sent_slime==geometry->revision))
+            if (slime && (!matrix.slime_routed() || !geometry || graphics_.sent_slime==geometry->revision))
                 continue;
             if (console) {
                 if (!matrix.map_dvi_seated() || !scene.monitor || !scene.monitor->roster) continue;
@@ -9128,6 +9138,97 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
     report << "Both routes used resident GPU textures. The SDL blit used ready frames without a producer fence wait.\n";
 }
 
+void verify_lab_vcr(Scene& scene,PhongWorkerGraphics& worker,const std::filesystem::path& receipt) {
+    auto& map=*scene.map_machine;
+    auto* matrix=map.video_matrix();
+    if (!matrix || !matrix->recorder() || !worker.connected(scene))
+        throw std::runtime_error("The Lab VCR needs the placed Phong DVI output and a GPU worker");
+    auto& vcr=*matrix->recorder();
+    worker.buffered=true;
+    const auto press=[&](std::string_view action,int steps=0) {
+        const auto control=std::ranges::find_if(scene.face_controls,[&](const auto& part) {
+            return part.machine=="nodus.studio.vcr" && part.action==action;
+        });
+        if (control==scene.face_controls.end()) throw std::runtime_error("Missing Lab VCR faceplate control");
+        scene.place_for_verification(control->center+control->normal*.43);
+        const auto forward=unit(control->center-scene.walking().eye());
+        const auto& walk=scene.walking();
+        scene.look((std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+                   (walk.pitch-std::asin(forward[1]))/walk.sensitivity);
+        if (scene.aimed_face_control()!=&*control || !scene.use_face_control(steps))
+            throw std::runtime_error("Cannot operate the Lab VCR "+std::string(action)+" control");
+    };
+    const auto dial=[&](std::string_view action,int steps=0) {
+        if (!map.slime_control(action,steps))
+            throw std::runtime_error("Cannot set Slime Core "+std::string(action));
+    };
+    const auto flush=[&] {
+        for (int i=0;i<6;++i) map.idle(0.);
+    };
+    const auto capture=[&] {
+        const auto before=vcr.frames();
+        map.idle(.02);
+        map.idle(.02);
+        for (int attempt=0;attempt<60 && vcr.frames()==before;++attempt) {
+            worker.submit({320.,180.,0.,0.});
+            map.idle(0.);
+            worker.poll_video(*matrix);
+            SDL_Delay(1);
+        }
+        if (vcr.frames()==before)
+            throw std::runtime_error("The Lab VCR stopped receiving the Phong DVI signal at frame " +
+                                     std::to_string(before)+" · "+vcr.status());
+    };
+    const auto stop=[&] {
+        press("stop");
+        for (int i=0;i<3000 && vcr.encoding();++i) {
+            SDL_Delay(10);
+            vcr.poll();
+        }
+        if (vcr.encoding() || vcr.output().empty() || !std::filesystem::is_regular_file(vcr.output()))
+            throw std::runtime_error("The Lab VCR could not finish its recording · "+vcr.status());
+        return vcr.output();
+    };
+    for (int sink:{VideoMatrix::tv_sink,VideoMatrix::shell_sink}) {
+        const int steps=VideoMatrix::slime_feed-matrix->selected(sink);
+        if (steps && !matrix->select(sink,steps))
+            throw std::runtime_error("Cannot monitor the Lab VCR's input");
+    }
+    dial("initial_x",-18);
+    dial("length",-23);
+    dial("size",-8);
+    dial("pointer_x",16);
+    dial("pointer_y",4);
+    dial("reset");
+    flush();
+    press("record");
+    if (!vcr.active()) throw std::runtime_error("Cannot start APNG recording · "+vcr.status());
+    for (int i=0;i<124;++i) {
+        if (i==15 || i==34 || i==51 || i==75) dial("hold");
+        if (i==45) dial("pointer_x",-61);
+        capture();
+    }
+    const auto apng=stop();
+    const auto apng_frames=vcr.frames();
+    if (apng.extension()!=".png" || matrix->output(VideoMatrix::tv_sink).feed!=VideoMatrix::slime_feed)
+        throw std::runtime_error("APNG recording did not run alongside the Lab TV");
+    press("codec",1);
+    if (!matrix->seat_slime_dvi(false)) throw std::runtime_error("Cannot isolate the recorder from the mixer");
+    dial("reset");
+    flush();
+    press("record");
+    for (int i=0;i<8;++i) capture();
+    const auto mjpeg=stop();
+    if (mjpeg.extension()!=".avi" || !matrix->seat_slime_dvi(true))
+        throw std::runtime_error("The direct Phong DVI route did not produce an MJPEG AVI");
+    press("codec",1);
+    std::ofstream report(receipt);
+    report << "Phong DVI to Lab VCR, selected and captured at the placed recorder; TV kept its Slime feed.\n"
+           << "APNG " << apng_frames << " frames, " << VideoRecorder::frame_rate << " fps " << apng.string() << '\n'
+           << "MJPEG with the mixer cable removed " << mjpeg.string() << '\n';
+    if (!report) throw std::runtime_error("Cannot write the Lab VCR verification receipt");
+}
+
 void verify_light_profiles(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
     auto& map = *scene.map_machine;
     const auto run = [&](std::string_view action,int steps) {
@@ -11553,6 +11654,9 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     title="Marble Studio | "+aimed->label+" · "+std::string(matrix->source_label(sink))+" · drag or wheel";
             }
         }
+        if (aimed && aimed->machine=="nodus.studio.vcr" && scene.map_machine)
+            if (const auto* matrix=scene.map_machine->video_matrix(); matrix && matrix->recorder())
+                title="Marble Studio | Lab VCR · "+aimed->label+" · "+matrix->recorder()->status();
         if (aimed && aimed->machine=="nodus.studio.slime.panel" && scene.map_machine) {
             const auto value=scene.map_machine->slime_readout(aimed->action);
             if (!value.empty())
@@ -12013,6 +12117,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                 return 0;
             }
             const bool resident_rack = std::getenv("NODUS_VERIFY_RESIDENT_RACK") != nullptr;
+            if (std::getenv("NODUS_VERIFY_LAB_VCR")) {
+                studio::verify_lab_vcr(scene,worker,receipt);
+                return 0;
+            }
             const bool live_video = std::getenv("NODUS_VERIFY_LIVE_VIDEO") != nullptr;
             if (live_video && !resident_rack) {
                 studio::verify_live_video(*window,scene,worker,receipt);

@@ -1675,6 +1675,10 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
         }
     }
     if (!map_machine) return false;
+    if (control.machine == "nodus.studio.vcr") {
+        const auto* matrix=map_machine->video_matrix();
+        return matrix && matrix->recorder() && matrix->recorder()->control(control.action,steps);
+    }
     if (control.machine == "nodus.studio.slime.panel") return map_machine->slime_control(control.action,steps);
     if (control.machine == "nodus.studio.video.matrix" && map_machine->video_matrix()) {
         const auto sink = control.action == "shell_source" ? VideoMatrix::shell_sink :

@@ -3029,18 +3029,18 @@ struct SlimeState {
 class SlimeRow final : public ITool {
 public:
     using Run = std::function<void(ToolStackContext&)>;
-    SlimeRow(const char* id, std::uint32_t input, std::uint32_t output, Run run)
-        : id_(id), input_(input), output_(output), run_(std::move(run)) {}
+    SlimeRow(const char* id, std::uint32_t input, std::uint32_t output, Run run,int outputs)
+        : id_(id), input_(input), output_(output), run_(std::move(run)), outputs_(outputs) {}
     const char* id_cstr() const noexcept override { return id_; }
     const char* name_cstr() const noexcept override { return id_; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return output_ ? 2 : 1; }
+    int32_t row_port_count() const override { return 1+(output_ ? outputs_ : 0); }
     ToolRowPort row_port(int32_t pin) const override {
         return {pin ? ToolPortKind::Return : ToolPortKind::Argument,
-                float(pin),.5f,pin ? "out" : "in",pin ? output_ : input_};
+                pin ? 1.f : 0.f,.35f+.2f*pin,pin==2 ? "VCR" : pin ? "out" : "in",pin ? output_ : input_};
     }
     void execute_stack(ToolStackContext& context) override {
         if (context.row_ports) run_(context);
@@ -3050,6 +3050,7 @@ private:
     const char* id_;
     std::uint32_t input_, output_;
     Run run_;
+    int outputs_;
 };
 
 template<class T> bool slime_receive(ToolStackContext& context,T& packet) {
@@ -3060,9 +3061,9 @@ template<class T> bool slime_receive(ToolStackContext& context,T& packet) {
     return true;
 }
 
-template<class T> void slime_send(ToolStackContext& context,const T& packet) {
+template<class T> void slime_send(ToolStackContext& context,const T& packet,int output=1) {
     const auto& ports = *context.row_ports;
-    if (!ports.publish(ports.host,1,&packet,sizeof(packet)))
+    if (!ports.publish(ports.host,output,&packet,sizeof(packet)))
         throw std::runtime_error("Slime output FIFO rejected a packet");
 }
 
@@ -3250,11 +3251,11 @@ void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,
         core.port_indices[i]=slot-slime_ports.begin();
     }
     core.reset();
-    const auto mount=[&](std::size_t kind,int table,std::uint32_t in,std::uint32_t out,SlimeRow::Run run) {
+    const auto mount=[&](std::size_t kind,int table,std::uint32_t in,std::uint32_t out,SlimeRow::Run run,int outputs=1) {
         const auto* id=slime_rows[kind];
         auto& registry=tool_registry_global();
-        core.registered[kind]=registry.register_tool({id,id,ToolCaps::None,{},[id,in,out,run=std::move(run)] {
-            return ToolRegistry::Factory::result_type(new SlimeRow(id,in,out,run),[](ITool* tool) { delete tool; });
+        core.registered[kind]=registry.register_tool({id,id,ToolCaps::None,{},[id,in,out,run=std::move(run),outputs] {
+            return ToolRegistry::Factory::result_type(new SlimeRow(id,in,out,run,outputs),[](ITool* tool) { delete tool; });
         }});
         const auto chip=core.registered[kind] && table>=0 ? nodus_headless_bind_plugin_tool(rack,table,id) : -1;
         if (chip<0) throw std::runtime_error("Cannot mount "+std::string(id));
@@ -3282,9 +3283,13 @@ void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,
     const auto dvi_row=mount(3,phong->table,sizeof(VideoFrame),sizeof(VideoFrame),[](auto& context) {
         VideoFrame frame{}, latest{};
         while (slime_receive(context,frame)) latest=frame;
-        if (latest.sequence && context.row_ports->can_publish(context.row_ports->host,1,1))
-            slime_send(context,latest);
-    });
+        if (!latest.sequence) return;
+        // The two DVI jacks use separate row ports. Each port publishes on
+        // its own edge so unplugging one receiver leaves the other live.
+        for (int output:{1,2})
+            if (context.row_ports->can_publish(context.row_ports->host,output,1))
+                slime_send(context,latest,output);
+    },2);
     const auto boundary=nodus_headless_canvas_root_module(rack);
     const auto commands=nodus_headless_declare_canvas_port(rack,"slime_command",1,1);
     const auto frames=nodus_headless_declare_canvas_port(rack,"slime_frame",1,1);
@@ -3299,11 +3304,21 @@ void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,
         core.seat_fiber(fiber,true);
     }
     slime_wire(rack,{boundary,frames,phong->table,board_port(dvi_row)},sizeof(VideoFrame),true);
-    video_matrix_->attach_slime_dvi(rack,{phong->table,board_port(dvi_row,1),holder,0},holder,row);
+    const GP_CanvasEdgeDesc source{phong->table,board_port(dvi_row,1),holder,0};
+    video_matrix_->attach_slime_dvi(rack,source,holder,row);
+    if (!lab_vcr_board_.empty()) {
+        BlueprintMachine::Endpoint receiver;
+        add_canvas(rack,lab_vcr_board_,empty_canvas,&receiver);
+        const auto* drive=std::getenv("NODUS_PROGRAMMER_DISK");
+        const auto media=(drive && *drive ? std::filesystem::u8path(drive) : folder)/"recordings";
+        video_matrix_->attach_vcr(rack,{phong->table,board_port(dvi_row,2),0,0},
+                                  receiver.canvas,receiver.holder,receiver.row,media);
+    }
 }
 
 void MapMachine::feed_slime(double dt) {
     if (!slime_ || !slime_->rack || !(dt>0.)) return;
+    if (auto* vcr=video_matrix_->recorder()) vcr->advance(dt);
     const SlimeCommand order{dt};
     if (!nodus_headless_canvas_port_publish(slime_->rack,"slime_command",&order,sizeof(order)))
         throw std::runtime_error("Slime Core clock FIFO is full");
@@ -3414,6 +3429,10 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (!(row >> std::quoted(lab_tv_board_) >> std::quoted(lab_tv_plug_)) ||
             lab_tv_board_.empty() || lab_tv_plug_.empty())
             throw std::runtime_error("Missing the Lab TV DVI assembly");
+    } else if (key == "map_video_lab_vcr") {
+        if (!(row >> std::quoted(lab_vcr_board_) >> std::quoted(lab_vcr_plug_)) ||
+            lab_vcr_board_.empty() || lab_vcr_plug_.empty())
+            throw std::runtime_error("Missing the Lab VCR DVI assembly");
     } else if (key == "map_video_slime_buffer") {
         if (!(row >> std::quoted(video_feed_boards_[VideoMatrix::slime_feed]) >> std::quoted(slime_dvi_plug_)))
             throw std::runtime_error("Missing the placed Slime video buffer");
@@ -4390,6 +4409,7 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
         if (parts[i].lead && parts[i].identity == map_dvi_plug_) map_dvi_part_ = i;
         if (parts[i].lead && parts[i].identity == slime_dvi_plug_) slime_dvi_part_ = i;
         if (parts[i].lead && parts[i].identity == lab_tv_plug_) lab_tv_part_ = i;
+        if (parts[i].lead && parts[i].identity == lab_vcr_plug_) lab_vcr_part_ = i;
         if (slime_ && parts[i].lead)
             for (auto& fiber:slime_->fibers)
                 if (fiber.plug==parts[i].identity) fiber.part=i;
@@ -4401,6 +4421,8 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
         throw std::runtime_error("The Phong render fiber is missing its inventory plug");
     if (resident_rack.plugs.size() != resident_rack.cables.size())
         throw std::runtime_error("A Resident rack fiber is missing its inventory plug");
+    if (!lab_vcr_plug_.empty() && !lab_vcr_part_)
+        throw std::runtime_error("The Lab VCR DVI is missing its inventory plug");
     if (!lab_tv_plug_.empty() && !lab_tv_part_)
         throw std::runtime_error("The Lab TV DVI is missing its inventory plug");
     if (!map_dvi_plug_.empty() && !map_dvi_part_)
@@ -4562,6 +4584,8 @@ int MapMachine::use_inventory_part(std::size_t index) {
         seat_resident_cable(plug->second,result == 2);
     if (slime_) for (auto& fiber:slime_->fibers)
         if (fiber.part==index) slime_->seat_fiber(fiber,result==2);
+    if (lab_vcr_part_ == index && (!video_matrix_ || !video_matrix_->seat_vcr_dvi(result == 2)))
+        throw std::runtime_error("Cannot change the Lab VCR DVI FIFO");
     if (lab_tv_part_ == index && (!video_matrix_ || !video_matrix_->seat_tv_dvi(result == 2)))
         throw std::runtime_error("Cannot change the Lab TV DVI FIFO");
     if (slime_dvi_part_ == index && (!video_matrix_ || !video_matrix_->seat_slime_dvi(result == 2)))
