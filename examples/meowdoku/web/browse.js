@@ -79,6 +79,7 @@ async function preview(e, into) {
   if (!(type.startsWith("text/") || type === "application/json")) { into.append(el("p", { class: "mut", text: "No inline preview." })); return; }
   try {
     const r = await fetch(e.href, { credentials: "same-origin" });
+    if (!r.ok) throw new Error(`Preview unavailable (HTTP ${r.status}).`);
     let text = await r.text();
     if (type === "application/json") { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* shown as is */ } }
     if (type === "text/markdown") { const box = el("div"); renderMarkdown(text, box); into.append(box); }
