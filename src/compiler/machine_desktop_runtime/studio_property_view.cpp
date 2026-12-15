@@ -9096,8 +9096,19 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         }
         if (matrix->output(0).texture || matrix->output(1).texture || !matrix->seat_slime_dvi(true))
             throw std::runtime_error("An unplugged Slime DVI held a live signal");
+        bool resumed=false;
+        for (int tick=0;tick<32 && !resumed;++tick) {
+            map.idle(1./120.);
+            worker.poll_video(*matrix);
+            worker.submit({320.,180.,0.,0.});
+            const auto screen=matrix->output(0), projector=matrix->output(1);
+            resumed=screen.texture && screen.feed==VideoMatrix::slime_feed && screen.sequence>frame.sequence &&
+                screen.sequence==projector.sequence;
+            SDL_Delay(1);
+        }
+        if (!resumed) throw std::runtime_error("Slime did not resume after reconnecting the mixer DVI");
         report << "Slime Geometry to Studio Phong to both physical mixer outputs, 640x360 DVI-D. "
-                  "Unplugging the DVI cleared both outputs.\n";
+                  "Unplugging cleared both outputs and reconnecting delivered a new frame.\n";
     }
     if (matrix->sink_count()>VideoMatrix::tv_sink && matrix->sources()>VideoMatrix::slime_feed) {
         constexpr auto tv=VideoMatrix::tv_sink;
