@@ -2657,7 +2657,31 @@ void render_inventory_image(Renderer& renderer, const std::filesystem::path& sou
 
 class SlimePhongMesh {
 public:
-    SlimePhongMesh(Renderer& renderer,int material) : gl_(renderer.gl) {
+    SlimePhongMesh(Renderer& renderer,int material) : gl_(renderer.gl), particles_(gl_,
+        R"(#version 430 core
+        layout(location=0) in vec3 sample_state;
+        out float drop;
+        void main() {
+            gl_Position=vec4(sample_state.x/320.0,1.0-sample_state.y/180.0,0.0,1.0);
+            gl_PointSize=3.0;
+            drop=sample_state.z;
+        })",
+        R"(#version 430 core
+        in float drop;
+        out vec4 color;
+        void main() {
+            vec2 xy=2.0*gl_PointCoord-1.0;
+            float radius=dot(xy,xy);
+            float brightness=0.10*max(0.0,1.0-radius);
+            vec3 pigment=mix(vec3(0.10,0.85,0.47),vec3(0.15,0.60,0.85),drop);
+            color=vec4(brightness*pigment,0.0);
+        })") {
+        gl_.GenVertexArrays(1,&cloud_vao_);
+        gl_.GenBuffers(1,&cloud_buffer_);
+        gl_.BindVertexArray(cloud_vao_);
+        gl_.BindBuffer(GL_ARRAY_BUFFER,cloud_buffer_);
+        gl_.EnableVertexAttribArray(0);
+        gl_.VertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,sizeof(SlimeCloud::Point),nullptr);
         struct Vertex { std::array<float,3> position,normal; GLint pose; };
         constexpr int slices=24, sphere_rings=10;
         std::vector<Vertex> points;
@@ -2744,12 +2768,41 @@ public:
     }
 
     ~SlimePhongMesh() {
+        gl_.DeleteVertexArrays(1,&cloud_vao_);
+        gl_.DeleteBuffers(1,&cloud_buffer_);
         gl_.DeleteVertexArrays(GLsizei(vaos_.size()),vaos_.data());
         gl_.DeleteBuffers(GLsizei(buffers_.size()),buffers_.data());
         glDeleteTextures(1,&poses_);
     }
 
     void draw(Renderer& renderer,const SlimeGeometry& geometry,GLuint target) const {
+        if (geometry.cloud.count) {
+            gl_.BindFramebuffer(GL_FRAMEBUFFER,target);
+            glViewport(0,0,SlimeGeometry::width,SlimeGeometry::height);
+            glClearColor(.018f,.032f,.044f,1.f);
+            glDepthMask(GL_TRUE);
+            glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+            const auto depth=glIsEnabled(GL_DEPTH_TEST), blend=glIsEnabled(GL_BLEND);
+            const auto point_size=glIsEnabled(GL_PROGRAM_POINT_SIZE);
+            GLint source{}, destination{};
+            glGetIntegerv(GL_BLEND_SRC_RGB,&source);
+            glGetIntegerv(GL_BLEND_DST_RGB,&destination);
+            glDisable(GL_DEPTH_TEST);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE,GL_ONE);
+            glEnable(GL_PROGRAM_POINT_SIZE);
+            gl_.UseProgram(particles_.id);
+            gl_.BindVertexArray(cloud_vao_);
+            gl_.BindBuffer(GL_ARRAY_BUFFER,cloud_buffer_);
+            gl_.BufferData(GL_ARRAY_BUFFER,geometry.cloud.count*sizeof(SlimeCloud::Point),
+                           geometry.cloud.points.data(),GL_STREAM_DRAW);
+            glDrawArrays(GL_POINTS,0,GLsizei(geometry.cloud.count));
+            if (!point_size) glDisable(GL_PROGRAM_POINT_SIZE);
+            glBlendFunc(GLenum(source),GLenum(destination));
+            if (!blend) glDisable(GL_BLEND);
+            if (depth) glEnable(GL_DEPTH_TEST);
+            return;
+        }
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,buffers_[2]);
         gl_.BindBuffer(GL_TEXTURE_BUFFER,buffers_[3]);
         gl_.BufferData(GL_TEXTURE_BUFFER,sizeof(geometry.poses),geometry.poses.data(),GL_STREAM_DRAW);
@@ -2797,7 +2850,8 @@ public:
 
 private:
     const Gl& gl_;
-    GLuint poses_{};
+    Program particles_;
+    GLuint poses_{}, cloud_vao_{}, cloud_buffer_{};
     std::array<GLuint,2> vaos_{};
     std::array<GLuint,4> buffers_{};
 };
@@ -9043,6 +9097,17 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             if (scene.aimed_face_control()!=&*control || !scene.use_face_control(steps))
                 throw std::runtime_error("Cannot operate Slime Core's "+std::string(action)+" control");
         };
+        for (const auto& part:scene.inventory_parts) {
+            if (part.override_interface!="slime.core" ||
+                (!part.override_socket && part.fabrication_key!="slime-batch")) continue;
+            scene.place_for_verification(part.center+part.normal*.43);
+            const auto heading=unit(part.center-scene.walking().eye());
+            const auto& walk=scene.walking();
+            scene.look((std::atan2(heading[2],heading[0])-walk.yaw)/walk.sensitivity,
+                       (walk.pitch-std::asin(heading[1]))/walk.sensitivity);
+            if (scene.aimed_inventory_part()!=std::size_t(&part-scene.inventory_parts.data()))
+                throw std::runtime_error("Cannot reach "+part.label+" on the Slime faceplate");
+        }
         aim_slime("initial_x",1);
         aim_slime("reset",0);
         map.verify_slime(report,aim_slime);
@@ -9192,6 +9257,40 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         report << "The Lab TV selector routed four Slime frames to its physical screen while the player "
                   "and Blueprint projector stayed on their own feeds. Unplugging cleared the TV, including "
                   "in the rendered Player view, where the lit body spanned " << widest_tv_row << " pixels across.\n";
+    }
+    if (map.slime_position("particle_scene")) {
+        select(VideoMatrix::shell_sink,VideoMatrix::slime_feed);
+        const auto prior=matrix->output(VideoMatrix::shell_sink).sequence;
+        if (!map.slime_control("particle_scene",1)) throw std::runtime_error("Cannot start Slime particles");
+        VideoFrame particles{};
+        for (int tick=0;tick<48 && !particles.sequence;++tick) {
+            map.idle(1./120.);
+            worker.submit({320.,180.,0.,0.});
+            worker.poll_video(*matrix);
+            const auto* scene_shape=map.slime_geometry();
+            const auto sample=matrix->output(VideoMatrix::shell_sink);
+            if (scene_shape && scene_shape->cloud.count==SLIME_PARTICLE_COUNT &&
+                sample.texture && sample.feed==VideoMatrix::slime_feed &&
+                sample.sequence>prior)
+                particles=sample;
+            SDL_Delay(1);
+        }
+        if (!particles.sequence) throw std::runtime_error("The Slime particle view did not produce a DVI frame");
+        const Gl gl;
+        GLuint framebuffer{};
+        gl.GenFramebuffers(1,&framebuffer);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,framebuffer);
+        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,particles.texture,0);
+        const auto pixels=read_camera(particles.width,particles.height,receipt.parent_path()/"slime-particles-dvi.bmp");
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+        gl.DeleteFramebuffers(1,&framebuffer);
+        const auto rgba=std::as_bytes(std::span(pixels));
+        unsigned drawn{};
+        for (std::size_t i=0;i<rgba.size();i+=4)
+            if (std::to_integer<int>(rgba[i+1])>std::to_integer<int>(rgba[i])+18) ++drawn;
+        if (drawn<500) throw std::runtime_error("The Slime particle frame has insufficient visible samples");
+        report << "The 65,536 samples reached Phong by FIFO and rendered a live DVI frame with "
+               << drawn << " lit pixels.\n";
     }
     report << "Both routes used resident GPU textures. The SDL blit used ready frames without a producer fence wait.\n";
 }

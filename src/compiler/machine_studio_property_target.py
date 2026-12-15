@@ -315,6 +315,11 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                 _package_static_file(origin/"slime"/name, out/"slime"/name)
             add("map_slime_core", quoted(core), quoted(geometry), quoted("slime/"+law["library"]),
                 quoted(law["entry"]), *law["ports"])
+            if particles := slime.get("particles"):
+                for key in ("library", "llvm"):
+                    _package_static_file(origin/"slime"/particles[key], out/"slime"/Path(particles[key]).name)
+                add("map_slime_particles", quoted("slime/"+Path(particles["library"]).name),
+                    quoted(particles["entry"]), particles["batch"], *particles["ports"])
             for key, _label, default, low, high, step in slime["controls"]:
                 add("map_slime_dial", quoted(key), default, low, high, step)
     for placement, machine in rack["boards"].items():

@@ -1,10 +1,17 @@
 #pragma once
 
 #include "studio_property_scene.h"
+#include "studio_slime_particles.h"
 
 #include <numbers>
 
 namespace studio {
+
+struct SlimeCloud {
+    struct Point { float x{}, y{}, drop{}; };
+    unsigned count{};
+    std::array<Point,SLIME_PARTICLE_COUNT> points;
+};
 
 struct SlimeGeometry {
     static constexpr std::size_t body_rings = 40, cap_rings = 6, drops = 24;
@@ -15,6 +22,7 @@ struct SlimeGeometry {
     }
     std::uint64_t revision{};
     std::array<Mat,1+tube_rings+drops> poses{};
+    SlimeCloud cloud;
 };
 
 } // namespace studio
