@@ -10534,6 +10534,105 @@ void verify_weather(Scene& scene,const std::filesystem::path& receipt,bool resto
                              "Rain, sunlight, season and moonlight drove the live property.\n";
 }
 
+void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bool reopen) {
+    std::ofstream report(receipt);
+    auto& t=scene.pond_terrain.value();
+    auto& map=*scene.map_machine;
+    auto& pond=scene.pond.value();
+    const auto cell=[&](int x,int y,int z) {
+        const auto i=t.find({x,y,z});
+        if (i==t.absent) throw std::runtime_error("Unmaterialized terrain neighbor");
+        return i;
+    };
+    const auto settle=[&] {
+        for (std::size_t n=0;n<t.regions.size()*6+8 && scene.publish_regions();++n) map.idle(0.);
+        for (const auto& r:t.regions) for (const auto role:
+            {TerrainReceiver::pond,TerrainReceiver::soil,TerrainReceiver::irrigation}) {
+            const auto* packet=map.terrain_geometry(role,r.packet.origin);
+            if (!packet || packet->revision!=r.packet.revision || packet->solid!=r.packet.solid ||
+                packet->sealed!=r.packet.sealed || packet->dimensions!=r.packet.dimensions)
+                throw std::runtime_error("A region snapshot was lost on its Geometry fiber");
+        }
+    };
+    const auto balance=[&] {
+        double water=pond.liters,dry=t.spoil;
+        for (const auto& c:t.cells) { water+=c.pore+c.standing; dry+=c.mass; }
+        report<<t.regions.size()<<" packets per receiver, "<<t.cells.size()<<" cells, water "<<water
+              <<" L, dry + spoil "<<dry<<std::endl;
+        if (std::abs(water-pond.initial)>1e-6 || std::abs(dry-t.cells.size())>1e-6)
+            throw std::runtime_error("Cross-region material imbalance");
+    };
+    if (reopen) {
+        settle();
+        balance();
+        if (t.open || !t.cuts.contains({-12,-8}) || t.cells[cell(-12,-1,-8)].standing<=0. ||
+            !(t.cells[cell(10,11,-1)].mass<1.) || t.cells[cell(10,11,0)].mass<=0. ||
+            !t.cells[cell(-12,-2,-8)].soil_pose || scene.walking().minimum[1]>=t.geometry.origin[1])
+            throw std::runtime_error("Lost cross-region excavation, water, support, or slump");
+        report<<"Reopened both seams, soil and water, with the liner intact."<<std::endl;
+        return;
+    }
+    if (t.open || !t.cuts.empty() || t.spoil!=0.) throw std::runtime_error("Requires a fresh terrain fixture");
+    const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
+    const auto index=std::size_t(shovel-scene.inventory_parts.begin());
+    if (shovel==scene.inventory_parts.end() || map.use_inventory_part(index)!=1 || !map.equip_inventory_item(index))
+        throw std::runtime_error("Cannot equip the shed shovel");
+    const auto cut=[&](int x,int y,int z) {
+        Vec target=t.geometry.origin+Vec{x+.5,y+.5,z+.5}*t.geometry.spacing;
+        if (y==12) target[1]=2.994;
+        const auto eye=target+Vec{.015,y==12?1.55:.6,.01};
+        scene.resume_after_wall_press(eye,unit(target-eye));
+        if (!scene.dig_excavation() || t.open ||
+            (y==12?!t.cuts.contains({x,z}):t.cells[cell(x,y,z)].mass>1e-6))
+            throw std::runtime_error("Failed shovel cut at "+std::to_string(x)+"/"+std::to_string(y)+"/"+std::to_string(z));
+    };
+    const auto stand_clear=[&]{scene.resume_after_wall_press(t.center+Vec{-2.6,1.65,0.},{1.,0.,0.});};
+    // Apply measured test volumes from the reservoir; only the compiled laws
+    // transfer them across a face or entrain pores in a collapsing donor.
+    const auto dose=[&](std::size_t i,double liters,bool pore) {
+        pond.liters-=liters;
+        (pore?t.cells[i].pore:t.cells[i].standing)+=liters;
+        t.expose(i);
+        scene.refresh_terrain();
+    };
+    cut(10,12,0);
+    cut(10,11,0);
+    stand_clear();
+    settle();
+    const auto source=cell(10,11,0), donor=cell(10,11,-1);
+    if (t.cells[source].region==t.cells[donor].region) throw std::runtime_error("Missing lateral seam");
+    const auto clocks=t.clocks;
+    t.clocks[0]={.125,.125,0.}; t.clocks[1]={.125,0.,0.};
+    dose(source,30.,false);
+    scene.step_pond_terrain(.125);
+    if (!(t.cells[donor].pore>0.)) throw std::runtime_error("No flow across the negative Z seam");
+    report<<"Across Z into virgin soil: "<<t.cells[donor].pore<<" L"<<std::endl;
+    dose(donor,88.,true);
+    t.clocks[0].step=0.; t.clocks[1].step=.125;
+    scene.step_pond_terrain(.125);
+    if (t.cells[donor].mass>=1. || t.cells[source].mass<=0. || t.cells[source].pore<=0.)
+        throw std::runtime_error("Wet soil did not cross back into the excavation");
+    report<<"Wet slump across Z: "<<t.cells[source].mass<<" cell, "<<t.cells[source].pore<<" L entrained"<<std::endl;
+    for (int y=12;y>=-1;--y) cut(-12,y,-8);
+    stand_clear();
+    settle();
+    const auto above=cell(-12,0,-8), below=cell(-12,-1,-8);
+    if (t.cells[above].region==t.cells[below].region) throw std::runtime_error("Missing depth seam");
+    dose(above,30.,false);
+    t.clocks[0].step=.125; t.clocks[1].step=0.;
+    scene.step_pond_terrain(.125);
+    if (!(t.cells[below].standing>0.)) throw std::runtime_error("No flow into next depth band");
+    report<<"Across Y into a new depth band: "<<t.cells[below].standing<<" L"<<std::endl;
+    const auto west=cell(-13,0,-8);
+    if (t.cells[above].region==t.cells[west].region || !(t.cells[west].pore>0.))
+        throw std::runtime_error("No lateral transfer between two generated regions");
+    report<<"Across X between generated leaves: "<<t.cells[west].pore<<" L"<<std::endl;
+    t.clocks=clocks;
+    settle();
+    balance();
+    if (!scene.save_pond()) throw std::runtime_error("Cannot save underground regions");
+}
+
 void verify_pond_terrain(Scene& scene,const std::filesystem::path& receipt,bool restore) {
     if (!scene.pond || !scene.pond_terrain || !scene.map_machine)
         throw std::runtime_error("The pond terrain and Geometry fibers must be installed");
@@ -10574,7 +10673,8 @@ void verify_pond_terrain(Scene& scene,const std::filesystem::path& receipt,bool 
     aim(terrain.center);
     if (!scene.dig_excavation() || !terrain.open) throw std::runtime_error("The equipped shovel did not open the pond liner");
     const auto [nx,ny,nz]=terrain.geometry.dimensions;
-    const auto top=terrain.index(nx/2,ny-1,nz/2);
+    const auto top=terrain.index(std::size_t((terrain.center[0]-terrain.geometry.origin[0])/terrain.geometry.spacing),
+        ny-1,std::size_t((terrain.center[2]-terrain.geometry.origin[2])/terrain.geometry.spacing));
     aim(terrain.cell_center(top));
     if (!scene.dig_excavation() || terrain.cells[top].mass>1e-6)
         throw std::runtime_error("The liner did not expose diggable soil");
@@ -12366,6 +12466,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (std::getenv("NODUS_VERIFY_POND")) {
                 studio::verify_pond(scene,receipt);
+                return 0;
+            }
+            if (const auto* regions=std::getenv("NODUS_VERIFY_TERRAIN_REGIONS")) {
+                studio::verify_terrain_regions(scene,receipt,std::string_view(regions)=="restore");
                 return 0;
             }
             if (const auto* terrain=std::getenv("NODUS_VERIFY_POND_TERRAIN")) {

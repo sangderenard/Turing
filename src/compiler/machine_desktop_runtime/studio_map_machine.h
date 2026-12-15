@@ -205,6 +205,8 @@ public:
     bool pond_fill_contact(bool closed);
     bool publish_terrain_geometry(const TerrainGeometry& geometry);
     const TerrainGeometry* terrain_geometry(TerrainReceiver receiver) const;
+    const TerrainGeometry* terrain_geometry(TerrainReceiver receiver,const Vec& origin) const;
+    void extend_terrain_depth(double bottom);
     bool room_edit_card_ready() const { return bool(edit_machine); }
     bool save_socketed_cards(const std::filesystem::path& folder) const;
     bool mounted_room_edit_card(std::size_t item) const;
@@ -697,6 +699,7 @@ private:
         std::string receiver;
         int slots{};
         std::optional<TerrainGeometry> latest;
+        std::map<Vec,TerrainGeometry> regions;
     };
     std::string terrain_geometry_board;
     std::array<TerrainFiber,std::size_t(TerrainReceiver::count)> terrain_fibers;

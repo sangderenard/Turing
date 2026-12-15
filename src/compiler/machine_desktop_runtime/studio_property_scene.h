@@ -506,9 +506,15 @@ struct Scene {
     void restore_pond_settings();
     void restore_pond(WalkWorld& world);
     struct PondTerrain {
+        using Address=std::array<int,3>;
+        static constexpr std::size_t absent=std::size_t(-1);
+        static constexpr std::array<Address,6> directions{{
+            {0,-1,0},{-1,0,0},{1,0,0},{0,0,-1},{0,0,1},{0,1,0}}};
         struct Cell {
             int soil_pose{}, water_pose{};
             double mass{1.}, height{1.}, pore{}, standing{};
+            Address at{};
+            std::size_t region{};
         };
         struct Law {
             std::string library, entry;
@@ -543,6 +549,30 @@ struct Scene {
         std::map<std::pair<int,int>,int> cuts;
         TerrainGeometry geometry;
         std::vector<Cell> cells;
+        // Region zero is the original survey. Further regions are aligned to its
+        // quadtree leaves and stack vertically in bands of the survey's depth.
+        struct Region {
+            Address base{};
+            std::size_t first{};
+            TerrainGeometry packet{};
+            bool dirty{true};
+        };
+        std::vector<Region> regions;
+        std::map<Address,std::size_t> leaves;
+        std::size_t publish_cursor{},water_cursor{},soil_cursor{};
+        std::set<std::size_t> frontier,displayed;
+        std::vector<std::array<int,2>> free_poses;
+        Vec last_focus{};
+        bool clipped{},grade_clipped{};
+        Vec grade_focus{};
+        Address leaf_base(Address at) const;
+        std::size_t find(Address at) const;
+        std::size_t ensure(Address at);
+        std::size_t neighbor(std::size_t i,int face) const;
+        void expose(std::size_t i);
+        void initialize_survey();
+        void mark(std::size_t i);
+        bool sealed(std::size_t i) const;
         std::array<Law,3> laws;
         int floor_pose{}, spill_steps{};
         Vec center{};
@@ -577,6 +607,8 @@ struct Scene {
     std::vector<std::size_t> proposal_soil(const RoomProposal&) const;
     bool dig_pond_terrain();
     bool dig_grade();
+    void refresh_terrain(WalkWorld* initial=nullptr);
+    bool publish_regions();
     bool layout_grade(WalkWorld* initial=nullptr,bool validate=false);
     bool build_pond_aquarium(const std::filesystem::path& editions);
     std::map<std::string,Vec> learning_controls;

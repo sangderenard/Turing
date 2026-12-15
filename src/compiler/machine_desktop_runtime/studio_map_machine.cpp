@@ -5785,8 +5785,10 @@ void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
         auto& fiber=terrain_fibers[i];
         if (fiber.receiver.empty()) continue;
         const auto [receiver,row]=board(receivers[i],fiber.receiver,[this,i](const TerrainGeometry& frame) {
-            auto& latest=terrain_fibers[i].latest;
-            if (!latest || latest->revision<frame.revision) latest=frame;
+            auto& link=terrain_fibers[i];
+            auto& region=link.regions[frame.origin];
+            if (region.revision<frame.revision) region=frame;
+            if (!link.latest || link.latest->revision<frame.revision) link.latest=frame;
         });
         wire({geometry,board_port(source,int(i)+1),receiver,board_port(row,0)},fiber.slots);
     }
@@ -5801,6 +5803,16 @@ bool MapMachine::publish_terrain_geometry(const TerrainGeometry& geometry) {
 const TerrainGeometry* MapMachine::terrain_geometry(TerrainReceiver receiver) const {
     const auto& frame=terrain_fibers.at(std::size_t(receiver)).latest;
     return frame?&*frame:nullptr;
+}
+
+const TerrainGeometry* MapMachine::terrain_geometry(TerrainReceiver receiver,const Vec& origin) const {
+    const auto& regions=terrain_fibers.at(std::size_t(receiver)).regions;
+    const auto found=regions.find(origin);
+    return found==regions.end()?nullptr:&found->second;
+}
+
+void MapMachine::extend_terrain_depth(double bottom) {
+    if (walk_world) walk_world->minimum[1]=std::min(walk_world->minimum[1],bottom);
 }
 
 void MapMachine::boot(const std::filesystem::path& folder) {
