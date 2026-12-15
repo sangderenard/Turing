@@ -43,6 +43,7 @@ public:
     void install_generator(const std::filesystem::path& program, std::string engine);
     void boot(const std::filesystem::path& folder);
     bool advance(double elapsed);
+    void set_sunlight_fraction(double fraction);
     const Control* aimed(const Position& eye, const Position& direction) const;
     const Control* control(std::string_view id) const;
     std::vector<Breaker*> breakers(std::string_view panel);
@@ -123,6 +124,7 @@ private:
     double pending_{};
     double service_rating_{200.};
     double grid_voltage_{120.};
+    double authored_pv_amps_{};
     bool utility_closed_{true};
 };
 }

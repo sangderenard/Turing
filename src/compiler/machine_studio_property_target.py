@@ -381,16 +381,16 @@ def _package_tone_tables(data, out, table, add, quoted):
     lines = []
     for line in table.read_text(encoding="utf-8").splitlines():
         if line.startswith("class "):
-            source = Path(line.removeprefix("class "))
+            source = table.parent / line.removeprefix("class ")
             shutil.copy2(source, package / source.name)
             line = f"class ./{source.name}"
         elif line.startswith("stage "):
             stage, clock, steps, batch, law = line.split(maxsplit=4)
-            source = Path(law)
+            source = table.parent / law
             law_rows = []
             for record in source.read_text(encoding="utf-8").splitlines():
                 if record.startswith("dll "):
-                    binary = Path(record.removeprefix("dll "))
+                    binary = source.parent / record.removeprefix("dll ")
                     shutil.copy2(binary, package / binary.name)
                     record = f"dll ./{binary.name}"
                 law_rows.append(record)
@@ -486,6 +486,8 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
 
     manifest, assets_dir, out = (path.resolve() for path in (manifest, assets_dir, out))
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    if tone_table is None and data.get("tone_table"):
+        tone_table=manifest.parent/data["tone_table"]
     shop = data.get("property_services", {}).get("engine_shop")
     if shop:
         data["placements"].extend(shop["output_mesh"])
@@ -968,13 +970,31 @@ void main() {""")
     service_pointer_poses = {}
     next_pose = 1  # pose 0 is the identity for every static object
     if shop:
-        owners[shop["bay"]] = next_pose
-        add("engine_shop_output", next_pose, quoted(shop["output"]))
-        next_pose += 1
+        recipes = shop.get("recipes")
+        for recipe in recipes or [shop]:
+            owners[recipe["bay"]] = next_pose
+            if recipes:
+                if not any(row[3] == recipe["bay"] and "engine-sim-bake" in row[12] for row in shop["output_mesh"]):
+                    raise ValueError(f"Engine shop recipe {recipe['engine']} is missing its Engine Sim mesh")
+                add("engine_shop_recipe", next_pose, quoted(recipe["engine"]), quoted(recipe["label"]), quoted(recipe["output"]))
+            else:
+                add("engine_shop_output", next_pose, quoted(recipe["output"]))
+            next_pose += 1
         for machine in shop["stations"]:
-            add("engine_shop_station", quoted(machine["label"]), *machine["position"], *machine["normal"],
-                *machine["half"], len(machine["requires"]), *(quoted(part) for part in machine["requires"]),
-                len(machine["produces"]), *(quoted(part) for part in machine["produces"]))
+            station = (quoted(machine["label"]), *machine["position"], *machine["normal"], *machine["half"])
+            if not recipes:
+                add("engine_shop_station", *station, len(machine["requires"]), *(quoted(part) for part in machine["requires"]),
+                    len(machine["produces"]), *(quoted(part) for part in machine["produces"]))
+                continue
+            if not machine["work"]:
+                add("engine_shop_selector", *station)
+                continue
+            add("engine_shop_station", *station, 0, 0)
+            for recipe in recipes:
+                work = machine["work"][recipe["engine"]]
+                add("engine_shop_work", quoted(recipe["engine"]), len(work["requires"]),
+                    *(quoted(part) for part in work["requires"]), len(work["produces"]),
+                    *(quoted(part) for part in work["produces"]))
     generator=data.get("property_services",{}).get("generator",{})
     if generator.get("engine") or generator_engine_product is not None:
         if not generator.get("engine") or not generator.get("bake"):
@@ -1067,6 +1087,8 @@ void main() {""")
                 add("inventory_workpiece", index, *entry["rest_origin"])
             if bounds := entry.get("portable_bounds"):
                 add("inventory_portable",index,*bounds[0],*bounds[1],quoted(entry.get("interaction_tool","")))
+                if wall := entry.get("portable_wall"):
+                    add("inventory_portable_wall",index,*wall)
             if entry.get("output_item") and entry.get("programmer_socket"):
                 add("inventory_programmer_socket",index,entry["programmer_socket"],indexes[entry["pickup_bin"]])
             elif entry.get("output_item"):
@@ -1199,6 +1221,8 @@ void main() {""")
             for name, profile in soil["profiles"].items():
                 add("irrigation_profile", quoted(name), profile["capacity_mm"], profile["infiltration_mm_s"],
                     profile["drain_mm_s"])
+            for slot, board in soil.get("boards", {}).items():
+                add("irrigation_soil_board", int(slot), quoted(board))
             for number, region in garden["regions"].items():
                 if region["identity"] in meter["regions"]:
                     add("irrigation_region", int(number), region["nozzle_l_s_at_100_kpa"])
@@ -1252,7 +1276,7 @@ void main() {""")
             for control in press["controls"]:
                 add("wall_press_target", quoted(control["key"]), quoted(control["label"]),
                     control["axis"], control["plane"], *control["low"], *control["high"], control["sign"],
-                    control["forward"], control["inward"])
+                    control["forward"], control["inward"], int(control.get("has_opening",False)))
                 if runtime := control.get("runtime"):
                     add("wall_press_soil",runtime["speed"],runtime["soil_start"],runtime["cavity"],
                         runtime["saved_heave"],runtime["area"],*(runtime["lawn"] or (0.,0.,0.,0.)))
@@ -1334,6 +1358,12 @@ void main() {""")
             owners[card]=next_pose
             next_pose+=1
         add("game_io",*game_io["at"],*(owners[card] for card in game_io["cards"]))
+    if (weather := data.get("property_services", {}).get("weather")) and data.get("map_machine"):
+        boards=weather.get("boards", {})
+        if boards:
+            access=weather["access"]
+            add("roof_weather", *access["bottom"], *access["top"], *access["from"], *access["to"],
+                *(quoted(boards[stage]) for stage in ("cloud","sun","season","moon")))
     if (pond := data.get("pond")) and data.get("map_machine"):
         for name in (pond["water"],pond["jet"]):
             owners[name]=next_pose
@@ -1341,6 +1371,9 @@ void main() {""")
         add("pond_service",owners[pond["water"]],owners[pond["jet"]],*pond["origin"],pond["length"],
             pond["initial"],pond["capacity"],pond["area"],pond["angle"],
             *pond["controls"]["shutoff"],*pond["controls"]["program"])
+        if clock := pond.get("clock_input"):
+            add("map_pond_clock",quoted(clock["part"]))
+            add("pond_clock_input",*clock["at"])
         fields={"valve":("gate","angle"),"pipe":("pressure","aperture","length"),
                 "water":("volume","flow","dt","capacity")}
         if level := pond.get("float"):

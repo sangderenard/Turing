@@ -243,6 +243,7 @@ struct InventoryPart {
     bool tool{}, requires_tool{}, lead{};
     Vec center, normal;
     std::optional<std::array<Vec,2>> portable_bounds;
+    std::optional<Vec> portable_wall;
     double radius{};
     std::vector<Grip> grips;
     std::vector<HarnessVariant> harness_variants;
@@ -361,7 +362,11 @@ struct Scene {
     struct Irrigation {
         struct Slot { int pose{}, region{}; };
         struct Profile { double capacity{}, infiltration{}, drain{}; };
-        struct SoilCard { int region{}; std::string profile{"loam"}; };
+        struct SoilCard {
+            int region{};
+            std::string profile{"loam"}, board;
+            std::optional<Profile> programmed;
+        };
         struct Region {
             double nozzle{}, area{}, phase{}, soil{}, surface{}, applied{}, runoff{}, flow{}, pressure{};
             bool waiting{};
@@ -385,6 +390,7 @@ struct Scene {
     bool exchange_irrigation_card(std::size_t slot, int region);
     void run_irrigation_card(std::size_t slot);
     bool set_soil_card(std::size_t slot, int region, const std::string& profile);
+    void update_soil_cards();
     void step_irrigation(double elapsed);
     struct WallPress {
         struct Member { int pose{}, mode{}; double anchor{}; };
@@ -392,6 +398,7 @@ struct Scene {
             std::string key, label;
             int axis{};
             int sign{1};
+            bool has_opening{};
             double plane{}, forward{}, inward{}, speed{}, soil_start{}, cavity{}, saved_heave{}, area{};
             std::array<double,4> lawn{};
             Vec low{}, high{};
@@ -410,11 +417,25 @@ struct Scene {
     };
     WallPress wall_press;
     const WallPress::Target* aimed_wall_press() const;
+    std::array<int,3> opening_settings{};
+    std::string opening_hint() const;
+    bool edit_wall_opening(bool remove, const std::filesystem::path& editions);
+    bool queue_property_edit(const WallPress::Target& wall, std::string_view packet,
+                             std::string_view status, const std::filesystem::path& editions);
     bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
     void preview_wall_press(double distance, const std::vector<Mat>& tiles);
     struct GameIo { Vec position; std::array<int,4> cards{}; };
     std::optional<GameIo> game_io;
     bool aimed_game_io() const;
+    struct RoofWeather {
+        Vec bottom{}, top{}, ground_eye{}, roof_eye{}, daylight_direction{};
+        std::array<std::string,4> boards;
+        double elapsed{}, rain_mm_h{};
+    };
+    std::optional<RoofWeather> roof_weather;
+    bool aimed_weather_ladder() const;
+    bool use_weather_control();
+    bool step_weather(double elapsed);
     struct Pond {
         struct Kernel {
             std::string library, entry, board;
@@ -425,15 +446,19 @@ struct Scene {
         std::array<Kernel,4> kernels;
         int water_pose{}, jet_pose{}, float_pose{};
         Vec jet_origin{}, shutoff{}, program{};
+        std::optional<Vec> clock_contact;
+        std::string clock_source;
         double length{}, initial{}, capacity{}, area{}, angle{};
         double liters{}, flow{}, phase{}, elapsed{}, save_elapsed{};
         double fill_length{}, fill_low{}, fill_high{}, fill_flow{};
-        bool supply{true}, music{}, float_contact{};
+        bool supply{true}, float_contact{};
     };
     std::optional<Pond> pond;
+    bool aimed_pond_clock() const;
     bool use_pond_control();
     bool step_pond(double dt);
     bool save_pond() const;
+    void restore_pond_settings();
     void restore_pond(WalkWorld& world);
     struct Excavation {
         struct Cell {
@@ -474,17 +499,26 @@ struct Scene {
     bool confirm_placement();
     void load_portable_items();
     bool save_portable_items() const;
+    struct ShopWork {
+        std::vector<std::string> requires_parts, produces;
+    };
     struct ShopStation {
         std::string label;
         Vec position{}, normal{}, half{};
-        std::vector<std::string> requires_parts, produces;
+        std::map<std::string,ShopWork> work;
+        bool selector{};
+    };
+    struct ShopRecipe {
+        std::string engine, label, output;
+        int pose{};
+        std::set<std::string> parts;
     };
     std::vector<ShopStation> engine_shop;
-    std::set<std::string> engine_shop_parts;
-    int shop_output_pose{};
-    std::string shop_output;
+    std::vector<ShopRecipe> shop_recipes;
+    std::size_t active_shop_recipe{};
     const ShopStation* aimed_engine_shop() const;
     bool use_engine_shop();
+    bool save_engine_shop(std::size_t selected,const std::set<std::string>& selected_parts) const;
     const FaceControl* aimed_face_control() const;
     bool face_control_available(const FaceControl& control) const;
     const RackBinder* aimed_rack_binder() const;

@@ -858,7 +858,9 @@ constexpr char controller_input[]="nodus.studio.game.controllers";
 constexpr char event_dispatch[]="nodus.studio.game.events";
 constexpr char float_contact[]="nodus.studio.pond.float";
 constexpr char fill_coil[]="nodus.studio.pond.fill";
-enum class SignalKind : unsigned char { contact, controller, pose, popup };
+constexpr char music_clock_out[]="nodus.studio.pond.music_clock_out";
+constexpr char pond_clock_in[]="nodus.studio.pond.clock_in";
+enum class SignalKind : unsigned char { contact, controller, pose, popup, clock };
 constexpr std::size_t signal_header_bytes=8;
 using GamePacket=std::array<std::byte,signal_header_bytes+sizeof(SDL_Event)>;
 using SignalSink=std::function<void(GamePacket&)>;
@@ -2841,6 +2843,9 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         vector(occupant.eye);
     } else if (key=="map_pond_float") {
         for (auto& endpoint:pond_float_endpoints) row >> std::quoted(endpoint);
+    } else if (key=="map_pond_clock") {
+        if (!(row >> std::quoted(pond_clock_terminal)) || pond_clock_terminal.empty())
+            throw std::runtime_error("Invalid pond clock contact");
     } else if (key=="map_game_io") {
         row >> std::quoted(game_io_part);
     } else if (key=="map_edit_clearance") {
@@ -2864,6 +2869,7 @@ void MapMachine::record(const std::string& key, std::istream& row) {
 MapMachine::MapMachine() = default;
 
 MapMachine::~MapMachine() {
+    unplug_pond_clock();
     if (pond_wire) {
         pond_wire.reset();
         tool_registry_global().unregister_tool(float_contact);
@@ -2875,6 +2881,7 @@ MapMachine::~MapMachine() {
         tool_registry_global().unregister_tool(event_dispatch);
     }
     root.reset();
+    for (const auto& tool:tone_tools) tool_registry_global().unregister_tool(tool);
     if (ai_walk_registered) tool_registry_global().unregister_tool(ai_motion_tool);
     unmount_edit_card();
     if (programmer.acquired)
@@ -4087,19 +4094,14 @@ bool MapMachine::ToneGenerator::request_mode(int mode) const {
 namespace {
 std::string_view power_room(std::string_view owner) { return owner.substr(0,owner.find('/')); }
 
-std::size_t power_field_bytes(NodusHeadlessGraph* graph,int module,const nodus::machine::MachineTable& design) {
-    std::set<std::string> fields;
-    for (const auto& law:design.stages) {
-        for (const auto* list:{&law.inputs,&law.outputs}) for (const auto& column:*list) {
-            const auto binding=law.bind.find(column.name);
-            fields.insert(binding==law.bind.end()?column.name:binding->second);
-        }
-    }
-    for (const auto& [name,_]:design.values) fields.insert(name);
-    for (const auto& [name,_]:design.vectors) fields.insert(name);
+std::size_t power_field_bytes(NodusHeadlessGraph* graph,int module,const std::string& schema) {
+    std::istringstream lines(schema);
     std::set<const void*> seen;
     std::size_t bytes=0;
-    for (const auto& name:fields) {
+    for (std::string line;std::getline(lines,line);) {
+        std::istringstream field(line);
+        std::string key,name;
+        if (!(field>>key>>name) || key!="field") continue;
         uint64_t count{};
         const char* type{};
         const auto* data=nodus_headless_module_object_field(graph,module,name.c_str(),&count,&type);
@@ -4124,15 +4126,27 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
         auto [product, loaded] = products.try_emplace(tone.product);
         const auto& table = product->second;
         std::string error;
-        if (loaded && (!nodus::machine::read_machine_table(packaged_file(folder,tone.product).string(),product->second,&error) ||
-                       !nodus::machine::register_machine_rows(table,&error)))
-            throw std::runtime_error(tone.board + ": " + error);
+        if (loaded) {
+            if (!nodus::machine::read_machine_table(packaged_file(folder,tone.product).string(),product->second,&error))
+                throw std::runtime_error(tone.board + ": " + error);
+            // Machine-table rows live in the process registry. Editions reopen in this same process.
+            const auto prefix="nodus.machine."+table.machine;
+            const auto remember=[&](const std::string& name) {
+                if (!tool_registry_global().find(name)) tone_tools.push_back(name);
+            };
+            remember(prefix+".feed.write");
+            remember(prefix+".feed.read");
+            if (!table.previous.empty()) remember(prefix+".feed.previous");
+            for (const auto& stage:table.stages) if (stage.receipt.empty()) remember(prefix+"."+stage.name);
+            if (!nodus::machine::register_machine_rows(table,&error))
+                throw std::runtime_error(tone.board + ": " + error);
+        }
 
         tone.graph = canvas;
         tone.table = nodus::machine::add_machine_table(canvas,table,tone.board,{},&error);
         if (tone.table < 0 || !nodus_headless_set_module_empty_input(canvas,tone.table,1))
             throw std::runtime_error("Cannot mount " + tone.board + ": " + error);
-        tone.field_bytes=power_field_bytes(canvas,tone.table,table);
+        tone.power.field_bytes=power_field_bytes(canvas,tone.table,table.class_text);
         for (const auto& [pin, control] : tone.controls)
             if (!tone.scalar(control.field)) throw std::runtime_error(tone.board + ": no field for " + pin);
         const auto* dt = tone.scalar("dt");
@@ -4155,8 +4169,14 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
 void MapMachine::feed_tones(double dt) {
     for (auto& [owner, tone] : tones) {
         if (!tone_powered(owner)) continue;
-        if (house_power_) if (const auto volts=house_power_->rack_volts(owner))
-            if (auto* inlet=tone.scalar("mains_inlet_v")) *inlet=*volts;
+        if (house_power_) {
+            const auto rack_room=house_power_->rack_room(owner);
+            const auto room=rack_room.empty()?power_room(owner):rack_room;
+            if (auto* inlet=tone.scalar("mains_inlet_v"))
+                *inlet=house_power_->rack_volts(owner).value_or(house_power_->volts_in(room));
+            if (const auto* supply=house_power_->transformer_for(room))
+                if (auto* inlet=tone.scalar("analog_supply_v")) *inlet=supply->secondary_v;
+        }
         tone.elapsed += dt;
         while (tone.elapsed >= tone.period) {
             for (; tone.next_input < tone.inputs.size(); ++tone.next_input) {
@@ -4182,6 +4202,10 @@ std::span<double> MapMachine::SocketedBoard::field(const char* name) const {
     return {data,static_cast<std::size_t>(count)};
 }
 
+static bool self_powered_socket(std::string_view name) {
+    return name.starts_with("pond-") || name.starts_with("weather-") || name=="soil-wheelbarrow";
+}
+
 void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder) {
     std::map<std::string,NodusHeadlessGraph*> racks;
     for (auto& [identity,board] : socketed_boards) {
@@ -4194,8 +4218,8 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         if (!nodus::machine::read_machine_table(packaged_file(folder,board.product).string(),board.design,&error) ||
             (board.table = nodus::machine::add_socketed_machine_table(graph,board.design,identity,&error)) < 0)
             throw std::runtime_error(identity + ": " + error);
-        board.field_bytes=power_field_bytes(graph,board.table,board.design);
-        if (identity==edit_clearance_board || board.design.machine.starts_with("pond-")) continue;
+        board.power.field_bytes=power_field_bytes(graph,board.table,board.design.class_text);
+        if (identity==edit_clearance_board || self_powered_socket(board.design.machine)) continue;
         for (const auto* field : {"dt","level","mode","reset","output_v"})
             if (board.field(field).empty()) throw std::runtime_error(identity + ": missing board field " + field);
     }
@@ -4219,7 +4243,7 @@ void MapMachine::refresh_socketed_boards(double dt) {
             studio_lights?house_power_->volts_at("studio-lighting"):house_power_->volts_in(room)):120.;
         if (board.seat && installed[*board.seat] &&
             (!board.chassis || (!owners[*board.chassis] && bench!=board.chassis)) &&
-            (board.design.machine.starts_with("pond-") || (plugged && mains>=85. && (!supply || supply->secondary_v>=8.))))
+            (self_powered_socket(board.design.machine) || (plugged && mains>=85. && (!supply || supply->secondary_v>=8.))))
             active=installed[*board.seat]-1;
         if (active != board.active_chip) {
             const auto* product = active ? programmed_chip(*active) : nullptr;
@@ -4234,33 +4258,82 @@ void MapMachine::refresh_socketed_boards(double dt) {
         }
         if (active && identity!=edit_clearance_board) {
             std::ranges::fill(board.field("dt"),dt);
-            if (house_power_) std::ranges::fill(board.field("line_v"),mains);
+            if (house_power_) {
+                std::ranges::fill(board.field("mains_inlet_v"),mains);
+                const auto line=board.design.machine=="dimmer-pack" && !studio_lights?
+                    house_power_->volts_at("studio-lighting"):mains;
+                std::ranges::fill(board.field("line_v"),line);
+            }
             if (supply) std::ranges::fill(board.field("analog_supply_v"),supply->secondary_v);
         }
     }
 }
 
 std::optional<double> MapMachine::pond_card_output(std::string_view identity,std::span<const double> work) {
-    const auto found=socketed_boards.find(std::string(identity));
-    if (found==socketed_boards.end() || !found->second.active_chip) return {};
-    const auto& board=found->second;
-    if (!board.design.machine.starts_with("pond-") || board.design.inputs.size()!=work.size() ||
-        board.design.outputs.size()!=1) return {};
-    for (std::size_t i=0;i<work.size();++i) {
-        const auto field=board.field(board.design.inputs[i].second.c_str());
-        if (field.empty()) return {};
-        field[0]=work[i];
-    }
-    if (!nodus_headless_step(root.get(),0.)) return {};
-    const auto field=board.field(board.design.outputs.front().second.c_str());
-    if (field.empty() || !std::isfinite(field[0])) return {};
-    return field[0];
+    std::array<double,1> result{};
+    if (!socket_card_outputs(identity,work,result)) return {};
+    return result.front();
 }
 
-std::optional<double> MapMachine::pond_tone_hz() const {
-    for (const auto& [owner,tone]:tones) if (tone_powered(owner) && tone_panel_connected(owner))
-        if (const auto hz=tone_frequency(owner)) return hz;
-    return {};
+bool MapMachine::socket_card_active(std::string_view identity) const {
+    const auto found=socketed_boards.find(identity);
+    return found!=socketed_boards.end() && found->second.active_chip.has_value();
+}
+
+bool MapMachine::socket_card_outputs(std::string_view identity,std::span<const double> work,
+                                     std::span<double> outputs) {
+    const auto found=socketed_boards.find(identity);
+    if (found==socketed_boards.end() || !found->second.active_chip) return false;
+    const auto& board=found->second;
+    if (!self_powered_socket(board.design.machine) || board.design.inputs.size()!=work.size() ||
+        board.design.outputs.size()!=outputs.size()) return false;
+    for (std::size_t i=0;i<work.size();++i) {
+        const auto field=board.field(board.design.inputs[i].second.c_str());
+        if (field.empty()) return false;
+        field[0]=work[i];
+    }
+    if (!nodus_headless_step(root.get(),0.)) return false;
+    for (std::size_t i=0;i<outputs.size();++i) {
+        const auto field=board.field(board.design.outputs[i].second.c_str());
+        if (field.empty() || !std::isfinite(field[0])) return false;
+        outputs[i]=field[0];
+    }
+    return true;
+}
+
+std::string MapMachine::next_pond_clock_source(const std::string& current) const {
+    const auto next=current.empty() || !tones.contains(current)?tones.begin():tones.upper_bound(current);
+    return next==tones.end()?std::string{}:next->first;
+}
+
+void MapMachine::unplug_pond_clock() {
+    if (!pond_clock_wire) return;
+    pond_clock_wire.reset();
+    pond_clock_source.clear();
+    tool_registry_global().unregister_tool(music_clock_out);
+    tool_registry_global().unregister_tool(pond_clock_in);
+}
+
+std::optional<double> MapMachine::pond_clock_hz(const std::string& source) {
+    if (pond_clock_source!=source) unplug_pond_clock();
+    if (!tones.contains(source) || !tone_powered(source) || !tone_panel_connected(source)) return {};
+    const auto frequency=tone_frequency(source);
+    if (!frequency || !std::isfinite(*frequency) || *frequency<=0.) return {};
+    if (!pond_clock_wire) {
+        pond_clock_wire.reset(nodus_headless_create());
+        if (!pond_clock_wire || !wire_signal_pair(pond_clock_wire.get(),music_clock_out,pond_clock_in,
+                                                tones.at(source).board+"/clock_out",pond_clock_terminal)) {
+            unplug_pond_clock();
+            return {};
+        }
+        pond_clock_source=source;
+    }
+    auto delivered=*frequency;
+    if (!exchange_signal(pond_clock_wire.get(),&delivered,sizeof(delivered),SignalKind::clock)) {
+        unplug_pond_clock();
+        return {};
+    }
+    return delivered;
 }
 
 bool MapMachine::dimmer_control(std::string_view owner,std::string_view pin,int steps) {
@@ -4350,15 +4423,15 @@ void MapMachine::sample_house_power() {
         if (!unit || !board.graph) return;
         samples[board.graph] |= unit->timing;
         auto& metrics=readings[std::string(room)];
-        if (present) metrics[1]+=double(board.field_bytes);
+        if (present) metrics[1]+=double(board.power.field_bytes);
         uint64_t count{};
         double total{};
         const bool measured=unit->timing &&
             nodus_headless_get_module_timing(board.graph,board.table,&count,&total);
-        if (measured && board.timing_sampled && present && elapsed>0.)
-            metrics[0]+=std::max(0.,total-board.timed_seconds)/elapsed;
-        board.timed_seconds=total;
-        board.timing_sampled=measured;
+        if (measured && board.power.timing_sampled && present && elapsed>0.)
+            metrics[0]+=std::max(0.,total-board.power.timed_seconds)/elapsed;
+        board.power.timed_seconds=total;
+        board.power.timing_sampled=measured;
     };
     for (auto& [owner,tone]:tones) {
         const auto rack_room=house_power_->rack_room(owner);
@@ -4372,6 +4445,15 @@ void MapMachine::sample_house_power() {
         const auto room=rack_room.empty()?power_room(owner):rack_room;
         add(board,room=="dark_studio"?"photo_studio":room,board.active_chip.has_value());
     }
+    const auto sample_fabricator=[&](auto& card,std::string_view part) {
+        const auto owner=part.substr(0,part.rfind('/'));
+        const auto rack_room=house_power_->rack_room(owner);
+        const auto room=rack_room.empty()?power_room(owner):rack_room;
+        const auto mains=house_power_->rack_volts(owner).value_or(house_power_->volts_in(room));
+        add(card,room,mains>=85.);
+    };
+    for (auto& [part,card]:sheet_motion) sample_fabricator(card,part);
+    if (panel_order.graph) sample_fabricator(panel_order,panel_order.board);
     for (const auto& [room,metrics]:readings) house_power_->sample_transformer(room,metrics[0],metrics[1]);
     for (const auto& [graph,enabled]:samples) {
         bool& timing=power_timing_[graph];
@@ -4591,6 +4673,7 @@ void MapMachine::boot_panel_order(NodusHeadlessGraph* house, const std::filesyst
     if (panel_order.table < 0 || !nodus_headless_set_module_class(panel_order.graph,panel_order.table,schema.c_str()) ||
         nodus_headless_bind_plugin_tool(panel_order.graph,panel_order.table,tool.c_str()) < 0)
         throw std::runtime_error("Cannot boot the placed Fabricator Server panel order card");
+    panel_order.power.field_bytes=power_field_bytes(panel_order.graph,panel_order.table,schema);
     const auto copy = [&](const char* name, std::string_view text) {
         auto field = panel_order.field(name);
         if (text.size() >= field.size()) throw std::runtime_error(std::string("Fabricator order field too small: ")+name);
@@ -4650,6 +4733,7 @@ void MapMachine::boot_sheet_motion(NodusHeadlessGraph* house, const std::filesys
         if (card.table < 0 || !nodus_headless_set_module_class(card.graph,card.table,table_class.c_str()) ||
             nodus_headless_bind_plugin_tool(card.graph,card.table,card.tool.c_str()) < 0)
             throw std::runtime_error("Cannot boot the placed sheet motion card " + board);
+        card.power.field_bytes=power_field_bytes(card.graph,card.table,table_class);
         if (card.jobs.empty() || (!card.source.empty() &&
             (card.source == board || !sheet_motion.contains(card.source))))
             throw std::runtime_error("Invalid prepared job for " + board);

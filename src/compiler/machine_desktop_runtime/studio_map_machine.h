@@ -184,7 +184,10 @@ public:
     bool route_game_event(void* event,std::size_t size);
     GamePopup request_game_popup(GamePopupOffers offered);
     std::optional<double> pond_card_output(std::string_view board,std::span<const double> work);
-    std::optional<double> pond_tone_hz() const;
+    bool socket_card_outputs(std::string_view board,std::span<const double> work,std::span<double> outputs);
+    bool socket_card_active(std::string_view board) const;
+    std::string next_pond_clock_source(const std::string& current) const;
+    std::optional<double> pond_clock_hz(const std::string& source);
     bool pond_fill_contact(bool closed);
     bool room_edit_card_ready() const { return bool(edit_machine); }
     bool save_socketed_cards(const std::filesystem::path& folder) const;
@@ -357,6 +360,11 @@ private:
         double increment{};
         int positions{};
     };
+    struct CardPowerMetrics {
+        std::size_t field_bytes{};
+        double timed_seconds{};
+        bool timing_sampled{};
+    };
     struct ToneGenerator {
         std::string board, product;
         std::map<std::string, ToneControl> controls;
@@ -366,15 +374,14 @@ private:
         std::uint64_t silence{};
         std::size_t next_input{};
         double period{}, elapsed{}, rate{};
-        std::size_t field_bytes{};
-        double timed_seconds{};
-        bool timing_sampled{};
+        CardPowerMetrics power;
         double* scalar(const std::string& field) const;
         bool request_mode(int mode) const;
     };
     void boot_tones(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void feed_tones(double dt);
     std::map<std::string, ToneGenerator> tones;
+    std::vector<std::string> tone_tools;
 
     struct SocketedBoard {
         std::string product;
@@ -382,9 +389,7 @@ private:
         NodusHeadlessGraph* graph{};
         int table{-1};
         std::optional<std::size_t> seat, chassis, active_chip;
-        std::size_t field_bytes{};
-        double timed_seconds{};
-        bool timing_sampled{};
+        CardPowerMetrics power;
         std::span<double> field(const char* name) const;
     };
     std::map<std::string,SocketedBoard,std::less<>> socketed_boards;
@@ -407,6 +412,7 @@ private:
         std::vector<Job> jobs;
         NodusHeadlessGraph* graph{};
         int table{-1};
+        CardPowerMetrics power;
         template<class T> std::span<T> field(const char* name, std::string_view type) const;
         std::size_t selected() const;
         std::size_t slot(std::string_view name) const;
@@ -457,6 +463,7 @@ private:
         std::string board, schema, descriptor, manifest;
         NodusHeadlessGraph* graph{};
         int table{-1};
+        CardPowerMetrics power;
         double* period{};
         const int32_t* completed{};
         int64_t* pickup_after{};
@@ -529,6 +536,9 @@ private:
     std::string inventory_class(std::size_t items) const;
     std::array<std::string,2> pond_float_endpoints;
     std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_wire{nullptr,nodus_headless_destroy};
+    std::string pond_clock_terminal{"Pond valve sequencer"}, pond_clock_source;
+    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_clock_wire{nullptr,nodus_headless_destroy};
+    void unplug_pond_clock();
     std::string game_io_part;
     std::optional<ViewPose> event_view;
     std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> game_io_graph{nullptr,nodus_headless_destroy};

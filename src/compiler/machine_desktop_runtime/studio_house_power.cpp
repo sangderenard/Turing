@@ -120,6 +120,7 @@ void HousePower::boot(const std::filesystem::path& folder) {
                 throw std::runtime_error("Rack has no room feed: "+rack.id);
     }
     grid_voltage_=state_.at("utility_v");
+    authored_pv_amps_=read("pv_available_a");
     state_["gen_rpm"]=0.;
     save_path_=folder/"house-power-state.txt";
     restore();
@@ -358,6 +359,10 @@ std::vector<HousePower::Breaker*> HousePower::breakers(std::string_view panel) {
 }
 
 void HousePower::apply() { step(0.); save(); }
+
+void HousePower::set_sunlight_fraction(double fraction) {
+    if (ready()) state_["pv_available_a"]=authored_pv_amps_*std::clamp(fraction,0.,1.);
+}
 
 void HousePower::switch_branch(Breaker& branch) {
     if (branch.tripped) { branch.tripped=false; branch.closed=true; }
