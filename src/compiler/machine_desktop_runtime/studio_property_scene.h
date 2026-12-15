@@ -528,6 +528,8 @@ struct Scene {
         int floor_pose{}, spill_steps{};
         Vec center{};
         std::optional<Vec> spill_control;
+        std::array<std::optional<Vec>,2> timing_controls;
+        std::array<TerrainClock,2> clocks;
         std::optional<Aquarium> aquarium;
         double intake_radius{}, porosity{}, strength{}, spoil{}, damage{}, shell_damage{};
         bool open{}, pending{true};
@@ -538,6 +540,7 @@ struct Scene {
     std::array<std::string,2> pond_structure_cards;
     bool dig_pond_terrain();
     bool build_pond_aquarium(const std::filesystem::path& editions);
+    bool use_pond_timing();
     void load_pond_terrain(WalkWorld& world);
     bool save_pond_terrain() const;
     bool step_pond_terrain(double elapsed);

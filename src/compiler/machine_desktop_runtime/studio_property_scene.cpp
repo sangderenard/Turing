@@ -296,6 +296,17 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
                 throw std::runtime_error("Invalid pond terrain cell");
         } else if (key=="pond_spill_control" && pond_terrain) {
             if (!(row>>pond_terrain->spill_control.emplace())) throw std::runtime_error("Invalid pond spill selector");
+        } else if ((key=="pond_timing" || key=="pond_timing_control") && pond_terrain) {
+            std::string kind;
+            if (!(row>>kind) || (kind!="water" && kind!="soil")) throw std::runtime_error("Invalid pond clock role");
+            const auto index=std::size_t(kind=="soil");
+            if (key=="pond_timing_control") {
+                if (!(row>>pond_terrain->timing_controls[index].emplace())) throw std::runtime_error("Invalid terrain DT selector");
+            } else {
+                auto& clock=pond_terrain->clocks[index];
+                if (!(row>>clock.interval>>clock.step) || !(clock.interval>=.125 && clock.interval<=10.) ||
+                    !(clock.step>=0. && clock.step<=.5)) throw std::runtime_error("Invalid terrain DT policy");
+            }
         } else if (key=="pond_aquarium" && pond_terrain) {
             auto& aquarium=pond_terrain->aquarium.emplace();
             row>>aquarium.installed>>aquarium.allowable;
@@ -3410,8 +3421,9 @@ bool Scene::use_pond_control() {
 bool Scene::step_pond(double dt) {
     if (!pond || !map_machine) return false;
     auto& p=*pond;
+    const bool terrain_changed=step_pond_terrain(dt);
     p.elapsed+=dt;
-    if (p.elapsed<.125) return false;
+    if (p.elapsed<.125) return terrain_changed;
     const auto elapsed=std::exchange(p.elapsed,0.);
     const auto tone=map_machine->pond_clock_hz(p.clock_source);
     const bool waiting=!p.clock_source.empty() && !tone;
@@ -3434,7 +3446,6 @@ bool Scene::step_pond(double dt) {
         p.fill_flow=p.supply && fill?std::clamp(evaluate(1,std::array{250000.,.40,p.fill_length}),0.,.5):0.;
     }
     p.liters=std::clamp(evaluate(2,std::array{p.liters,p.flow+p.fill_flow,elapsed,p.capacity}),0.,p.capacity);
-    step_pond_terrain(elapsed);
     auto water=identity, jet=identity;
     water[13]=float((p.liters-p.initial)/(p.area*1000.));
     if (p.flow<.015) jet[13]=1024.f;
@@ -3678,9 +3689,11 @@ bool Scene::save_pond_terrain() const {
     const auto& terrain=*pond_terrain;
     const auto file=folder/"pond-terrain.txt", temporary=folder/"pond-terrain.txt.tmp";
     std::ofstream output(temporary);
-    output<<"studio-pond-terrain-v3 "<<terrain.geometry.site<<' '<<terrain.cells.size()<<' '
+    output<<"studio-pond-terrain-v4 "<<terrain.geometry.site<<' '<<terrain.cells.size()<<' '
           <<std::setprecision(17)<<terrain.spoil<<' '<<terrain.damage<<' '<<terrain.open<<' '
-          <<terrain.spill_steps<<' '<<pond->liters<<' '<<terrain.shell_damage<<'\n';
+          <<terrain.spill_steps<<' '<<pond->liters<<' '<<terrain.shell_damage;
+    for (const auto& clock:terrain.clocks) output<<' '<<clock.interval<<' '<<clock.step<<' '<<clock.elapsed;
+    output<<'\n';
     for (const auto& cell:terrain.cells)
         output<<cell.mass<<' '<<cell.height<<' '<<cell.pore<<' '<<cell.standing<<'\n';
     output.close();
@@ -3707,7 +3720,8 @@ void Scene::load_pond_terrain(WalkWorld& world) {
         std::uint64_t site{};
         std::size_t count{};
         if (!(input>>schema>>site>>count>>terrain.spoil>>terrain.damage) ||
-            (schema!="studio-pond-terrain-v1" && schema!="studio-pond-terrain-v2" && schema!="studio-pond-terrain-v3") ||
+            (schema!="studio-pond-terrain-v1" && schema!="studio-pond-terrain-v2" && schema!="studio-pond-terrain-v3" &&
+             schema!="studio-pond-terrain-v4") ||
             site!=terrain.geometry.site || count!=terrain.cells.size() || !std::isfinite(terrain.spoil) ||
             terrain.spoil<0. || !(terrain.damage>=0. && terrain.damage<=1.))
             throw std::runtime_error("Invalid saved pond terrain region");
@@ -3716,8 +3730,13 @@ void Scene::load_pond_terrain(WalkWorld& world) {
             (!(input>>terrain.open>>terrain.spill_steps>>pond->liters) || terrain.spill_steps<0 ||
              std::size_t(terrain.spill_steps)>TerrainGeometry::max_cells || !(pond->liters>=0. && pond->liters<=pond->capacity)))
             throw std::runtime_error("Invalid saved pond spill settings");
-        if (schema=="studio-pond-terrain-v3" && (!(input>>terrain.shell_damage) ||
+        if ((schema=="studio-pond-terrain-v3" || schema=="studio-pond-terrain-v4") && (!(input>>terrain.shell_damage) ||
             !(terrain.shell_damage>=0. && terrain.shell_damage<=1.))) throw std::runtime_error("Invalid aquarium damage");
+        if (schema=="studio-pond-terrain-v4") for (auto& clock:terrain.clocks) {
+            if (!(input>>clock.interval>>clock.step>>clock.elapsed) || !(clock.interval>=.125 && clock.interval<=10.) ||
+                !(clock.step>=0. && clock.step<=.5) || !(clock.elapsed>=0. && std::isfinite(clock.elapsed)))
+                throw std::runtime_error("Invalid saved terrain DT policy");
+        }
         for (auto& cell:terrain.cells)
             if (!(input>>cell.mass>>cell.height>>cell.pore>>cell.standing) || !(cell.mass>=0. && cell.mass<=1.) ||
                 !(cell.height>=0. && cell.height<=cell.mass) || !(cell.pore>=0. && std::isfinite(cell.pore)) ||
@@ -3862,6 +3881,37 @@ bool Scene::build_pond_aquarium(const std::filesystem::path& editions) {
     return true;
 }
 
+bool Scene::use_pond_timing() {
+    if (!pond_terrain) return false;
+    const auto eye=walking().eye(), ray=heading();
+    auto& terrain=*pond_terrain;
+    for (std::size_t i=0;i<terrain.timing_controls.size();++i) {
+        if (!terrain.timing_controls[i]) continue;
+        const auto offset=*terrain.timing_controls[i]-eye;
+        const auto distance=dot(offset,ray);
+        const auto miss=offset-ray*distance;
+        if (distance<=0. || distance>1.9 || dot(miss,miss)>.0064 ||
+            inventory_ray_blocked(walking(),eye,ray,distance-.05)) continue;
+        auto& clock=terrain.clocks[i];
+        const auto previous=clock;
+        const std::array<TerrainClock,3> presets{{{.125,.125},{.25,.125},{.5,.25}}};
+        const auto preset=std::ranges::find(presets,clock.interval,&TerrainClock::interval);
+        const auto next=preset==presets.end()?0:(preset-presets.begin()+1)%presets.size();
+        clock=presets[next];
+        clock.elapsed=previous.elapsed*clock.interval/previous.interval;
+        if (!save_pond_terrain()) {
+            clock=previous;
+            inventory_feedback="Could not save the terrain DT policy";
+        } else {
+            std::ostringstream label;
+            label<<(i?"Soil":"Water")<<" advances "<<clock.step<<" s every "<<clock.interval<<" s";
+            inventory_feedback=label.str();
+        }
+        return true;
+    }
+    return false;
+}
+
 bool Scene::step_pond_terrain(double elapsed) {
     if (!pond_terrain || !map_machine) return false;
     auto& terrain=*pond_terrain;
@@ -3887,6 +3937,9 @@ bool Scene::step_pond_terrain(double elapsed) {
     if (!water_geometry || !soil_geometry || water_geometry->revision!=frame.revision ||
         soil_geometry->revision!=frame.revision) return false;
 
+    const auto water_dt=terrain.clocks[0].advance(elapsed);
+    const auto soil_dt=terrain.clocks[1].advance(elapsed);
+    if (water_dt==0. && soil_dt==0.) return false;
     const auto [nx,ny,nz]=frame.dimensions;
     const auto side=frame.spacing;
     const auto volume=1000.*side*side*side;
@@ -3895,45 +3948,51 @@ bool Scene::step_pond_terrain(double elapsed) {
         auto& cell=terrain.cells[i];
         std::array<double,4> result{};
         terrain.laws[0].evaluate(std::array{cell.pore,cell.standing,cell.mass*terrain.porosity*volume,
-            incoming,elapsed*8.,0.,(1.-cell.height)*volume},result);
+            incoming,water_dt*8.,0.,(1.-cell.height)*volume},result);
         if (cell.pore!=result[0] || cell.standing!=result[1]) changed.insert(i);
         cell.pore=result[0];
         cell.standing=result[1];
         return result[2]+result[3];
     };
     auto& reservoir=pond->liters;
-    for (std::size_t x=0;x<nx;++x) for (std::size_t z=0;z<nz;++z) {
-        const auto i=terrain.index(x,ny-1,z);
-        const auto offset=terrain.cell_center(i)-terrain.center;
-        if (offset[0]*offset[0]+offset[2]*offset[2]>terrain.intake_radius*terrain.intake_radius ||
-            TerrainGeometry::contains(water_geometry->sealed,i)) continue;
-        const auto inlet=TerrainGeometry::contains(water_geometry->solid,i)?.35:55.;
-        const auto offered=std::min(reservoir,elapsed*inlet);
-        if (offered>0. && terrain.spill_steps) reservoir+=accept(i,offered)-offered;
-    }
-    int steps{};
-    const auto transfer=[&](std::size_t from,std::size_t to,bool downward) {
-        if (steps>=terrain.spill_steps || TerrainGeometry::contains(water_geometry->sealed,to)) return;
-        auto& source=terrain.cells[from];
-        if (!downward && source.standing<=terrain.cells[to].standing+1e-6) return;
-        const auto offered=std::min(source.standing,elapsed*(downward?55.:18.));
-        if (offered<=1e-6) return;
-        const auto accepted=offered-accept(to,offered);
-        if (std::abs(accepted)>1e-6) {
-            source.standing-=accepted;
-            changed.insert(from);
-            ++steps;
-        }
-    };
-    for (std::size_t y=0;y<ny && steps<terrain.spill_steps;++y)
+    if (water_dt>0. && terrain.spill_steps) {
         for (std::size_t x=0;x<nx;++x) for (std::size_t z=0;z<nz;++z) {
-            const auto i=terrain.index(x,y,z);
-            if (y) transfer(i,terrain.index(x,y-1,z),true);
-            if (x) transfer(i,terrain.index(x-1,y,z),false);
-            if (x+1<nx) transfer(i,terrain.index(x+1,y,z),false);
-            if (z) transfer(i,terrain.index(x,y,z-1),false);
-            if (z+1<nz) transfer(i,terrain.index(x,y,z+1),false);
+            const auto i=terrain.index(x,ny-1,z);
+            const auto offset=terrain.cell_center(i)-terrain.center;
+            if (offset[0]*offset[0]+offset[2]*offset[2]>terrain.intake_radius*terrain.intake_radius ||
+                TerrainGeometry::contains(water_geometry->sealed,i)) continue;
+            const auto inlet=TerrainGeometry::contains(water_geometry->solid,i)?.35:55.;
+            const auto offered=std::min(reservoir,water_dt*inlet);
+            if (offered>0.) reservoir+=accept(i,offered)-offered;
         }
+        int steps{};
+        const auto transfer=[&](std::size_t from,std::size_t to,bool downward) {
+            if (steps>=terrain.spill_steps || TerrainGeometry::contains(water_geometry->sealed,to)) return;
+            auto& source=terrain.cells[from];
+            if (!downward && source.standing<=terrain.cells[to].standing+1e-6) return;
+            const auto offered=std::min(source.standing,water_dt*(downward?55.:18.));
+            if (offered<=1e-6) return;
+            const auto accepted=offered-accept(to,offered);
+            if (std::abs(accepted)>1e-6) {
+                source.standing-=accepted;
+                changed.insert(from);
+                ++steps;
+            }
+        };
+        for (std::size_t y=0;y<ny && steps<terrain.spill_steps;++y)
+            for (std::size_t x=0;x<nx;++x) for (std::size_t z=0;z<nz;++z) {
+                const auto i=terrain.index(x,y,z);
+                if (y) transfer(i,terrain.index(x,y-1,z),true);
+                if (x) transfer(i,terrain.index(x-1,y,z),false);
+                if (x+1<nx) transfer(i,terrain.index(x+1,y,z),false);
+                if (z) transfer(i,terrain.index(x,y,z-1),false);
+                if (z+1<nz) transfer(i,terrain.index(x,y,z+1),false);
+            }
+    }
+    if (soil_dt==0.) {
+        for (const auto i:changed) update_pond_cell(i);
+        return !changed.empty();
+    }
     double head{}, overburden{};
     const auto surface=terrain.center[1]+reservoir/(1000.*pond->area);
     for (std::size_t i=0;i<terrain.cells.size();++i) {
@@ -3955,7 +4014,7 @@ bool Scene::step_pond_terrain(double elapsed) {
         utilization=integrity[2];
     std::array<double,2> breakage{};
     if (map_machine->socket_card_outputs(pond_structure_cards[1],
-          std::array{utilization,terrain.damage,elapsed,6.},breakage))
+          std::array{utilization,terrain.damage,soil_dt,6.},breakage))
         terrain.damage=std::clamp(breakage[0],terrain.damage,1.);
 
     if (terrain.aquarium && terrain.aquarium->installed && terrain.shell_damage<1.) {
@@ -3964,7 +4023,7 @@ bool Scene::step_pond_terrain(double elapsed) {
         if (map_machine->socket_card_outputs(pond_structure_cards[0],
               std::array{0.,load,overburden,aquarium.allowable,1.-terrain.shell_damage},integrity) &&
             map_machine->socket_card_outputs(pond_structure_cards[1],
-              std::array{integrity[2],terrain.shell_damage,elapsed,8.},breakage)) {
+              std::array{integrity[2],terrain.shell_damage,soil_dt,8.},breakage)) {
             terrain.shell_damage=std::clamp(breakage[0],terrain.shell_damage,1.);
             if (terrain.shell_damage>=1.) {
                 frame.sealed={};
@@ -3987,7 +4046,7 @@ bool Scene::step_pond_terrain(double elapsed) {
             delta[1]>-side*.5 && delta[1]<side*.5+walking().height()) return false;
         std::array<double,3> result{};
         terrain.laws[1].evaluate(std::array{donor.mass,donor.pore,donor.mass*terrain.porosity*volume,
-            receiver.mass,double(vertical),1.,.70-.32*terrain.damage,.065+terrain.damage*.10,.18},result);
+            receiver.mass,double(vertical),1.,.70-.32*terrain.damage,(.52+terrain.damage*.80)*soil_dt,.18},result);
         if (result[0]<=1e-6) return false;
         donor.height*=(donor.mass-result[0])/donor.mass;
         donor.mass-=result[0];

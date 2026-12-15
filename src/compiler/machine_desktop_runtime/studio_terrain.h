@@ -8,6 +8,17 @@ namespace studio {
 
 enum class TerrainReceiver : std::size_t { pond, irrigation, soil, count };
 
+struct TerrainClock {
+    double interval{.125}, step{.125}, elapsed{};
+
+    constexpr double advance(double seconds) {
+        elapsed+=seconds;
+        if (elapsed<interval) return 0.;
+        elapsed-=interval;
+        return step;
+    }
+};
+
 // Inline FIFO record. Each delivery describes the complete region, so an evicted
 // delivery cannot lose an edit. Cells are ordered by x, then z, then y.
 struct TerrainGeometry {

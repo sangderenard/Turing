@@ -10122,6 +10122,42 @@ void verify_pond_terrain(Scene& scene,const std::filesystem::path& receipt,bool 
           << "Water and dry soil plus dug spoil were conserved. State saved.\n";
 }
 
+void verify_pond_timing(Scene& scene,const std::filesystem::path& receipt,bool restore) {
+    if (!scene.pond_terrain) throw std::runtime_error("The water and soil clocks were not installed");
+    const auto& terrain=*scene.pond_terrain;
+    const auto press=[&](const std::optional<Vec>& control,auto use) {
+        if (!control) throw std::runtime_error("A pond terrain selector is missing");
+        for (const auto& offset:std::array<Vec,4>{Vec{.55,0,0},Vec{-.55,0,0},Vec{0,0,.55},Vec{0,0,-.55}}) {
+            scene.resume_after_wall_press(*control+offset,unit(Vec{}-offset));
+            if ((scene.*use)()) return;
+        }
+        throw std::runtime_error("Could not reach a physical pond terrain selector");
+    };
+    const auto second=[](TerrainClock clock) {
+        double simulation{};
+        for (int tick=0;tick<8;++tick) simulation+=clock.advance(.125);
+        return simulation;
+    };
+    const auto& [water,soil]=terrain.clocks;
+    if (!restore) {
+        press(terrain.timing_controls[0],&Scene::use_pond_timing);
+        if (second(water)!=.5 || second(soil)!=1.)
+            throw std::runtime_error("Changing the water policy altered the independent soil clock");
+        press(terrain.timing_controls[1],&Scene::use_pond_timing);
+        press(terrain.timing_controls[1],&Scene::use_pond_timing);
+        press(terrain.spill_control,&Scene::use_pond_control);
+        if (terrain.spill_steps!=0) throw std::runtime_error("The physical Spill selector did not hold discharge");
+        press(terrain.spill_control,&Scene::use_pond_control);
+    }
+    if (water.interval!=.25 || water.step!=.125 || soil.interval!=.5 || soil.step!=.25 || terrain.spill_steps!=8)
+        throw std::runtime_error("The terrain controllers lost their independent timing or spill limit");
+    std::ofstream proof(receipt);
+    if (restore) proof<<"Reopened the property with separate saved water and soil DT policies and the limited spill setting.\n";
+    else proof<<"Operated the physical WATER DT and SOIL DT buttons and checked independent simulation clocks. "
+                 "Water advances 0.125 s every 0.25 s and soil advances 0.25 s every 0.5 s. "
+                 "The SPILL selector held and then limited water discharge.\n";
+}
+
 void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
     if (!scene.pond) throw std::runtime_error("The pond is missing its city-water service");
     auto& pond=*scene.pond;
@@ -10526,7 +10562,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         return false;
     };
     const auto use_context = [&] {
-        if (scene.swap_game_receivers() || scene.use_construction(editions) || scene.build_pond_aquarium(editions)) {
+        if (scene.swap_game_receivers() || scene.use_construction(editions) || scene.use_pond_timing() ||
+            scene.build_pond_aquarium(editions)) {
             dirty=true;
             return;
         }
@@ -11549,6 +11586,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (const auto* terrain=std::getenv("NODUS_VERIFY_POND_TERRAIN")) {
                 studio::verify_pond_terrain(scene,receipt,std::string_view(terrain)=="restore");
+                return 0;
+            }
+            if (const auto* timing=std::getenv("NODUS_VERIFY_POND_TIMING")) {
+                studio::verify_pond_timing(scene,receipt,std::string_view(timing)=="restore");
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_AQUARIUM")) {

@@ -1599,6 +1599,14 @@ void main() {""")
             region["intake_radius"], region["pore_fraction"], region["spill_steps"], region["terrain_strength_pa"])
         if spill := region.get("spill_control"):
             add("pond_spill_control", *spill["position"])
+        for kind in ("water", "soil"):
+            timing = region.get("timing", {}).get(kind, {})
+            interval, step = timing.get("interval_s", .125), timing.get("step_s", .125)
+            if not .125 <= interval <= 10. or not 0. <= step <= .5:
+                raise ValueError(f"Invalid {kind} terrain update cadence or numerical step")
+            add("pond_timing", kind, interval, step)
+            if button := region.get("timing_controls", {}).get(kind):
+                add("pond_timing_control",kind,*button["position"])
         x,y,z = region["center"]
         reach = region["intake_radius"] * .7071
         add("box",floor_pose,1,x,y-.02,z,reach,.02,reach,1,0,0,0,1,0,0,0,1,1,1)
