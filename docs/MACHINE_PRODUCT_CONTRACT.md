@@ -367,6 +367,9 @@ standalone. The standalone selects a rebuilt edition under `wall-edits` once
 it opens successfully. `NODUS_VERIFY_WALL_PRESS=preview` checks held motion and
 room contact with `--verify`. Use `commit` to include rebuilding and reopening
 the edited property.
+`NODUS_VERIFY_WALL_PRESS=pull` checks inward travel on a rebuilt edition
+with a berm. `NODUS_VERIFY_INVENTORY_UI=1` checks the selected hotbar slot and
+the carried-inventory page with the installed shed shovel.
 
 The standalone target bakes the installed generator with PyInstaller in the
 build environment. It finds Engine Sim in the adjacent checkout or at

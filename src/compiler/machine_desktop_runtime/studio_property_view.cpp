@@ -8024,7 +8024,8 @@ void save_for_wall_reload(Scene& scene,const std::filesystem::path& target) {
 }
 
 void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const std::filesystem::path& editions,
-                       WallPressReload& reload,bool commit) {
+                       WallPressReload& reload,std::string_view mode) {
+    const bool commit=mode=="commit";
     if (commit) {
         auto* inventory=scene.inventory_machine();
         const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
@@ -8061,9 +8062,10 @@ void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const s
     wait([&] { return scene.wall_press.feedback=="Occupied room at this partition"; },1,20000);
     if (scene.wall_press.distance) throw std::runtime_error("The kitchen wall moved into the living room");
     wait([&] { return !scene.wall_press.active; },0,10000);
+    const int direction=mode=="pull"?-1:1;
     const auto wall=aim("clinical_lab/front",1);
-    wait([&] { return scene.wall_press.distance>=.02; },1,20000);
-    const auto pushed=scene.wall_press.distance;
+    wait([&] { return direction*scene.wall_press.distance>=.02; },direction,20000);
+    const auto displacement=scene.wall_press.distance;
     const auto& world=scene.walking();
     const auto raised=std::ranges::any_of(scene.wall_press.tiles,[&](int tile) {
         const auto surface=std::ranges::find(world.surfaces,tile,&Support::pose);
@@ -8072,12 +8074,13 @@ void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const s
         // Unused tile poses are parked off the property.
         return top>scene.wall_press.grade && top<world.maximum[1];
     });
-    if (std::abs(world.poses.at(wall->members.front().pose)[14]-pushed)>1e-6 ||
+    if (std::abs(world.poses.at(wall->members.front().pose)[14]-displacement)>1e-6 ||
         !raised)
         throw std::runtime_error("The held lab press did not move both the wall and the walkable berm");
     std::ofstream report(receipt);
-    report << "The kitchen wall stopped at the adjoining room. The held lab press moved the authored wall and "
-           << "raised a walkable berm before release.\n";
+    report << "The kitchen wall stopped at the adjoining room. "
+           << (direction<0?"The held pull moved the lab wall inward and kept the excavated berm walkable.\n":
+                          "The held lab press moved the authored wall and raised a walkable berm before release.\n");
     report.flush();
     if (!report) throw std::runtime_error("Could not write the wall press receipt");
     if (!commit) return;
@@ -8846,7 +8849,7 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                 if (resume->quit) return 0;
             }
             if (verify_press) {
-                studio::verify_wall_press(scene,receipt,editions,reload,std::string_view(verify_press)=="commit");
+                studio::verify_wall_press(scene,receipt,editions,reload,verify_press);
                 return 0;
             }
             studio::interact(*window,scene,worker,editions,reload,resume.has_value());
