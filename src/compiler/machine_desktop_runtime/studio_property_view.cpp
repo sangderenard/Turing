@@ -5554,16 +5554,17 @@ public:
         gl_.DeleteFramebuffers(1,&frame_);
         glDeleteTextures(1,&texture_);
     }
-    void present(const Scene& scene, int width, int height) {
+    void present(const Scene& scene, int width, int height, std::string_view hint={}) {
         if (!scene.map_machine) return;
         const auto slots = scene.map_machine->inventory_slots();
         if (slots.empty()) return;
         const int selected = scene.map_machine->inventory_selection();
+        const auto feedback=hint.empty()?std::string_view(scene.inventory_feedback):hint;
         if (!std::equal(slots.begin(),slots.end(),slots_.begin(),slots_.end()) ||
-            selected != selected_ || feedback_ != scene.inventory_feedback) {
+            selected != selected_ || feedback_ != feedback) {
             slots_.assign(slots.begin(),slots.end());
             selected_ = selected;
-            feedback_ = scene.inventory_feedback;
+            feedback_ = feedback;
             auto* canvas = sheet_.canvas.get();
             box(canvas,0,0,width_,height_,{14,22,27,255});
             text_at(canvas,8,7,feedback_.empty() ? "1-0  Hotbar    I  Inventory" : feedback_,1.5f,{201,221,222,255});
@@ -5599,6 +5600,40 @@ private:
     int selected_{};
     std::string feedback_;
 };
+
+void verify_inventory_hud(Window& window,Scene& scene,const std::filesystem::path& receipt) {
+    auto* map=scene.inventory_machine();
+    const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
+    if (!map || shovel==scene.inventory_parts.end())
+        throw std::runtime_error("Inventory HUD check needs the installed garden shovel");
+    const auto item=static_cast<std::size_t>(shovel-scene.inventory_parts.begin());
+    if (map->use_inventory_part(item)!=1 || !map->equip_inventory_item(item))
+        throw std::runtime_error("The inventory HUD check could not equip the shovel");
+    const auto slots=map->inventory_slots();
+    const auto selected=map->inventory_selection();
+    if (selected<1 || static_cast<std::size_t>(selected)>slots.size() ||
+        slots[selected-1]!=static_cast<int64_t>(item+1))
+        throw std::runtime_error("The equipped shovel did not reach the selected hotbar slot");
+    int width{}, height{};
+    if (!SDL_GetWindowSizeInPixels(window.window,&width,&height) || width<100 || height<100)
+        throw std::runtime_error("Inventory HUD check could not allocate the window");
+    glClearColor(0.f,0.f,0.f,1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const auto background=read_camera(width,height,{});
+    HotbarOverlay hotbar;
+    hotbar.present(scene,width,height);
+    const auto hotbar_pixels=read_camera(width,height,{});
+    glClear(GL_COLOR_BUFFER_BIT);
+    RackPage page(scene,nullptr,true);
+    page.present(width,height);
+    const auto inventory_pixels=read_camera(width,height,{});
+    if (hotbar_pixels==background || inventory_pixels==background || hotbar_pixels==inventory_pixels)
+        throw std::runtime_error("The hotbar and carried inventory did not present distinct overlays");
+    std::ofstream report(receipt);
+    report << "Equipped the shed shovel in the installed Living Map inventory. The selected hotbar slot held "
+           << "the shovel, and both the hotbar and the carried-inventory page rendered in standalone.\n";
+    if (!report) throw std::runtime_error("Could not write the inventory HUD receipt");
+}
 
 void verify_bench_printer(Scene& scene,const std::filesystem::path& receipt);
 
@@ -7990,6 +8025,15 @@ void save_for_wall_reload(Scene& scene,const std::filesystem::path& target) {
 
 void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const std::filesystem::path& editions,
                        WallPressReload& reload,bool commit) {
+    if (commit) {
+        auto* inventory=scene.inventory_machine();
+        const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
+        if (!inventory || shovel==scene.inventory_parts.end())
+            throw std::runtime_error("Wall press reload check needs the garden shovel");
+        const auto item=static_cast<std::size_t>(shovel-scene.inventory_parts.begin());
+        if (inventory->use_inventory_part(item)!=1 || !inventory->equip_inventory_item(item))
+            throw std::runtime_error("Could not equip the shovel before the wall press");
+    }
     const auto aim=[&](std::string_view key, int side) {
         const auto target=std::ranges::find(scene.wall_press.targets,key,&Scene::WallPress::Target::key);
         if (target==scene.wall_press.targets.end()) throw std::runtime_error("Missing wall press target");
@@ -8034,6 +8078,7 @@ void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const s
     std::ofstream report(receipt);
     report << "The kitchen wall stopped at the adjoining room. The held lab press moved the authored wall and "
            << "raised a walkable berm before release.\n";
+    report.flush();
     if (!report) throw std::runtime_error("Could not write the wall press receipt");
     if (!commit) return;
     wait([&] { return !scene.wall_press.ready.empty() || !scene.wall_press.active; },0,900000);
@@ -8569,14 +8614,15 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             title="Marble Studio | "+std::string(IrrigationPage::label(*target))+" · E open";
         if (captured) if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading()))
             title="Marble Studio | "+control->label+" · E open";
+        std::string_view wall_hint;
         if (scene.wall_press.active) {
             title="Marble Studio | "+scene.wall_press.active->label+" · "+scene.wall_press.feedback;
-            scene.inventory_feedback=scene.wall_press.feedback;
+            wall_hint=scene.wall_press.feedback;
         } else if (captured) {
             if (const auto* target=scene.aimed_wall_press()) {
                 title="Marble Studio | "+target->label+" · PgUp push · PgDn pull";
-                scene.inventory_feedback=scene.wall_press.feedback.empty()?"Hold PgUp to push or PgDn to pull":
-                                           scene.wall_press.feedback;
+                wall_hint=scene.wall_press.feedback.empty()?std::string_view("Hold PgUp to push or PgDn to pull"):
+                                                             std::string_view(scene.wall_press.feedback);
             }
         }
         if (aimed && scene.map_machine && aimed->action == "go" && scene.map_machine->programmer_owner(aimed->owner))
@@ -8663,7 +8709,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         else if (stock) stock->present(width,height);
         else if (scene.map_machine && !scene.map_machine->inventory_slots().empty()) {
             if (!hotbar) hotbar.emplace();
-            hotbar->present(scene,width,height);
+            hotbar->present(scene,width,height,wall_hint);
         }
         const bool swapped = SDL_GL_SwapWindow(window.window);
         if (swapped && worker.buffered && scene.map_machine && worker.connected(scene) &&
@@ -8780,7 +8826,11 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                 std::vector<std::string> items;
                 for (const auto& item:scene.inventory_parts) items.push_back(item.identity);
                 if (items!=resume->items) throw std::runtime_error("The rebuilt house changed the inventory layout");
-                if (scene.map_machine) scene.map_machine->restore_inventory_for_reload(resume->inventory);
+                if (scene.map_machine) {
+                    scene.map_machine->restore_inventory_for_reload(resume->inventory);
+                    if (scene.map_machine->inventory_for_reload()!=resume->inventory)
+                        throw std::runtime_error("The rebuilt property did not restore the inventory board");
+                }
                 scene.resume_after_wall_press(resume->eye,resume->heading);
                 if (!resume->path.empty()) {
                     studio::commit_wall_edition(editions,property);
@@ -8789,7 +8839,8 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                 if (verify_press) {
                     if (resume->path.empty()) return 1;
                     std::ofstream report(receipt,std::ios::app);
-                    report << "Release saved the plan, rebuilt the utility graph and reopened the new standalone property.\n";
+                    report << "Release saved the plan, rebuilt the utility graph and reopened the new standalone property "
+                           << "with the equipped shovel still in the same selected slot.\n";
                     return report?0:1;
                 }
                 if (resume->quit) return 0;
@@ -8886,6 +8937,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (std::getenv("NODUS_VERIFY_IRRIGATION")) {
                 studio::verify_irrigation(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_INVENTORY_UI")) {
+                studio::verify_inventory_hud(*window,scene,receipt);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_LIGHT_PROFILES")) {
