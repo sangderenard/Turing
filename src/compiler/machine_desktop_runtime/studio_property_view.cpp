@@ -2658,59 +2658,98 @@ void render_inventory_image(Renderer& renderer, const std::filesystem::path& sou
 class SlimePhongMesh {
 public:
     SlimePhongMesh(Renderer& renderer,int material) : gl_(renderer.gl) {
-        constexpr int rings=10, slices=16;
-        std::vector<float> points;
-        const auto vertex=[&](int ring,int slice) {
-            const double a=std::numbers::pi*ring/rings, b=2.*std::numbers::pi*slice/slices;
-            const std::array point{float(std::sin(a)*std::cos(b)),float(std::cos(a)),float(std::sin(a)*std::sin(b))};
-            points.insert(points.end(),point.begin(),point.end());
-            points.insert(points.end(),point.begin(),point.end());
+        struct Vertex { std::array<float,3> position,normal; GLint pose; };
+        constexpr int slices=24, sphere_rings=10;
+        std::vector<Vertex> points;
+        const auto tube_vertex=[&](std::size_t ring,int slice) {
+            const bool root_cap=ring<SlimeGeometry::cap_rings;
+            const bool tip_cap=ring>=SlimeGeometry::cap_rings+SlimeGeometry::body_rings;
+            const auto angle=root_cap ? -SlimeGeometry::cap_angle(ring) :
+                tip_cap ? SlimeGeometry::cap_angle(SlimeGeometry::tube_rings-1-ring) : 0.;
+            const auto azimuth=2.*std::numbers::pi*slice/slices;
+            const auto x=float(std::cos(angle)*std::cos(azimuth));
+            const auto z=float(std::cos(angle)*std::sin(azimuth));
+            points.push_back({{x,0.f,z},{x,float(std::sin(angle)),z},GLint(1+ring)});
         };
-        for (int ring=0;ring<rings;++ring) for (int slice=0;slice<slices;++slice) {
-            if (ring) { vertex(ring,slice); vertex(ring,slice+1); vertex(ring+1,slice); }
-            if (ring+1<rings) { vertex(ring,slice+1); vertex(ring+1,slice+1); vertex(ring+1,slice); }
+        for (std::size_t ring=0;ring+1<SlimeGeometry::tube_rings;++ring) {
+            for (int slice=0;slice<slices;++slice) {
+                const auto next=(slice+1)%slices;
+                if (ring) {
+                    tube_vertex(ring,slice);
+                    tube_vertex(ring+1,slice);
+                    tube_vertex(ring,next);
+                }
+                if (ring+2<SlimeGeometry::tube_rings) {
+                    tube_vertex(ring,next);
+                    tube_vertex(ring+1,slice);
+                    tube_vertex(ring+1,next);
+                }
+            }
         }
-        std::array<Instance,SlimeGeometry::beads+SlimeGeometry::drops> instances;
-        for (std::size_t i=0;i<instances.size();++i)
-            instances[i]={identity,material,int(i+1),-1,0};
-        const Draw draw{GLuint(points.size()/6),GLuint(instances.size()),0,0};
-        gl_.GenVertexArrays(1,&vao_);
-        gl_.BindVertexArray(vao_);
+        const auto tube_vertices=GLuint(points.size());
+
+        const auto sphere_vertex=[&](int ring,int slice) {
+            const double a=std::numbers::pi*ring/sphere_rings, b=2.*std::numbers::pi*slice/slices;
+            const std::array point{float(std::sin(a)*std::cos(b)),float(std::cos(a)),float(std::sin(a)*std::sin(b))};
+            points.push_back({point,point,0});
+        };
+        for (int ring=0;ring<sphere_rings;++ring) for (int slice=0;slice<slices;++slice) {
+            if (ring) { sphere_vertex(ring,slice); sphere_vertex(ring,slice+1); sphere_vertex(ring+1,slice); }
+            if (ring+1<sphere_rings) {
+                sphere_vertex(ring,slice+1); sphere_vertex(ring+1,slice+1); sphere_vertex(ring+1,slice);
+            }
+        }
+
+        std::array<Instance,1+SlimeGeometry::drops> instances;
+        instances[0]={identity,material,0,-1,0};
+        for (std::size_t i=0;i<SlimeGeometry::drops;++i)
+            instances[i+1]={identity,material,GLint(1+SlimeGeometry::tube_rings+i),-1,0};
+        const std::array draws{Draw{tube_vertices,1,0,0},
+            Draw{GLuint(points.size())-tube_vertices,GLuint(SlimeGeometry::drops),tube_vertices,1}};
+        gl_.GenVertexArrays(GLsizei(vaos_.size()),vaos_.data());
         gl_.GenBuffers(GLsizei(buffers_.size()),buffers_.data());
         gl_.BindBuffer(GL_ARRAY_BUFFER,buffers_[0]);
-        gl_.BufferData(GL_ARRAY_BUFFER,points.size()*sizeof(float),points.data(),GL_STATIC_DRAW);
-        for (GLuint slot : {0u,1u}) {
-            gl_.EnableVertexAttribArray(slot);
-            gl_.VertexAttribPointer(slot,3,GL_FLOAT,GL_FALSE,6*sizeof(float),
-                                    reinterpret_cast<const void*>(slot*3*sizeof(float)));
-        }
+        gl_.BufferData(GL_ARRAY_BUFFER,points.size()*sizeof(Vertex),points.data(),GL_STATIC_DRAW);
         gl_.BindBuffer(GL_ARRAY_BUFFER,buffers_[1]);
         gl_.BufferData(GL_ARRAY_BUFFER,sizeof(instances),instances.data(),GL_STATIC_DRAW);
-        for (GLuint col=0;col<4;++col) {
-            gl_.EnableVertexAttribArray(8+col);
-            gl_.VertexAttribPointer(8+col,4,GL_FLOAT,GL_FALSE,sizeof(Instance),
-                                    reinterpret_cast<const void*>(offsetof(Instance,transform)+col*4*sizeof(float)));
-            gl_.VertexAttribDivisor(8+col,1);
-        }
-        for (const auto& [slot,offset] : {std::pair{2u,offsetof(Instance,material)}, {12u,offsetof(Instance,pose)},
-                                         {13u,offsetof(Instance,phong_segment)}, {14u,offsetof(Instance,light_surface)}}) {
-            gl_.EnableVertexAttribArray(slot);
-            gl_.VertexAttribIPointer(slot,1,GL_INT,sizeof(Instance),reinterpret_cast<const void*>(offset));
-            gl_.VertexAttribDivisor(slot,1);
-        }
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,buffers_[2]);
-        gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,sizeof(draw),&draw,GL_STATIC_DRAW);
+        gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,sizeof(draws),draws.data(),GL_STATIC_DRAW);
+        for (std::size_t mesh=0;mesh<vaos_.size();++mesh) {
+            gl_.BindVertexArray(vaos_[mesh]);
+            gl_.BindBuffer(GL_ARRAY_BUFFER,buffers_[0]);
+            for (const auto& [slot,offset] : {std::pair{0u,offsetof(Vertex,position)}, {1u,offsetof(Vertex,normal)}}) {
+                gl_.EnableVertexAttribArray(slot);
+                gl_.VertexAttribPointer(slot,3,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<const void*>(offset));
+            }
+            if (mesh==0) {
+                gl_.EnableVertexAttribArray(12);
+                gl_.VertexAttribIPointer(12,1,GL_INT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,pose)));
+            }
+            gl_.BindBuffer(GL_ARRAY_BUFFER,buffers_[1]);
+            for (GLuint col=0;col<4;++col) {
+                gl_.EnableVertexAttribArray(8+col);
+                gl_.VertexAttribPointer(8+col,4,GL_FLOAT,GL_FALSE,sizeof(Instance),
+                                        reinterpret_cast<const void*>(offsetof(Instance,transform)+col*4*sizeof(float)));
+                gl_.VertexAttribDivisor(8+col,1);
+            }
+            for (const auto& [slot,offset] : {std::pair{2u,offsetof(Instance,material)}, {12u,offsetof(Instance,pose)},
+                                             {13u,offsetof(Instance,phong_segment)}, {14u,offsetof(Instance,light_surface)}}) {
+                if (mesh==0 && slot==12) continue;
+                gl_.EnableVertexAttribArray(slot);
+                gl_.VertexAttribIPointer(slot,1,GL_INT,sizeof(Instance),reinterpret_cast<const void*>(offset));
+                gl_.VertexAttribDivisor(slot,1);
+            }
+        }
         glGenTextures(1,&poses_);
     }
 
     ~SlimePhongMesh() {
-        gl_.DeleteVertexArrays(1,&vao_);
+        gl_.DeleteVertexArrays(GLsizei(vaos_.size()),vaos_.data());
         gl_.DeleteBuffers(GLsizei(buffers_.size()),buffers_.data());
         glDeleteTextures(1,&poses_);
     }
 
     void draw(Renderer& renderer,const SlimeGeometry& geometry,GLuint target) const {
-        gl_.BindVertexArray(vao_);
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,buffers_[2]);
         gl_.BindBuffer(GL_TEXTURE_BUFFER,buffers_[3]);
         gl_.BufferData(GL_TEXTURE_BUFFER,sizeof(geometry.poses),geometry.poses.data(),GL_STREAM_DRAW);
@@ -2722,6 +2761,7 @@ public:
         gl_.BindFramebuffer(GL_FRAMEBUFFER,target);
         glViewport(0,0,SlimeGeometry::width,SlimeGeometry::height);
         glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
         glClearColor(.018f,.032f,.044f,1.f);
         glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         const Vec eye{.20,1.52,5.6};
@@ -2744,14 +2784,21 @@ public:
         renderer.upload_lights(view,false,std::span(lights).first(2),std::span(lights).last(1),true);
         const auto key=direction(view,unit(Vec{-.38,.28,1.}));
         gl_.Uniform3f(phong.location("uStudioSunDirection"),float(key[0]),float(key[1]),float(key[2]));
-        gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,1,0);
+        const auto culling=glIsEnabled(GL_CULL_FACE);
+        glEnable(GL_CULL_FACE);
+        for (std::size_t mesh=0;mesh<vaos_.size();++mesh) {
+            gl_.BindVertexArray(vaos_[mesh]);
+            gl_.MultiDrawArraysIndirect(GL_TRIANGLES,reinterpret_cast<const void*>(mesh*sizeof(Draw)),1,0);
+        }
+        if (!culling) glDisable(GL_CULL_FACE);
         phong.integer("uShadowEnabled",1);
         glBindTexture(GL_TEXTURE_BUFFER,GLuint(previous));
     }
 
 private:
     const Gl& gl_;
-    GLuint vao_{}, poses_{};
+    GLuint poses_{};
+    std::array<GLuint,2> vaos_{};
     std::array<GLuint,4> buffers_{};
 };
 

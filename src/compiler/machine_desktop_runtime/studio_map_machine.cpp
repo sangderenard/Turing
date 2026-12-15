@@ -3022,6 +3022,7 @@ struct SlimeCommand { double elapsed{}; int dial{-1}, steps{}; };
 struct SlimeParticle { double x{}, y{}, vx{}, vy{}, radius{}; };
 struct SlimeState {
     SlimeParticle strand;
+    double rest_length{};
     std::array<SlimeParticle,SlimeGeometry::drops> drops;
     std::uint64_t revision{};
 };
@@ -3121,6 +3122,7 @@ struct MapMachine::Slime {
     void reset() {
         state.strand = {dials[0].value,dials[1].value,dials[2].value,dials[3].value,dials[5].value};
         state.drops = {};
+        state.rest_length=dials[6].value;
         fill=dials[4].value;
         remainder=0.;
         held_drop=-1;
@@ -3157,6 +3159,7 @@ struct MapMachine::Slime {
         strand.x+=strand.vx*slime_dt;
         strand.y=std::max(fields[14],strand.y+strand.vy*slime_dt);
         strand.radius=dials[5].value;
+        state.rest_length=dials[6].value;
         const auto refill=fields[13];
         if (std::hypot(strand.x,strand.y)>fields[15]) {
             // Reset coordinates use the updated strand. Drop radius uses the
@@ -3207,24 +3210,59 @@ struct MapMachine::Slime {
         SlimeGeometry result;
         result.revision=sample.revision;
         result.poses[0]=studio::identity;
-        const auto bead = [](double x,double y,double z,double r) {
+        const auto ring = [](const Vec& center,const Vec& tangent,double radius) {
+            const auto right=unit(cross(Vec{0.,0.,1.},tangent));
+            const auto depth=cross(right,tangent);
             auto pose=studio::identity;
-            pose[0]=pose[5]=pose[10]=float(r/120.);
-            pose[12]=float(x/120.);
-            pose[13]=float((330.-y)/120.);
-            pose[14]=float(z/120.);
+            for (std::size_t axis=0;axis<3;++axis) {
+                pose[axis]=float(right[axis]*radius);
+                pose[4+axis]=float(tangent[axis]*radius);
+                pose[8+axis]=float(depth[axis]*radius);
+                pose[12+axis]=float(center[axis]);
+            }
             return pose;
         };
-        for (std::size_t i=0;i<SlimeGeometry::beads;++i) {
-            const auto t=double(i)/(SlimeGeometry::beads-1);
-            const auto& strand=sample.strand;
-            const auto radius=std::max(strand.radius*(.65+.35*t),std::hypot(strand.x,strand.y)/64.);
-            result.poses[1+i]=bead(strand.x*t*t,strand.y*t,5.*std::sin(t*std::numbers::pi),radius);
+        const auto& strand=sample.strand;
+        constexpr double pixels_per_unit=120.;
+        const auto strand_y=std::max(strand.y,.6*strand.radius);
+        std::array<Vec,SlimeGeometry::body_rings> centers{}, tangents{};
+        std::array<double,SlimeGeometry::body_rings> arc{};
+        for (std::size_t i=0;i<centers.size();++i) {
+            const auto t=double(i)/(centers.size()-1);
+            const double phase=t*std::numbers::pi;
+            centers[i]=Vec{strand.x*t*t,330.-strand_y*t,5.*std::sin(phase)}*(1./pixels_per_unit);
+            tangents[i]=unit(Vec{2.*strand.x*t,-strand_y,5.*std::numbers::pi*std::cos(phase)});
+            if (i) {
+                const auto delta=centers[i]-centers[i-1];
+                arc[i]=arc[i-1]+std::sqrt(dot(delta,delta));
+            }
+        }
+        const double rest=sample.rest_length/pixels_per_unit;
+        // Hold cross-sectional area times centerline length roughly constant
+        // in tension. Compression keeps the authored maximum thickness.
+        const double stretch=std::max(1.,arc.back()/rest);
+        const double thickness=strand.radius/(pixels_per_unit*std::sqrt(stretch));
+        for (std::size_t i=0;i<centers.size();++i) {
+            const auto t=arc[i]/arc.back();
+            const auto radius=thickness*(.65+.35*t*t*(3.-2.*t));
+            result.poses[1+SlimeGeometry::cap_rings+i]=ring(centers[i],tangents[i],radius);
+        }
+        for (std::size_t i=0;i<SlimeGeometry::cap_rings;++i) {
+            const auto angle=SlimeGeometry::cap_angle(i);
+            const auto root_radius=.65*thickness;
+            result.poses[1+i]=ring(centers.front()-tangents.front()*(root_radius*std::sin(angle)),
+                                   tangents.front(),root_radius);
+            result.poses[SlimeGeometry::tube_rings-i]=ring(
+                centers.back()+tangents.back()*(thickness*std::sin(angle)),tangents.back(),thickness);
         }
         for (std::size_t i=0;i<sample.drops.size();++i) {
             const auto& drop=sample.drops[i];
-            result.poses[1+SlimeGeometry::beads+i]=bead(drop.x,drop.y,drop.radius ? 17. : 10000.,
-                                                       drop.radius ? drop.radius : 1.);
+            auto pose=studio::identity;
+            pose[0]=pose[5]=pose[10]=float(drop.radius/pixels_per_unit);
+            pose[12]=float(drop.x/pixels_per_unit);
+            pose[13]=float((330.-drop.y)/pixels_per_unit);
+            pose[14]=float((drop.radius ? 17. : 10000.)/pixels_per_unit);
+            result.poses[1+SlimeGeometry::tube_rings+i]=pose;
         }
         return result;
     }
