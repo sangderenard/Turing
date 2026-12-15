@@ -1063,8 +1063,13 @@ public:
                 for (auto it = first; it != last; ++it) {
                     const auto k = it-ip;
                     if (port[k] != query[2]) continue;
-                    resolve(1,it,port+k,local+k,query[1],query[2],&answer[1]);
-                    actions(1,it,port+k,count+k,query[1],query[2],&answer[2]);
+                    if (resolve && actions) {
+                        resolve(1,it,port+k,local+k,query[1],query[2],&answer[1]);
+                        actions(1,it,port+k,count+k,query[1],query[2],&answer[2]);
+                    } else {
+                        answer[1]=local[k];
+                        answer[2]=count[k];
+                    }
                     break;
                 }
                 pending[i] = answer;
@@ -1108,12 +1113,15 @@ public:
         if (identity.empty() || cards.empty() || cards.size()*2 > GP_CANVAS_ROW_PORT_STRIDE || routes.empty())
             throw std::runtime_error("Incomplete RestRoute service or too many Ethernet cards for one row");
         const auto stored = read_file(packaged_file(folder,topology));
-        const auto path = packaged_file(folder,library).u8string();
-        native.reset(SDL_LoadObject(reinterpret_cast<const char*>(path.c_str())));
-        if (!native) throw std::runtime_error(SDL_GetError());
-        const auto lookup = reinterpret_cast<NativeRestLookup>(SDL_LoadFunction(native.get(),"RestRoute__resolve"));
-        const auto actions = reinterpret_cast<NativeRestLookup>(SDL_LoadFunction(native.get(),"RestRoute__offered_actions"));
-        if (!lookup || !actions) throw std::runtime_error("The native RestRoute methods are missing");
+        NativeRestLookup lookup{}, actions{};
+        if (!library.empty()) {
+            const auto path = packaged_file(folder,library).u8string();
+            native.reset(SDL_LoadObject(reinterpret_cast<const char*>(path.c_str())));
+            if (!native) throw std::runtime_error(SDL_GetError());
+            lookup = reinterpret_cast<NativeRestLookup>(SDL_LoadFunction(native.get(),"RestRoute__resolve"));
+            actions = reinterpret_cast<NativeRestLookup>(SDL_LoadFunction(native.get(),"RestRoute__offered_actions"));
+            if (!lookup || !actions) throw std::runtime_error("The native RestRoute methods are missing");
+        }
         std::sort(routes.begin(),routes.end(),[](const Route& a,const Route& b) {
             return std::tie(a.ip,a.port) < std::tie(b.ip,b.port);
         });
@@ -3860,6 +3868,32 @@ std::span<const int64_t> MapMachine::inventory_owners() const {
     return inventory_field("held_by",inventory_items);
 }
 
+MapMachine::InventoryReload MapMachine::inventory_for_reload() const {
+    InventoryReload snapshot;
+    if (inventory_table<0) return snapshot;
+    const auto copy=[&](const char* name,std::size_t count) {
+        const auto field=inventory_field(name,count);
+        snapshot.emplace(name,std::vector<int64_t>(field.begin(),field.end()));
+    };
+    for (const auto* name:{"held_by","installed","output_released"}) copy(name,inventory_items);
+    copy("slots",inventory_actors*inventory_width);
+    copy("selected",inventory_actors);
+    copy("workbench",1);
+    return snapshot;
+}
+
+void MapMachine::restore_inventory_for_reload(const InventoryReload& state) {
+    if (inventory_for_reload().size()!=state.size())
+        throw std::runtime_error("Rebuilt property inventory has a different table");
+    for (const auto& [name,values]:state) {
+        auto field=inventory_field(name.c_str(),values.size());
+        std::ranges::copy(values,field.begin());
+    }
+    if (compute) for (const auto& [index,cable]:compute_cable_parts)
+        if (!compute->seat_cable(cable,!inventory_owners()[index]))
+            throw std::runtime_error("Cannot restore compute cable "+cable);
+}
+
 std::span<const int64_t> MapMachine::installed_panel_boards() const {
     return inventory_field("installed",inventory_items);
 }
@@ -3896,6 +3930,35 @@ bool MapMachine::ToneGenerator::request_mode(int mode) const {
     return request_execution_mode(graph,table,mode);
 }
 
+namespace {
+std::string_view power_room(std::string_view owner) { return owner.substr(0,owner.find('/')); }
+
+std::size_t power_field_bytes(NodusHeadlessGraph* graph,int module,const nodus::machine::MachineTable& design) {
+    std::set<std::string> fields;
+    for (const auto& law:design.stages) {
+        for (const auto* list:{&law.inputs,&law.outputs}) for (const auto& column:*list) {
+            const auto binding=law.bind.find(column.name);
+            fields.insert(binding==law.bind.end()?column.name:binding->second);
+        }
+    }
+    for (const auto& [name,_]:design.values) fields.insert(name);
+    for (const auto& [name,_]:design.vectors) fields.insert(name);
+    std::set<const void*> seen;
+    std::size_t bytes=0;
+    for (const auto& name:fields) {
+        uint64_t count{};
+        const char* type{};
+        const auto* data=nodus_headless_module_object_field(graph,module,name.c_str(),&count,&type);
+        if (!data || !type || !seen.insert(data).second) continue;
+        const std::string_view dtype(type);
+        if (dtype=="float64" || dtype=="int64" || dtype=="uint64") bytes+=count*8;
+        else if (dtype=="float32" || dtype=="int32" || dtype=="uint32") bytes+=count*4;
+        else if (dtype=="uint8" || dtype=="int8") bytes+=count;
+    }
+    return bytes;
+}
+}
+
 void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
     std::map<std::string, NodusHeadlessGraph*> racks;
     std::map<std::string, nodus::machine::MachineTable> products;
@@ -3915,6 +3978,7 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
         tone.table = nodus::machine::add_machine_table(canvas,table,tone.board,{},&error);
         if (tone.table < 0 || !nodus_headless_set_module_empty_input(canvas,tone.table,1))
             throw std::runtime_error("Cannot mount " + tone.board + ": " + error);
+        tone.field_bytes=power_field_bytes(canvas,tone.table,table);
         for (const auto& [pin, control] : tone.controls)
             if (!tone.scalar(control.field)) throw std::runtime_error(tone.board + ": no field for " + pin);
         const auto* dt = tone.scalar("dt");
@@ -3937,6 +4001,8 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
 void MapMachine::feed_tones(double dt) {
     for (auto& [owner, tone] : tones) {
         if (!tone_powered(owner)) continue;
+        if (house_power_) if (const auto volts=house_power_->rack_volts(owner))
+            if (auto* inlet=tone.scalar("mains_inlet_v")) *inlet=*volts;
         tone.elapsed += dt;
         while (tone.elapsed >= tone.period) {
             for (; tone.next_input < tone.inputs.size(); ++tone.next_input) {
@@ -3974,6 +4040,7 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         if (!nodus::machine::read_machine_table(packaged_file(folder,board.product).string(),board.design,&error) ||
             (board.table = nodus::machine::add_socketed_machine_table(graph,board.design,identity,&error)) < 0)
             throw std::runtime_error(identity + ": " + error);
+        board.field_bytes=power_field_bytes(graph,board.table,board.design);
         for (const auto* field : {"dt","level","mode","reset","output_v"})
             if (board.field(field).empty()) throw std::runtime_error(identity + ": missing board field " + field);
     }
@@ -3987,8 +4054,16 @@ void MapMachine::refresh_socketed_boards(double dt) {
     for (auto& [identity,board] : socketed_boards) {
         const auto owner = std::string_view(identity).substr(0,identity.rfind('/'));
         std::optional<std::size_t> active;
+        const auto cord=tone_power_cords.find(std::string(owner));
+        const bool plugged=cord==tone_power_cords.end() || !owners[cord->second];
+        const auto rack_room=house_power_?house_power_->rack_room(owner):std::string_view{};
+        const auto room=rack_room.empty()?power_room(owner):rack_room;
+        const bool studio_lights=room=="photo_studio" || room=="dark_studio";
+        const auto* supply=house_power_?house_power_->transformer_for(studio_lights?"photo_studio":room):nullptr;
+        const double mains=house_power_?house_power_->rack_volts(owner).value_or(
+            studio_lights?house_power_->volts_at("studio-lighting"):house_power_->volts_in(room)):120.;
         if (board.seat && installed[*board.seat] && !owners[*board.chassis] && bench != board.chassis &&
-            tone_powered(std::string(owner))) active = installed[*board.seat]-1;
+            plugged && mains>=85. && (!supply || supply->secondary_v>=8.)) active = installed[*board.seat]-1;
         if (active != board.active_chip) {
             const auto* product = active ? programmed_chip(*active) : nullptr;
             if (active && (!product || product->board != identity)) throw std::runtime_error("Wrong chip fitted to " + identity);
@@ -3998,7 +4073,11 @@ void MapMachine::refresh_socketed_boards(double dt) {
                 throw std::runtime_error(identity + ": " + error);
             board.active_chip = active;
         }
-        if (active) std::ranges::fill(board.field("dt"),dt);
+        if (active) {
+            std::ranges::fill(board.field("dt"),dt);
+            if (house_power_) std::ranges::fill(board.field("line_v"),mains);
+            if (supply) std::ranges::fill(board.field("analog_supply_v"),supply->secondary_v);
+        }
     }
 }
 
@@ -4062,7 +4141,60 @@ bool MapMachine::tone_control(const std::string& owner, const std::string& pin, 
 
 bool MapMachine::tone_powered(const std::string& owner) const {
     const auto cord = tone_power_cords.find(owner);
-    return cord == tone_power_cords.end() || !inventory_owners()[cord->second];
+    if (cord!=tone_power_cords.end() && inventory_owners()[cord->second]) return false;
+    if (!house_power_) return true;
+    const auto rack_room=house_power_->rack_room(owner);
+    const auto room=rack_room.empty()?power_room(owner):rack_room;
+    const auto* supply=house_power_->transformer_for(room);
+    const auto rack_volts=house_power_->rack_volts(owner);
+    return (rack_volts?*rack_volts>=85.:house_power_->supplies(room)) &&
+           (!supply || supply->branch=="studio-lighting" || supply->secondary_v>=8.);
+}
+
+void MapMachine::sample_house_power() {
+    if (!house_power_ || !house_power_->ready()) return;
+    const auto owners=inventory_owners();
+    house_power_->sample_rack_connections([&](std::string_view owner) {
+        const auto cord=tone_power_cords.find(std::string(owner));
+        return cord==tone_power_cords.end() || !owners[cord->second];
+    });
+    const double now=double(SDL_GetTicksNS())*1e-9;
+    const double elapsed=now-power_sample_time_;
+    power_sample_time_=now;
+    std::map<NodusHeadlessGraph*,bool> samples;
+    std::map<std::string,std::array<double,2>> readings;
+    auto add=[&](auto& board,std::string_view room,bool present) {
+        const auto* unit=house_power_->transformer_for(room);
+        if (!unit || !board.graph) return;
+        samples[board.graph] |= unit->timing;
+        auto& metrics=readings[std::string(room)];
+        if (present) metrics[1]+=double(board.field_bytes);
+        uint64_t count{};
+        double total{};
+        const bool measured=unit->timing &&
+            nodus_headless_get_module_timing(board.graph,board.table,&count,&total);
+        if (measured && board.timing_sampled && present && elapsed>0.)
+            metrics[0]+=std::max(0.,total-board.timed_seconds)/elapsed;
+        board.timed_seconds=total;
+        board.timing_sampled=measured;
+    };
+    for (auto& [owner,tone]:tones) {
+        const auto rack_room=house_power_->rack_room(owner);
+        const auto room=rack_room.empty()?power_room(owner):rack_room;
+        const auto* unit=house_power_->transformer_for(room);
+        if (unit && unit->branch!="studio-lighting") add(tone,room,tone_powered(owner));
+    }
+    for (auto& [owner,board]:socketed_boards) {
+        const auto chassis=std::string_view(owner).substr(0,owner.rfind('/'));
+        const auto rack_room=house_power_->rack_room(chassis);
+        const auto room=rack_room.empty()?power_room(owner):rack_room;
+        add(board,room=="dark_studio"?"photo_studio":room,board.active_chip.has_value());
+    }
+    for (const auto& [room,metrics]:readings) house_power_->sample_transformer(room,metrics[0],metrics[1]);
+    for (const auto& [graph,enabled]:samples) {
+        bool& timing=power_timing_[graph];
+        if (timing!=enabled && nodus_headless_set_module_timing_enabled(graph,enabled)) timing=enabled;
+    }
 }
 
 bool MapMachine::tone_panel_connected(const std::string& owner) const {

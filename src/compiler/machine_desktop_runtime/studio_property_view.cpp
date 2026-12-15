@@ -1896,9 +1896,10 @@ std::size_t Renderer::upload_lights(const Mat& view, bool project_wall, std::spa
     std::size_t active{};
     for (std::size_t i = 0; i < count; ++i) {
         const auto& light = i < fixed.size() ? fixed[i] : mesh[i-fixed.size()];
-        const auto mix = !captured_mix && scene.map_machine
+        auto mix = !captured_mix && scene.map_machine
             ? scene.map_machine->light_mix(light.profile,light.group)
             : LightMixValue{light.intensity_gain,light.priority,light.falloff};
+        if (!captured_mix && scene.map_machine) mix.intensity *= light.intensity_gain;
         const auto& fields = light_fields[i];
         const auto power = wall && i == 1 && !project_wall ? 0.f : float(light.intensity);
         if (power > 0.f && mix.intensity > 0. && light.color != Vec{}) ++active;
@@ -2065,7 +2066,8 @@ CaptureTimings Renderer::hdr(const StudioHdrCapture& request, CapturePath path, 
         auto& source = selected[i];
         const auto mix = still && !still->light_mix.empty() ? still->light_mix[i] :
             scene.map_machine->light_mix(source.profile,source.group);
-        source.intensity_gain = mix.intensity;
+        source.intensity_gain = mix.intensity *
+            (still && !still->light_mix.empty() ? 1. : source.intensity_gain);
         source.priority = mix.priority;
         source.falloff = mix.falloff;
     }
@@ -4004,6 +4006,258 @@ private:
     GLuint texture_{}, frame_{};
 };
 
+class IrrigationPage {
+public:
+    IrrigationPage(Scene& scene,Scene::GardenControl control):scene_(scene),control_(control) { paint(); }
+
+    static std::string_view label(Scene::GardenControl control) {
+        constexpr std::array<std::string_view,3> names{"Sprinkler programmer","Irrigation water meter","Soil wheelbarrow"};
+        return names.at(static_cast<std::size_t>(control));
+    }
+
+    void key(SDL_Scancode key) {
+        auto& water=*scene_.irrigation;
+        if (control_==Scene::GardenControl::meter) {
+            if (key==SDL_SCANCODE_SPACE) {
+                water.open=!water.open;
+                saved_=scene_.save_irrigation();
+            }
+        } else if (control_==Scene::GardenControl::programmer) {
+            const auto slot=water.slots.at(selected_).region;
+            select(key,water.slots.size());
+            if (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT)
+                saved_=scene_.exchange_irrigation_card(selected_,next_region(water,slot,key));
+            if (key==SDL_SCANCODE_DELETE) saved_=scene_.exchange_irrigation_card(selected_,0);
+            if (key==SDL_SCANCODE_SPACE) {
+                scene_.run_irrigation_card(selected_);
+                saved_=scene_.save_irrigation();
+            }
+            if (key==SDL_SCANCODE_M) metric_=(metric_+1)%metrics.size();
+        } else {
+            select(key,water.soil_cards.size());
+            auto card=water.soil_cards.at(selected_);
+            if (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT) {
+                do card.region=next_region(water,card.region,key);
+                while (card.region && std::ranges::any_of(water.soil_cards,[&](const auto& other) {
+                    return &other!=&water.soil_cards[selected_] && other.region==card.region;
+                }));
+                saved_=scene_.set_soil_card(selected_,card.region,card.profile);
+            }
+            if (key==SDL_SCANCODE_C && card.region) {
+                auto profile=water.profiles.upper_bound(card.profile);
+                if (profile==water.profiles.end()) profile=water.profiles.begin();
+                saved_=scene_.set_soil_card(selected_,card.region,profile->first);
+            }
+            if (key==SDL_SCANCODE_DELETE) saved_=scene_.set_soil_card(selected_,0,"loam");
+        }
+        paint();
+    }
+
+    void present(int width,int height) {
+        if (SDL_GetTicks()-last_paint_>=250) paint();
+        sheet_.present(width,height);
+    }
+
+private:
+    void select(SDL_Scancode key,std::size_t count) {
+        if (key==SDL_SCANCODE_UP && selected_>0) --selected_;
+        if (key==SDL_SCANCODE_DOWN && selected_+1<count) ++selected_;
+    }
+
+    static int next_region(const Scene::Irrigation& water,int region,SDL_Scancode key) {
+        if (key==SDL_SCANCODE_RIGHT) {
+            const auto next=water.regions.upper_bound(region);
+            return next==water.regions.end()?0:next->first;
+        }
+        if (!region) return water.regions.rbegin()->first;
+        const auto current=water.regions.lower_bound(region);
+        return current==water.regions.begin()?0:std::prev(current)->first;
+    }
+
+    static std::string fmt(double value) {
+        std::ostringstream out;
+        out << std::fixed << std::setprecision(2) << value;
+        return out.str();
+    }
+
+    void paint() {
+        last_paint_=SDL_GetTicks();
+        constexpr SDL_Color paper{228,235,222,255}, ink{30,49,35,255}, selected{192,215,182,255};
+        const auto& water=*scene_.irrigation;
+        auto* canvas=sheet_.canvas();
+        color(canvas,paper);
+        SDL_RenderClear(canvas);
+        text_at(canvas,42,34,label(control_),3,ink);
+        if (control_==Scene::GardenControl::programmer) {
+            text_at(canvas,56,90,"Slot",2,ink);
+            text_at(canvas,246,90,"Region",2,ink);
+            text_at(canvas,510,90,"State",2,ink);
+            text_at(canvas,810,90,metrics[metric_],2,ink);
+            const auto first=selected_>8?selected_-8:0;
+            for (std::size_t i=first;i<water.slots.size() && i<first+10;++i) {
+                const auto y=128+static_cast<int>(i-first)*44;
+                highlight(canvas,selected,i,y);
+                const auto number=water.slots[i].region;
+                text_at(canvas,56,y,std::to_string(i+1),2,ink);
+                text_at(canvas,246,y,number?"Bed "+std::to_string(number):"Empty",2,ink);
+                if (!number) continue;
+                const auto& zone=water.regions.at(number);
+                const std::array<double,6> values{60.*zone.flow,zone.pressure,zone.applied,
+                    zone.area?100.*std::min(1.,zone.soil/(zone.area*water.profile(number).capacity)):0.,
+                    zone.area?zone.surface/zone.area:0.,zone.runoff};
+                text_at(canvas,510,y,zone.waiting?"Waiting":zone.flow>0.?"Watering":water.open?"Idle":"Valve closed",2,ink);
+                text_at(canvas,810,y,fmt(values[metric_]),2,ink);
+            }
+            text_at(canvas,42,610,"Up/Down Slot    Left/Right Exchange card    Delete Eject",2,ink);
+            text_at(canvas,42,641,"Space Start cycle    M Change metric    Esc Close",2,ink);
+        } else if (control_==Scene::GardenControl::meter) {
+            text_at(canvas,42,120,water.open?"Valve open":"Valve closed",3,ink);
+            text_at(canvas,42,200,"Flow                 "+fmt(water.flow*60.)+" / "+fmt(water.rating*60.)+" L/min",2,ink);
+            text_at(canvas,42,250,"Outlet pressure      "+fmt(water.pressure)+" kPa",2,ink);
+            text_at(canvas,42,300,"Total delivery       "+fmt(water.total)+" L",2,ink);
+            text_at(canvas,42,350,"Regions waiting      "+std::to_string(water.waiting),2,ink);
+            text_at(canvas,42,641,"Space Toggle valve    Esc Close",2,ink);
+        } else {
+            text_at(canvas,42,100,"Soil   "+fmt(scene_.garden_soil)+" / "+fmt(scene_.garden_capacity)+" L",2,ink);
+            for (std::size_t i=0;i<water.soil_cards.size();++i) {
+                const auto y=170+static_cast<int>(i)*52;
+                highlight(canvas,selected,i,y);
+                const auto& card=water.soil_cards[i];
+                text_at(canvas,56,y,"Slot "+std::to_string(i+1),2,ink);
+                text_at(canvas,270,y,card.region?"Bed "+std::to_string(card.region)+"    "+card.profile:"Empty",2,ink);
+            }
+            text_at(canvas,42,610,"Up/Down Slot    Left/Right Assign bed    C Change soil",2,ink);
+            text_at(canvas,42,641,"Delete Eject    Esc Close",2,ink);
+        }
+        if (!saved_) text_at(canvas,42,675,"Could not save irrigation settings",2,ink);
+        sheet_.upload();
+    }
+
+    void highlight(SDL_Renderer* canvas,SDL_Color shade,std::size_t row,int y) const {
+        if (row!=selected_) return;
+        const SDL_FRect rect{42.f,static_cast<float>(y-8),940.f,36.f};
+        color(canvas,shade);
+        SDL_RenderFillRect(canvas,&rect);
+    }
+
+    static constexpr std::array<std::string_view,6> metrics{"Flow (L/min)","Pressure (kPa)","Applied (L)",
+                                                            "Moisture (%)","Standing (mm)","Runoff (L)"};
+    Scene& scene_;
+    Scene::GardenControl control_;
+    PageSurface sheet_;
+    std::size_t selected_{}, metric_{};
+    Uint64 last_paint_{};
+    bool saved_{true};
+};
+
+class HousePowerPage {
+public:
+    HousePowerPage(HousePower& power, const HousePower::Control& control)
+        : power_(power), id_(control.id), title_(control.label), rows_(power.breakers(control.id)) { paint(); }
+
+    void key(SDL_Scancode key) {
+        if (auto* unit=power_.transformer(id_)) {
+            if (key==SDL_SCANCODE_C) power_.transformer_card(*unit);
+            if (key==SDL_SCANCODE_T) power_.transformer_timing(*unit);
+        }
+        if (id_=="meter" && key==SDL_SCANCODE_U) power_.switch_utility();
+        if (id_=="generator" && key==SDL_SCANCODE_G) power_.cycle_generator();
+        if (!rows_.empty()) {
+            if (key==SDL_SCANCODE_UP) selected_=std::max(0,selected_-1);
+            if (key==SDL_SCANCODE_DOWN) selected_=std::min(int(rows_.size())-1,selected_+1);
+            if (key==SDL_SCANCODE_SPACE) power_.switch_branch(*rows_[selected_]);
+            if (key==SDL_SCANCODE_C) power_.swap_card(*rows_[selected_]);
+            if (key==SDL_SCANCODE_EQUALS || key==SDL_SCANCODE_KP_PLUS)
+                power_.adjust_card(*rows_[selected_],100.);
+            if (key==SDL_SCANCODE_MINUS || key==SDL_SCANCODE_KP_MINUS)
+                power_.adjust_card(*rows_[selected_],-100.);
+        }
+        if (key==SDL_SCANCODE_B && power_.panels().contains(id_)) power_.switch_panel(id_);
+        paint();
+    }
+
+    void present(int width,int height) {
+        if (SDL_GetTicks()-last_paint_>=250) paint();
+        sheet_.present(width,height);
+    }
+
+    void paint() {
+        last_paint_=SDL_GetTicks();
+        constexpr SDL_Color paper{232,237,236,255}, ink{20,38,42,255}, line{204,217,218,255},
+                            accent{26,83,81,255}, trip{140,47,31,255};
+        auto* canvas=sheet_.canvas();
+        color(canvas,paper);
+        SDL_RenderClear(canvas);
+        text_at(canvas,42,34,title_,3,ink);
+        const auto fmt=[](double value,int decimals=1) {
+            std::ostringstream out;
+            out << std::fixed << std::setprecision(decimals) << value;
+            return out.str();
+        };
+        const std::array<std::string_view,4> sources{"Utility","Generator","Battery inverter","Off"};
+        const auto source=sources.at(static_cast<std::size_t>(power_.read("source")));
+        text_at(canvas,42,85,"Utility "+fmt(power_.read("mains_v"))+" V    Backed "+fmt(power_.read("panel_v"))+
+                " V    Transfer: "+std::string(source),2,accent);
+        if (const auto* unit=power_.transformer(id_)) {
+            text_at(canvas,42,146,unit->room,2,ink);
+            text_at(canvas,42,196,"Primary    "+fmt(unit->primary_v)+" V    "+fmt(unit->primary_w)+" W",2,ink);
+            text_at(canvas,42,248,"Secondary  "+fmt(unit->secondary_v)+" V    "+fmt(unit->secondary_a,2)+" A / "+
+                    fmt(unit->rated_a,2)+" A",2,ink);
+            text_at(canvas,42,294,"Equivalent load  "+fmt(unit->load_ohm)+" ohm",2,ink);
+            text_at(canvas,42,366,"Retained numeric fields  "+fmt(unit->field_bytes/1024.,0)+" KiB",2,accent);
+            text_at(canvas,42,412,unit->timing?"Nodus wall-time duty  "+fmt(unit->work_fraction*100.)+"%":
+                    "Nodus timing disabled",2,accent);
+            text_at(canvas,42,486,unit->card_installed?"Winding simulation card seated":"Expansion slot empty · Thin supply",2,ink);
+            text_at(canvas,42,682,"C  Card    T  Optional timing    Esc  Close",2,ink);
+        } else if (id_=="meter") {
+            text_at(canvas,42,168,fmt(power_.read("utility_kwh"),3)+" kWh",4,ink);
+            text_at(canvas,42,240,fmt(power_.read("utility_w"),0)+" W from utility",2,ink);
+            text_at(canvas,42,295,power_.utility_closed()?"Utility service connected":"Utility service disconnected",2,ink);
+            text_at(canvas,42,682,"U  Switch utility service    Esc  Close",2,ink);
+        } else if (id_=="generator") {
+            const std::array<std::string_view,3> modes{"OFF","RUN","AUTO"};
+            const auto mode=modes.at(static_cast<std::size_t>(power_.read("gen_mode")));
+            const auto status=power_.generator_failed()?"Engine Sim disconnected":
+                !power_.generator_available()?"Engine Sim product missing":
+                power_.read("engine_running")>.5?"Engine running":power_.read("gen_run")>.5?"Starting":"Engine stopped";
+            text_at(canvas,42,168,std::string(mode)+" · "+status,3,ink);
+            text_at(canvas,42,241,"Battery "+fmt(power_.read("battery_soc")*100.)+"%",2,ink);
+            if (power_.generator_available()) text_at(canvas,42,293,fmt(power_.read("gen_rpm"),0)+" rpm",2,ink);
+            text_at(canvas,42,682,"G  Change start selector    Esc  Close",2,ink);
+        } else {
+            constexpr int rows=12;
+            const auto& panel=power_.panels().at(id_);
+            text_at(canvas,42,124,fmt(panel.rating,0)+" A main    "+
+                (panel.tripped?"Tripped":panel.closed?"Closed":"Open"),2,panel.tripped?trip:ink);
+            if (id_=="utility-junction")
+                text_at(canvas,42,175,"UTILITY ONLY    Feeds the chip lab panel",2,accent);
+            const int first=std::max(0,selected_-rows+1);
+            for (int i=first; i<std::min(int(rows_.size()),first+rows); ++i) {
+                const auto* branch=rows_[i];
+                const float y=176.f+(i-first)*36.f;
+                if (i==selected_) box(canvas,36,y-8,950,32,line);
+                text_at(canvas,42,y,branch->label,2,ink);
+                text_at(canvas,369,y,branch->backed?"Backed":"Utility",2,accent);
+                text_at(canvas,480,y,branch->tripped?"TRIPPED":branch->closed?"On":"Off",2,branch->tripped?trip:ink);
+                text_at(canvas,602,y,fmt(branch->volts,0)+" V",2,ink);
+                text_at(canvas,707,y,fmt(branch->amps)+"/"+fmt(branch->rating,0)+" A",2,ink);
+                text_at(canvas,878,y,branch->card_installed?"Card":"Meter",2,accent);
+            }
+            if (!rows_.empty() && rows_[selected_]->card_installed)
+                text_at(canvas,42,625,"Room card    "+fmt(rows_[selected_]->card_w,0)+" W demand",2,accent);
+            text_at(canvas,42,677,"Up/Down  Room    Space  Breaker    C  Card    +/-  Demand    B  Main    Esc  Close",2,ink);
+        }
+        sheet_.upload();
+    }
+private:
+    HousePower& power_;
+    std::string id_, title_;
+    std::vector<HousePower::Breaker*> rows_;
+    Uint64 last_paint_{};
+    int selected_{};
+    PageSurface sheet_;
+};
+
 class HouseClockPage {
 public:
     explicit HouseClockPage(const Scene& scene) : scene_(scene) {
@@ -5420,16 +5674,17 @@ public:
         gl_.DeleteFramebuffers(1,&frame_);
         glDeleteTextures(1,&texture_);
     }
-    void present(const Scene& scene, int width, int height) {
+    void present(const Scene& scene, int width, int height, std::string_view hint={}) {
         if (!scene.map_machine) return;
         const auto slots = scene.map_machine->inventory_slots();
         if (slots.empty()) return;
         const int selected = scene.map_machine->inventory_selection();
+        const auto feedback=hint.empty()?std::string_view(scene.inventory_feedback):hint;
         if (!std::equal(slots.begin(),slots.end(),slots_.begin(),slots_.end()) ||
-            selected != selected_ || feedback_ != scene.inventory_feedback) {
+            selected != selected_ || feedback_ != feedback) {
             slots_.assign(slots.begin(),slots.end());
             selected_ = selected;
-            feedback_ = scene.inventory_feedback;
+            feedback_ = feedback;
             auto* canvas = sheet_.canvas.get();
             box(canvas,0,0,width_,height_,{14,22,27,255});
             text_at(canvas,8,7,feedback_.empty() ? "1-0  Hotbar    I  Inventory" : feedback_,1.5f,{201,221,222,255});
@@ -5465,6 +5720,40 @@ private:
     int selected_{};
     std::string feedback_;
 };
+
+void verify_inventory_hud(Window& window,Scene& scene,const std::filesystem::path& receipt) {
+    auto* map=scene.inventory_machine();
+    const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
+    if (!map || shovel==scene.inventory_parts.end())
+        throw std::runtime_error("Inventory HUD check needs the installed garden shovel");
+    const auto item=static_cast<std::size_t>(shovel-scene.inventory_parts.begin());
+    if (map->use_inventory_part(item)!=1 || !map->equip_inventory_item(item))
+        throw std::runtime_error("The inventory HUD check could not equip the shovel");
+    const auto slots=map->inventory_slots();
+    const auto selected=map->inventory_selection();
+    if (selected<1 || static_cast<std::size_t>(selected)>slots.size() ||
+        slots[selected-1]!=static_cast<int64_t>(item+1))
+        throw std::runtime_error("The equipped shovel did not reach the selected hotbar slot");
+    int width{}, height{};
+    if (!SDL_GetWindowSizeInPixels(window.window,&width,&height) || width<100 || height<100)
+        throw std::runtime_error("Inventory HUD check could not allocate the window");
+    glClearColor(0.f,0.f,0.f,1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const auto background=read_camera(width,height,{});
+    HotbarOverlay hotbar;
+    hotbar.present(scene,width,height);
+    const auto hotbar_pixels=read_camera(width,height,{});
+    glClear(GL_COLOR_BUFFER_BIT);
+    RackPage page(scene,nullptr,true);
+    page.present(width,height);
+    const auto inventory_pixels=read_camera(width,height,{});
+    if (hotbar_pixels==background || inventory_pixels==background || hotbar_pixels==inventory_pixels)
+        throw std::runtime_error("The hotbar and carried inventory did not present distinct overlays");
+    std::ofstream report(receipt);
+    report << "Equipped the shed shovel in the installed Living Map inventory. The selected hotbar slot held "
+           << "the shovel, and both the hotbar and the carried-inventory page rendered in standalone.\n";
+    if (!report) throw std::runtime_error("Could not write the inventory HUD receipt");
+}
 
 void verify_bench_printer(Scene& scene,const std::filesystem::path& receipt);
 
@@ -7008,7 +7297,11 @@ public:
         settings.budget = map.light_budget();
         const auto point_limit = studio_light_slots-(scene.wall_projection ? 2 : 1);
         const auto& sources = scene.light_sources(std::min(settings.budget.lights,settings.budget.exposures*point_limit));
-        for (const auto& source : sources) input.light_mix.push_back(map.light_mix(source.profile,source.group));
+        for (const auto& source : sources) {
+            auto mix=map.light_mix(source.profile,source.group);
+            mix.intensity*=source.intensity_gain;
+            input.light_mix.push_back(mix);
+        }
         if (const auto light = map.light_surface()) { settings.light = *light; settings.has_light = true; }
         settings.route = map.phong_renderer();
         settings.high_detail = rack.high_detail();
@@ -7591,6 +7884,222 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
            << page.canvas_count()-1 << " nested canvases. Changed and restored a root table's mode and cadence.\n";
 }
 
+void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
+    auto& power=scene.house_power;
+    const auto* control=power.control("generator");
+    if (!scene.map_machine || scene.safety_mode() || !scene.generator_pose || !control || !power.generator_available())
+        throw std::runtime_error("Generator verification requires the full house and its Engine Sim product");
+    scene.place_for_verification(control->center+control->normal*.55);
+    const auto direction=control->normal*-1.;
+    const auto& walk=scene.walking();
+    scene.look((std::atan2(direction[2],direction[0])-walk.yaw)/walk.sensitivity,
+               (walk.pitch-std::asin(direction[1]))/walk.sensitivity);
+    if (power.aimed(scene.walking().position,scene.heading())!=control)
+        throw std::runtime_error("The generator start selector could not be aimed at");
+    HousePowerPage panel(power,*control);
+    if (!power.utility_closed() || power.read("gen_rpm")!=0.)
+        throw std::runtime_error("The generator check needs a new property save with utility service");
+    while (power.read("gen_mode")!=1.) panel.key(SDL_SCANCODE_G);
+    power.switch_utility();
+    if (power.read("source")!=2.) throw std::runtime_error("The inverter did not cover engine startup");
+    bool cranked=false;
+    const auto update=[&] {
+        scene.step_house_power(1./120.);
+        if (power.generator_failed()) throw std::runtime_error("The Engine Sim worker disconnected");
+        cranked|=power.read("gen_rpm")>0. && power.read("gen_rpm")<500.;
+        SDL_Delay(8);
+    };
+    const auto started=SDL_GetTicks();
+    while (power.read("source")!=1. && SDL_GetTicks()-started<26000) update();
+    const auto rpm=power.read("gen_rpm"), torque=power.read("gen_shaft_nm");
+    if (!cranked || power.read("source")!=1. || rpm<3100. || torque<=0. ||
+        scene.generator_pose->angle==0. || scene.generator_pose->angle!=power.crank_angle())
+        throw std::runtime_error("Engine Sim did not drive the installed crank and take the transfer load");
+    while (power.read("gen_mode")!=0.) panel.key(SDL_SCANCODE_G);
+    const auto stopped=SDL_GetTicks();
+    while (power.read("engine_running")>.5 && SDL_GetTicks()-stopped<3500) update();
+    if (power.read("source")!=2. || power.read("engine_running")>.5)
+        throw std::runtime_error("The generator did not stop and transfer back to the inverter");
+    power.switch_utility();
+    std::ofstream report(receipt);
+    report << "Cold start, crank pose, shaft load, generator transfer and inverter return passed in the full property.\n"
+           << "Loaded crank " << rpm << " rpm, alternator torque " << torque << " Nm.\n";
+    if (!report) throw std::runtime_error("Could not write the generator verification receipt");
+}
+
+void verify_rack_power(Scene& scene, const std::filesystem::path& receipt) {
+    constexpr std::string_view tone="lab_scope_cabinet/scope_cabinet/tone_ch1";
+    constexpr std::string_view neighbor="lab_scope_cabinet/scope_cabinet/tone_ch2";
+    auto& power=scene.house_power;
+    auto* map=scene.map_machine.get();
+    const auto cord=std::ranges::find(scene.inventory_parts,tone,&InventoryPart::power_target);
+    if (!map || cord==scene.inventory_parts.end() || !power.utility_closed() ||
+        power.rack_volts(tone).value_or(0.)<100. || power.rack_volts(neighbor).value_or(0.)<100.)
+        throw std::runtime_error("The scope rack needs both supplied tone-generator cords");
+    const auto piece=static_cast<std::size_t>(cord-scene.inventory_parts.begin());
+    const auto settle=[&] { for (int tick=0;tick<6;++tick) scene.step_house_power(.25); };
+    settle();
+    const auto loaded=power.read("utility_w");
+    if (map->use_inventory_part(piece)!=1) throw std::runtime_error("Cannot disconnect the placed power cord");
+    settle();
+    const auto unplugged=power.read("utility_w");
+    if (power.rack_volts(tone).value_or(-1.)!=0. || power.rack_volts(neighbor).value_or(0.)<100. ||
+        loaded-unplugged<8.) throw std::runtime_error("Disconnected cord failed to unload the strip: "+
+            std::to_string(loaded)+" W before, "+std::to_string(unplugged)+" W after, "+
+            std::to_string(power.rack_volts(tone).value_or(-1.))+" V at the disconnected inlet");
+    if (map->use_inventory_part(piece)!=2) throw std::runtime_error("Cannot reconnect the placed power cord");
+    settle();
+    if (power.rack_volts(tone).value_or(0.)<100.) throw std::runtime_error("Reconnected cord stayed unpowered");
+    power.switch_utility();
+    if (power.rack_volts(tone).value_or(-1.)!=0. || power.volts_at("studio-lighting")<100.)
+        throw std::runtime_error("The lab rack did not stay isolated from backup power");
+    power.switch_utility();
+    std::ofstream report(receipt);
+    report << "Power arrived through the two installed scope rack cords. Unplugging one removed " << loaded-unplugged
+           << " W at the utility meter. Reconnection restored the outlet. The lab rack lost supply during transfer.\n";
+    if (!report) throw std::runtime_error("Could not write the rack verification receipt");
+}
+
+void verify_garden_soil(Scene& scene, const std::filesystem::path& receipt) {
+    auto* map=scene.map_machine.get();
+    const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
+    if (!map || shovel==scene.inventory_parts.end() || scene.garden_blocks.empty())
+        throw std::runtime_error("Soil verification needs the installed garden shed and shovel");
+    const auto item=static_cast<std::size_t>(shovel-scene.inventory_parts.begin());
+    if (map->use_inventory_part(item)!=1 || !map->equip_inventory_item(item))
+        throw std::runtime_error("The shed shovel could not be equipped");
+    const auto before=scene.garden_soil;
+    const auto aim_at=[&](const Vec& point,const Vec& offset) {
+        scene.place_for_verification(point+offset);
+        const auto facing=unit(point-scene.walking().position);
+        const auto& walk=scene.walking();
+        scene.look((std::atan2(facing[2],facing[0])-walk.yaw)/walk.sensitivity,
+                   (walk.pitch-std::asin(facing[1]))/walk.sensitivity);
+    };
+    for (const auto& block:scene.garden_blocks) {
+        const Vec point{(block.left+block.right)*.5,block.base,(block.back+block.front)*.5};
+        for (const auto offset:{Vec{.87,1.42,0.},Vec{-.87,1.42,0.},Vec{0.,1.42,.87},Vec{0.,1.42,-.87}}) {
+            aim_at(point,offset);
+            if (!scene.edit_garden_soil(-1) || scene.garden_soil<=before) continue;
+            const auto edited=std::ranges::find(scene.garden_blocks,-1,&Scene::GardenBlock::layers);
+            if (edited==scene.garden_blocks.end() || std::abs(scene.walking().poses.at(edited->pose)[13]+.15)>1e-5 ||
+                std::ranges::find(scene.walking().surfaces,edited->pose,&Support::pose)==scene.walking().surfaces.end())
+                throw std::runtime_error("Digging did not move the same visual and walk support");
+            const Vec dug{(edited->left+edited->right)*.5,edited->base-.15,(edited->back+edited->front)*.5};
+            aim_at(dug,offset);
+            if (!scene.edit_garden_soil(1) || std::abs(scene.garden_soil-before)>1e-8 || edited->layers!=0)
+                throw std::runtime_error("Filling did not restore the block and conserve soil");
+            std::ofstream report(receipt);
+            report << "Equipped the shed shovel. Digging moved the mesh and walk support. Filling restored the same block and soil volume.\n";
+            if (scene.erosion_flux && !scene.erosion_edges.empty()) {
+                const auto& edge=scene.erosion_edges.front();
+                auto& mound=scene.garden_blocks[edge.a];
+                const auto bed=mound.zone;
+                mound.layers=3;
+                scene.update_garden_block(mound);
+                const auto volume=[&] {
+                    double result{};
+                    for (const auto& tile:scene.garden_blocks) if (tile.zone==bed)
+                        result+=(tile.right-tile.left)*(tile.front-tile.back)*(.15*tile.layers+tile.eroded);
+                    return result;
+                };
+                const auto soil_volume=volume();
+                scene.erode_garden(bed);
+                const auto& neighbor=scene.garden_blocks[edge.b];
+                if (!(mound.eroded<0. && neighbor.eroded>0.) || std::abs(volume()-soil_volume)>1e-9 ||
+                    std::abs(scene.walking().poses.at(mound.pose)[13]-(.45+mound.eroded))>1e-6)
+                    throw std::runtime_error("Erosion did not move and conserve the bed's soil");
+                const auto settled=mound.eroded;
+                mound.eroded=0.;
+                WalkWorld restored;
+                restored.poses.resize(scene.walking().poses.size(),identity);
+                scene.restore_garden_soil(restored);
+                if (std::abs(settled-mound.eroded)>1e-10 ||
+                    std::abs(restored.poses.at(mound.pose)[13]-(.45+settled))>1e-6)
+                    throw std::runtime_error("Saved soil erosion did not restore its geometry");
+                report << "Thermal erosion moved the mound into lower neighbors, conserved soil, and restored the moved block from disk.\n";
+            }
+            if (!report) throw std::runtime_error("Could not write the soil verification receipt");
+            return;
+        }
+    }
+    throw std::runtime_error("No garden block could be dug from the surrounding yard");
+}
+
+void verify_engine_shop(Scene& scene, const std::filesystem::path& receipt) {
+    if (scene.engine_shop.size()!=5 || !scene.shop_output_pose || !scene.engine_shop_parts.empty())
+        throw std::runtime_error("Engine shop verification needs the five garage tools and a new save");
+    const auto use=[&](const Scene::ShopStation& station) {
+        scene.place_for_verification(station.position+station.normal*.55);
+        const auto direction=station.normal*-1.;
+        const auto& walk=scene.walking();
+        scene.look((std::atan2(direction[2],direction[0])-walk.yaw)/walk.sensitivity,
+                   (walk.pitch-std::asin(direction[1]))/walk.sensitivity);
+        if (scene.aimed_engine_shop()!=&station || !scene.use_engine_shop())
+            throw std::runtime_error("Cannot operate "+station.label+" from the garage aisle");
+    };
+    use(scene.engine_shop.back());
+    if (scene.engine_shop_parts.contains(scene.shop_output) || scene.walking().poses.at(scene.shop_output_pose)[13]!=1024.f)
+        throw std::runtime_error("The assembly stand accepted missing parts");
+    for (const auto& station:scene.engine_shop) use(station);
+    if (!scene.engine_shop_parts.contains(scene.shop_output) || scene.walking().poses.at(scene.shop_output_pose)[13]!=0.f)
+        throw std::runtime_error("The completed work did not reveal the actual Engine Sim mesh");
+    std::ofstream report(receipt);
+    report << "The garage lathe, mill, boring and honing machine, and grinder supplied the assembly stand.\n"
+           << "The stand rejected missing parts and displayed the assembled Engine Sim engine after the completed work.\n";
+    if (!report) throw std::runtime_error("Could not write the engine shop verification receipt");
+}
+
+void verify_irrigation(Scene& scene, const std::filesystem::path& receipt) {
+    auto& water=scene.irrigation.value();
+    if (water.slots.size()!=20 || water.regions.size()<=water.slots.size())
+        throw std::runtime_error("Irrigation verification needs the twenty-slot layout");
+    for (std::size_t i=0;i<water.controls.size();++i) {
+        const auto position=water.controls[i];
+        bool found=false;
+        for (const auto heading:std::array<Vec,4>{Vec{1,0,0},Vec{-1,0,0},Vec{0,0,1},Vec{0,0,-1}}) {
+            scene.place_for_verification(position-heading*.95);
+            const auto& walk=scene.walking();
+            scene.look((std::atan2(heading[2],heading[0])-walk.yaw)/walk.sensitivity,
+                       walk.pitch/walk.sensitivity);
+            if (scene.aimed_garden_control()==static_cast<Scene::GardenControl>(i)) { found=true; break; }
+        }
+        if (!found) throw std::runtime_error("Cannot reach "+std::string(IrrigationPage::label(static_cast<Scene::GardenControl>(i))));
+    }
+    for (std::size_t i=0;i<water.slots.size();++i)
+        if (!scene.exchange_irrigation_card(i,static_cast<int>(i)+1))
+            throw std::runtime_error("Could not install an authorized sprinkler card");
+    scene.step_irrigation(.25);
+    if (!water.waiting || !(water.flow>0. && water.flow<=water.rating+1e-9))
+        throw std::runtime_error("The irrigation meter did not limit the overloaded header");
+    double applied{};
+    for (const auto& [id,region]:water.regions) applied+=region.applied;
+    if (std::abs(applied-water.total)>1e-8)
+        throw std::runtime_error("Meter volume differed from delivered zone volume");
+    const auto soil=water.regions.at(1).soil;
+    if (!scene.exchange_irrigation_card(1,1) || water.slots[0].region!=2 || water.slots[1].region!=1 ||
+        water.regions.at(1).soil!=soil)
+        throw std::runtime_error("Swapping cards failed to preserve the beds' state");
+    if (!scene.exchange_irrigation_card(2,0) || !scene.set_soil_card(0,1,"sand") ||
+        scene.set_soil_card(1,1,"clay") || water.profile(1).capacity==water.profile(2).capacity)
+        throw std::runtime_error("Soil card ownership did not follow the selected bed");
+    const auto waiting=water.waiting;
+    water.open=false;
+    scene.step_irrigation(.25);
+    if (water.flow!=0. || std::abs(water.total-applied)>1e-8 || !scene.save_irrigation())
+        throw std::runtime_error("The closed meter allowed flow or failed to save");
+    scene.restore_irrigation();
+    const auto& restored=*scene.irrigation;
+    if (restored.open || restored.slots[0].region!=2 || restored.slots[2].region ||
+        restored.soil_cards[0].region!=1 || restored.profile(1).capacity==restored.profile(2).capacity)
+        throw std::runtime_error("Irrigation settings failed to restore");
+    std::ofstream report(receipt);
+    report << "Reached the sprinkler programmer, water meter, and soil wheelbarrow in the full property.\n"
+           << "With twenty cards running, " << waiting << " zones waited for pressure and meter volume matched delivery.\n"
+           << "Swapped cards without moving soil state, assigned the sand profile, isolated the meter, and restored the save.\n";
+    if (!report) throw std::runtime_error("Could not write the irrigation verification receipt");
+}
+
 void verify_emissive_importance(Scene& scene, Renderer& renderer, const std::filesystem::path& receipt) {
     auto& map = *scene.map_machine;
     const auto groups = map.views()->geometry_groups();
@@ -7639,7 +8148,126 @@ void verify_emissive_importance(Scene& scene, Renderer& renderer, const std::fil
            << "The capped preview staged local groups before distant groups and retained both fixed lights.\n";
 }
 
-void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
+struct WallPressReload {
+    std::filesystem::path path;
+    Vec eye{}, heading{};
+    MapMachine::InventoryReload inventory;
+    std::vector<std::string> items;
+    bool quit{};
+};
+
+WallPressReload wall_press_reload(Scene& scene,const std::filesystem::path& path,bool quit=false) {
+    WallPressReload reload;
+    reload.path=path;
+    reload.eye=scene.walking().position;
+    reload.eye[1]+=WalkWorld::eye_height-scene.walking().height();
+    reload.heading=scene.heading();
+    reload.quit=quit;
+    if (scene.map_machine) reload.inventory=scene.map_machine->inventory_for_reload();
+    for (const auto& item:scene.inventory_parts) reload.items.push_back(item.identity);
+    return reload;
+}
+
+std::filesystem::path wall_edition(const std::filesystem::path& editions,const std::filesystem::path& candidate) {
+    const auto parent=std::filesystem::weakly_canonical(editions);
+    const auto path=std::filesystem::weakly_canonical(candidate);
+    const auto relative=path.lexically_relative(parent);
+    if (relative.empty() || *relative.begin()==".." || path.filename()!="studio-property.sdl.txt" ||
+        !std::filesystem::is_regular_file(path))
+        throw std::runtime_error("Invalid wall press edition");
+    return path;
+}
+
+void commit_wall_edition(const std::filesystem::path& editions,const std::filesystem::path& edition) {
+    const auto marker=editions/"current", temporary=editions/"current.tmp";
+    std::ofstream output(temporary);
+    output << std::quoted(edition.lexically_relative(editions).string()) << '\n';
+    output.close();
+    if (!output) throw std::runtime_error("Could not save the active house plan");
+    std::filesystem::rename(temporary,marker);
+}
+
+void save_for_wall_reload(Scene& scene,const std::filesystem::path& target) {
+    scene.house_power.save();
+    scene.save_garden_soil();
+    scene.save_irrigation();
+    for (const auto* name:{"house-power-state.txt","engine-shop.txt","garden-soil.txt","garden-irrigation.txt"}) {
+        const auto file=scene.folder/name;
+        if (std::filesystem::is_regular_file(file))
+            std::filesystem::copy_file(file,target.parent_path()/name,std::filesystem::copy_options::overwrite_existing);
+    }
+}
+
+void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const std::filesystem::path& editions,
+                       WallPressReload& reload,std::string_view mode) {
+    const bool commit=mode=="commit";
+    if (commit) {
+        auto* inventory=scene.inventory_machine();
+        const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
+        if (!inventory || shovel==scene.inventory_parts.end())
+            throw std::runtime_error("Wall press reload check needs the garden shovel");
+        const auto item=static_cast<std::size_t>(shovel-scene.inventory_parts.begin());
+        if (inventory->use_inventory_part(item)!=1 || !inventory->equip_inventory_item(item))
+            throw std::runtime_error("Could not equip the shovel before the wall press");
+    }
+    const auto aim=[&](std::string_view key, int side) {
+        const auto target=std::ranges::find(scene.wall_press.targets,key,&Scene::WallPress::Target::key);
+        if (target==scene.wall_press.targets.end()) throw std::runtime_error("Missing wall press target");
+        auto eye=(target->low+target->high)*.5;
+        if (key=="clinical_lab/front") eye[1]=scene.wall_press.grade+.65;
+        eye[target->axis]=target->plane+side*.9;
+        scene.place_for_verification(eye);
+        Vec direction{};
+        direction[target->axis]=-side;
+        const auto& current=scene.walking();
+        scene.look((std::atan2(direction[2],direction[0])-current.yaw)/current.sensitivity,
+                   current.pitch/current.sensitivity);
+        if (scene.aimed_wall_press()!=&*target) throw std::runtime_error("Cannot aim at "+target->label);
+        return target;
+    };
+    const auto wait=[&](const auto& complete,int direction,Uint64 timeout) {
+        const auto start=SDL_GetTicks();
+        while (!complete()) {
+            if (SDL_GetTicks()-start>timeout) throw std::runtime_error("Timed out: "+scene.wall_press.feedback);
+            scene.step_wall_press(.05,direction,editions);
+            SDL_Delay(10);
+        }
+    };
+    aim("kitchen/east",-1);
+    wait([&] { return scene.wall_press.feedback=="Occupied room at this partition"; },1,20000);
+    if (scene.wall_press.distance) throw std::runtime_error("The kitchen wall moved into the living room");
+    wait([&] { return !scene.wall_press.active; },0,10000);
+    const int direction=mode=="pull"?-1:1;
+    const auto wall=aim("clinical_lab/front",1);
+    wait([&] { return direction*scene.wall_press.distance>=.02; },direction,20000);
+    const auto displacement=scene.wall_press.distance;
+    const auto& world=scene.walking();
+    const auto raised=std::ranges::any_of(scene.wall_press.tiles,[&](int tile) {
+        const auto surface=std::ranges::find(world.surfaces,tile,&Support::pose);
+        if (surface==world.surfaces.end()) return false;
+        const auto top=point(world.poses.at(tile),surface->origin)[1];
+        // Unused tile poses are parked off the property.
+        return top>scene.wall_press.grade && top<world.maximum[1];
+    });
+    if (std::abs(world.poses.at(wall->members.front().pose)[14]-displacement)>1e-6 ||
+        !raised)
+        throw std::runtime_error("The held lab press did not move both the wall and the walkable berm");
+    std::ofstream report(receipt);
+    report << "The kitchen wall stopped at the adjoining room. "
+           << (direction<0?"The held pull moved the lab wall inward and kept the excavated berm walkable.\n":
+                          "The held lab press moved the authored wall and raised a walkable berm before release.\n");
+    report.flush();
+    if (!report) throw std::runtime_error("Could not write the wall press receipt");
+    if (!commit) return;
+    wait([&] { return !scene.wall_press.ready.empty() || !scene.wall_press.active; },0,900000);
+    if (scene.wall_press.ready.empty()) throw std::runtime_error(scene.wall_press.feedback);
+    const auto destination=wall_edition(editions,scene.wall_press.ready);
+    save_for_wall_reload(scene,destination);
+    reload=wall_press_reload(scene,destination,true);
+}
+
+void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
+              const std::filesystem::path& editions, WallPressReload& reload, bool resume) {
     worker.buffered = scene.map_machine && scene.map_machine->video_matrix();
     std::unique_ptr<Renderer> local;
     std::unique_ptr<RackPage> manual;
@@ -7649,8 +8277,12 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     std::unique_ptr<StockPage> stock;
     std::unique_ptr<GeometryGroupsPage> geometry_groups;
     std::unique_ptr<HouseClockPage> house_clock;
+    std::unique_ptr<HousePowerPage> house_power;
+    std::unique_ptr<IrrigationPage> irrigation;
     std::optional<HotbarOverlay> hotbar;
-    bool running = true, captured = false, dirty = true, jump = false, respawn = false;
+    bool running = true, captured = false, dirty = true, jump = false, respawn = false, quit_after_press = false;
+    bool apply_after_exit=false;
+    const auto authored_items=scene.inventory_parts.size();
     bool resume_after_manual = true;
     bool render_status = false;
     std::array<double,120> present_intervals{};
@@ -7668,6 +8300,13 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
     const auto capture = [&](bool active) {
         if (SDL_SetWindowRelativeMouseMode(window.window, active)) captured = active;
         if (!active) { jump = false; respawn = false; scene.release_face_control(); scene.end_map_dial_drag(); scene.stop(); }
+    };
+    if (resume) capture(true);
+    const auto quit=[&] {
+        if (scene.wall_press.active && !apply_after_exit) {
+            quit_after_press=true;
+            capture(false);
+        } else running=false;
     };
     const SDL_WindowID id = SDL_GetWindowID(window.window);
     SDL_Gamepad* pad = nullptr;
@@ -7710,7 +8349,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == id)) {
                 if ((!notebook || notebook->save()) && (!sketchbook || sketchbook->save()) &&
-                    (!circuit || circuit->save())) running = false;
+                    (!circuit || circuit->save())) quit();
             }
             else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == id) {
                 if (sketchbook) sketchbook->release();
@@ -7769,6 +8408,28 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     sketchbook->drag(e.motion.x,e.motion.y,width,height);
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.windowID == id &&
                            e.button.button == SDL_BUTTON_LEFT) sketchbook->release();
+            }
+            else if (irrigation) {
+                if (e.type==SDL_EVENT_KEY_DOWN && e.key.windowID==id && !e.key.repeat) {
+                    if (e.key.scancode==SDL_SCANCODE_ESCAPE || e.key.scancode==SDL_SCANCODE_E) {
+                        irrigation.reset();
+                        capture(true);
+                    } else {
+                        irrigation->key(e.key.scancode);
+                        dirty=true;
+                    }
+                }
+            }
+            else if (house_power) {
+                if (e.type==SDL_EVENT_KEY_DOWN && e.key.windowID==id && !e.key.repeat) {
+                    if (e.key.scancode==SDL_SCANCODE_ESCAPE || e.key.scancode==SDL_SCANCODE_E) {
+                        house_power.reset();
+                        capture(true);
+                    } else {
+                        house_power->key(e.key.scancode);
+                        dirty=scene.step_house_power(0.) || dirty;
+                    }
+                }
             }
             else if (house_clock) {
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id) {
@@ -7882,7 +8543,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id && !e.key.repeat) {
                 if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                     if (captured) capture(false);
-                    else running = false;
+                    else quit();
                 } else if (e.key.scancode == SDL_SCANCODE_EQUALS) exposure = std::min(6.0, exposure+.25);
                 else if (e.key.scancode == SDL_SCANCODE_MINUS) exposure = std::max(-6.0, exposure-.25);
                 else if (e.key.scancode == SDL_SCANCODE_F3) {
@@ -7938,7 +8599,19 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                     resume_after_manual = captured;
                     capture(false);
                     manual = std::make_unique<RackPage>(scene,nullptr,true);
+                } else if (captured && e.key.scancode == SDL_SCANCODE_F) {
+                    dirty=scene.edit_garden_soil((e.key.mod&SDL_KMOD_SHIFT)?0:1) || dirty;
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
+                    if (const auto target=scene.aimed_garden_control()) {
+                        capture(false);
+                        irrigation=std::make_unique<IrrigationPage>(scene,*target);
+                        continue;
+                    }
+                    if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading())) {
+                        capture(false);
+                        house_power=std::make_unique<HousePowerPage>(scene.house_power,*control);
+                        continue;
+                    }
                     if (const auto* cover = scene.aimed_case_booklet()) {
                         capture(false);
                         manual = std::make_unique<RackPage>(scene,*cover);
@@ -7978,7 +8651,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
                         }
                         continue;
                     }
-                    if (scene.place_inventory_part() || scene.use_inventory_part()) {
+                    if (scene.use_engine_shop() || scene.edit_garden_soil(-1) ||
+                        scene.place_inventory_part() || scene.use_inventory_part()) {
                         dirty = true;
                         continue;
                     }
@@ -8017,6 +8691,29 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         pad_respawn = reset_button;
         while (pending >= dt) {
             dirty = scene.move_doors(dt) || dirty;
+            dirty = scene.step_house_power(dt) || dirty;
+            scene.step_irrigation(dt);
+            const int press=captured && !scene.safety_mode()?keys[SDL_SCANCODE_PAGEUP]-keys[SDL_SCANCODE_PAGEDOWN]:0;
+            dirty=scene.step_wall_press(dt,press,editions) || dirty;
+            if (!apply_after_exit && !scene.wall_press.ready.empty()) {
+                const auto edition=wall_edition(editions,scene.wall_press.ready);
+                if (scene.inventory_parts.size()==authored_items) {
+                    reload=wall_press_reload(scene,edition,quit_after_press);
+                    running=false;
+                    break;
+                }
+                // The live workshop has pickup meshes created after this edition opened.
+                // Keep their current session running and select the saved house for its next launch.
+                save_for_wall_reload(scene,edition);
+                commit_wall_edition(editions,edition);
+                scene.wall_press.feedback="House saved. Reopen to apply the rebuilt property after this workshop session.";
+                apply_after_exit=true;
+                if (quit_after_press) { running=false; break; }
+            }
+            if (quit_after_press && !scene.wall_press.active) {
+                running=false;
+                break;
+            }
             if (captured) {
                 if (respawn) scene.reset();
                 scene.look(axis(SDL_GAMEPAD_AXIS_RIGHTX)*dt*2.4/scene.walking().sensitivity,
@@ -8030,6 +8727,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
             } else if (scene.map_machine && !scene.machine_walking()) scene.map_machine->idle(dt);
             pending -= dt;
         }
+        if (!running) break;
         int width{}, height{};
         SDL_GetWindowSizeInPixels(window.window, &width, &height);
         if (width < 1 || height < 1 || (SDL_GetWindowFlags(window.window) & SDL_WINDOW_MINIMIZED)) {
@@ -8090,6 +8788,21 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_case_booklet()) title = "Marble Studio | Table booklet · E open";
+        if (captured) if (const auto target=scene.aimed_garden_control())
+            title="Marble Studio | "+std::string(IrrigationPage::label(*target))+" · E open";
+        if (captured) if (const auto* control=scene.house_power.aimed(scene.walking().position,scene.heading()))
+            title="Marble Studio | "+control->label+" · E open";
+        std::string_view wall_hint;
+        if (scene.wall_press.active) {
+            title="Marble Studio | "+scene.wall_press.active->label+" · "+scene.wall_press.feedback;
+            wall_hint=scene.wall_press.feedback;
+        } else if (captured) {
+            if (const auto* target=scene.aimed_wall_press()) {
+                title="Marble Studio | "+target->label+" · PgUp push · PgDn pull";
+                wall_hint=scene.wall_press.feedback.empty()?std::string_view("Hold PgUp to push or PgDn to pull"):
+                                                             std::string_view(scene.wall_press.feedback);
+            }
+        }
         if (aimed && scene.map_machine && aimed->action == "go" && scene.map_machine->programmer_owner(aimed->owner))
             title += " · " + scene.map_machine->notebook_status();
         if (aimed && scene.map_machine && aimed->machine == "crt_tone_source.oscillator") {
@@ -8165,13 +8878,15 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         if (notebook) notebook->present(width,height);
         else if (circuit) circuit->present(width,height);
         else if (sketchbook) sketchbook->present(width,height);
+        else if (irrigation) irrigation->present(width,height);
+        else if (house_power) house_power->present(width,height);
         else if (house_clock) house_clock->present(width,height);
         else if (geometry_groups) geometry_groups->present(width,height);
         else if (manual) manual->present(width,height);
         else if (stock) stock->present(width,height);
         else if (scene.map_machine && !scene.map_machine->inventory_slots().empty()) {
             if (!hotbar) hotbar.emplace();
-            hotbar->present(scene,width,height);
+            hotbar->present(scene,width,height,wall_hint);
         }
         const bool swapped = SDL_GL_SwapWindow(window.window);
         if (swapped && worker.buffered && scene.map_machine && worker.connected(scene) &&
@@ -8237,13 +8952,19 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker) {
         dirty = true;
     }
     close_pad();
+    if (!reload.path.empty()) save_for_wall_reload(scene,reload.path);
+    else {
+        scene.house_power.save();
+        scene.save_irrigation();
+    }
 }
 } // namespace
 } // namespace studio
 
-int run_studio_property(const std::filesystem::path& property, const std::filesystem::path& receipt,
+static int run_studio_edition(const std::filesystem::path& property, const std::filesystem::path& receipt,
                         const StudioHdrCapture& hdr, bool benchmark_cull, bool safety, bool benchmark_render,
-                        bool benchmark_live) {
+                        bool benchmark_live,const std::filesystem::path& editions,
+                        const std::optional<studio::WallPressReload>& resume,studio::WallPressReload& reload) {
     try {
         std::optional<studio::Window> window;
         studio::PhongWorkerGraphics worker;
@@ -8276,8 +8997,36 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
         resident = &scene;
         window.emplace(!receipt.empty() || !hdr.output.empty());
         if (scene.map_machine && scene.map_machine->phong_worker_connected()) worker.attach(*window,scene);
-        if (receipt.empty() && hdr.output.empty()) {
-            studio::interact(*window,scene,worker);
+        const auto* verify_press=receipt.empty()?nullptr:std::getenv("NODUS_VERIFY_WALL_PRESS");
+        if ((receipt.empty() && hdr.output.empty()) || verify_press) {
+            if (resume) {
+                std::vector<std::string> items;
+                for (const auto& item:scene.inventory_parts) items.push_back(item.identity);
+                if (items!=resume->items) throw std::runtime_error("The rebuilt house changed the inventory layout");
+                if (scene.map_machine) {
+                    scene.map_machine->restore_inventory_for_reload(resume->inventory);
+                    if (scene.map_machine->inventory_for_reload()!=resume->inventory)
+                        throw std::runtime_error("The rebuilt property did not restore the inventory board");
+                }
+                scene.resume_after_wall_press(resume->eye,resume->heading);
+                if (!resume->path.empty()) {
+                    studio::commit_wall_edition(editions,property);
+                    scene.inventory_feedback="House saved. Plumbing and wiring rebuilt.";
+                } else scene.inventory_feedback="Could not open the rebuilt house. The previous layout was restored.";
+                if (verify_press) {
+                    if (resume->path.empty()) return 1;
+                    std::ofstream report(receipt,std::ios::app);
+                    report << "Release saved the plan, rebuilt the utility graph and reopened the new standalone property "
+                           << "with the equipped shovel still in the same selected slot.\n";
+                    return report?0:1;
+                }
+                if (resume->quit) return 0;
+            }
+            if (verify_press) {
+                studio::verify_wall_press(scene,receipt,editions,reload,verify_press);
+                return 0;
+            }
+            studio::interact(*window,scene,worker,editions,reload,resume.has_value());
             return 0;
         }
         if (!hdr.still_input.empty()) {
@@ -8347,6 +9096,30 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
             }
             if (std::getenv("NODUS_VERIFY_HOUSE_CLOCK")) {
                 studio::verify_house_clock(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_GENERATOR")) {
+                studio::verify_generator(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_RACK_POWER")) {
+                studio::verify_rack_power(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_GARDEN_SOIL")) {
+                studio::verify_garden_soil(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_ENGINE_SHOP")) {
+                studio::verify_engine_shop(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_IRRIGATION")) {
+                studio::verify_irrigation(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_INVENTORY_UI")) {
+                studio::verify_inventory_hud(*window,scene,receipt);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_LIGHT_PROFILES")) {
@@ -8477,6 +9250,43 @@ int run_studio_property(const std::filesystem::path& property, const std::filesy
     } catch (const std::exception& error) {
         std::fprintf(stderr, "machine_shell: Studio property: %s\n", error.what());
         return 1;
+    }
+}
+
+int run_studio_property(const std::filesystem::path& property,const std::filesystem::path& receipt,
+                        const StudioHdrCapture& hdr,bool benchmark_cull,bool safety,bool benchmark_render,
+                        bool benchmark_live) {
+    studio::WallPressReload reload;
+    if ((!receipt.empty() || !hdr.output.empty()) && !std::getenv("NODUS_VERIFY_WALL_PRESS"))
+        return run_studio_edition(property,receipt,hdr,benchmark_cull,safety,benchmark_render,benchmark_live,{},{},reload);
+    const auto origin=std::filesystem::weakly_canonical(property);
+    const auto editions=origin.parent_path()/"wall-edits";
+    std::optional<studio::WallPressReload> resume;
+    auto current=origin, previous=origin;
+    try {
+        std::ifstream marker(editions/"current");
+        std::string edition;
+        if (receipt.empty() && marker>>std::quoted(edition)) current=studio::wall_edition(editions,editions/edition);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr,"Wall press restore: %s\n",error.what());
+    }
+    while (true) {
+        reload={};
+        const auto code=run_studio_edition(current,receipt,hdr,benchmark_cull,safety,benchmark_render,benchmark_live,
+                                           editions,resume,reload);
+        if (code && resume && !resume->path.empty()) {
+            current=previous;
+            resume->path.clear();
+            continue;
+        }
+        if (code && !resume && current!=origin) {
+            current=origin;
+            continue;
+        }
+        if (code || reload.path.empty()) return code;
+        previous=current;
+        current=reload.path;
+        resume=std::move(reload);
     }
 }
 

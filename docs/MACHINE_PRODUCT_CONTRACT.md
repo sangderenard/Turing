@@ -331,10 +331,65 @@ python -m src.compiler.machine_studio_property_target studio-property.json studi
 machine_shell --studio-property output/studio-property.sdl.txt
 ```
 
-When the property includes the map machine, give the lowering its compiled
-house origin with `--map-origin` and its compiled MapState row product with
-`--map-product`. The shell loads the canvas on the placed machine and verifies
-the table fields against that machine's PCB contract during packaging.
+The target builds the placed traversal canvas and compiles the MapState row
+with Nodus. `--map-origin` and `--map-product` reuse existing products. The
+target verifies the fields against the placed map machine's PCB contract.
+For the full property, set `NODUS_PROGRAMMER_DISK` to a writable Fabricator
+drive, `NODUS_PROGRAMMER_PYTHON` to the installed Machine Sim Python, and
+`NODUS_PROGRAMMER_TURING` to the Turing checkout. Add `engine_toy` and the
+build environment's site packages to `PYTHONPATH` for the placed Fabricator
+Python rows. The generator check runs with `NODUS_VERIFY_GENERATOR=1` and
+`--verify=output/generator-check.txt` on a fresh property save.
+
+The rack power check uses `NODUS_VERIFY_RACK_POWER=1` with `--verify`. It
+disconnects a placed cord through the inventory board and checks the strip,
+neighboring outlet, room supply, and utility reading. The garden shovel uses
+**E** to dig, **F** to fill, and **Shift+F** to settle loose soil in the aimed
+bed. The garage shop stations use **E** and save the completed operations
+beside the property. `house-plan.json` preserves the authored layout for a
+later export with `--plan`.
+
+Aim at the shed programmer, irrigation meter, or wheelbarrow and press **E**
+to open its panel. The programmer can swap or eject cards, start a cycle, and
+select one live metric for all slots. The meter limits flow to the installed
+pipe and regulator ratings. The wheelbarrow can assign soil profiles to
+individual beds within its four slots. Irrigation and soil card state persist
+beside the property. `NODUS_VERIFY_IRRIGATION=1` exercises the installed
+controls, an overloaded header, and save and restore.
+
+Aim at the clinical lab's front wall or one of the two movable shared
+partitions. Hold **Page Up** to push or **Page Down** to pull. The shared
+HousePlan solver sets the travel limit and the lab's displaced soil while the
+key is held. Release the key to save a new edition and rebuild the property
+with its plumbing and wiring. Keep the Studio authoring Python environment,
+its source checkouts, and its asset directory available to the packaged
+standalone. The standalone selects a rebuilt edition under `wall-edits` once
+it opens successfully. `NODUS_VERIFY_WALL_PRESS=preview` checks held motion and
+room contact with `--verify`. Use `commit` to include rebuilding and reopening
+the edited property.
+`NODUS_VERIFY_WALL_PRESS=pull` checks inward travel on a rebuilt edition
+with a berm. `NODUS_VERIFY_INVENTORY_UI=1` checks the selected hotbar slot and
+the carried-inventory page with the installed shed shovel.
+
+The standalone target bakes the installed generator with PyInstaller in the
+build environment. It finds Engine Sim in the adjacent checkout or at
+`ENGINE_TOY_ROOT`. To reuse an existing Engine Sim product, build the worker
+from `engine_toy` with `TURING_ROOT` set to the Turing checkout.
+
+```sh
+python -m PyInstaller --onedir --name generator-engine \
+  --paths "$TURING_ROOT" \
+  --add-data "$TURING_ROOT/src/common:src/common" \
+  --add-data "$TURING_ROOT/configs:configs" \
+  --exclude-module torch --exclude-module tensorflow --exclude-module IPython \
+  --exclude-module matplotlib --exclude-module pytest generator_engine_row.py
+```
+
+Pass `dist/generator-engine/generator-engine` (or `generator-engine.exe` on
+Windows) to the property target with `--generator-engine-product`. The
+installer bundles the executable with its support files. Its `EngineCycleSim`
+owns the starter, crank angle, and speed. The shell feeds alternator shaft
+torque back to it and uses measured speed for transfer.
 
 The walk requires OpenGL 4.3. Click to capture the mouse, move with WASD, and
 press E to operate the door in front of the camera. Escape releases the

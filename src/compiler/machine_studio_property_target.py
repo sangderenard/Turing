@@ -11,6 +11,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 
@@ -116,14 +118,19 @@ vec2 inputUv(vec2 uv) { return (uv*uSize-uInputTile.xy)/uInputTile.zw; }""")
         (out / f"studio-camera-dof.{ext}.glsl").write_text(shader_source, encoding="utf-8")
 
 
-def _package_map_machine(data, out: Path, origin: Path, product: Path, add, quoted) -> None:
+def _package_map_machine(data, out: Path, origin: Path | None, product: Path | None, add, quoted) -> None:
     from src.compiler.machine_product import load_machine_origin
+    from src.compiler.machine_studio_map_product import compile_map_product, write_map_origin
 
     machine = data["map_machine"]
     board = machine["board"]
     circuit = machine["circuit"]
     chip, = (chip for card in circuit["boards"] for chip in card["chips"]
              if chip["kind"] == "nodus" and chip["settings"].get("class") == "MapState")
+    if origin is None:
+        origin = write_map_origin(data["living_map"], out / "map-build" / "origin")
+    if product is None:
+        product = compile_map_product(chip, out / "map-build")
     route, = (route for route in data["rest_routes"]
               if route["chip"] == board.removesuffix("_board") + "_rest")
     program = json.loads((product / "nodus-compiled-table.json").read_text(encoding="utf-8"))
@@ -339,18 +346,24 @@ def _package_rest_routes(data, out, product, add, quoted):
     edges = data.get("rest_work", ())
     if not edges:
         return
-    if product is None:
-        raise ValueError("The coax service requires its saved RestRoute canvas and native library")
-    topology, library = product
     directory = out / "rest-route"
     directory.mkdir(exist_ok=True)
-    for source in (topology, library):
-        target = directory / source.name
-        if source.resolve() != target.resolve():
-            shutil.copy2(source, target)
     service, = {edge["rest_work"]["service"] for edge in edges}
-    add("map_rest_service", quoted(service), quoted(f"rest-route/{topology.name}"),
-        quoted(f"rest-route/{library.name}"))
+    if product is None:
+        from .nodus_canvas_kpn import CanvasDocument, CanvasModule, CanvasNode, serialize_canvas
+
+        topology = directory / "RestRoute.canvas"
+        canvas = CanvasDocument(modules=[CanvasModule(label=service)], nodes=[CanvasNode(0, 0)])
+        topology.write_text(serialize_canvas(canvas), encoding="utf-8")
+        library_path = ""
+    else:
+        topology, library = product
+        for source in (topology, library):
+            target = directory / source.name
+            if source.resolve() != target.resolve():
+                shutil.copy2(source, target)
+        library_path = f"rest-route/{library.name}"
+    add("map_rest_service", quoted(service), quoted(f"rest-route/{topology.name}"), quoted(library_path))
     for route in data["rest_routes"]:
         interface = route["interface"]
         address, local_port = interface["loopback"].rsplit(":", 1)
@@ -411,17 +424,80 @@ def _package_tone_tables(data, out, table, add, quoted):
                 quoted(region["setting"]), region.get("control_step", 1), len(region.get("control_positions", ())))
 
 
+def _package_house_electrical(electric, native, out, add, quoted):
+    if electric["schema"] != "house-electrical-v1":
+        raise ValueError("Invalid house electrical service contract")
+    for role, kernel in electric["kernels"].items():
+        name=Path(kernel["library"]).name
+        library=native/name
+        if library != out/name:
+            shutil.copyfile(library,out/name)
+        add("house_power_kernel",role,quoted(name),quoted(kernel["entry"]))
+        for field,value in kernel["inputs"].items():
+            add("house_power_input",role,field,value)
+        for field in kernel["outputs"]:
+            add("house_power_output",role,field)
+    add("house_power_service",electric["utility_amps"])
+    for panel in electric["panels"]:
+        add("house_power_panel",panel["id"],quoted(panel["label"]),*panel["position"],
+            *panel["half"],*panel["normal"],panel["amps"])
+    for device in electric["controls"]:
+        add("house_power_control",device["id"],quoted(device["label"]),*device["position"],
+            *device["half"],*device["normal"])
+    for branch in electric["branches"]:
+        add("house_power_branch",quoted(branch["id"]),quoted(branch["label"]),branch["panel"],
+            quoted(branch["room"]),branch["feed"],branch["amps"],branch["meter_w"],quoted(branch["card"]))
+    for scope, branch in electric["light_branches"].items():
+        add("house_power_light",quoted(scope),quoted(branch))
+    for transformer in electric.get("transformers", ()):
+        add("house_power_transformer",quoted(transformer["id"]),quoted(transformer["room"]),
+            quoted(transformer["branch"]),*transformer["position"],*transformer["half"],*transformer["normal"],
+            transformer["rated_v"],transformer["rated_a"],transformer["efficiency"],quoted(transformer["card"]))
+    for rack in electric.get("racks", ()):
+        add("house_power_rack", quoted(rack["id"]), quoted(rack["branch"]))
+        for field,value in rack["parameters"].items():
+            add("house_power_rack_parameter", quoted(field), value)
+        for outlet in rack["outlets"]:
+            add("house_power_rack_outlet", outlet["index"], quoted(outlet["owner"]), outlet["admittance"])
+
+
+def _bake_generator_engine(destination: Path) -> Path:
+    turing = Path(__file__).resolve().parents[2]
+    engine = Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "nogodsnomasters" / "engine_toy"))
+    worker = engine / "generator_engine_row.py"
+    if not worker.is_file():
+        worker = turing.parent / "engine_toy" / "generator_engine_row.py"
+    if not worker.is_file():
+        raise FileNotFoundError("Engine Sim source is required. Set ENGINE_TOY_ROOT or supply --generator-engine-product.")
+    with tempfile.TemporaryDirectory(prefix="generator-engine-", dir=destination.parent) as work:
+        scratch = Path(work)
+        command = [sys.executable, "-m", "PyInstaller", "--onedir", "--name", "generator-engine",
+                   "--workpath", str(scratch / "work"), "--distpath", str(scratch / "dist"),
+                   "--specpath", str(scratch), "--paths", str(turing),
+                   "--add-data", f"{turing / 'src' / 'common'}:src/common",
+                   "--add-data", f"{turing / 'configs'}:configs"]
+        for module in ("torch", "tensorflow", "IPython", "matplotlib", "pytest"):
+            command.extend(("--exclude-module", module))
+        subprocess.run([*command, str(worker.resolve())], cwd=scratch, check=True)
+        shutil.copytree(scratch / "dist" / "generator-engine", destination, dirs_exist_ok=True)
+    return destination / ("generator-engine.exe" if os.name == "nt" else "generator-engine")
+
+
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    map_origin: Path | None = None, map_product: Path | None = None,
                    compute_programs: tuple[Path, Path] | None = None,
                    ray_receipt: Path | None = None,
                    rest_route: tuple[Path, Path] | None = None,
                    tone_table: Path | None = None,
+                   generator_engine_product: Path | None = None,
                    standalone_walk: bool = False) -> Path:
     import numpy as np
 
     manifest, assets_dir, out = (path.resolve() for path in (manifest, assets_dir, out))
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    shop = data.get("property_services", {}).get("engine_shop")
+    if shop:
+        data["placements"].extend(shop["output_mesh"])
     blueprint = data.get("blueprint_machine")
     projector = blueprint and blueprint.get("wall_projector")
     view_rack = data.get("view_rack")
@@ -431,6 +507,10 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
         raise ValueError("Expected an enclosed Machine Sim Studio property")
     assets = json.loads((assets_dir / "assets.json").read_text(encoding="utf-8"))
     out.mkdir(parents=True, exist_ok=True)
+    if data.get("house_plan") == "house-plan.json":
+        source = manifest.parent / "house-plan.json"
+        if source != out / source.name:
+            shutil.copy2(source, out / source.name)
     if product := data.get("emissive_importance_product"):
         shutil.copytree(manifest.parent/product, out/"emissive-importance",
                         dirs_exist_ok=True, ignore=shutil.ignore_patterns("compiler-work", "*.pdb", "*.lib"))
@@ -736,8 +816,6 @@ void main() {""")
 
     lines = ["nodus.machine-studio-property.v1"]
     if data.get("map_machine"):
-        if map_origin is None or map_product is None:
-            raise ValueError("The placed map machine requires its compiled house origin and table product")
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
         _package_tone_tables(data, out, tone_table, add, quoted)
         if programmer := data.get("chip_programmer"):
@@ -908,6 +986,9 @@ void main() {""")
     for name in physics["outputs"]:
         add("output", name)
 
+    if (electric := data.get("house_electrical")) and electric.get("kernels"):
+        _package_house_electrical(electric,manifest.parent/"native",out,add,quoted)
+
     surfaces = [surface for room in walk["floor_surfaces"].values() for surface in room]
     surfaces.extend(walk.get("terrain_surfaces", ()))
     surface_parts = {s["part"] for s in surfaces}
@@ -916,13 +997,35 @@ void main() {""")
             surfaces.extend(link["treads"])
             surface_parts.update(s["part"] for s in link["treads"])
             surface_parts.update(link["risers"])
-    for surface in surfaces:
-        polygon = surface["polygon_m"]
-        add("surface", *polygon[0], *polygon[1], *polygon[-1])
-
     owners = {}
     service_pointer_poses = {}
     next_pose = 1  # pose 0 is the identity for every static object
+    if shop:
+        owners[shop["bay"]] = next_pose
+        add("engine_shop_output", next_pose, quoted(shop["output"]))
+        next_pose += 1
+        for machine in shop["stations"]:
+            add("engine_shop_station", quoted(machine["label"]), *machine["position"], *machine["normal"],
+                *machine["half"], len(machine["requires"]), *(quoted(part) for part in machine["requires"]),
+                len(machine["produces"]), *(quoted(part) for part in machine["produces"]))
+    generator=data.get("property_services",{}).get("generator",{})
+    if generator.get("engine") or generator_engine_product is not None:
+        if not generator.get("engine") or not generator.get("bake"):
+            raise ValueError("This property has no installed Engine Sim generator")
+        baked=[row for row in data["placements"]
+               if row[11]==generator["bake"] and "engine-sim-bake" in row[12]]
+        if not baked or not any(row[3]==generator["flywheel"] for row in baked):
+            raise ValueError("The installed generator is missing its Engine Sim mesh or crank group")
+        package=out/"generator-engine"
+        program=generator_engine_product.resolve() if generator_engine_product else _bake_generator_engine(package)
+        if program.name not in {"generator-engine","generator-engine.exe"} or not program.is_file():
+            raise ValueError("Expected the Engine Sim generator executable and its runtime directory")
+        if program.parent!=package:
+            shutil.copytree(program.parent,package,dirs_exist_ok=True)
+        owners[generator["flywheel"]]=next_pose
+        add("generator_engine",next_pose,*generator["shaft_at"],*generator["crank_axis"],
+            quoted(f"generator-engine/{program.name}"),quoted(generator["engine"]))
+        next_pose+=1
     for link in walk["connections"]:
         door = link.get("door")
         if not door:
@@ -1119,6 +1222,91 @@ void main() {""")
         owners[resident] = next_pose
         add("resident", next_pose)
         next_pose += 1
+    garden = data.get("garden_play") if data.get("map_machine") else None
+    terrain = {}
+    if garden:
+        soil = garden["wheelbarrow"]
+        add("garden_soil", quoted(garden["shovel"]["part"]), soil["capacity_l"], soil["initial_l"])
+        if meter := garden.get("water_meter"):
+            add("irrigation_controls", *garden["programmer"], *meter["position"], *soil["position"],
+                meter["regulated_kpa"], meter["min_kpa"], meter["rated_l_s"], meter["flow_coefficient"],
+                soil["slots"])
+            for name, profile in soil["profiles"].items():
+                add("irrigation_profile", quoted(name), profile["capacity_mm"], profile["infiltration_mm_s"],
+                    profile["drain_mm_s"])
+            for number, region in garden["regions"].items():
+                if region["identity"] in meter["regions"]:
+                    add("irrigation_region", int(number), region["nozzle_l_s_at_100_kpa"])
+            data["placements"].extend(garden.get("unseated_meshes", ()))
+            for slot in garden["slots"]:
+                owners[slot["part"]] = next_pose
+                add("irrigation_slot", next_pose, slot["number"] if slot["installed"] else 0)
+                next_pose += 1
+        blocks = []
+        for surface in walk.get("terrain_surfaces", ()):
+            part = surface["part"]
+            if part not in garden["terrain"]:
+                continue
+            terrain[part] = owners[part] = next_pose
+            next_pose += 1
+            polygon = surface["polygon_m"]
+            bounds = tuple((min(p[axis] for p in polygon), max(p[axis] for p in polygon)) for axis in (0, 2))
+            blocks.append((garden["terrain"][part], bounds))
+            add("garden_block", quoted(part), terrain[part], polygon[0][1], *(v for pair in bounds for v in pair),
+                garden["terrain"][part])
+        if erosion := garden.get("erosion"):
+            name = Path(erosion["library"]).name
+            shutil.copyfile(manifest.parent / "native" / name, out / name)
+            if tuple(erosion["outputs"]) != ("flux",):
+                raise ValueError("Invalid yard erosion kernel output")
+            add("garden_flux", quoted(name), quoted(erosion["entry"]),
+                *(erosion["inputs"].index(field) for field in ("height_a", "height_b", "spacing")))
+            for i, (region, a) in enumerate(blocks):
+                for j in range(i + 1, len(blocks)):
+                    peer, b = blocks[j]
+                    if peer != region:
+                        continue
+                    for axis in (0, 1):
+                        shared = min(a[1-axis][1], b[1-axis][1]) - max(a[1-axis][0], b[1-axis][0])
+                        touching = min(abs(a[axis][0] - b[axis][1]), abs(b[axis][0] - a[axis][1])) < 1e-6
+                        if touching and shared > 1e-6:
+                            spacing = abs(sum(a[axis]) - sum(b[axis])) * .5
+                            add("garden_erosion_edge", i, j, spacing, shared * spacing)
+    if (press := data.get("wall_press")) and data.get("map_machine"):
+        turing = Path(__file__).resolve().parents[2]
+        engine = Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "nogodsnomasters" / "engine_toy"))
+        if not (engine / "house_wall_press.py").is_file():
+            engine = turing.parent / "engine_toy"
+        if (engine / "house_wall_press.py").is_file():
+            nodus = Path(os.environ.get("NODUS_ROOT", turing.parent / "nodus")).resolve()
+            add("wall_press_worker", *(quoted(value) for value in
+                (sys.executable,(engine / "house_wall_press.py").resolve(),assets_dir,turing,nodus,
+                 os.environ.get("NODUS_HEADLESS_LIB",""))),walk["site"]["grade_y_m"])
+            (out / "wall-press-authoring.json").write_text(json.dumps(press.get("authoring_inputs",{})), encoding="utf-8")
+            for control in press["controls"]:
+                add("wall_press_target", quoted(control["key"]), quoted(control["label"]),
+                    control["axis"], control["plane"], *control["low"], *control["high"])
+                for part, anchor, mode in itertools.chain(
+                    ((part,0.,0) for part in control["members"]),
+                    ((part,anchor,1) for part, anchor in control["slabs"].items()),
+                    ((part,0.,2) for part in control["terrain"]),
+                ):
+                    if part not in owners:
+                        owners[part] = next_pose
+                        next_pose += 1
+                    add("wall_press_member", owners[part], mode, anchor)
+            for index in range(48):
+                tile = list(press["tile"])
+                tile[3] = f"@press-soil-{index}"
+                owners[tile[3]] = next_pose
+                data["placements"].append(tile)
+                add("wall_press_tile", next_pose)
+                add("surface", -.5,.5,-.5, .5,.5,-.5, -.5,.5,.5, next_pose)
+                add("box", next_pose, 1, 0,0,0, .5,.5,.5, 1,0,0,0,1,0,0,0,1, 1, 1)
+                next_pose += 1
+    for surface in surfaces:
+        polygon = surface["polygon_m"]
+        add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
     add("poses", next_pose)
 
     boxes = walk["collision_boxes"]
@@ -1351,12 +1539,14 @@ def main() -> None:
     parser.add_argument("--compute-ray-bvh", type=Path, metavar="SPECTRAL_RECEIPT")
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
+    parser.add_argument("--generator-engine-product", type=Path, metavar="ENGINE_SIM_EXECUTABLE")
     parser.add_argument("--standalone-walk", action="store_true")
     args = parser.parse_args()
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
                                   map_origin=args.map_origin, map_product=args.map_product,
                                   compute_programs=args.compute_spring, ray_receipt=args.compute_ray_bvh,
                                   rest_route=args.rest_route, tone_table=args.tone_table,
+                                  generator_engine_product=args.generator_engine_product,
                                   standalone_walk=args.standalone_walk)))
 
 

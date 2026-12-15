@@ -12,6 +12,7 @@
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 namespace studio {
 Vec operator+(const Vec& a, const Vec& b) { return {a[0]+b[0], a[1]+b[1], a[2]+b[2]}; }
@@ -101,6 +102,7 @@ static void collision_record(WalkWorld& state, const std::string& key, std::istr
     if (key == "surface") {
         Support surface{};
         row >> surface.origin >> surface.u >> surface.v;
+        if (row && row.rdbuf()->in_avail() && row >> std::ws && !row.eof()) row >> surface.pose;
         surface.u = surface.u - surface.origin;
         surface.v = surface.v - surface.origin;
         if (row) state.surfaces.push_back(surface);
@@ -150,7 +152,103 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (key == "map_machine" && !map_machine) map_machine = std::make_unique<MapMachine>();
             if (!map_machine) throw std::runtime_error("Map data was supplied without a placed machine");
             map_machine->record(key, row);
-        } else if (key == "physics") row >> std::quoted(dll) >> std::quoted(entry);
+        } else if (key.starts_with("house_power_")) house_power.record(key,row);
+        else if (key=="generator_engine") {
+            auto& engine=generator_pose.emplace();
+            std::string program, identity;
+            row >> engine.pose >> engine.origin >> engine.axis >> std::quoted(program) >> std::quoted(identity);
+            if (!row || engine.pose<=0 || identity.empty() || std::abs(dot(engine.axis,engine.axis)-1.)>.001 ||
+                (program!="generator-engine/generator-engine" && program!="generator-engine/generator-engine.exe"))
+                throw std::runtime_error("Invalid installed Engine Sim generator");
+            house_power.install_generator(folder/std::filesystem::u8path(program),std::move(identity));
+        }
+        else if (key=="generator_engine_bake") continue;
+        else if (key=="garden_soil") {
+            row >> std::quoted(garden_shovel) >> garden_capacity >> garden_soil;
+            if (!row || garden_shovel.empty() || !(garden_soil>=0. && garden_soil<=garden_capacity))
+                throw std::runtime_error("Invalid wheelbarrow soil supply");
+        } else if (key=="irrigation_controls") {
+            auto& water=irrigation.emplace();
+            std::size_t soil_slots{};
+            for (auto& position:water.controls) row >> position;
+            row >> water.regulated >> water.minimum >> water.rating >> water.coefficient >> soil_slots;
+            if (!row || !(water.regulated>=water.minimum && water.minimum>0. &&
+                          water.rating>0. && water.coefficient>0.) || soil_slots>64)
+                throw std::runtime_error("Invalid irrigation meter ratings");
+            water.soil_cards.resize(soil_slots);
+        } else if (key=="irrigation_slot") {
+            auto& slot=irrigation.value().slots.emplace_back();
+            row >> slot.pose >> slot.region;
+            if (!row || slot.pose<=0 || slot.region<0) throw std::runtime_error("Invalid sprinkler slot");
+        } else if (key=="irrigation_region") {
+            int number{};
+            double nozzle{};
+            row >> number >> nozzle;
+            if (!row || number<=0 || !(nozzle>0.) ||
+                !irrigation.value().regions.emplace(number,Irrigation::Region{nozzle}).second)
+                throw std::runtime_error("Invalid sprinkler region");
+        } else if (key=="irrigation_profile") {
+            std::string name;
+            Irrigation::Profile profile;
+            row >> std::quoted(name) >> profile.capacity >> profile.infiltration >> profile.drain;
+            if (!row || name.empty() || !(profile.capacity>0. && profile.infiltration>=0. && profile.drain>=0.) ||
+                !irrigation.value().profiles.emplace(name,profile).second)
+                throw std::runtime_error("Invalid soil profile");
+        } else if (key=="garden_block") {
+            auto& block=garden_blocks.emplace_back();
+            row >> std::quoted(block.identity) >> block.pose >> block.base >> block.left >> block.right >> block.back >> block.front;
+            if (row && row.rdbuf()->in_avail() && row >> std::ws && !row.eof()) row >> block.zone;
+            if (!row || block.identity.empty() || !(block.left<block.right && block.back<block.front))
+                throw std::runtime_error("Invalid garden block");
+        } else if (key=="garden_flux") {
+            row >> std::quoted(erosion_library) >> std::quoted(erosion_entry);
+            for (auto& input:erosion_inputs) row >> input;
+            auto ordered=erosion_inputs;
+            std::ranges::sort(ordered);
+            if (!row || ordered!=std::array<std::size_t,3>{0,1,2} ||
+                std::filesystem::path(erosion_library).filename()!=erosion_library)
+                throw std::runtime_error("Invalid yard erosion kernel ABI");
+        } else if (key=="garden_erosion_edge") {
+            auto& edge=erosion_edges.emplace_back();
+            row >> edge.a >> edge.b >> edge.spacing >> edge.area;
+            if (!row || edge.a==edge.b || edge.a>=garden_blocks.size() || edge.b>=garden_blocks.size() ||
+                garden_blocks[edge.a].zone!=garden_blocks[edge.b].zone || !(edge.spacing>0. && edge.area>0.))
+                throw std::runtime_error("Invalid garden erosion neighbors");
+        } else if (key=="wall_press_worker") {
+            for (auto& argument:wall_press.command) row >> std::quoted(argument);
+            row >> wall_press.grade;
+            if (!row) throw std::runtime_error("Invalid wall press worker");
+        } else if (key=="wall_press_target") {
+            auto& wall=wall_press.targets.emplace_back();
+            row >> std::quoted(wall.key) >> std::quoted(wall.label) >> wall.axis >> wall.plane >> wall.low >> wall.high;
+            if (!row || (wall.axis!=0 && wall.axis!=2)) throw std::runtime_error("Invalid movable wall");
+        } else if (key=="wall_press_member") {
+            auto& member=wall_press.targets.back().members.emplace_back();
+            row >> member.pose >> member.mode >> member.anchor;
+            if (!row || member.pose<=0 || member.mode<0 || member.mode>2)
+                throw std::runtime_error("Invalid movable wall mesh");
+        } else if (key=="wall_press_tile") {
+            row >> wall_press.tiles.emplace_back();
+            if (!row) throw std::runtime_error("Invalid wall press terrain tile");
+        } else if (key=="engine_shop_output") {
+            row >> shop_output_pose >> std::quoted(shop_output);
+            if (!row || shop_output_pose<=0 || shop_output.empty()) throw std::runtime_error("Invalid engine shop output");
+        } else if (key=="engine_shop_station") {
+            auto& station=engine_shop.emplace_back();
+            const auto parts=[&](std::vector<std::string>& names) {
+                std::size_t count{};
+                row >> count;
+                if (!row || count>16) throw std::runtime_error("Invalid engine shop station parts");
+                names.resize(count);
+                for (auto& name:names) row >> std::quoted(name);
+            };
+            row >> std::quoted(station.label) >> station.position >> station.normal >> station.half;
+            parts(station.requires_parts);
+            parts(station.produces);
+            if (!row || station.label.empty() || station.produces.empty())
+                throw std::runtime_error("Invalid engine shop station");
+        }
+        else if (key == "physics") row >> std::quoted(dll) >> std::quoted(entry);
         else if (key == "input") {
             double value{};
             row >> name >> value;
@@ -717,6 +815,49 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         }
     }
     const auto valid_pose = [&](int k) { return k >= 0 && std::size_t(k) < state.poses.size(); };
+    for (const auto& surface:state.surfaces) if (!valid_pose(surface.pose))
+        throw std::runtime_error("Invalid garden support pose");
+    for (const auto& block:garden_blocks) if (!block.pose || !valid_pose(block.pose))
+        throw std::runtime_error("Invalid garden block pose");
+    for (const auto& target:wall_press.targets)
+        for (const auto& member:target.members)
+            if (!valid_pose(member.pose)) throw std::runtime_error("Invalid wall press pose");
+    for (const auto pose:wall_press.tiles) {
+        if (!pose || !valid_pose(pose)) throw std::runtime_error("Invalid wall press terrain pose");
+        state.poses[pose][13]=1024.f;
+    }
+    for (auto& box:state.colliders)
+        if (box.pose) box.update(state.poses.at(box.pose));
+    if (!erosion_library.empty()) {
+        const auto file=(folder/erosion_library).u8string();
+        erosion_object.reset(SDL_LoadObject(reinterpret_cast<const char*>(file.c_str())));
+        if (!erosion_object) throw std::runtime_error(SDL_GetError());
+        erosion_flux=reinterpret_cast<PhysicsLaw>(SDL_LoadFunction(erosion_object.get(),erosion_entry.c_str()));
+        if (!erosion_flux) throw std::runtime_error(SDL_GetError());
+    }
+    restore_garden_soil(state);
+    if (irrigation) {
+        auto& water=*irrigation;
+        std::set<int> planted;
+        for (const auto& slot:water.slots)
+            if (!valid_pose(slot.pose) ||
+                (slot.region && (!water.regions.contains(slot.region) || !planted.insert(slot.region).second)))
+                throw std::runtime_error("Invalid installed sprinkler card");
+        if (!water.profiles.contains("loam") || water.slots.empty() || water.regions.empty() || water.soil_cards.empty())
+            throw std::runtime_error("Incomplete irrigation controls");
+        for (const auto& block:garden_blocks)
+            water.regions.at(block.zone).area+=(block.right-block.left)*(block.front-block.back);
+        restore_irrigation();
+        update_irrigation_cards(state);
+    }
+    if (shop_output_pose) {
+        if (!valid_pose(shop_output_pose)) throw std::runtime_error("Missing engine shop output mesh");
+        std::ifstream work(folder/"engine-shop.txt");
+        std::string version, part;
+        if (work>>version && version=="studio-engine-shop-v1")
+            while (work>>std::quoted(part)) engine_shop_parts.insert(part);
+        if (!engine_shop_parts.contains(shop_output)) state.poses[shop_output_pose][13]=1024.f;
+    }
     if (!valid_pose(monitor_knob_pose)) throw std::runtime_error("Invalid map console knob pose");
     for (const auto& glyph : tone_segments)
         if (!valid_pose(glyph.pose)) throw std::runtime_error("Invalid tone-generator LCD pose");
@@ -775,6 +916,9 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
                                            "Blueprint projector", "Blueprint projector"});
     if (!grouped_lights.empty()) grouped_lights.insert(grouped_lights.begin(),lights.begin(),lights.end());
     lights.insert(lights.end(), lamps.begin(), lamps.end());
+    house_power.boot(folder);
+    if (generator_pose && !valid_pose(generator_pose->pose)) throw std::runtime_error("Invalid generator shaft pose");
+    if (house_power.ready()) step_house_power(0.);
     state.start_direction = target-eye;
     authored_eye_height = authored_eye;
     state.spawn = safe_spawn(state, eye, authored_eye_height);
@@ -789,6 +933,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
     (void)state.physics_out.at("velocity_y_next");
     state.load_physics(folder / std::filesystem::u8path(dll), entry);
     if (map_machine) {
+        if (house_power.ready()) map_machine->set_house_power(&house_power);
         if (!valid_pose(avatar_pose)) throw std::runtime_error("Invalid Resident avatar pose");
         if (map_machine->boot_walk(local_walk, avatar_pose)) local_walk.reset();
         map_machine->sync_player(walking().position, WalkWorld::eye_height);
@@ -833,6 +978,36 @@ const std::vector<Light>& Scene::light_sources(std::size_t limit) const {
     throw std::runtime_error("Studio has " + std::to_string(lights.size()) + " light sources and " +
         std::to_string(grouped_lights.size()) + " after consolidating declared groups. Available slots: " +
         std::to_string(limit));
+}
+
+bool Scene::step_house_power(double elapsed) {
+    if (!house_power.ready()) return false;
+    bool dirty=false;
+    house_power_sample+=elapsed;
+    if (house_power_sample>=.25) {
+        if (map_machine) map_machine->sample_house_power();
+        house_power_sample=0.;
+    }
+    const bool power_tick=elapsed<=0. || house_power.advance(elapsed);
+    if (generator_pose && generator_pose->angle!=house_power.crank_angle()) {
+        auto& engine=*generator_pose;
+        engine.angle=house_power.crank_angle();
+        const auto shaft=rigid(engine.axis,engine.angle*std::numbers::pi/180.,engine.origin,engine.origin);
+        if (local_walk) local_walk->poses.at(engine.pose)=shaft;
+        else map_machine->set_inventory_pose(engine.pose,shaft);
+        const auto delta=walking().position-engine.origin;
+        dirty=dot(delta,delta)<25.;
+    }
+    if (!power_tick) return dirty;
+    for (auto* rows : {&lights,&grouped_lights})
+        for (auto& light:*rows) {
+            const auto level=house_power.light_level(light.group);
+            if (light.intensity_gain!=level) {
+                light.intensity_gain=level;
+                dirty=true;
+            }
+        }
+    return dirty;
 }
 
 void WalkWorld::load_physics(const std::filesystem::path& file, const std::string& entry) {
@@ -1870,6 +2045,568 @@ bool Scene::place_inventory_part() {
     return true;
 }
 
+namespace {
+constexpr double garden_block_height=.15;
+constexpr int garden_layer_limit=3;
+
+Mat garden_block_pose(double height) {
+    auto pose=identity;
+    pose[13]=static_cast<float>(height);
+    return pose;
+}
+}
+
+void Scene::restore_garden_soil(WalkWorld& world) {
+    if (garden_blocks.empty()) return;
+    std::ifstream file(folder/"garden-soil.txt");
+    std::string schema;
+    double soil{};
+    if (!(file>>schema>>soil) || !(soil>=0. && soil<=garden_capacity) ||
+        (schema!="studio-garden-soil-v1" && schema!="studio-garden-soil-v2")) return;
+    std::map<std::string,std::pair<int,double>,std::less<>> layers;
+    std::string part;
+    int height{};
+    while (file>>std::quoted(part)>>height) {
+        double eroded{};
+        if (schema=="studio-garden-soil-v2" && !(file>>eroded)) return;
+        if (height < -garden_layer_limit || height > garden_layer_limit ||
+            !(std::abs(height*garden_block_height+eroded)<=garden_layer_limit*garden_block_height+1e-6) ||
+            !layers.emplace(part,std::pair{height,eroded}).second) return;
+    }
+    if (!file.eof()) return;
+    garden_soil=soil;
+    for (auto& block:garden_blocks) {
+        const auto saved=layers.find(block.identity);
+        if (saved==layers.end()) continue;
+        std::tie(block.layers,block.eroded)=saved->second;
+        const auto transform=garden_block_pose(block.layers*garden_block_height+block.eroded);
+        world.poses.at(block.pose)=transform;
+        for (auto& box:world.colliders) if (box.pose==block.pose) box.update(transform);
+    }
+}
+
+bool Scene::save_garden_soil() const {
+    const auto path=folder/"garden-soil.txt";
+    auto temporary=path;
+    temporary+=".tmp";
+    std::ofstream file(temporary);
+    file << "studio-garden-soil-v2 " << std::setprecision(17) << garden_soil << '\n';
+    for (const auto& block:garden_blocks) if (block.layers || block.eroded!=0.)
+        file << std::quoted(block.identity) << ' ' << block.layers << ' ' << block.eroded << '\n';
+    file.close();
+    if (!file) return false;
+    std::error_code error;
+    std::filesystem::rename(temporary,path,error);
+    return !error;
+}
+
+void Scene::update_garden_block(const GardenBlock& block) {
+    const auto transform=garden_block_pose(block.layers*garden_block_height+block.eroded);
+    if (local_walk) {
+        local_walk->poses.at(block.pose)=transform;
+        for (auto& box:local_walk->colliders) if (box.pose==block.pose) box.update(transform);
+    } else map_machine->set_inventory_pose(block.pose,transform);
+}
+
+void Scene::erode_garden(int zone) {
+    if (!erosion_flux) { inventory_feedback="This property has no erosion kernel"; return; }
+    std::vector<double> offsets(garden_blocks.size());
+    double moved{};
+    const auto area=[](const GardenBlock& block) { return (block.right-block.left)*(block.front-block.back); };
+    for (const auto& edge:erosion_edges) {
+        const auto& a=garden_blocks[edge.a];
+        const auto& b=garden_blocks[edge.b];
+        if (a.zone!=zone) continue;
+        double inputs[3]{}, flux{};
+        inputs[erosion_inputs[0]]=a.layers*garden_block_height+a.eroded;
+        inputs[erosion_inputs[1]]=b.layers*garden_block_height+b.eroded;
+        inputs[erosion_inputs[2]]=edge.spacing;
+        erosion_flux(inputs,&flux);
+        if (!std::isfinite(flux)) { inventory_feedback="The erosion kernel returned invalid soil movement"; return; }
+        const auto volume=flux*std::min({edge.area,area(a),area(b)});
+        moved+=std::abs(volume);
+        offsets[edge.a]-=volume/area(a);
+        offsets[edge.b]+=volume/area(b);
+    }
+    if (moved<1e-8) { inventory_feedback="No loose soil moved in this bed"; return; }
+    for (std::size_t i=0;i<offsets.size();++i) garden_blocks[i].eroded+=offsets[i];
+    if (!save_garden_soil()) {
+        for (std::size_t i=0;i<offsets.size();++i) garden_blocks[i].eroded-=offsets[i];
+        inventory_feedback="Could not save the soil edit";
+        return;
+    }
+    for (std::size_t i=0;i<offsets.size();++i) if (offsets[i]!=0.) update_garden_block(garden_blocks[i]);
+    inventory_feedback="Loose soil settled within this bed";
+}
+
+bool Scene::edit_garden_soil(int layers) {
+    if (!map_machine || garden_blocks.empty()) return false;
+    const auto slot=map_machine->inventory_selection();
+    const auto slots=map_machine->inventory_slots();
+    if (!slot || std::size_t(slot)>slots.size() || !slots[slot-1] ||
+        inventory_parts.at(slots[slot-1]-1).identity!=garden_shovel) return false;
+    const auto& world=walking();
+    const auto eye=world.eye(), forward=heading();
+    if (forward[1]>=-.025) return false;
+    GardenBlock* hit=nullptr;
+    double reach=2.7;
+    for (auto& block:garden_blocks) {
+        const auto t=(block.base+world.poses.at(block.pose)[13]-eye[1])/forward[1];
+        if (t<=0. || t>reach) continue;
+        const auto p=eye+forward*t;
+        if (p[0]<block.left || p[0]>block.right || p[2]<block.back || p[2]>block.front) continue;
+        hit=&block;
+        reach=t;
+    }
+    if (!hit || inventory_ray_blocked(world,eye,forward,reach,hit->pose)) return false;
+    if (!layers) { erode_garden(hit->zone); return true; }
+    const auto next=hit->layers+layers;
+    if (std::abs(next)>garden_layer_limit ||
+        std::abs(next*garden_block_height+hit->eroded)>garden_layer_limit*garden_block_height+1e-6) {
+        inventory_feedback="Soil block reached its digging limit";
+        return true;
+    }
+    const auto& body=world.position;
+    if (layers>0 && body[0]+world.radius>hit->left && body[0]-world.radius<hit->right &&
+        body[2]+world.radius>hit->back && body[2]-world.radius<hit->front) {
+        inventory_feedback="Step off the block before filling it";
+        return true;
+    }
+    const auto volume=(hit->right-hit->left)*(hit->front-hit->back)*garden_block_height*1000.;
+    const auto next_soil=garden_soil-layers*volume;
+    if (next_soil<0. || next_soil>garden_capacity) {
+        inventory_feedback=layers>0?"The wheelbarrow is out of soil":"The wheelbarrow is full";
+        return true;
+    }
+    const auto previous_soil=garden_soil;
+    garden_soil=next_soil;
+    hit->layers=next;
+    if (!save_garden_soil()) {
+        garden_soil=previous_soil;
+        hit->layers-=layers;
+        inventory_feedback="Could not save the soil edit";
+        return true;
+    }
+    update_garden_block(*hit);
+    inventory_feedback=layers>0?"Filled one soil layer":"Dug one soil layer";
+    return true;
+}
+
+const Scene::Irrigation::Profile& Scene::Irrigation::profile(int region) const {
+    const auto card=std::ranges::find(soil_cards,region,&SoilCard::region);
+    return profiles.at(card==soil_cards.end()?"loam":card->profile);
+}
+
+std::optional<Scene::GardenControl> Scene::aimed_garden_control() const {
+    if (!irrigation) return {};
+    constexpr std::array<Vec,3> bounds{Vec{.20,.21,.10},Vec{.22,.23,.15},Vec{.46,.46,.60}};
+    const auto& world=walking();
+    const auto eye=world.eye(), forward=heading();
+    double nearest=2.;
+    std::optional<GardenControl> target;
+    for (std::size_t i=0;i<bounds.size();++i) {
+        const auto delta=eye-irrigation->controls[i];
+        double near=.02, far=nearest;
+        for (int axis=0;axis<3 && near<far;++axis) {
+            const auto speed=forward[axis], half=bounds[i][axis];
+            if (std::abs(speed)<1e-8) {
+                if (std::abs(delta[axis])>half) far=0.;
+                continue;
+            }
+            const auto a=(-half-delta[axis])/speed, b=(half-delta[axis])/speed;
+            near=std::max(near,std::min(a,b));
+            far=std::min(far,std::max(a,b));
+        }
+        if (near<far && !inventory_ray_blocked(world,eye,forward,near)) {
+            nearest=near;
+            target=static_cast<GardenControl>(i);
+        }
+    }
+    return target;
+}
+
+void Scene::update_irrigation_cards(WalkWorld& world) const {
+    for (const auto& slot:irrigation->slots)
+        world.poses.at(slot.pose)=garden_block_pose(slot.region?0.:1024.);
+}
+
+bool Scene::save_irrigation() const {
+    if (!irrigation) return true;
+    const auto& water=*irrigation;
+    const auto path=folder/"garden-irrigation.txt", temporary=folder/"garden-irrigation.txt.tmp";
+    std::ofstream save(temporary);
+    save << "studio-irrigation-v1 " << std::setprecision(17) << water.clock << ' ' << water.total << ' '
+         << water.open << ' ' << water.slots.size() << ' ' << water.soil_cards.size() << ' '
+         << water.regions.size() << '\n';
+    for (const auto& slot:water.slots) save << slot.region << ' ';
+    save << '\n';
+    for (const auto& card:water.soil_cards) save << card.region << ' ' << std::quoted(card.profile) << '\n';
+    for (const auto& [number,region]:water.regions)
+        save << number << ' ' << region.phase << ' ' << region.soil << ' ' << region.surface << ' '
+             << region.applied << ' ' << region.runoff << '\n';
+    save.close();
+    if (!save) return false;
+    std::error_code error;
+    std::filesystem::rename(temporary,path,error);
+    return !error;
+}
+
+void Scene::restore_irrigation() {
+    auto next=*irrigation;
+    std::ifstream save(folder/"garden-irrigation.txt");
+    std::string schema;
+    std::size_t slots{}, cards{}, regions{};
+    const auto volume=[](double value) { return std::isfinite(value) && value>=0.; };
+    if (!(save >> schema >> next.clock >> next.total >> next.open >> slots >> cards >> regions) ||
+        schema!="studio-irrigation-v1" || !volume(next.clock) || !volume(next.total) ||
+        slots!=next.slots.size() || cards!=next.soil_cards.size() || regions!=next.regions.size()) return;
+    std::set<int> assigned;
+    const auto allowed=[&](int id) { return !id || (next.regions.contains(id) && assigned.insert(id).second); };
+    for (auto& slot:next.slots) if (!(save>>slot.region) || !allowed(slot.region)) return;
+    assigned.clear();
+    for (auto& card:next.soil_cards)
+        if (!(save>>card.region>>std::quoted(card.profile)) || !allowed(card.region) ||
+            !next.profiles.contains(card.profile)) return;
+    for (auto& [number,region]:next.regions) {
+        int id{};
+        if (!(save>>id>>region.phase>>region.soil>>region.surface>>region.applied>>region.runoff) || id!=number ||
+            !(volume(region.phase) && region.phase<=next.clock && volume(region.soil) && volume(region.surface) &&
+              volume(region.applied) && volume(region.runoff))) return;
+    }
+    save >> std::ws;
+    if (save.eof()) irrigation=std::move(next);
+}
+
+bool Scene::exchange_irrigation_card(std::size_t slot, int region) {
+    auto& water=*irrigation;
+    if (slot>=water.slots.size() || (region && !water.regions.contains(region))) return false;
+    auto& selected=water.slots[slot];
+    if (selected.region==region) return true;
+    const auto other=std::ranges::find(water.slots,region,&Irrigation::Slot::region);
+    if (region && other!=water.slots.end()) std::swap(selected.region,other->region);
+    else {
+        selected.region=region;
+        if (region) water.regions.at(region).phase=water.clock;
+    }
+    for (const auto& card:water.slots) {
+        const auto transform=garden_block_pose(card.region?0.:1024.);
+        if (local_walk) local_walk->poses.at(card.pose)=transform;
+        else map_machine->set_inventory_pose(card.pose,transform);
+    }
+    return save_irrigation();
+}
+
+void Scene::run_irrigation_card(std::size_t slot) {
+    auto& water=*irrigation;
+    const auto region=water.slots.at(slot).region;
+    if (region) water.regions.at(region).phase=water.clock;
+}
+
+bool Scene::set_soil_card(std::size_t slot, int region, const std::string& profile) {
+    auto& water=*irrigation;
+    if (slot>=water.soil_cards.size() || (region && !water.regions.contains(region)) ||
+        !water.profiles.contains(profile)) return false;
+    const auto other=std::ranges::find(water.soil_cards,region,&Irrigation::SoilCard::region);
+    if (region && other!=water.soil_cards.end() && other!=water.soil_cards.begin()+slot) return false;
+    water.soil_cards[slot]={region,profile};
+    return save_irrigation();
+}
+
+void Scene::step_irrigation(double elapsed) {
+    if (!irrigation) return;
+    auto& water=*irrigation;
+    water.remainder+=std::clamp(elapsed,0.,1.);
+    constexpr double dt=.25;
+    while (water.remainder+1e-9>=dt) {
+        water.remainder-=dt;
+        water.clock+=dt;
+        water.flow=water.pressure=0.;
+        water.waiting=0;
+        std::vector<int> requests, admitted;
+        for (const auto& slot:water.slots)
+            if (slot.region && std::fmod(water.clock-water.regions.at(slot.region).phase,90.)<40.)
+                requests.push_back(slot.region);
+        std::ranges::sort(requests);
+        const auto pressure=[&](double demand) {
+            return std::min(water.regulated/(1.+std::pow(demand/water.coefficient,2)),
+                            std::pow(water.rating/demand,2));
+        };
+        double demand=0.;
+        if (water.open && !requests.empty()) {
+            const auto first=static_cast<std::size_t>(std::fmod(std::floor(water.clock/4.),requests.size()));
+            for (std::size_t i=0;i<requests.size();++i) {
+                const auto number=requests[(first+i)%requests.size()];
+                const auto next=demand+water.regions.at(number).nozzle/10.;
+                if (pressure(next)<water.minimum) { ++water.waiting; continue; }
+                admitted.push_back(number);
+                demand=next;
+            }
+            if (demand>0.) water.pressure=pressure(demand);
+        }
+        std::map<int,double> rim;
+        for (const auto& block:garden_blocks) {
+            const auto area=(block.right-block.left)*(block.front-block.back);
+            rim[block.zone]+=area*(2.+1000.*std::max(0.,-block.layers*garden_block_height-block.eroded));
+        }
+        for (auto& [number,region]:water.regions) {
+            const bool supplied=std::ranges::find(admitted,number)!=admitted.end();
+            region.waiting=water.open && !supplied && std::ranges::binary_search(requests,number);
+            region.pressure=supplied?water.pressure:0.;
+            region.flow=region.nozzle*std::sqrt(region.pressure/100.);
+            water.flow+=region.flow;
+            const auto delivered=region.flow*dt;
+            region.applied+=delivered;
+            region.surface+=delivered;
+            const auto& profile=water.profile(number);
+            const auto absorbed=std::min({region.surface,region.area*profile.infiltration*dt,
+                                         std::max(0.,region.area*profile.capacity-region.soil)});
+            region.soil=(region.soil+absorbed)*(1.-std::min(1.,profile.drain*dt/profile.capacity));
+            region.surface-=absorbed;
+            const auto overflow=std::max(0.,region.surface-rim[number]);
+            region.surface-=overflow;
+            region.runoff+=overflow;
+        }
+        water.total+=water.flow*dt;
+        if (std::fmod(water.clock,10.)==0. && !save_irrigation())
+            inventory_feedback="Could not save irrigation state";
+    }
+}
+
+const Scene::WallPress::Target* Scene::aimed_wall_press() const {
+    const auto& world=walking();
+    const auto eye=world.eye(), forward=heading();
+    const WallPress::Target* selected=nullptr;
+    double reach=2.4;
+    for (const auto& wall:wall_press.targets) {
+        double near=.02, far=reach;
+        for (int axis=0;axis<3 && near<far;++axis) {
+            if (std::abs(forward[axis])<1e-8) {
+                if (eye[axis]<wall.low[axis] || eye[axis]>wall.high[axis]) far=0.;
+                continue;
+            }
+            const auto a=(wall.low[axis]-eye[axis])/forward[axis], b=(wall.high[axis]-eye[axis])/forward[axis];
+            near=std::max(near,std::min(a,b));
+            far=std::min(far,std::max(a,b));
+        }
+        if (near<far && !inventory_ray_blocked(world,eye,forward,near-.09)) {
+            reach=near;
+            selected=&wall;
+        }
+    }
+    return selected;
+}
+
+void Scene::preview_wall_press(double distance,const std::vector<Mat>& tiles) {
+    auto& job=wall_press;
+    if (!job.active) return;
+    const auto install=[&](int pose,const Mat& transform) {
+        if (local_walk) {
+            local_walk->poses.at(pose)=transform;
+            for (auto& box:local_walk->colliders) if (box.pose==pose) box.update(transform);
+        } else map_machine->set_inventory_pose(pose,transform);
+    };
+    const auto axis=job.active->axis;
+    auto hidden=identity;
+    hidden[13]=1024.f;
+    for (const auto& member:job.active->members) {
+        auto transform=identity;
+        if (!member.mode) transform[12+axis]=static_cast<float>(distance);
+        else if (member.mode==1) {
+            const auto length=job.active->plane-member.anchor;
+            if (length>0.) {
+                const auto scale=distance/length;
+                transform[axis*5]=static_cast<float>(1.+scale);
+                transform[12+axis]=static_cast<float>(-scale*member.anchor);
+            }
+        } else if (!tiles.empty()) transform=hidden;
+        install(member.pose,transform);
+    }
+    for (std::size_t i=0;i<job.tiles.size();++i) install(job.tiles[i],i<tiles.size()?tiles[i]:hidden);
+    job.distance=distance;
+}
+
+bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path& editions) {
+    auto& job=wall_press;
+    const auto fail=[&](std::string message) {
+        preview_wall_press(0.,{});
+        job.active=nullptr;
+        job.request=WallPress::Request::idle;
+        job.elapsed=0.;
+        job.releasing=false;
+        job.response.clear();
+        job.feedback=std::move(message);
+        if (job.process) SDL_KillProcess(job.process.get(),true);
+        job.process.reset();
+        return true;
+    };
+    if (!job.active && direction) {
+        job.active=aimed_wall_press();
+        if (!job.active) return false;
+        if (!job.process) {
+            const auto current=folder.string(), destination=editions.string();
+            const auto& cmd=job.command;
+            if (cmd[0].empty() || !std::filesystem::is_regular_file(cmd[0]) ||
+                !std::filesystem::is_regular_file(cmd[1]))
+                return fail("Wall press needs the Studio authoring toolchain");
+            const char* argv[]{cmd[0].c_str(),cmd[1].c_str(),current.c_str(),destination.c_str(),
+                               cmd[2].c_str(),cmd[3].c_str(),cmd[4].c_str(),cmd[5].c_str(),nullptr};
+            job.process.reset(SDL_CreateProcess(argv,true));
+            if (!job.process) return fail(SDL_GetError());
+        }
+        job.direction=direction;
+        job.feedback="Wall press engaged";
+    }
+    if (!job.active || !job.process || !job.ready.empty()) return false;
+    if (!job.releasing) {
+        if (direction==job.direction) job.elapsed+=dt;
+        else job.releasing=true;
+    }
+    bool dirty=false;
+    if (job.request!=WallPress::Request::idle) {
+        char bytes[8192];
+        const auto read=SDL_ReadIO(SDL_GetProcessOutput(job.process.get()),bytes,sizeof(bytes));
+        job.response.append(bytes,read);
+        const auto timeout=job.request==WallPress::Request::release?900000u:15000u;
+        if (SDL_WaitProcess(job.process.get(),false,nullptr) || job.response.size()>32768 ||
+            SDL_GetTicks()-job.requested_at>timeout) return fail("Wall press worker stopped responding");
+        const auto end=job.response.find('\n');
+        if (end==std::string::npos) return false;
+        std::istringstream reply(job.response.substr(0,end));
+        job.response.erase(0,end+1);
+        std::string verb;
+        reply >> verb;
+        if (verb=="error") {
+            std::string message;
+            reply >> std::quoted(message);
+            return fail(message);
+        }
+        if (job.request==WallPress::Request::release) {
+            job.request=WallPress::Request::idle;
+            if (verb=="ready") {
+                std::string path;
+                if (!(reply >> std::quoted(path))) return fail("Incomplete rebuilt property path");
+                job.ready=std::filesystem::u8path(path);
+                return true;
+            }
+            if (verb!="unchanged") return fail("Invalid property rebuild response");
+            job.active=nullptr;
+            job.releasing=false;
+            return true;
+        }
+        double metres{};
+        std::size_t count{};
+        std::string status;
+        if (verb!="press" || !(reply>>metres>>count>>std::quoted(status)) ||
+            !std::isfinite(metres) || count>job.tiles.size()) return fail("Invalid wall press response");
+        std::vector<Mat> tiles;
+        for (std::size_t i=0;i<count;++i) {
+            double a{},b{},c{},d{},height{};
+            if (!(reply>>a>>b>>c>>d>>height) || !(b>a && d>c) || !std::isfinite(height))
+                return fail("Invalid displaced earth tile");
+            auto transform=identity;
+            const auto depth=std::max(.024,height-(job.grade-.024));
+            transform[0]=static_cast<float>(b-a);
+            transform[5]=static_cast<float>(depth);
+            transform[10]=static_cast<float>(d-c);
+            transform[12]=static_cast<float>((a+b)*.5);
+            transform[13]=static_cast<float>(height-depth*.5);
+            transform[14]=static_cast<float>((c+d)*.5);
+            tiles.push_back(transform);
+        }
+        preview_wall_press(metres,tiles);
+        job.feedback=status.empty()?"Wall press engaged":std::move(status);
+        job.request=WallPress::Request::idle;
+        dirty=true;
+    }
+    std::string command;
+    const auto axis=job.active->axis;
+    const auto& camera=walking().position;
+    bool at_player=true;
+    for (int i=0;i<3;++i) if (i!=axis)
+        at_player=at_player && camera[i]>=job.active->low[i]-.25 && camera[i]<=job.active->high[i]+.25;
+    const auto gap=(camera[axis]-(job.active->plane+job.distance))*job.direction;
+    if (at_player && gap>0. && gap<=.34) {
+        job.elapsed=0.;
+        job.feedback="Wall press paused at the player's clearance";
+    }
+    if (job.elapsed>=.05 || (job.releasing && job.elapsed>0.)) {
+        command="press "+job.active->key+" "+std::to_string(job.direction)+" "+std::to_string(job.elapsed)+"\n";
+        job.request=WallPress::Request::press;
+        job.elapsed=0.;
+    } else if (job.releasing) {
+        command="release\n";
+        job.request=WallPress::Request::release;
+        if (job.distance) job.feedback="Saving wall and rebuilding plumbing and wiring";
+    }
+    if (!command.empty()) {
+        auto* input=SDL_GetProcessInput(job.process.get());
+        if (!input || SDL_WriteIO(input,command.data(),command.size())!=command.size())
+            return fail("Could not send the wall press command");
+        job.requested_at=SDL_GetTicks();
+    }
+    return dirty;
+}
+
+const Scene::ShopStation* Scene::aimed_engine_shop() const {
+    const auto& world=walking();
+    const auto eye=world.eye(), forward=heading();
+    const ShopStation* station=nullptr;
+    double reach=1.8;
+    for (const auto& item:engine_shop) {
+        const auto facing=dot(forward,item.normal);
+        if (facing>=-1e-8) continue;
+        const auto offset=item.position-eye;
+        const Vec absolute_normal{std::abs(item.normal[0]),std::abs(item.normal[1]),std::abs(item.normal[2])};
+        const auto distance=(dot(offset,item.normal)+dot(item.half,absolute_normal))/facing;
+        if (distance<=.02 || distance>=reach) continue;
+        const auto miss=eye+forward*distance-item.position;
+        if (std::abs(miss[0])>item.half[0]+.001 || std::abs(miss[1])>item.half[1]+.001 ||
+            std::abs(miss[2])>item.half[2]+.001 || inventory_ray_blocked(world,eye,forward,distance)) continue;
+        reach=distance;
+        station=&item;
+    }
+    return station;
+}
+
+bool Scene::use_engine_shop() {
+    const auto* station=aimed_engine_shop();
+    if (!station) return false;
+    if (house_power.ready() && !house_power.supplies("garage")) {
+        inventory_feedback="The engine shop has no power";
+        return true;
+    }
+    for (const auto& part:station->requires_parts) if (!engine_shop_parts.contains(part)) {
+        inventory_feedback="Required part: "+part;
+        return true;
+    }
+    auto next=engine_shop_parts;
+    next.insert(station->produces.begin(),station->produces.end());
+    if (next==engine_shop_parts) {
+        inventory_feedback=station->label+" has finished this work";
+        return true;
+    }
+    const auto path=folder/"engine-shop.txt";
+    auto temporary=path;
+    temporary+=".tmp";
+    std::ofstream file(temporary);
+    file << "studio-engine-shop-v1\n";
+    for (const auto& part:next) file << std::quoted(part) << '\n';
+    file.close();
+    std::error_code error;
+    if (file) std::filesystem::rename(temporary,path,error);
+    if (!file || error) {
+        inventory_feedback="Could not save the engine shop work";
+        return true;
+    }
+    engine_shop_parts=std::move(next);
+    if (engine_shop_parts.contains(shop_output) && shop_output_pose) {
+        if (local_walk) local_walk->poses.at(shop_output_pose)=identity;
+        else map_machine->set_inventory_pose(shop_output_pose,identity);
+    }
+    inventory_feedback=station->produces.front()+" complete";
+    return true;
+}
+
 bool Scene::use_face_control(int steps, bool capture) {
     const auto* nearest = aimed_face_control();
     if (!nearest || nearest->machine.empty() || (steps && !nearest->drag)) return false;
@@ -1939,6 +2676,14 @@ void Scene::stop() { send({WalkOperation::stop}); }
 
 void Scene::place_for_verification(const Vec& position) {
     send({WalkOperation::place, {position[0], position[1], position[2]}});
+}
+
+void Scene::resume_after_wall_press(const Vec& eye,const Vec& direction) {
+    send({WalkOperation::place,{eye[0],eye[1],eye[2]}});
+    const auto& world=walking();
+    look((std::atan2(direction[2],direction[0])-world.yaw)/world.sensitivity,
+         (world.pitch-std::asin(std::clamp(direction[1],-1.,1.)))/world.sensitivity);
+    sync_inventory_poses();
 }
 
 void Scene::open_for_verification(std::size_t door) {
@@ -2144,9 +2889,12 @@ void WalkWorld::vertical(double dt) {
     double support = -std::numeric_limits<double>::infinity();
     if (vertical_velocity <= .18) {
         for (const auto& surface : surfaces) {
-            const double height = surface.origin[1];
-            if (height > support && height <= previous_foot+.202 && height >= next_foot-.058 &&
-                surface.contains(position[0], position[2])) support = height;
+            const auto& matrix=poses.at(surface.pose);
+            const auto origin=point(matrix,surface.origin);
+            const double height=origin[1];
+            if (height <= support || height > previous_foot+.202 || height < next_foot-.058) continue;
+            const Support moved{origin,direction(matrix,surface.u),direction(matrix,surface.v),0};
+            if (moved.contains(position[0],position[2])) support=height;
         }
     }
     if (!std::isfinite(support) && vertical_velocity <= .15) {

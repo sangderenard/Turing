@@ -1,3 +1,5 @@
+import {createIrrigationMeter,createSoilWheelbarrow} from './marble_property_services.js';
+
 // One removable controller per bed. The bed holds the water when its card moves.
 const FIELD_CAPACITY_MM=12, DRAIN_MM_S=.018, MIN_PRESSURE_KPA=50;
 const BLOCK_HEIGHT=.15, MAX_LAYERS=3, PERIOD_SECONDS=90, RUN_SECONDS=40;
@@ -34,18 +36,34 @@ const intersects=(box,eye,forward,reach)=>{
 const boxAt=(p,half)=>({minimum:p.map((v,i)=>v-half[i]),maximum:p.map((v,i)=>v+half[i])});
 const natural=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
 
-export function createGardenGame(spec,navigation,saved){
-  const zones=Array.from({length:21},(_,i)=>({
-    id:i+1, area:0, tiles:[], soil:0, surface:0, applied:0, runoff:0, flow:0, pressure:0,
-    supply:95+5*(i%8), nozzle:.044+.004*(i%5), phase:0,
+export function aimPropertyTarget(navigation,pose,targets,reach=2){
+  const forward=direction(pose);
+  const hits=targets.map(target=>({target,distance:intersects(boxAt(target.position,target.half),pose.eye,forward,reach)}))
+    .filter(hit=>hit.distance<Infinity).sort((a,b)=>a.distance-b.distance);
+  const hit=hits[0];
+  if(!hit)return null;
+  return navigation.colliders.some(box=>!hit.target.ignore?.includes(box.identity)&&
+    intersects(box,pose.eye,forward,hit.distance)<hit.distance-.03)?null:hit.target.id;
+}
+
+export function createGardenGame(spec,navigation,saved,{rain=()=>0}={}){
+  const regions=spec.regions??Object.fromEntries(Array.from({length:21},(_,i)=>[
+    i+1,{identity:`garden/bed/${i+1}`,nozzle_l_s_at_100_kpa:.044+.004*(i%5)},
+  ]));
+  const zones=Object.entries(regions).map(([number,region])=>({
+    id:Number(number),region:region.identity,area:0,tiles:[],soil:0,surface:0,applied:0,runoff:0,flow:0,pressure:0,
+    supply:95+5*((Number(number)-1)%8),nozzle:region.nozzle_l_s_at_100_kpa,phase:0,
   }));
+  const zoneByNumber=new Map(zones.map(zone=>[zone.id,zone]));
+  const meter=spec.water_meter?createIrrigationMeter(spec.water_meter,saved?.meter):null;
+  const wheelbarrow=spec.wheelbarrow?createSoilWheelbarrow(spec.wheelbarrow,navigation,saved?.wheelbarrow):null;
   const tiles=new Map();
   for(const [part,{surface}] of navigation.terrain){
     const polygon=surface.polygon_m;
     const minimum=[0,2].map(i=>Math.min(...polygon.map(p=>p[i])));
     const maximum=[0,2].map(i=>Math.max(...polygon.map(p=>p[i])));
     const area=(maximum[0]-minimum[0])*(maximum[1]-minimum[1]);
-    const zone=zones[spec.terrain[part]-1],tile={part,minimum,maximum,area,layers:0};
+    const zone=zoneByNumber.get(spec.terrain[part]),tile={part,minimum,maximum,area,layers:0};
     zone.area+=area;
     zone.tiles.push(tile);
     tiles.set(part,tile);
@@ -54,7 +72,7 @@ export function createGardenGame(spec,navigation,saved){
   let cards=spec.slots.map(slot=>slot.installed?slot.number:null),clock=0,remainder=0;
   if(saved?.version===1){
     if(Array.isArray(saved.cards)&&saved.cards.length===slotCount&&
-      saved.cards.every(card=>card===null||natural(card,zones.length)&&card>0)&&
+      saved.cards.every(card=>card===null||zoneByNumber.has(card))&&
       new Set(saved.cards.filter(card=>card!==null)).size===saved.cards.filter(card=>card!==null).length)
       cards=[...saved.cards];
     if(Number.isFinite(saved.clock)&&saved.clock>=0)clock=saved.clock;
@@ -79,16 +97,16 @@ export function createGardenGame(spec,navigation,saved){
   }
   applyCards();
   function exchange(slot,card){
-    if(!natural(slot,slotCount-1)||card!==null&&(!natural(card,zones.length)||card===0)||cards[slot]===card)
+    if(!natural(slot,slotCount-1)||card!==null&&!zoneByNumber.has(card)||cards[slot]===card)
       return false;
     const other=cards.indexOf(card);
     if(card!==null&&other>=0)cards[other]=cards[slot];
-    if(card!==null&&other<0)zones[card-1].phase=clock;
+    if(card!==null&&other<0)zoneByNumber.get(card).phase=clock;
     cards[slot]=card;
     applyCards();
     return true;
   }
-  // A low block retains water to the lowest perimeter edge of the bed.
+  // A low block retains water up to the original spill edge of the bed.
   function capacity(zone){
     // Each 2×2 bed drains independently at its original rim height.
     return zone.tiles.reduce((sum,tile)=>
@@ -100,16 +118,24 @@ export function createGardenGame(spec,navigation,saved){
     while(remainder>=interval){
       clock+=interval;
       remainder-=interval;
+      const scheduled=zone=>cards.includes(zone.id)&&(clock-zone.phase)%PERIOD_SECONDS<RUN_SECONDS;
+      const streams=meter?.deliver(zones.filter(scheduled).map(zone=>({region:zone.region,coefficient:zone.nozzle/10})),
+        interval,clock);
       for(const zone of zones){
-        const seated=cards.includes(zone.id),scheduled=seated&&(clock-zone.phase)%PERIOD_SECONDS<RUN_SECONDS;
-        zone.pressure=scheduled?zone.supply:0;
-        zone.flow=zone.pressure>=MIN_PRESSURE_KPA?zone.nozzle*Math.sqrt(zone.pressure/100):0;
+        const open=scheduled(zone);
+        zone.waiting=open&&meter?.state.open&&!streams?.has(zone.region);
+        zone.pressure=streams?(streams.has(zone.region)?meter.state.pressure:0):open?zone.supply:0;
+        zone.flow=streams?(streams.get(zone.region)??0):
+          zone.pressure>=MIN_PRESSURE_KPA?zone.nozzle*Math.sqrt(zone.pressure/100):0;
         const delivered=zone.flow*interval;
         zone.applied+=delivered;
-        zone.surface+=delivered;
-        const absorbed=Math.min(zone.surface,zone.area*.036*interval,
-          Math.max(0,zone.area*FIELD_CAPACITY_MM-zone.soil));
-        zone.soil=Math.max(0,zone.soil+absorbed-zone.area*DRAIN_MM_S*interval);
+        zone.surface+=delivered+zone.area*rain()*interval/3600;
+        const profile=wheelbarrow?.profile(zone.region);
+        const fieldCapacity=profile?.capacity_mm??FIELD_CAPACITY_MM;
+        const absorbed=Math.min(zone.surface,zone.area*(profile?.infiltration_mm_s??.036)*interval,
+          Math.max(0,zone.area*fieldCapacity-zone.soil));
+        const drainedFraction=Math.min(1,(profile?.drain_mm_s??DRAIN_MM_S)*interval/fieldCapacity);
+        zone.soil=(zone.soil+absorbed)*(1-drainedFraction);
         zone.surface-=absorbed;
         const overflow=Math.max(0,zone.surface-capacity(zone));
         zone.surface-=overflow;
@@ -121,7 +147,8 @@ export function createGardenGame(spec,navigation,saved){
     switch(name){
       case 'flow': return zone.flow*60;
       case 'pressure': return zone.pressure;
-      case 'moisture': return zone.area?100*zone.soil/(zone.area*FIELD_CAPACITY_MM):0;
+      case 'moisture': return zone.area?Math.min(100,100*zone.soil/
+        (zone.area*(wheelbarrow?.profile(zone.region).capacity_mm??FIELD_CAPACITY_MM))):0;
       case 'surface': return zone.area?zone.surface/zone.area:0;
       default: return zone[name];
     }
@@ -129,7 +156,7 @@ export function createGardenGame(spec,navigation,saved){
   function run(slot){
     const card=cards[slot];
     if(!card)return false;
-    zones[card-1].phase=clock;
+    zoneByNumber.get(card).phase=clock;
     return true;
   }
   function obstruction(pose,forward,reach,ignored=[]){
@@ -141,18 +168,14 @@ export function createGardenGame(spec,navigation,saved){
     return distance;
   }
   function aim(pose,shovelPlaced){
-    const forward=direction(pose),reach=2;
-    const wrench=spec.shovel,shovelBox=boxAt(wrench.position,[.22,.56,.22]);
-    const panelBox=boxAt(spec.programmer,[.20,.21,.10]);
-    const panel=intersects(panelBox,pose.eye,forward,reach);
-    const shovel=shovelPlaced?intersects(shovelBox,pose.eye,forward,reach):Infinity;
-    const nearest=Math.min(panel,shovel);
-    if(nearest===Infinity)return null;
-    const ignored=panel<=shovel?[]:wrench.members;
-    if(obstruction(pose,forward,reach,ignored)+.03<nearest)return null;
-    return panel<=shovel?'programmer':'shovel';
+    const targets=[{id:'programmer',position:spec.programmer,half:[.20,.21,.10]}];
+    if(shovelPlaced)targets.push({id:'shovel',position:spec.shovel.position,half:[.22,.56,.22],ignore:spec.shovel.members});
+    if(meter)targets.push({id:'water-meter',position:spec.water_meter.position,half:[.22,.22,.14]});
+    if(wheelbarrow)targets.push({id:'wheelbarrow',position:spec.wheelbarrow.position,half:[.46,.46,.60],ignore:[spec.wheelbarrow.part]});
+    return aimPropertyTarget(navigation,pose,targets);
   }
   function edit(pose,delta){
+    if(delta!==-1&&delta!==1)return 'Move one soil layer at a time.';
     const forward=direction(pose);
     if(forward[1]>=-.025)return 'Aim down at a soil block in the watering beds.';
     let hit=null,reach=2.7;
@@ -174,16 +197,23 @@ export function createGardenGame(spec,navigation,saved){
     if(delta>0&&x+radius>hit.minimum[0]&&x-radius<hit.maximum[0]&&
       z+radius>hit.minimum[1]&&z-radius<hit.maximum[1])
       return 'Step off the block before filling it.';
-    navigation.setTerrainHeight(hit.part,next*BLOCK_HEIGHT);
+    const soilVolume=hit.area*BLOCK_HEIGHT*1000;
+    if(wheelbarrow&&!wheelbarrow.exchange(-delta*soilVolume))
+      return delta>0?'The wheelbarrow is out of soil.':'The wheelbarrow is full.';
+    if(!navigation.setTerrainHeight(hit.part,next*BLOCK_HEIGHT)){
+      wheelbarrow?.exchange(delta*soilVolume);
+      return 'This block cannot be moved.';
+    }
     hit.layers=next;
     return delta>0?'Filled one soil layer.':'Dug one soil layer.';
   }
   function snapshot(){
     return {version:1,cards:[...cards],clock,zones:zones.map(({soil,surface,applied,runoff,phase})=>
       ({soil,surface,applied,runoff,phase})),blocks:Object.fromEntries(
-      [...tiles.values()].filter(tile=>tile.layers).map(tile=>[tile.part,tile.layers]))};
+      [...tiles.values()].filter(tile=>tile.layers).map(tile=>[tile.part,tile.layers])),
+      ...(meter?{meter:meter.snapshot()}:{}),...(wheelbarrow?{wheelbarrow:wheelbarrow.snapshot()}:{})};
   }
-  return {cards,zones,tiles,exchange,step,measure,run,aim,edit,snapshot};
+  return {cards,zones,tiles,zone:number=>zoneByNumber.get(number),meter,wheelbarrow,exchange,step,measure,run,aim,edit,snapshot};
 }
 
 export function createGardenPanel(game,onEdit){
@@ -222,8 +252,8 @@ export function createGardenPanel(game,onEdit){
     const seated=game.cards[Number(slot.value)];
     const name=metric.value,selected=metrics[name];
     const formatted=zone=>game.measure(zone,name).toFixed(name==='pressure'||name==='moisture'?0:2)+' '+selected.unit;
-    const zone=game.zones[seated-1];
-    const summary=zone?`Bed ${zone.id} · ${zone.flow?'Watering':'Waiting'} · ${formatted(zone)}`:'Slot empty';
+    const zone=game.zone(seated);
+    const summary=zone?`Bed ${zone.id} · ${zone.flow?'Watering':zone.waiting?'Waiting for supply':'Waiting'} · ${formatted(zone)}`:'Slot empty';
     if(reading.textContent!==summary)reading.textContent=summary;
     beds.forEach((button,i)=>{
       const zone=game.zones[i], value=game.measure(zone,name);
@@ -231,7 +261,7 @@ export function createGardenPanel(game,onEdit){
       button.setAttribute('aria-pressed',String(zone.id===(selectedBed??seated)));
       button.title=`Bed ${zone.id} · ${formatted(zone)}`;
     });
-    const bed=game.zones[(selectedBed??seated)-1];
+    const bed=game.zone(selectedBed??seated);
     if(bed){
       const index=game.cards.indexOf(bed.id);
       const text=`Bed ${bed.id} · ${selected.label} ${formatted(bed)} · ${index>=0?'Slot '+(index+1):'Card in tray'}`;
