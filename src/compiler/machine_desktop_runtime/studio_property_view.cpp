@@ -9057,13 +9057,17 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         scene.look((std::atan2(heading[2],heading[0])-walk.yaw)/walk.sensitivity,
                    (walk.pitch-std::asin(heading[1]))/walk.sensitivity);
         const auto photograph = [&](const std::filesystem::path& path) {
-            const auto old=matrix->output(VideoMatrix::shell_sink).sequence;
+            auto last_view=matrix->output(VideoMatrix::shell_sink).sequence;
+            int views{};
             for (int tick=0;tick<100;++tick) {
                 worker.submit({640.,360.,tick==0 ? 1. : 0.,0.});
                 map.idle(1./120.);
                 worker.poll_video(*matrix);
                 const auto view=matrix->output(VideoMatrix::shell_sink);
-                if (view.texture && view.feed==0 && view.sequence!=old && view.width==640 && view.height==360) {
+                if (view.texture && view.feed==0 && view.sequence!=last_view && view.width==640 && view.height==360) {
+                    last_view=view.sequence;
+                    // The double buffer may still hold frames from before the camera moved or the cable changed.
+                    if (++views<3) continue;
                     const Gl gl;
                     GLuint framebuffer{};
                     gl.GenFramebuffers(1,&framebuffer);
@@ -9082,8 +9086,17 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         if (!matrix->seat_tv_dvi(false) || matrix->output(tv).texture)
             throw std::runtime_error("The Lab TV's unplugged DVI did not clear the screen");
         const auto off=photograph({});
-        if (std::ranges::equal(on,off) || !matrix->seat_tv_dvi(true))
-            throw std::runtime_error("The rendered Lab TV did not respond to its DVI cable");
+        const auto on_bytes=std::as_bytes(std::span(on)), off_bytes=std::as_bytes(std::span(off));
+        int illuminated_pixels{};
+        for (int y=100;y<260;++y) for (int x=220;x<420;++x) {
+            const auto pixel=4*(y*640+x);
+            const auto green=std::to_integer<int>(on_bytes[pixel+1]);
+            const auto red=std::to_integer<int>(on_bytes[pixel]);
+            const auto unplugged=std::to_integer<int>(off_bytes[pixel+1]);
+            if (green>red+18 && green>unplugged+18) ++illuminated_pixels;
+        }
+        if (illuminated_pixels<6 || !matrix->seat_tv_dvi(true))
+            throw std::runtime_error("Slime lit "+std::to_string(illuminated_pixels)+" TV pixels in the Player view");
         report << "The Lab TV selector routed four Slime frames to its physical screen while the player "
                   "and Blueprint projector stayed on their own feeds. Unplugging cleared the TV, including "
                   "in the rendered Player view.\n";
