@@ -2722,8 +2722,8 @@ public:
         glEnable(GL_DEPTH_TEST);
         glClearColor(.018f,.032f,.044f,1.f);
         glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-        const Vec eye{.20,1.52,5.6}, direction=Vec{0.,1.35,0.}-eye;
-        const auto view=eye_view(eye,direction);
+        const Vec eye{.20,1.52,5.6};
+        const auto view=eye_view(eye,unit(Vec{0.,1.35,0.}-eye));
         const auto projection=camera_projection(double(SlimeGeometry::width)/SlimeGeometry::height,32.);
         auto& phong=renderer.phong;
         gl_.UseProgram(phong.id);
@@ -2731,11 +2731,17 @@ public:
         phong.matrix("uMVP",multiply(projection,view));
         phong.integer("uLinearOutput",0);
         phong.integer("uShadowEnabled",0);
+        phong.integer("uLiveFirstPoint",0);
         phong.scalar("uExposure",1.f);
-        const std::array<Light,2> lights{{
-            {{0.,0.,0.},{.75,1.,.90},{},1.7,{-1,-1}},
-            {{-1.1,2.7,2.7},{.43,.76,1.},{},12.,{}}}};
-        renderer.upload_lights(view,false,std::span(lights).first(1),std::span(lights).last(1),true);
+        // Slot 1 belongs to the house projector. Keep it dark and light the
+        // Slime shot from the camera side, independent of the house sun.
+        const std::array<Light,3> lights{{
+            {{0.,0.,0.},{.82,1.,.92},{},1.25,{-1,-1}},
+            {{0.,0.,0.},{0.,0.,0.},{},0.,{}},
+            {{1.6,1.5,2.6},{.48,.83,1.},{},14.,{}}}};
+        renderer.upload_lights(view,false,std::span(lights).first(2),std::span(lights).last(1),true);
+        const auto key=direction(view,unit(Vec{-.38,.28,1.}));
+        gl_.Uniform3f(phong.location("uStudioSunDirection"),float(key[0]),float(key[1]),float(key[2]));
         gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,1,0);
         phong.integer("uShadowEnabled",1);
         glBindTexture(GL_TEXTURE_BUFFER,GLuint(previous));
@@ -9009,9 +9015,23 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         gl.GenFramebuffers(1,&read);
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read);
         gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frame.texture,0);
-        read_camera(frame.width,frame.height,receipt.parent_path()/"slime-dvi.bmp");
+        const auto pixels=read_camera(frame.width,frame.height,receipt.parent_path()/"slime-dvi.bmp");
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
         gl.DeleteFramebuffers(1,&read);
+        const auto rgba=std::as_bytes(std::span(pixels));
+        unsigned widest{};
+        for (unsigned y=0;y<frame.height;++y) {
+            unsigned lit{};
+            for (unsigned x=0;x<frame.width;++x) {
+                const auto pixel=4*(y*frame.width+x);
+                const auto red=std::to_integer<int>(rgba[pixel]);
+                const auto green=std::to_integer<int>(rgba[pixel+1]);
+                if (green>70 && green>red+12) ++lit;
+            }
+            widest=std::max(widest,lit);
+        }
+        if (widest<16) throw std::runtime_error("Slime DVI rendered only "+std::to_string(widest)+" lit pixels across");
+        report << "The lit Slime body spanned " << widest << " pixels across the DVI image.\n";
         if (!matrix->seat_slime_dvi(false)) throw std::runtime_error("Slime DVI did not disconnect");
         for (int tick=0;tick<8;++tick) {
             map.idle(1./120.);
@@ -9087,19 +9107,23 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             throw std::runtime_error("The Lab TV's unplugged DVI did not clear the screen");
         const auto off=photograph({});
         const auto on_bytes=std::as_bytes(std::span(on)), off_bytes=std::as_bytes(std::span(off));
-        int illuminated_pixels{};
-        for (int y=100;y<260;++y) for (int x=220;x<420;++x) {
-            const auto pixel=4*(y*640+x);
-            const auto green=std::to_integer<int>(on_bytes[pixel+1]);
-            const auto red=std::to_integer<int>(on_bytes[pixel]);
-            const auto unplugged=std::to_integer<int>(off_bytes[pixel+1]);
-            if (green>red+18 && green>unplugged+18) ++illuminated_pixels;
+        int widest_tv_row{};
+        for (int y=100;y<260;++y) {
+            int lit{};
+            for (int x=220;x<420;++x) {
+                const auto pixel=4*(y*640+x);
+                const auto green=std::to_integer<int>(on_bytes[pixel+1]);
+                const auto red=std::to_integer<int>(on_bytes[pixel]);
+                const auto unplugged=std::to_integer<int>(off_bytes[pixel+1]);
+                if (green>red+18 && green>unplugged+18) ++lit;
+            }
+            widest_tv_row=std::max(widest_tv_row,lit);
         }
-        if (illuminated_pixels<6 || !matrix->seat_tv_dvi(true))
-            throw std::runtime_error("Slime lit "+std::to_string(illuminated_pixels)+" TV pixels in the Player view");
+        if (widest_tv_row<4 || !matrix->seat_tv_dvi(true))
+            throw std::runtime_error("Slime lit only "+std::to_string(widest_tv_row)+" TV pixels across in the Player view");
         report << "The Lab TV selector routed four Slime frames to its physical screen while the player "
                   "and Blueprint projector stayed on their own feeds. Unplugging cleared the TV, including "
-                  "in the rendered Player view.\n";
+                  "in the rendered Player view, where the lit body spanned " << widest_tv_row << " pixels across.\n";
     }
     report << "Both routes used resident GPU textures. The SDL blit used ready frames without a producer fence wait.\n";
 }
