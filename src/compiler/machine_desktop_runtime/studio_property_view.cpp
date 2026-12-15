@@ -10219,8 +10219,11 @@ void verify_wall_construction(Scene& scene,const std::filesystem::path& receipt,
         !scene.use_construction(editions) || scene.wall_press.process)
         throw std::runtime_error("Assembly accepted the wall sheet in place of a screwdriver");
     const auto driver=std::ranges::find(scene.inventory_parts,true,&InventoryPart::tool);
-    if (driver==scene.inventory_parts.end() || !map.equip_inventory_item(driver-scene.inventory_parts.begin()) ||
-        !scene.use_construction(editions) || !scene.construction_building)
+    if (driver==scene.inventory_parts.end()) throw std::runtime_error("The construction check needs a Phillips driver");
+    const auto driver_id=std::size_t(driver-scene.inventory_parts.begin());
+    if ((!map.inventory_carried_here(driver_id) && map.use_inventory_part(driver_id)!=1) || !map.equip_inventory_item(driver_id))
+        throw std::runtime_error("Could not pick up and equip the Phillips driver");
+    if (!scene.use_construction(editions) || !scene.construction_building)
         throw std::runtime_error("The equipped screwdriver did not start an ordinary wall rebuild: "+scene.inventory_feedback);
     const auto deadline=SDL_GetTicks()+900000;
     while (scene.wall_press.process && scene.wall_press.ready.empty() && SDL_GetTicks()<deadline) {
