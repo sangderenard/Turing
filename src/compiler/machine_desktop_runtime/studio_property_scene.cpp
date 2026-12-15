@@ -1618,7 +1618,7 @@ std::optional<std::size_t> Scene::aimed_inventory_part() const {
         if (!part.tool && !part.portable_bounds && facing >= -.12) continue;
         auto center = part.bench_parent
             ? part.center + (*inventory_workbench - inventory_parts[*part.bench_parent].rest_origin)
-            : owners[i] ? part.center : point(world.poses.at(part.pose),part.center);
+            : (owners[i] || !part.chip_board.empty()) ? part.center : point(world.poses.at(part.pose),part.center);
         if (const auto& mount = part.knob_mount) {
             if (mount->fitting) center = point(world.poses.at(mount->fitting),part.center);
             const auto cap = installed[i];
@@ -2065,6 +2065,8 @@ bool Scene::use_inventory_part(bool precise) {
             inventory_feedback = part.label + " carried";
         } else if (part.cover) {
             inventory_feedback = part.booklet ? "Case cover open · Table booklet inside" : "Case cover removed";
+        } else if (!part.chip_board.empty()) {
+            inventory_feedback = "Program card removed";
         } else if (part.panel_cover) {
             inventory_feedback = part.label + " removed";
         } else if (part.knob_mount) {

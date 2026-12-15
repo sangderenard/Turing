@@ -8798,10 +8798,12 @@ void verify_weather(Scene& scene,const std::filesystem::path& receipt,bool resto
         const auto seat=std::ranges::find(scene.inventory_parts,board,&InventoryPart::chip_board);
         if (board!=weather.boards[board_index] || seat==scene.inventory_parts.end())
             throw std::runtime_error("The fabricated weather card has no matching roof socket");
-        aim(point(scene.walking().poses[seat->pose],seat->center));
-        if (!map.equip_inventory_item(item) || !scene.use_inventory_part(true))
-            throw std::runtime_error("Cannot install a fabricated weather card on the roof");
+        aim(seat->center);
+        if (!map.equip_inventory_item(item) || scene.aimed_inventory_part()!=std::size_t(seat-scene.inventory_parts.begin()) ||
+            !scene.use_inventory_part(true))
+            throw std::runtime_error("Cannot install a fabricated weather card on the roof: "+scene.inventory_feedback);
         scene.move_doors(0.);
+        if (!map.socket_card_active(board)) throw std::runtime_error("The roof socket did not run its installed card");
         scene.step_weather(.25);
     };
     mount("Roof cloud card",0);
