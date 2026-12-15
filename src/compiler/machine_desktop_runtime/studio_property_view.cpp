@@ -11610,7 +11610,18 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                 if (resume->quit) return 0;
             }
             if (commissioning) {
-                studio::verify_aquarium_commission(scene,receipt,editions,reload);
+                const std::string_view check=std::getenv("NODUS_VERIFY_COMMISSION_AQUARIUM");
+                if (check.starts_with("reopen=")) {
+                    // Recheck teardown and handover independently after a completed authoring job.
+                    const auto target=studio::wall_edition(editions,editions/std::filesystem::u8path(check.substr(7)));
+                    if (!scene.pond_terrain || !scene.pond_terrain->open || scene.pond_terrain->spoil<=0. ||
+                        !scene.map_machine || !scene.map_machine->room_edit_card_ready() ||
+                        !std::ranges::all_of(scene.pond_structure_cards,[&](const auto& board) {
+                            return scene.map_machine->socket_card_active(board);
+                        })) throw std::runtime_error("The previous scene lost excavation work or commissioned cards");
+                    std::ofstream(receipt)<<"Reopening a generated edition from the excavated scene with all three cards.\n";
+                    reload=studio::wall_press_reload(scene,target,true);
+                } else studio::verify_aquarium_commission(scene,receipt,editions,reload);
                 return 0;
             }
             if (verify_press) {
