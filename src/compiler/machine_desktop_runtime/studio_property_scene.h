@@ -706,6 +706,8 @@ struct Scene {
     bool aimed_fabricator_output() const;
     bool aimed_office_catalogue() const;
     bool aimed_office_computer() const;
+    bool aimed_office_tower() const;
+    std::optional<Vec> office_tower;
     std::optional<std::size_t> aimed_stock_rack() const;
     std::string order_office_part(std::string_view key, int quantity);
     std::string load_office_parcel(const OfficeStock::Entry& stock);

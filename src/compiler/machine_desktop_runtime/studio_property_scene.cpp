@@ -669,6 +669,9 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (!row || stock.mail >= inventory_parts.size() || !inventory_parts[stock.mail].output_bin)
                 throw std::runtime_error("Invalid office mail tray");
         }
+        else if (key == "office_tower") {
+            if (!(row >> office_tower.emplace())) throw std::runtime_error("Invalid office CPU tower placement");
+        }
         else if (key == "office_computer") {
             if (!office_stock || !(row >> office_stock->computer.emplace()))
                 throw std::runtime_error("The office computer has no stock catalogue");
@@ -2656,6 +2659,10 @@ bool Scene::aimed_circuit_sketchbook() const {
 bool Scene::aimed_office_catalogue() const {
     return office_stock && map_machine && map_machine->has_office_stock() &&
         aimed_workbench_surface(walking(),heading(),office_stock->catalogue,.11);
+}
+
+bool Scene::aimed_office_tower() const {
+    return map_machine && aimed_workbench_surface(walking(),heading(),office_tower,.115);
 }
 
 bool Scene::aimed_office_computer() const {

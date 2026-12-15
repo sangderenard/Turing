@@ -5849,6 +5849,26 @@ bool MapMachine::tone_powered(const std::string& owner) const {
            (!supply || supply->branch=="studio-lighting" || supply->secondary_v>=8.);
 }
 
+void MapMachine::observe_office_timing(NodusHeadlessGraph* graph) {
+    if (graph==office_timing_graph_) return;
+    if (office_timing_graph_) {
+        const auto power=power_timing_.find(office_timing_graph_);
+        nodus_headless_set_module_timing_enabled(office_timing_graph_,power!=power_timing_.end() && power->second);
+    }
+    office_timing_graph_=graph;
+    if (graph) nodus_headless_set_module_timing_enabled(graph,1);
+}
+
+std::optional<std::size_t> MapMachine::table_field_bytes(NodusHeadlessGraph* graph, int module) const {
+    int32_t size{};
+    nodus_headless_get_module_class(graph,module,nullptr,0,&size);
+    if (size<=1) return std::nullopt;
+    std::string schema(static_cast<std::size_t>(size),'\0');
+    if (!nodus_headless_get_module_class(graph,module,schema.data(),size,&size)) return std::nullopt;
+    schema.pop_back();
+    return power_field_bytes(graph,module,schema);
+}
+
 void MapMachine::sample_house_power() {
     if (!house_power_ || !house_power_->ready()) return;
     const auto owners=inventory_owners();
@@ -5900,7 +5920,8 @@ void MapMachine::sample_house_power() {
     for (const auto& [room,metrics]:readings) house_power_->sample_transformer(room,metrics[0],metrics[1]);
     for (const auto& [graph,enabled]:samples) {
         bool& timing=power_timing_[graph];
-        if (timing!=enabled && nodus_headless_set_module_timing_enabled(graph,enabled)) timing=enabled;
+        if (timing!=enabled && nodus_headless_set_module_timing_enabled(graph,enabled || graph==office_timing_graph_))
+            timing=enabled;
     }
 }
 

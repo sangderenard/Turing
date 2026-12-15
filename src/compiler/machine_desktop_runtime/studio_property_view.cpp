@@ -2,6 +2,7 @@
 #include "studio_blueprint_machine.h"
 #include "studio_map_machine.h"
 #include "studio_property_scene.h"
+#include "studio_route_trace.h"
 #include "studio_view_rack.h"
 #include "tensor_state_library_tool.h"
 #include "thread_manager.h"
@@ -5022,6 +5023,18 @@ public:
           outlet_(id_.starts_with("outlet/")), handheld_(handheld) { paint(); }
 
     void key(SDL_Scancode key) {
+        if (id_=="meter" && key==SDL_SCANCODE_G) {
+            graph_=!graph_;
+            paint();
+            return;
+        }
+        if (graph_) {
+            const auto count=int(power_.panels().size());
+            if (key==SDL_SCANCODE_UP) graph_panel_=std::max(0,graph_panel_-1);
+            if (key==SDL_SCANCODE_DOWN) graph_panel_=std::min(std::max(0,count-1),graph_panel_+1);
+            paint();
+            return;
+        }
         if (auto* unit=power_.transformer(id_)) {
             if (key==SDL_SCANCODE_C) power_.transformer_card(*unit);
             if (key==SDL_SCANCODE_T) power_.transformer_timing(*unit);
@@ -5079,6 +5092,7 @@ public:
 
     void paint() {
         last_paint_=SDL_GetTicks();
+        if (graph_) { paint_graph(); return; }
         constexpr SDL_Color paper{232,237,236,255}, ink{20,38,42,255}, line{204,217,218,255},
                             accent{26,83,81,255}, trip{140,47,31,255};
         auto* canvas=sheet_.canvas();
@@ -5117,7 +5131,7 @@ public:
                 "    $"+fmt(power_.read("contract_rate"),2)+" / kWh",2,ink);
             text_at(canvas,42,540,"Surplus after charging and local loads only",2,accent);
             text_at(canvas,42,630,signed_on?"N  Suspend contract":"N  Accept contract    +/-  Rate per kWh",2,ink);
-            text_at(canvas,42,682,"U  Switch utility service    Esc  Close",2,ink);
+            text_at(canvas,42,682,"U  Switch utility    G  Power graph    Esc  Close",2,ink);
         } else if (id_=="generator") {
             const std::array<std::string_view,3> modes{"OFF","RUN","AUTO"};
             const auto mode=modes.at(static_cast<std::size_t>(power_.read("gen_mode")));
@@ -5220,6 +5234,82 @@ public:
         sheet_.upload();
     }
 private:
+    bool graph_{};
+    int graph_panel_{};
+
+    void paint_graph() {
+        constexpr SDL_Color bg{18,31,40,255}, ink{227,241,247,255}, quiet{164,204,221,255},
+            utility{102,188,249,255}, backed{120,230,168,255}, off{149,163,173,255},
+            trip{246,135,117,255}, card{31,54,66,255};
+        const auto number=[](double n) {
+            std::ostringstream out;
+            out << std::fixed << std::setprecision(1) << n;
+            return out.str();
+        };
+        auto* canvas=sheet_.canvas();
+        color(canvas,bg);
+        SDL_RenderClear(canvas);
+        text_at(canvas,24,25,"UTILITY METER   /   POWER GRAPH",2.f,ink);
+        text_at(canvas,24,63,"G Meter    Up/Down Select panel    Esc Close",1.f,quiet);
+        box(canvas,24,125,245,66,card);
+        text_at(canvas,37,138,"UTILITY",1.3f,utility);
+        text_at(canvas,37,161,number(power_.read("mains_v"))+" V    "+number(power_.read("utility_w"))+" W",1.f,ink);
+        box(canvas,24,223,245,69,card);
+        const auto source=int(power_.read("source"));
+        constexpr std::array names{"Utility","Generator","Battery inverter","Off"};
+        const auto source_label=source>=0 && source<int(names.size()) ? names[source] : "Off";
+        text_at(canvas,37,236,"BACKED   "+std::string(source_label),1.2f,backed);
+        text_at(canvas,37,261,number(power_.read("panel_v"))+" V",1.f,ink);
+        box(canvas,24,323,245,44,card);
+        text_at(canvas,37,339,"OPEN OR UNPOWERED",1.f,off);
+        if (power_.read("export_w")>0.)
+            text_at(canvas,37,389,number(power_.read("export_w"))+" W exported",1.f,utility);
+        text_at(canvas,319,95,"FEEDERS AND PANELS",1.15f,quiet);
+        text_at(canvas,689,95,"BRANCHES ON SELECTED PANEL",1.15f,quiet);
+        int index=0;
+        for (const auto& [id,panel] : power_.panels()) {
+            const auto feeder=std::ranges::find(power_.feeders(),id,&HousePower::Feeder::panel);
+            const auto breaker=std::ranges::find(power_.branches(),id,&HousePower::Breaker::panel);
+            const auto supply=feeder!=power_.feeders().end() ? feeder->source :
+                breaker!=power_.branches().end() ? power_.supply(breaker->feeder) : HousePower::Supply::off;
+            const bool is_backed=supply==HousePower::Supply::battery;
+            const double source_v=power_.read(is_backed ? "panel_v" : "mains_v");
+            const bool live=supply!=HousePower::Supply::off && source_v>0. && panel.closed && !panel.tripped &&
+                (panel.service_only || power_.transfer_closed());
+            const auto tone=live ? (is_backed ? backed : utility) : (panel.tripped ? trip : off);
+            const float y=124.f+68.f*index;
+            const float source_y=supply==HousePower::Supply::off ? 345.f : is_backed ? 257.f : 158.f;
+            color(canvas,tone);
+            SDL_RenderLine(canvas,269,source_y,316,y+27);
+            box(canvas,316,y,320,55,index==graph_panel_ ? SDL_Color{51,81,94,255} : card);
+            box(canvas,316,y,4,55,tone);
+            text_at(canvas,330,y+8,panel.label.substr(0,35),1.f,ink);
+            std::string reading=live ? number(source_v-(feeder!=power_.feeders().end() ? feeder->drop_v : 0.))+" V" :
+                panel.tripped ? "Tripped" : "Unpowered";
+            if (feeder!=power_.feeders().end()) reading+="    "+number(feeder->amps)+" A";
+            text_at(canvas,330,y+30,reading,1.f,tone);
+            if (index++!=graph_panel_) continue;
+            color(canvas,tone);
+            SDL_RenderLine(canvas,636,y+27,681,y+27);
+            int branch_row=0;
+            for (const auto& branch : power_.branches()) {
+                if (branch.panel!=id) continue;
+                const float by=124.f+41.f*branch_row++;
+                if (by>666.f) {
+                    text_at(canvas,689,683,"Open the panel for more branches",1.f,quiet);
+                    break;
+                }
+                const auto branch_tone=branch.tripped || branch.ground_open ? trip : branch.volts>0. ? tone : off;
+                box(canvas,689,by,315,35,card);
+                box(canvas,689,by,3,35,branch_tone);
+                text_at(canvas,699,by+3,branch.label.substr(0,36),1.f,ink);
+                text_at(canvas,699,by+19,number(branch.volts)+" V    "+number(branch.amps)+" A    "+
+                    number(branch.volts*branch.active_a)+" W",1.f,branch_tone);
+            }
+        }
+        sheet_.upload();
+    }
+
     static void led(SDL_Renderer* canvas,const std::string& digits) {
         static constexpr std::string_view segments[]={"abcdef","bc","abdeg","abcdg","bcfg",
             "acdfg","acdefg","abc","abcdefg","abcdfg"};
@@ -5249,19 +5339,38 @@ private:
 
 class HouseClockPage {
 public:
-    explicit HouseClockPage(const Scene& scene) : scene_(scene) {
+    explicit HouseClockPage(const Scene& scene,bool tower=false) : scene_(scene), tower_(tower) {
         collect(scene.map_machine->house_graph(),"House canvas",0);
+        if (tower_) analysis_=Analysis::graph;
+        update_observation();
         if (!canvases_.empty()) paint();
     }
+    ~HouseClockPage() { if (tower_) scene_.map_machine->observe_office_timing(nullptr); }
+    void visual() { if (!tower_) analysis(analysis_==Analysis::graph ? Analysis::none : Analysis::graph); }
+
     void select(int offset) {
         if (canvases_.empty()) return;
         selected_ = std::clamp(selected_+offset,0,int(canvases_.size())-1);
         module_ = 0;
+        selected_edge_ = 0;
+        if (analysis_!=Analysis::graph) trace_.reset();
         first_row_ = 0;
+        update_observation();
         paint();
     }
     void table(int offset) {
         if (canvases_.empty()) return;
+        if (analysis_==Analysis::none && trace_) {
+            trace_row_ = std::clamp(trace_row_+offset,0,std::max(0,int(trace_->hops().size())-1));
+            paint();
+            return;
+        }
+        if (analysis_==Analysis::none && edge_list_) {
+            const auto count=nodus_headless_get_edge_count(canvases_[selected_].graph);
+            selected_edge_ = std::clamp(selected_edge_+offset,0,std::max(0,count-1));
+            paint();
+            return;
+        }
         const auto count=nodus_headless_get_module_count(canvases_[selected_].graph);
         if (count <= 0) return;
         module_ = ((module_+offset)%count+count)%count;
@@ -5269,12 +5378,13 @@ public:
         paint();
     }
     void rows() {
+        if (analysis_!=Analysis::none || edge_list_ || trace_) return;
         inspect_rows_ = !inspect_rows_;
         first_row_ = 0;
         paint();
     }
     void execution_mode(int mode) {
-        if (canvases_.empty()) return;
+        if (canvases_.empty() || tower_ || (analysis_==Analysis::none && (edge_list_ || trace_))) return;
         auto* graph=canvases_[selected_].graph;
         constexpr std::array actions{GP_CANVAS_ACTION_MODULE_EXEC_SEQUENTIAL,GP_CANVAS_ACTION_MODULE_EXEC_POOLED,
                                      GP_CANVAS_ACTION_MODULE_EXEC_SLIP,GP_CANVAS_ACTION_MODULE_EXEC_FREE};
@@ -5286,12 +5396,33 @@ public:
         paint();
     }
     void cadence(int step) {
-        if (canvases_.empty()) return;
+        if (canvases_.empty() || tower_ || (analysis_==Analysis::none && (edge_list_ || trace_))) return;
         auto* canvas=nodus_headless_canvas_context(canvases_[selected_].graph);
         int skip{};
         if (!gp_canvas_get_module_exec_skip_count(canvas,module_,&skip)) return;
         const auto next=std::clamp<int64_t>(int64_t(skip)+step,0,std::numeric_limits<int>::max());
         if (gp_canvas_set_module_exec_skip_count(canvas,module_,int(next))) paint();
+    }
+    void edges() {
+        if (tower_) return;
+        trace_.reset();
+        edge_list_=analysis_!=Analysis::none || !edge_list_;
+        analysis(Analysis::none);
+    }
+    void trace() {
+        if (canvases_.empty() || tower_) return;
+        if (trace_) trace_.reset();
+        else {
+            auto* graph=canvases_[selected_].graph;
+            const bool edge=analysis_==Analysis::none && edge_list_;
+            if (edge && nodus_headless_get_edge_count(graph)<=selected_edge_) return;
+            trace_=std::make_unique<RouteTrace>(scene_.map_machine->house_graph(),graph,
+                edge ? selected_edge_ : module_,edge);
+            trace_row_=0;
+            trace_valid_=true;
+            next_sample_=0;
+        }
+        paint();
     }
     void mouse(const SDL_Event& event,int width,int height) {
         if (canvases_.empty() || width <= 0 || height <= 0) return;
@@ -5307,11 +5438,33 @@ public:
         } else return;
         x = float((x-left)/scale);
         y = float((y-top)/scale);
+        if (event.type==SDL_EVENT_MOUSE_BUTTON_UP && event.button.button==SDL_BUTTON_LEFT && y>=56 && y<=81) {
+            if (x>=832 && x<=1006) visual();
+            return;
+        }
+        if (analysis_!=Analysis::none && y>=header) {
+            if (event.type==SDL_EVENT_MOUSE_WHEEL) table(-int(std::round(scroll)));
+            else if (event.button.button==SDL_BUTTON_LEFT) {
+                const SDL_FPoint cursor{x,y};
+                for (const auto& [id,bounds] : graph_hits_) {
+                    if (!SDL_PointInRectFloat(&cursor,&bounds)) continue;
+                    module_=id;
+                    paint();
+                    break;
+                }
+            }
+            return;
+        }
         if (y > 19 && y < 50 && event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
             if (x > 889 && x < 945) select(-1);
             if (x >= 945 && x < 1005) select(1);
+        } else if ((edge_list_ || trace_) && y>=trace_top && y<trace_top+trace_rows*trace_stride &&
+                   event.type==SDL_EVENT_MOUSE_BUTTON_UP && event.button.button==SDL_BUTTON_LEFT) {
+            const auto row=static_cast<int>((y-trace_top)/trace_stride);
+            table(trace_first()+row-(trace_ ? trace_row_ : selected_edge_));
         } else if (event.type == SDL_EVENT_MOUSE_WHEEL &&
                    x >= 0 && x < raster_width && y >= header && y < PageSurface::height) {
+            if (edge_list_ || trace_) { table(-int(std::round(scroll))); return; }
             if (inspect_rows_) {
                 constexpr int visible = 21;
                 const auto count = nodus_headless_get_module_row_count(canvases_[selected_].graph,module_);
@@ -5320,18 +5473,286 @@ public:
             paint();
         }
     }
-    void present(int width,int height) const { sheet_.present(width,height); }
+    void present(int width,int height) {
+        const auto now=SDL_GetTicksNS();
+        if ((trace_ || analysis_!=Analysis::none) && now>=next_sample_) {
+            refresh(now);
+        }
+        sheet_.present(width,height);
+    }
     std::size_t canvas_count() const { return canvases_.size(); }
+    void refresh(Uint64 now) {
+        if (trace_ && trace_valid_) trace_valid_=trace_->sample();
+        if (tower_ && !canvases_.empty()) sample_timing(now);
+        next_sample_=now+500'000'000;
+        paint();
+    }
+    bool observed_memory() const {
+        return std::ranges::any_of(work_,[](const auto& sample) { return sample.bytes.value_or(0)>0; });
+    }
+    bool observed_work() const {
+        return std::ranges::any_of(work_,[](const auto& sample) {
+            return sample.duty && *sample.duty>0.;
+        });
+    }
 
 private:
     static constexpr int header=87, raster_width=PageSurface::width, raster_height=PageSurface::height-header;
     struct Entry { NodusHeadlessGraph* graph; std::string title; };
+    enum class Analysis { none, graph };
+    struct WorkSample {
+        Uint64 time{};
+        std::uint64_t runs{};
+        double wall{};
+        std::optional<double> duty, runs_per_second;
+        std::array<std::optional<double>,24> history{};
+        std::optional<std::size_t> bytes;
+    };
     const Scene& scene_;
     std::vector<Entry> canvases_;
     std::vector<uint8_t> pixels_=std::vector<uint8_t>(raster_width*raster_height*4);
     PageSurface sheet_;
     int selected_{},module_{},first_row_{};
-    bool inspect_rows_{};
+    bool inspect_rows_{}, edge_list_{}, trace_valid_{true};
+    int selected_edge_{},trace_row_{};
+    Uint64 next_sample_{};
+    std::unique_ptr<RouteTrace> trace_;
+    Analysis analysis_{Analysis::none};
+    std::vector<WorkSample> work_;
+    std::vector<std::pair<int,SDL_FRect>> graph_hits_;
+    bool tower_{};
+    static constexpr int trace_top=114,trace_rows=10,trace_stride=51;
+
+    void analysis(Analysis view) {
+        analysis_=view;
+        update_observation();
+        paint();
+    }
+
+    void update_observation() {
+        next_sample_=0;
+        if (!tower_ || canvases_.empty()) return;
+        auto* graph=canvases_[selected_].graph;
+        scene_.map_machine->observe_office_timing(graph);
+        work_.clear();
+        sample_timing(SDL_GetTicksNS());
+    }
+
+    void sample_timing(Uint64 now) {
+        auto* graph=canvases_[selected_].graph;
+        work_.resize(nodus_headless_get_module_count(graph));
+        for (int i=0;i<int(work_.size());++i) {
+            auto& sample=work_[i];
+            sample.bytes=scene_.map_machine->table_field_bytes(graph,i);
+            std::uint64_t runs{};
+            double wall{};
+            const bool measured=nodus_headless_get_module_timing(graph,i,&runs,&wall);
+            sample.duty.reset();
+            sample.runs_per_second.reset();
+            if (measured && sample.time && now>sample.time && wall>=sample.wall && runs>=sample.runs) {
+                const auto seconds=double(now-sample.time)*1.e-9;
+                sample.duty=(wall-sample.wall)/seconds;
+                sample.runs_per_second=double(runs-sample.runs)/seconds;
+            }
+            sample.time=measured ? now : 0;
+            sample.wall=wall;
+            sample.runs=runs;
+            std::move(sample.history.begin()+1,sample.history.end(),sample.history.begin());
+            sample.history.back()=sample.duty;
+        }
+    }
+
+    int trace_first() const {
+        const int count=trace_ ? int(trace_->hops().size()) :
+            nodus_headless_get_edge_count(canvases_[selected_].graph);
+        const int current=trace_ ? trace_row_ : selected_edge_;
+        return std::clamp(current-trace_rows+1,0,std::max(0,count-trace_rows));
+    }
+
+    static std::string trim(std::string text,std::size_t length) {
+        return text.size()>length ? "..."+text.substr(text.size()-length+3) : text;
+    }
+
+    static std::string mode_name(int mode) {
+        constexpr std::array names{"Sequential","Pooled","Slip","Free"};
+        return mode>=0 && mode<int(names.size()) ? names[mode] : "Inherit";
+    }
+
+    static std::string rate(std::optional<double> value) {
+        if (!value) return "--";
+        std::ostringstream out;
+        out << std::fixed << std::setprecision(1) << *value;
+        return out.str();
+    }
+
+    void analysis_buttons(SDL_Renderer* canvas) const {
+        if (tower_) {
+            box(canvas,0,52,1024,32,{18,31,40,255});
+            text_at(canvas,18,60,"PgUp/PgDn Canvas    Click a table or use Up/Down    Esc Close",1.f,{164,204,221,255});
+            return;
+        }
+        box(canvas,832,56,174,24,analysis_==Analysis::graph ? SDL_Color{39,85,103,255} : SDL_Color{28,56,68,255});
+        text_at(canvas,844,62,analysis_==Analysis::graph ? "V  CLOSE GRAPH" : "V  TIMING GRAPH",1.f,{227,241,247,255});
+    }
+
+    void paint_graph(SDL_Renderer* canvas,NodusHeadlessGraph* graph) {
+        constexpr SDL_Color ink{227,241,247,255}, quiet{164,204,221,255}, amber{255,181,89,255},
+            blue{106,183,255,255}, active{118,238,174,255}, dim{83,127,148,255}, panel{27,49,61,255};
+        constexpr std::array<SDL_Color,5> modes{{{238,165,103,255},{105,173,254,255},
+            {200,153,244,255},{103,216,177,255},{146,165,175,255}}};
+        graph_hits_.clear();
+        std::vector<GP_CanvasModuleDesc> nodes(nodus_headless_get_module_count(graph));
+        if (nodes.empty()) {
+            text_at(canvas,24,106,"No tables on this canvas",1.25f,quiet);
+            return;
+        }
+        SDL_FRect extent{};
+        for (int i=0;i<int(nodes.size());++i) {
+            auto& node=nodes[i];
+            if (!nodus_headless_get_module_desc(graph,i,&node)) continue;
+            const SDL_FRect bounds{float(node.x),float(node.y),float(node.w),float(node.h)};
+            if (SDL_RectEmptyFloat(&extent)) extent=bounds;
+            else SDL_GetRectUnionFloat(&extent,&bounds,&extent);
+        }
+        const float scale=std::min(652.f/std::max(1.f,extent.w),508.f/std::max(1.f,extent.h));
+        std::vector<SDL_FRect> bounds;
+        for (const auto& node : nodes) {
+            bounds.push_back({24.f+(float(node.x)-extent.x)*scale,124.f+(float(node.y)-extent.y)*scale,
+                              float(node.w)*scale,float(node.h)*scale});
+        }
+        std::map<int,const RouteTrace::Hop*> hops;
+        if (trace_ && trace_valid_)
+            for (const auto& hop : trace_->hops())
+                if (hop.graph==graph) hops.emplace(hop.edge,&hop);
+        for (int i=0;i<nodus_headless_get_edge_count(graph);++i) {
+            GP_CanvasEdgeDesc edge{};
+            int type{};
+            if (!nodus_headless_get_edge(graph,i,&edge,&type) ||
+                edge.a_module<0 || edge.b_module<0 ||
+                edge.a_module>=int(bounds.size()) || edge.b_module>=int(bounds.size())) continue;
+            const auto& a=bounds[edge.a_module];
+            const auto& b=bounds[edge.b_module];
+            const auto hop=hops.find(i);
+            auto tone=trace_ ? SDL_Color{51,76,91,255} : dim;
+            if (hop!=hops.end())
+                tone=hop->second->writes_per_second.value_or(0.)>0. ? active : quiet;
+            color(canvas,tone);
+            SDL_RenderLine(canvas,a.x+a.w*.5f,a.y+a.h*.5f,b.x+b.w*.5f,b.y+b.h*.5f);
+            if (hop!=hops.end())
+                dot_at(canvas,(a.x+a.w*.5f+b.x+b.w*.5f)*.5f,(a.y+a.h*.5f+b.y+b.h*.5f)*.5f,2,tone);
+        }
+        for (int i=0;i<int(bounds.size());++i) {
+            const auto& b=bounds[i];
+            if (SDL_RectEmptyFloat(&b)) continue;
+            graph_hits_.emplace_back(i,b);
+            int mode{-1};
+            nodus_headless_get_module_exec_mode(graph,i,&mode);
+            const auto tint=modes[mode>=0 && mode<4 ? mode : 4];
+            box(canvas,b.x,b.y,b.w,b.h,i==module_ ? SDL_Color{48,81,97,255} : panel);
+            box(canvas,b.x,b.y,std::min(b.w,4.f),b.h,tint);
+            if (b.w>=48.f && b.h>=11.f) {
+                const auto length=static_cast<std::size_t>((b.w-9.f)/8.f);
+                text_at(canvas,b.x+6,b.y+2,trim(nodes[i].label,length),1.f,ink);
+            }
+        }
+        box(canvas,702,100,304,560,panel);
+        const int module=std::clamp(module_,0,int(nodes.size())-1);
+        text_at(canvas,719,119,trim(nodes[module].label,33),1.f,ink);
+        int mode{-1}, skip{};
+        nodus_headless_get_module_exec_mode(graph,module,&mode);
+        gp_canvas_get_module_exec_skip_count(nodus_headless_canvas_context(graph),module,&skip);
+        text_at(canvas,719,145,mode_name(mode)+"    Cadence 1 / "+std::to_string(int64_t(skip)+1),1.f,quiet);
+        if (tower_ && module<int(work_.size())) {
+            const auto& sample=work_[module];
+            text_at(canvas,719,204,"PROCESSOR ACTIVITY",1.35f,amber);
+            text_at(canvas,719,232,sample.duty ? rate(*sample.duty*1000.)+" ms wall time / s" : "Collecting table wall time",1.f,ink);
+            text_at(canvas,719,253,rate(sample.runs_per_second)+" runs / s",1.f,quiet);
+            box(canvas,719,274,270,87,{18,31,40,255});
+            const auto peak=std::accumulate(sample.history.begin(),sample.history.end(),1.,
+                [](double v,const auto& entry) { return std::max(v,entry.value_or(0.)); });
+            color(canvas,amber);
+            for (std::size_t i=1;i<sample.history.size();++i) {
+                if (!sample.history[i-1] || !sample.history[i]) continue;
+                SDL_RenderLine(canvas,725.f+11.f*float(i-1),351.f-68.f*float(*sample.history[i-1]/peak),
+                                      725.f+11.f*float(i),351.f-68.f*float(*sample.history[i]/peak));
+            }
+            text_at(canvas,719,372,"Last 12 s   /   "+rate(peak*1000.)+" ms/s scale",1.f,quiet);
+            text_at(canvas,719,437,"RETAINED BOARD MEMORY",1.35f,blue);
+            if (sample.bytes) {
+                const auto max_bytes=std::accumulate(work_.begin(),work_.end(),std::size_t{1},
+                    [](std::size_t biggest,const auto& entry) { return std::max(biggest,entry.bytes.value_or(0)); });
+                box(canvas,719,485,270,13,{18,31,40,255});
+                box(canvas,719,485,270.f*float(double(*sample.bytes)/double(max_bytes)),13,blue);
+                text_at(canvas,719,465,rate(double(*sample.bytes)/1024.)+" KiB of numeric fields",1.f,ink);
+                text_at(canvas,719,515,"Bar scale   "+rate(double(max_bytes)/1024.)+" KiB",1.f,quiet);
+            } else text_at(canvas,719,466,"No compiled table class reported",1.f,quiet);
+            text_at(canvas,719,558,"Contract fields only",1.f,quiet);
+        } else {
+            text_at(canvas,719,210,"EXECUTION MODES",1.3f,quiet);
+            for (int i=0;i<int(modes.size());++i) {
+                const float y=243.f+24.f*i;
+                box(canvas,719,y,10,10,modes[i]);
+                text_at(canvas,739,y,mode_name(i),1.f,ink);
+            }
+            text_at(canvas,719,408,"FIFO ROUTE",1.3f,quiet);
+            text_at(canvas,719,441,trace_ ? std::to_string(hops.size())+" traced edges on this canvas" :
+                    "T traces the selected table",1.f,ink);
+            if (trace_) {
+                text_at(canvas,719,464,trace_valid_ ? "Green   Recent FIFO writes" : "Route changed   Reopen with T",1.f,active);
+                text_at(canvas,719,485,"V opens the route readings",1.f,quiet);
+            }
+        }
+        text_at(canvas,24,680,"Click a table or use Up/Down     PgUp/PgDn moves between canvases",1.f,quiet);
+    }
+
+    void paint_trace(SDL_Renderer* canvas) {
+        constexpr SDL_Color ink{227,241,247,255}, quiet{164,204,221,255}, active{118,238,174,255};
+        const auto heading=trace_ ? "ROUTE TRACE" : "CANVAS EDGES";
+        text_at(canvas,18,58,heading,1.55f,ink);
+        text_at(canvas,18,83,trace_ ? trim(trace_->origin(),120) :
+                "Select an edge, then press T or Enter. PgUp / PgDn changes canvas.",1.f,quiet);
+        if (trace_ && !trace_valid_) {
+            text_at(canvas,18,trace_top,"The route changed. Press T, then T again to rebuild the trace.",1.15f,quiet);
+            return;
+        }
+        const auto graph=canvases_[selected_].graph;
+        const int count=trace_ ? int(trace_->hops().size()) : nodus_headless_get_edge_count(graph);
+        if (!count) text_at(canvas,18,trace_top,trace_ ? "No connected edges" : "No edges on this canvas",1.15f,quiet);
+        const int first=trace_first();
+        for (int i=first;i<std::min(first+trace_rows,count);++i) {
+            const float y=float(trace_top+(i-first)*trace_stride);
+            if (i==(trace_ ? trace_row_ : selected_edge_)) box(canvas,14,y-3,996,47,{28,56,68,255});
+            if (trace_) {
+                const auto& hop=trace_->hops()[i];
+                const auto kind=hop.direction==-1 ? "Upstream" : hop.direction==1 ? "Downstream" :
+                    hop.direction==2 ? "Loop" : "Selected";
+                const auto tone=hop.writes_per_second.value_or(0.)>0. ? active : quiet;
+                text_at(canvas,22,y,trim(hop.from,74),1.f,ink);
+                text_at(canvas,22,y+16,"> "+trim(hop.to,71),1.f,ink);
+                text_at(canvas,551,y+2,std::string(kind)+(hop.via_tool ? " via tool" : "")+
+                    "    "+mode_name(hop.from_mode)+" > "+mode_name(hop.to_mode),1.f,tone);
+                const auto queue=hop.occupancy ? std::to_string(*hop.occupancy) : "--";
+                text_at(canvas,551,y+20,"Write "+rate(hop.writes_per_second)+"/s  Read "+
+                    rate(hop.reads_per_second)+"/s  FIFO "+queue+"/"+std::to_string(hop.capacity)+
+                    "  Refused "+(hop.refused ? std::to_string(*hop.refused) : "--"),1.f,tone);
+            } else {
+                GP_CanvasEdgeDesc edge{};
+                int32_t type{};
+                GP_CanvasModuleDesc from{},to{};
+                if (!nodus_headless_get_edge(graph,i,&edge,&type)) continue;
+                nodus_headless_get_module_desc(graph,edge.a_module,&from);
+                nodus_headless_get_module_desc(graph,edge.b_module,&to);
+                text_at(canvas,22,y,"#"+std::to_string(i)+"  "+std::string(from.label)+" : "+
+                    std::to_string(edge.a_contact_idx),1.1f,ink);
+                text_at(canvas,22,y+20,"> "+std::string(to.label)+" : "+
+                    std::to_string(edge.b_contact_idx),1.1f,quiet);
+            }
+        }
+        text_at(canvas,18,652,std::to_string(count)+" edges   Up / Down or wheel to scroll   T "+
+            (trace_ ? "close trace" : "trace edge")+"   E edge list   Esc close",1.f,ink);
+        if (trace_) text_at(canvas,18,679,
+            "Green = recent writes. Tool continuations can branch. Counters observe FIFOs without consuming packets.",1.f,quiet);
+    }
 
     void collect(NodusHeadlessGraph* graph,std::string title,int depth) {
         if (!graph) return;
@@ -5351,7 +5772,7 @@ private:
         auto* renderer=sheet_.canvas();
         color(renderer,{18,31,40,255});
         SDL_RenderClear(renderer);
-        const auto title=item.title.size() > 65 ? "..." + item.title.substr(item.title.size()-62) : item.title;
+        const auto title=(tower_ ? std::string("OFFICE CPU  /  ") : std::string{})+trim(item.title,51);
         text_at(renderer,18,10,title,1.5f,{227,241,247,255});
         GP_CanvasModuleDesc table{};
         int mode{-1},skip{};
@@ -5363,10 +5784,19 @@ private:
             text_at(renderer,18,36,std::string(table.label)+"   "+name+"   1 / "+std::to_string(int64_t(skip)+1),
                     1.f,{227,241,247,255});
         }
-        text_at(renderer,18,62,"PgUp/PgDn Canvas  Up/Down Table  0 Inherit  1 Sequential  2 Pooled  3 Slip  4 Free  -/+ Cadence  R Rows",
+        text_at(renderer,18,60,"PgUp/PgDn Canvas  Up/Down Table  0-4 Mode  -/+ Cadence  R Rows",
                 1.f,{164,204,221,255});
         text_at(renderer,768,22,std::to_string(selected_+1)+"/"+std::to_string(canvases_.size()),1.5f,{227,241,247,255});
         text_at(renderer,898,22,"PREV  NEXT",1.25f,{227,241,247,255});
+        if (analysis_!=Analysis::none || trace_ || edge_list_) {
+            box(renderer,0,52,1024,668,{18,31,40,255});
+            if (analysis_==Analysis::graph) paint_graph(renderer,item.graph);
+            else paint_trace(renderer);
+            analysis_buttons(renderer);
+            sheet_.upload();
+            return;
+        }
+        text_at(renderer,18,77,"T Trace table   E Select edge",1.f,{164,204,221,255});
         const auto canvas = nodus_headless_canvas_context(item.graph);
         if (inspect_rows_) {
             const auto receipt = scene_.map_machine->clock_table_product(item.graph,module_,scene_.folder);
@@ -5398,6 +5828,7 @@ private:
                 text_at(renderer,166,y,std::to_string(info.produces),1.f,body);
                 text_at(renderer,212,y,*plugin ? std::string(plugin).substr(0,97) : std::to_string(info.tool),1.f,body);
             }
+            analysis_buttons(renderer);
             sheet_.upload();
             return;
         }
@@ -5412,6 +5843,7 @@ private:
         const SDL_FRect bounds{0,float(header),float(raster_width),float(raster_height)};
         if (!texture || !SDL_RenderTexture(renderer,texture.get(),nullptr,&bounds))
             throw std::runtime_error("Cannot present the live Nodus canvas");
+        analysis_buttons(renderer);
         sheet_.upload();
     }
 };
@@ -10014,6 +10446,90 @@ void verify_light_profiles(Scene& scene, Renderer& renderer, const std::filesyst
            << "Selected-profile adjustment stayed local. All changed each light's falloff from 2.0 to 2.4.\n";
 }
 
+void verify_route_trace(Scene& scene,const std::filesystem::path& receipt) {
+    auto& map=*scene.map_machine;
+    auto* root=map.house_graph();
+    auto* video=map.video_matrix();
+    if (!root || !video) throw std::runtime_error("Route trace needs the placed video matrix");
+
+    NodusHeadlessGraph *mixer{},*player{},*console{};
+    std::vector<NodusHeadlessGraph*> canvases{root};
+    for (std::size_t i=0;i<canvases.size();++i) {
+        auto* canvas=canvases[i];
+        for (int module=0;module<nodus_headless_get_module_count(canvas);++module) {
+            GP_CanvasModuleDesc desc{};
+            if (!nodus_headless_get_module_desc(canvas,module,&desc)) continue;
+            for (int row=0;row<nodus_headless_get_module_row_count(canvas,module);++row) {
+                auto* child=nodus_headless_row_canvas(canvas,module,row);
+                if (!child || std::ranges::find(canvases,child)!=canvases.end()) continue;
+                canvases.push_back(child);
+                const std::string_view label(desc.label);
+                if (label.ends_with("video-mixer.main")) mixer=child;
+                if (label.ends_with("video-mixer.buffer_player")) player=child;
+                if (label.ends_with("video-mixer.buffer_map")) console=child;
+            }
+        }
+    }
+    if (!mixer || !player || !console || !video->map_dvi_seated())
+        throw std::runtime_error("Route trace could not locate the video buffers and the Map Console DVI");
+    std::ofstream report(receipt);
+    const auto groups=[&] {
+        return std::accumulate(canvases.begin(),canvases.end(),0,[](int sum,auto* graph) {
+            return sum+nodus_headless_meta_count(graph);
+        });
+    };
+    const auto original_groups=groups();
+    {
+        RouteTrace trace(root,player,0,true);
+        if (groups()<=original_groups) throw std::runtime_error("No live meta observers on the trace");
+        const auto shell=std::ranges::find_if(trace.hops(),[&](const auto& hop) {
+            return hop.graph==mixer && hop.to.ends_with(" : shell_video") && hop.direction==1 && hop.via_tool;
+        });
+        if (trace.hops().size()<4 || shell==trace.hops().end())
+            throw std::runtime_error("Video buffer trace did not reach the mixer and its shell output");
+        bool displayed=false;
+        for (std::uint64_t sequence=100;sequence<105;++sequence) {
+            if (!video->publish({sequence,0,320,180,0}))
+                throw std::runtime_error("Cannot publish the verification frame");
+            for (int tick=0;tick<12;++tick) {
+                map.idle(1./120.);
+                video->receive();
+            }
+            if (!trace.sample()) throw std::runtime_error("The video trace lost an edge during verification");
+            displayed=video->output(VideoMatrix::shell_sink).sequence==sequence;
+        }
+        if (!displayed || !shell->writes || *shell->writes<5 || !shell->writes_per_second ||
+            *shell->writes_per_second<=0. || !shell->reads || *shell->reads!=*shell->writes)
+            throw std::runtime_error("The video trace did not observe distinct samples on the live shell FIFO");
+        report << "Player video crossed the buffer canvas boundary and mixer tool row. "
+               << *shell->writes << " samples were written and read at the shell output.\n";
+        for (const auto& hop : trace.hops()) {
+            report << hop.direction << " " << hop.from << " > " << hop.to;
+            if (hop.writes) report << " writes " << *hop.writes << " reads " << *hop.reads;
+            report << '\n';
+        }
+    }
+    if (groups()!=original_groups) throw std::runtime_error("The route trace left observers installed");
+    const auto reaches_console=[](const RouteTrace& trace) {
+        return std::ranges::any_of(trace.hops(),[](const auto& hop) {
+            return hop.from.ends_with(" : console_dvi");
+        });
+    };
+    {
+        RouteTrace seated(root,console,0,true);
+        if (!reaches_console(seated)) throw std::runtime_error("The seated Map Console DVI is missing from the trace");
+    }
+    if (!video->seat_map_dvi(false)) throw std::runtime_error("Cannot unplug the Map Console DVI");
+    {
+        RouteTrace unplugged(root,console,0,true);
+        if (reaches_console(unplugged)) throw std::runtime_error("An unplugged video cable still appeared connected");
+    }
+    if (!video->seat_map_dvi(true) || groups()!=original_groups)
+        throw std::runtime_error("Cannot restore the Map Console DVI and observer state");
+    report << "Unplugging the Map Console DVI removed its upstream route. "
+              "Closing the trace removed its meta observers.\n";
+}
+
 void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
     const auto clock=std::find_if(scene.face_controls.begin(),scene.face_controls.end(),[](const auto& control) {
         return control.machine=="clock" && control.action=="open";
@@ -10051,7 +10567,46 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
     if (!gp_canvas_get_module_exec_skip_count(canvas,0,&adjusted) || adjusted != skip+1)
         throw std::runtime_error("House clock did not change the actual root table cadence");
     page.cadence(-1);
+    page.visual();
+    page.cadence(1);
+    if (!gp_canvas_get_module_exec_skip_count(canvas,0,&adjusted) || adjusted != skip+1)
+        throw std::runtime_error("The timing graph did not change the selected table cadence");
+    page.cadence(-1);
+    page.trace();
+    page.refresh(SDL_GetTicksNS());
+    page.trace();
+    page.visual();
+
+    const auto* meter=scene.house_power.control("meter");
+    if (!meter || !scene.house_power.ready()) throw std::runtime_error("Missing the house utility meter");
+    HousePowerPage meter_page(scene.house_power,*meter);
+    meter_page.key(SDL_SCANCODE_G);
+    meter_page.key(SDL_SCANCODE_DOWN);
+    meter_page.key(SDL_SCANCODE_G);
+
+    if (!scene.office_tower) throw std::runtime_error("Missing the placed office CPU tower");
+    scene.place_for_verification(*scene.office_tower+Vec{0.,-.10,.60});
+    const auto target=*scene.office_tower-scene.walking().eye();
+    const auto& office_walk=scene.walking();
+    scene.look((std::atan2(target[2],target[0])-office_walk.yaw)/office_walk.sensitivity,
+               (office_walk.pitch-std::atan2(target[1],std::hypot(target[0],target[2])))/office_walk.sensitivity);
+    if (!scene.aimed_office_tower() ||
+        scene.map_machine->request_game_popup(popup_offer(GamePopup::office_profile))!=GamePopup::office_profile)
+        throw std::runtime_error("The office CPU tower could not be opened");
+    {
+        HouseClockPage tower(scene,true);
+        auto& map=*scene.map_machine;
+        for (int i=0;i<8;++i) map.idle(1./120.);
+        tower.refresh(SDL_GetTicksNS());
+        for (int i=0;i<8;++i) map.idle(1./120.);
+        tower.refresh(SDL_GetTicksNS());
+        if (!tower.observed_work()) throw std::runtime_error("The office CPU tower did not observe Nodus wall time");
+        for (std::size_t i=1;i<tower.canvas_count() && !tower.observed_memory();++i) tower.select(1);
+        if (!tower.observed_memory()) throw std::runtime_error("The office CPU tower could not find retained board fields");
+    }
     std::ofstream report(receipt);
+    report << "Opened the clock timing graph and utility-meter power graph. The placed office CPU tower "
+              "opened through Game Events and displayed live table wall time and retained field bytes.\n";
     report << "Aimed at the vestibule clock. Opened the live house Nodus graph and "
            << page.canvas_count()-1 << " nested canvases. Changed and restored a root table's mode and cadence.\n";
 }
@@ -12271,6 +12826,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (cover) offered|=popup_offer(GamePopup::booklet);
         if (scene.aimed_fabricator_output()) offered|=popup_offer(GamePopup::output);
         const bool office_computer = scene.aimed_office_computer();
+        if (scene.aimed_office_tower()) offered|=popup_offer(GamePopup::office_profile);
         if (office_computer || scene.aimed_office_catalogue()) offered|=popup_offer(GamePopup::catalogue);
         if (chassis) offered|=popup_offer(GamePopup::rack_stock);
         if (scene.map_machine && scene.map_machine->has_circuit_editor() && scene.aimed_circuit_sketchbook())
@@ -12293,6 +12849,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         case GamePopup::booklet:
             capture(false);
             manual=std::make_unique<RackPage>(scene,*cover);
+            return;
+        case GamePopup::office_profile:
+            capture(false);
+            house_clock=std::make_unique<HouseClockPage>(scene,true);
             return;
         case GamePopup::clock:
         case GamePopup::geometry:
@@ -12518,6 +13078,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     else if (e.key.scancode == SDL_SCANCODE_EQUALS || e.key.scancode == SDL_SCANCODE_KP_PLUS)
                         house_clock->cadence(1);
                     else if (e.key.scancode == SDL_SCANCODE_R) house_clock->rows();
+                    else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_V) house_clock->visual();
+                    else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_E) house_clock->edges();
+                    else if (!e.key.repeat && (e.key.scancode == SDL_SCANCODE_T || e.key.scancode == SDL_SCANCODE_RETURN))
+                        house_clock->trace();
                 } else if ((e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.windowID == id) ||
                            (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.windowID == id)) {
                     int width{},height{};
@@ -12903,6 +13467,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     scene.house_power.supply_label(feed.id)+" | Click to change feeder";
         }
         if (captured && scene.aimed_office_computer()) title = "Marble Studio | E use office computer";
+        if (captured && scene.aimed_office_tower()) title = "Marble Studio | E inspect processor and memory";
         else if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_game_io()) title="Marble Studio | Game I/O · E open memory cards";
@@ -13345,6 +13910,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (std::getenv("NODUS_VERIFY_EMISSIVE_IMPORTANCE")) {
                 studio::verify_emissive_importance(scene,renderer,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_ROUTE_TRACE")) {
+                studio::verify_route_trace(scene,receipt);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_HOUSE_CLOCK")) {

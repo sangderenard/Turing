@@ -30,7 +30,7 @@ class VideoMatrix;
 // The Game Events board resolves simultaneously reachable panels in this order.
 enum class GamePopup : std::uint8_t {
     memory, irrigation, power, booklet, clock, geometry, output,
-    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, none
+    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, office_profile, none
 };
 using GamePopupOffers = std::uint32_t;
 constexpr GamePopupOffers popup_offer(GamePopup popup) {
@@ -170,6 +170,8 @@ public:
     bool tone_powered(const std::string& owner) const;
     void set_house_power(HousePower* power) { house_power_ = power; }
     void sample_house_power();
+    void observe_office_timing(NodusHeadlessGraph* graph);
+    std::optional<std::size_t> table_field_bytes(NodusHeadlessGraph* graph, int module) const;
     bool tone_panel_connected(const std::string& owner) const;
     std::optional<double> tone_frequency(const std::string& owner) const;
     std::vector<std::pair<std::string, int>> rack_table_modes(const std::string& rack) const;
@@ -497,6 +499,7 @@ private:
     std::map<std::string,SocketedBoard,std::less<>> socketed_boards;
     HousePower* house_power_{};
     std::map<NodusHeadlessGraph*,bool> power_timing_;
+    NodusHeadlessGraph* office_timing_graph_{};
     double power_sample_time_{};
     void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder);
     void refresh_socketed_boards(double dt);

@@ -1385,6 +1385,8 @@ void main() {""")
                 if socket := entry.get("programmer_socket"):
                     add("inventory_programmer_socket",index,socket)
             next_pose += 1
+        if tower := data.get("office_tower"):
+            add("office_tower",*tower)
         if office := data.get("office_stock"):
             add("office_stock",indexes[office["mail"]],*office["position"])
             if computer := office.get("computer"):
