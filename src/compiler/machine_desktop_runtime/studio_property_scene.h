@@ -23,6 +23,11 @@ using Vec = std::array<double, 3>;
 using Mat = std::array<float, 16>;  // OpenGL column order
 using Point2 = std::array<double, 2>;
 
+struct ViewPose {
+    Vec eye, heading;
+    bool operator==(const ViewPose&) const = default;
+};
+
 Vec operator+(const Vec& a, const Vec& b);
 Vec operator-(const Vec& a, const Vec& b);
 Vec operator*(const Vec& v, double k);
@@ -549,6 +554,7 @@ struct Scene {
     bool can_resume_machines() const { return bool(paused_machines); }
     void set_safety_mode(bool enabled);
     bool using_walk_recovery() const { return walk_recovery; }
+    ViewPose view_pose() const;
     void retry_machine_walk();
 
     Vec sun_direction;

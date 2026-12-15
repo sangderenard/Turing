@@ -121,6 +121,7 @@ public:
     std::optional<int> walk(const WalkCommand& command);
     bool has_ai_walk() const { return !walk_ai_board.empty(); }
     bool submit_ai_walk(const WalkCommand& command);
+    const std::optional<ViewPose>& event_view_pose() const { return event_view; }
     std::shared_ptr<WalkWorld> release_walk();
     void resume_walk(std::shared_ptr<WalkWorld> state);
     const WalkWorld& walking() const;
@@ -513,8 +514,10 @@ private:
     std::array<std::string,2> pond_float_endpoints;
     std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_wire{nullptr,nodus_headless_destroy};
     std::string game_io_part;
+    std::optional<ViewPose> event_view;
     std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> game_io_graph{nullptr,nodus_headless_destroy};
     bool boot_game_io();
+    void update_event_view();
     std::string edit_clearance_board;
     std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> edit_machine{nullptr,nodus_headless_destroy};
     bool excavation_ports{}, excavation_card{};

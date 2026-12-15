@@ -858,11 +858,15 @@ constexpr char controller_input[]="nodus.studio.game.controllers";
 constexpr char event_dispatch[]="nodus.studio.game.events";
 constexpr char float_contact[]="nodus.studio.pond.float";
 constexpr char fill_coil[]="nodus.studio.pond.fill";
-using GamePacket=std::array<std::byte,128>;
+enum class SignalKind : unsigned char { contact, controller, pose };
+constexpr std::size_t signal_header_bytes=8;
+using GamePacket=std::array<std::byte,signal_header_bytes+sizeof(SDL_Event)>;
+using SignalSink=std::function<void(const GamePacket&)>;
 
 class GameEventTool final : public ITool {
 public:
-    explicit GameEventTool(const char* name,uint32_t size=sizeof(GamePacket)):name_(name),size_(size) {}
+    explicit GameEventTool(const char* name,uint32_t size=sizeof(GamePacket),SignalSink sink={})
+        : name_(name),size_(size),sink_(std::move(sink)) {}
     const char* id_cstr() const noexcept override { return name_; }
     const char* name_cstr() const noexcept override { return name_; }
     void initialize(const ToolInitContext&) override {}
@@ -880,8 +884,10 @@ public:
         if (port.can_publish(port.host,1,1)) {
             GamePacket bytes{};
             std::size_t used{};
-            if (!pending_ && port.consume(port.host,0,&bytes,size_,&used) && used==size_)
+            if (!pending_ && port.consume(port.host,0,&bytes,size_,&used) && used==size_) {
+                if (sink_) sink_(bytes);
                 pending_=bytes;
+            }
             if (pending_ && port.publish(port.host,1,&*pending_,size_)) pending_.reset();
         }
         context.succeeded=true;
@@ -889,17 +895,19 @@ public:
 private:
     const char* name_;
     uint32_t size_;
+    SignalSink sink_;
     std::optional<GamePacket> pending_;
 };
 
 bool wire_signal_pair(NodusHeadlessGraph* graph,
                       const char* source_tool,const char* target_tool,
-                      const std::string& source_name,const std::string& target_name) {
+                      const std::string& source_name,const std::string& target_name,SignalSink sink={}) {
     if (!nodus_headless_set_scheduler_mode(graph,1)) return false;
     auto& registry=tool_registry_global();
     for (const auto* id:{source_tool,target_tool})
-        if (!registry.register_tool({id,id,ToolCaps::None,{},[id] {
-            return ToolRegistry::Factory::result_type(new GameEventTool(id),[](ITool* t) { delete t; });
+        if (!registry.register_tool({id,id,ToolCaps::None,{},[id,receive=id==target_tool?sink:SignalSink{}] {
+            return ToolRegistry::Factory::result_type(new GameEventTool(id,sizeof(GamePacket),receive),
+                                                      [](ITool* t) { delete t; });
         }})) return false;
     const auto source=add_table(graph,source_name), target=add_table(graph,target_name);
     const auto input=nodus_headless_bind_plugin_tool(graph,source,source_tool);
@@ -920,16 +928,18 @@ bool wire_signal_pair(NodusHeadlessGraph* graph,
     return true;
 }
 
-bool exchange_signal(NodusHeadlessGraph* graph,void* payload,std::size_t size) {
-    if (size>GamePacket{}.size()) return false;
+bool exchange_signal(NodusHeadlessGraph* graph,void* payload,std::size_t size,SignalKind kind=SignalKind::contact) {
+    if (size>GamePacket{}.size()-signal_header_bytes) return false;
     GamePacket bytes{};
-    std::memcpy(bytes.data(),payload,size);
+    bytes[0]=static_cast<std::byte>(kind);
+    std::memcpy(bytes.data()+signal_header_bytes,payload,size);
     if (!nodus_headless_canvas_port_publish(graph,"source",&bytes,sizeof(bytes))) return false;
     for (int tick=0;tick<4;++tick) {
         std::size_t used{};
         if (!nodus_headless_step(graph,1./120.)) return false;
-        if (nodus_headless_canvas_port_consume(graph,"target",&bytes,sizeof(bytes),&used) && used==sizeof(bytes)) {
-            std::memcpy(payload,bytes.data(),size);
+        if (nodus_headless_canvas_port_consume(graph,"target",&bytes,sizeof(bytes),&used) && used==sizeof(bytes)
+            && bytes[0]==static_cast<std::byte>(kind)) {
+            std::memcpy(payload,bytes.data()+signal_header_bytes,size);
             return true;
         }
     }
@@ -3855,6 +3865,13 @@ std::vector<MapMachine::ProgrammedPickup> MapMachine::saved_socketed_cards(const
 }
 
 void MapMachine::stage_saved_card(const ProgrammedPickup& product) {
+    const auto receipt=product.receipt.string();
+    const auto library=(product.receipt.parent_path()/"module_library").string();
+    char tool[1024]{};
+    if (!gp_turing_product_loaded_tool(receipt.c_str(),tool,sizeof(tool)) &&
+        !gp_turing_product_adopt_and_load(receipt.c_str(),NODUS_REPO_ROOT,library.c_str(),nullptr,
+                                          tool,sizeof(tool),nullptr,0))
+        throw std::runtime_error("Cannot adopt the saved "+product.label);
     programmer.completed=product;
 }
 
@@ -4977,6 +4994,7 @@ bool MapMachine::submit_ai_walk(const WalkCommand& command) {
     for (int tick=0;tick<4 && before==*ai_walk_sequence;++tick)
         if (!nodus_headless_step(root.get(),1./120.)) return false;
     if (before==*ai_walk_sequence) return false;
+    update_event_view();
     if (motion.operation==WalkOperation::walk)
         observe(walk_world->position,walk_world->height(),args[0],true);
     return true;
@@ -4985,12 +5003,26 @@ bool MapMachine::submit_ai_walk(const WalkCommand& command) {
 bool MapMachine::boot_game_io() {
     game_io_graph.reset(nodus_headless_create());
     return game_io_graph && wire_signal_pair(game_io_graph.get(),controller_input,event_dispatch,
-                                            game_io_part,"Game events");
+                                            game_io_part,"Game events",[this](const GamePacket& packet) {
+        if (packet[0]!=static_cast<std::byte>(SignalKind::pose)) return;
+        ViewPose pose;
+        std::memcpy(&pose,packet.data()+signal_header_bytes,sizeof(pose));
+        event_view=pose;
+    });
 }
 
 bool MapMachine::route_game_event(void* event,std::size_t size) {
     if (game_io_part.empty()) return true;
-    return (game_io_graph || boot_game_io()) && exchange_signal(game_io_graph.get(),event,size);
+    return (game_io_graph || boot_game_io()) &&
+        exchange_signal(game_io_graph.get(),event,size,SignalKind::controller);
+}
+
+void MapMachine::update_event_view() {
+    if (game_io_part.empty() || !walk_world) return;
+    ViewPose current{walk_world->eye(),walk_world->heading()};
+    if (event_view==current) return;
+    if (!(game_io_graph || boot_game_io()) ||
+        !exchange_signal(game_io_graph.get(),&current,sizeof(current),SignalKind::pose)) event_view.reset();
 }
 
 bool MapMachine::pond_fill_contact(bool closed) {
@@ -5015,8 +5047,7 @@ std::optional<int> MapMachine::walk(const WalkCommand& command) {
     auto* result = static_cast<int64_t*>(nodus_headless_module_object_field(canvas, walk_table, "result", &count, &storage));
     if (!op || !parameters || !result) throw std::runtime_error("Invalid Walk / Collide table object");
     auto action=command;
-    if ((command.operation==WalkOperation::walk || command.operation==WalkOperation::look ||
-         command.operation==WalkOperation::use) && !route_game_event(&action,sizeof(action))) return {};
+    if (command.operation!=WalkOperation::doors && !route_game_event(&action,sizeof(action))) return {};
     std::copy(action.parameters.begin(),action.parameters.end(),parameters);
     *op=static_cast<int64_t>(action.operation);
     const bool timed = command.operation == WalkOperation::walk || command.operation == WalkOperation::doors;
@@ -5041,6 +5072,7 @@ std::optional<int> MapMachine::walk(const WalkCommand& command) {
         return std::nullopt;
     }
     ++walk_count;
+    if (command.operation!=WalkOperation::doors) update_event_view();
     if (command.operation == WalkOperation::walk)
         observe(walk_world->position, walk_world->height(), dt, true);
     return static_cast<int>(*result);

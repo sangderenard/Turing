@@ -1471,7 +1471,7 @@ const ViewRack::Plan* Renderer::update_view(int width, int height, double exposu
                                            std::span<const Mat> poses, const ViewRack::StillCamera* still) {
     auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
     if (!rack) return nullptr;
-    const auto& plan = rack->update(scene.walking(), scene.fov, double(width)/height, exposure, lights,
+    const auto& plan = rack->update(scene.view_pose(), scene.fov, double(width)/height, exposure, lights,
                                     poses,width,height,still);
     select_mesh_detail(plan.high_detail);
     if (plan.visible.size() != scene.placements.size())
@@ -1688,7 +1688,7 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
     frame_has_camera = plan != nullptr;
     if (!frame_phong) {
         const PhongView view = plan ? PhongView{plan->eye,plan->direction,plan->fov,plan->aspect,plan->exposure}
-            : PhongView{scene.walking().eye(),scene.heading(),scene.fov,double(width)/height,exposure};
+            : PhongView{scene.view_pose().eye,scene.view_pose().heading,scene.fov,double(width)/height,exposure};
         work(view);
     }
     if (!inputs && gpu_profile && scene.map_machine) scene.map_machine->phong_profile(profile_sample);
@@ -1750,7 +1750,7 @@ void Renderer::draw_recovery(int width, int height, bool changed, double exposur
     gl.UseProgram(phong.id);
     prepare_phong_display();
     draw_frame(width,height,shadows,0,nullptr,
-               {scene.walking().eye(),scene.heading(),scene.fov,double(width)/height,exposure},false,false);
+               {scene.view_pose().eye,scene.view_pose().heading,scene.fov,double(width)/height,exposure},false,false);
     if (gpu_profile && scene.map_machine) scene.map_machine->phong_profile(profile_sample);
 }
 
@@ -2698,7 +2698,7 @@ private:
         if (frame[2]!=0.) graphics_.live_changes.fill(true);
         for (int feed=0; feed<2; ++feed) {
             if (matrix.selected(0) != feed && matrix.selected(1) != feed) continue;
-            const auto camera = views->video_camera(scene.walking(),scene.fov,double(width)/height,feed);
+            const auto camera = views->video_camera(scene.view_pose(),scene.fov,double(width)/height,feed);
             if (!camera) continue;
             auto& pool = graphics_.live_slots[feed];
             const auto slot = std::find_if(pool.begin(),pool.end(),[&](const auto& item) {
@@ -3054,7 +3054,7 @@ void verify_camera_lens(Scene& scene, Renderer& renderer, const std::filesystem:
                    (eye.pitch-std::asin(ray[1]))/eye.sensitivity);
         if (!scene.use_face_control() || !camera->mounted_camera())
             throw std::runtime_error("The placed Studio Camera did not respond to its VIEW button");
-        const auto& plan = camera->update(scene.walking(),scene.fov,double(width)/height,3.,scene.lights.size());
+        const auto& plan = camera->update(scene.view_pose(),scene.fov,double(width)/height,3.,scene.lights.size());
         if (plan.eye == scene.walking().eye() ||
             std::count(scene.walking().geometry_override.begin(),scene.walking().geometry_override.end(),1.) !=
                 std::ptrdiff_t(scene.placements.size()))
@@ -3496,7 +3496,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             scene.release_face_control();
             renderer.draw(width,height,false,0,output);
             if (renderer.panel_settings.exposure_trim != map->phong_panel().exposure_trim ||
-                map->views()->update(scene.walking(),scene.fov,double(width)/height,.5,scene.lights.size()).exposure != .5)
+                map->views()->update(scene.view_pose(),scene.fov,double(width)/height,.5,scene.lights.size()).exposure != .5)
                 throw std::runtime_error("Player Camera did not draw the Phong exposure trim");
             if (!scene.use_face_control(-2)) throw std::runtime_error("Cannot restore the Phong exposure dial");
             aim(radius->center,radius->center+radius->normal*.44);
@@ -3725,7 +3725,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
     if (map && map->views()) {
         renderer.hold_profile_digits = true;
         const auto selected = capture(receipt.parent_path()/"geometry-filter-view.bmp", true);
-        const auto& plan = map->views()->update(scene.walking(), scene.fov, double(width)/height, 0, scene.lights.size());
+        const auto& plan = map->views()->update(scene.view_pose(), scene.fov, double(width)/height, 0, scene.lights.size());
         visible_instances = std::count(plan.visible.begin(), plan.visible.end(), 1.);
         scene_occluded = plan.scene_occluded;
         exposure_passes = plan.linear_passes.size();
@@ -3755,7 +3755,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             std::count(override.begin(),override.end(),1.) < visible_after_turn)
             throw std::runtime_error("Walk / Collide missed its matching optical geometry override");
         map->views()->enable_guidance(false);
-        const auto& backup = map->views()->update(scene.walking(),scene.fov,double(width)/height,0,scene.lights.size());
+        const auto& backup = map->views()->update(scene.view_pose(),scene.fov,double(width)/height,0,scene.lights.size());
         if (backup.visible.size() != scene.placements.size() ||
             !std::equal(backup.visible.begin(),backup.visible.end(),map->views()->geometry_group_mask().begin(),
                         map->views()->geometry_group_mask().end()))
@@ -6922,7 +6922,7 @@ void verify_sampled_geometry(Window& window,Scene& scene,Renderer& renderer,
         const auto poses = resolved_poses(scene,scene.map_machine->seek_turn());
         const auto deadline = SDL_GetTicksNS()+45'000'000'000ULL;
         for (;;) {
-            const auto& plan = filter->update(scene.walking(),scene.fov,double(width)/height,0.,scene.lights.size(),poses,width,height);
+            const auto& plan = filter->update(scene.view_pose(),scene.fov,double(width)/height,0.,scene.lights.size(),poses,width,height);
             if (plan.sampled || SDL_GetTicksNS() >= deadline) return plan;
             SDL_Delay(3);
         }
@@ -7169,7 +7169,7 @@ public:
         shot_.still_input.replace_extension(".shot");
         auto& map = *scene.map_machine;
         auto& rack = *map.views();
-        const auto view = rack.still_camera(scene.walking(),scene.fov,double(shot_.width)/shot_.height);
+        const auto view = rack.still_camera(scene.view_pose(),scene.fov,double(shot_.width)/shot_.height);
         StillInput input;
         auto& settings = input.settings;
         settings.eye = view.eye;
@@ -8642,8 +8642,11 @@ void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
 void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
                     const std::filesystem::path& editions,WallPressReload& reload) {
     if (!scene.game_io || !scene.map_machine) throw std::runtime_error("The game I/O rack did not load");
-    std::array<int,4> packet{1,2,3,4};
-    if (!scene.map_machine->route_game_event(packet.data(),sizeof(packet)) || packet!=std::array{1,2,3,4})
+    SDL_Event event{};
+    event.type=SDL_EVENT_KEY_DOWN;
+    event.key.scancode=SDL_SCANCODE_W;
+    if (!scene.map_machine->route_game_event(&event,sizeof(event)) || event.type!=SDL_EVENT_KEY_DOWN ||
+        event.key.scancode!=SDL_SCANCODE_W)
         throw std::runtime_error("The controller event did not cross the game event FIFO");
     const auto before=scene.walking().yaw;
     scene.look(10.,0.);
@@ -8654,6 +8657,15 @@ void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
          scene.walking().yaw==human_heading ||
          scene.map_machine->submit_ai_walk({WalkOperation::place,{0.,0.,0.}})))
         throw std::runtime_error("The AI fiber did not deliver its limited control frame to Walk / Collide");
+    const auto pose=scene.view_pose();
+    if (scene.map_machine->event_view_pose()!=pose || pose.eye!=scene.walking().eye() ||
+        pose.heading!=scene.walking().heading())
+        throw std::runtime_error("The Game Events pose did not match the validated player pose");
+    if (auto* views=scene.map_machine->views()) {
+        const auto& plan=views->update(pose,scene.fov,1.5,.5,scene.lights.size());
+        if (plan.eye!=pose.eye || plan.direction!=pose.heading)
+            throw std::runtime_error("The view rack did not consume the Game Events pose");
+    }
     write_memory_save(scene,editions,0);
     const auto directory=memory_bay(editions,0);
     std::filesystem::path record;
@@ -8666,6 +8678,7 @@ void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
     std::ofstream report(receipt);
     report << "The controller packet crossed the event FIFO, Look changed the walk pose, "
               "and memory bay 1 saved the game state.\n";
+    report << "The view rack consumed the camera pose returned through the Game Events machine.\n";
     if (scene.map_machine->has_ai_walk())
         report << "The resident AI used its fiber to turn through Walk / Collide. The input rejected direct placement.\n";
 }
@@ -9431,7 +9444,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         }
         if (render_status && swapped) {
             const auto now = SDL_GetTicksNS();
-            const auto eye = scene.walking().eye(), heading = scene.heading();
+            const auto [eye,heading] = scene.view_pose();
             if (previous_path != render_path) {
                 previous_present = 0;
                 present_count = changed_views = 0;

@@ -1058,34 +1058,34 @@ void ViewRack::toggle_geometry_group(std::size_t index) {
 std::span<const double> ViewRack::geometry_group_mask() const { return circuit_->group_mask; }
 std::uint64_t ViewRack::geometry_group_revision() const { return circuit_->group_revision; }
 
-ViewRack::StillCamera ViewRack::still_camera(const WalkWorld& walk, double fov, double aspect) const {
+ViewRack::StillCamera ViewRack::still_camera(const ViewPose& walk, double fov, double aspect) const {
     const auto& c = *circuit_;
     const auto optics = camera_optics();
     const bool mounted = c.selected_head && c.head_pose.size() == 7;
-    return {mounted ? Vec{c.head_pose[0],c.head_pose[1],c.head_pose[2]} : walk.eye(),
-            mounted ? Vec{c.head_pose[3],c.head_pose[4],c.head_pose[5]} : walk.heading(),
+    return {mounted ? Vec{c.head_pose[0],c.head_pose[1],c.head_pose[2]} : walk.eye,
+            mounted ? Vec{c.head_pose[3],c.head_pose[4],c.head_pose[5]} : walk.heading,
             optics ? optics->field(aspect) : fov,optics};
 }
 
-std::optional<ViewRack::StillCamera> ViewRack::video_camera(const WalkWorld& walk,double fov,double aspect,int feed) const {
+std::optional<ViewRack::StillCamera> ViewRack::video_camera(const ViewPose& walk,double fov,double aspect,int feed) const {
     const auto optics = camera_optics();
     if (optics) fov = optics->field(aspect);
-    if (!feed) return StillCamera{walk.eye(),walk.heading(),fov,optics};
+    if (!feed) return StillCamera{walk.eye,walk.heading,fov,optics};
     const auto& c = *circuit_;
     if (c.heads.empty()) return {};
     const auto* pose = c.heads.at(c.selected_head.value_or(0)).pose;
     return StillCamera{{pose[0],pose[1],pose[2]},{pose[3],pose[4],pose[5]},fov,optics};
 }
 
-const ViewRack::Plan& ViewRack::update(const WalkWorld& walk, double fov, double aspect, double exposure,
+const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double aspect, double exposure,
                                      std::size_t lights,std::span<const Mat> poses,int width,int height,
                                      const StillCamera* still) {
     auto& c = *circuit_;
     const auto optics = still ? still->optics : camera_optics();
     if (still) fov = still->fov;
     if (optics) fov = optics->field(aspect);
-    const auto heading = still ? still->direction : walk.heading();
-    const auto eye = still ? still->eye : walk.eye();
+    const auto heading = still ? still->direction : walk.heading;
+    const auto eye = still ? still->eye : walk.eye;
     const bool mounted = !still && c.selected_head.has_value();
     const std::vector<double> pose{eye[0],eye[1],eye[2],heading[0],heading[1],heading[2]};
     std::vector<double> view{fov,aspect,exposure,double(lights)};

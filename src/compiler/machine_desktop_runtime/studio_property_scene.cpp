@@ -1093,6 +1093,11 @@ const WalkWorld& Scene::walking() const {
     return local_walk ? *local_walk : map_machine->walking();
 }
 
+ViewPose Scene::view_pose() const {
+    if (!local_walk && map_machine && map_machine->event_view_pose()) return *map_machine->event_view_pose();
+    return {walking().eye(),walking().heading()};
+}
+
 Point2 MapMonitor::pixel(const Vec& feet) const {
     const auto level = std::min_element(levels.begin(), levels.end(), [&](const Level& a, const Level& b) {
         return std::abs(a.height-feet[1]) < std::abs(b.height-feet[1]);
