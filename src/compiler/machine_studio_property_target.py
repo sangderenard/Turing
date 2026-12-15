@@ -1748,6 +1748,24 @@ void main() {""")
                 next_pose += 1
             add("pond_terrain_cell",next_pose-2,next_pose-1)
             add("box",next_pose-2,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+        # One frame per physical three-length bundle, using the same unit box
+        # instances as the terrain. The construction ledger places each set.
+        for item,entry in enumerate(data.get("inventory_parts",())):
+            if entry.get("construction_material")!="raw-pine":
+                continue
+            if entry["construction_quantity"]!=3 or len(entry["members"])!=3:
+                raise ValueError("A tunnel frame needs two posts and one cap")
+            pine=next(p for p in data["placements"] if p[3]==entry["part"])
+            for member in ("left","right","cap"):
+                mesh=list(tile)
+                mesh[2],mesh[3]=pine[2],f"@shoring/{item}/{member}"
+                if len(mesh)>13:
+                    mesh[13]=pine[13]
+                owners[mesh[3]]=next_pose
+                data["placements"].append(mesh)
+                add("box",next_pose,0,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,0)
+                next_pose+=1
+            add("tunnel_lumber",item,next_pose-3,next_pose-2,next_pose-1)
         for leaf in region.get("quadrants",()):
             add("pond_quadrant",leaf["key"],leaf["x"],leaf["z"],leaf["size"])
         if layout := data.get("pond_aquarium_layout"):

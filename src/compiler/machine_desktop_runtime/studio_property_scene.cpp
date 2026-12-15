@@ -291,6 +291,11 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
                 !(terrain.porosity>0. && terrain.porosity<1.) || terrain.spill_steps<1 ||
                 std::size_t(terrain.spill_steps)>TerrainGeometry::max_cells || !(terrain.strength>0.))
                 throw std::runtime_error("Invalid pond terrain region");
+        } else if (key=="tunnel_lumber" && pond_terrain) {
+            auto& f=pond_terrain->shores.emplace_back();
+            if (!(row>>f.item>>f.poses[0]>>f.poses[1]>>f.poses[2]) || f.item>=inventory_parts.size() ||
+                inventory_parts[f.item].construction_material!="raw-pine" || inventory_parts[f.item].construction_quantity!=3)
+                throw std::runtime_error("Invalid tunnel lumber");
         } else if (key=="grade_slab" && pond_terrain) {
             auto& slab=pond_terrain->slabs.emplace_back();
             if (!(row>>slab.pose>>slab.grass>>slab.center>>slab.half) || slab.pose<1)
@@ -1347,6 +1352,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             }
             load_portable_items();
             restore_construction();
+            sync_shoring();
             sync_inventory_poses();
             step_weather(.25);
         }
@@ -4055,6 +4061,10 @@ void Scene::load_pond_terrain(WalkWorld& world) {
         throw std::runtime_error("Incomplete Blueprint planning program");
     for (const auto& c:terrain.cells) if (!valid(c.soil_pose) || !valid(c.water_pose))
         throw std::runtime_error("Missing terrain pose");
+    for (const auto& frame:terrain.shores) for (int pose:frame.poses) {
+        if (pose<=0 || !valid(pose)) throw std::runtime_error("Missing tunnel timber pose");
+        world.poses[pose]=buried_pose();
+    }
     terrain.initialize_survey();
     std::ifstream input(folder/"pond-terrain.txt");
     if (input) {
@@ -4763,8 +4773,11 @@ bool Scene::step_pond_terrain(double elapsed) {
         if (std::abs(delta[0])<side*.5+WalkWorld::radius && std::abs(delta[2])<side*.5+WalkWorld::radius &&
             delta[1]>-side*.5 && delta[1]<side*.5+walking().height()) return false;
         std::array<double,3> result{};
+        // The cap carries only this overhead face. Horizontal wet slumps
+        // and water exchange retain their ordinary paths through the bay.
+        const bool braced=vertical && terrain.supported(receiver.at);
         terrain.laws[1].evaluate(std::array{donor.mass,donor.pore,donor.mass*terrain.porosity*volume,
-            receiver.mass,double(vertical),1.,.70-.32*terrain.damage,(.52+terrain.damage*.80)*soil_dt,.18},result);
+            receiver.mass,double(vertical && !braced),double(!braced),.70-.32*terrain.damage,(.52+terrain.damage*.80)*soil_dt,.18},result);
         if (result[0]<=1e-6) return false;
         donor.height*=(donor.mass-result[0])/donor.mass;
         donor.mass-=result[0];
@@ -5106,9 +5119,158 @@ bool Scene::stock_ghost() {
     return true;
 }
 
+bool Scene::PondTerrain::bearing(const Shore& frame) const {
+    for (auto at:{frame.foot,frame.other()}) {
+        const auto i=find(at);
+        if (i==absent || sealed(i) || cells[i].height<1.-1e-6) return false;
+    }
+    return true;
+}
+
+bool Scene::PondTerrain::supported(const Address& at) const {
+    auto base=at;
+    base[1]-=4;
+    for (const auto& frame:shores)
+        if (frame.span>=0 && (base==frame.foot || base==frame.other()) && bearing(frame)) return true;
+    return false;
+}
+
+std::array<Mat,3> Scene::PondTerrain::timber_poses(const Shore& frame) const {
+    if (frame.span<0) return {buried_pose(),buried_pose(),buried_pose()};
+    const auto pitch=geometry.spacing;
+    const auto height=4*pitch;
+    const auto mid=(cell_center(find(frame.foot))+cell_center(find(frame.other())))*.5+Vec{0,pitch*.5,0};
+    Vec delta{},cap{.10,.10,.10};
+    delta[frame.span]=pitch-.05;
+    cap[frame.span]=2*pitch;
+    const auto post=mid+Vec{0,(height-.10)*.5,0};
+    const Vec size{.10,height-.10,.10};
+    return {soil_box(post-delta,size),soil_box(post+delta,size),soil_box(mid+Vec{0,height-.05,0},cap)};
+}
+
+void Scene::sync_shoring() {
+    if (!pond_terrain) return;
+    for (const auto& frame:pond_terrain->shores) {
+        const auto poses=pond_terrain->timber_poses(frame);
+        for (int i=0;i<3;++i) map_machine->set_inventory_pose(frame.poses[i],poses[i]);
+    }
+}
+
+bool Scene::use_shoring() {
+    if (!pond_terrain || pond_terrain->shores.empty()) return false;
+    auto& t=*pond_terrain;
+    const auto& world=walking();
+    const auto eye=world.eye(), ray=heading();
+    const auto slots=map_machine->inventory_slots();
+    const auto slot=map_machine->inventory_selection();
+    const auto item=slot>0 && std::size_t(slot)<=slots.size() && slots[slot-1]?
+        std::size_t(slots[slot-1]-1):t.absent;
+    auto stock=std::ranges::find(t.shores,item,&PondTerrain::Shore::item);
+    const auto commit=[&](PondTerrain::Shore& frame,const PondTerrain::Shore& next) {
+        const bool removing=next.span<0;
+        const auto previous=frame;
+        if (!(removing?map_machine->withdraw_construction_part(frame.item):
+                       map_machine->deposit_construction_part(frame.item))) {
+            inventory_feedback=removing?"Make room for the pine in your inventory":"Equip a bundle of raw pine";
+            return true;
+        }
+        frame=next;
+        if (!save_construction(folder)) {
+            frame=previous;
+            if (removing) map_machine->deposit_construction_part(frame.item);
+            else map_machine->withdraw_construction_part(frame.item);
+            inventory_feedback="Unable to save tunnel support";
+            return true;
+        }
+        sync_shoring();
+        sync_inventory_poses();
+        inventory_feedback=removing?"Tunnel support removed. Pine returned.":"Pine frame installed. Two roof cells supported.";
+        return true;
+    };
+    constexpr std::array<Vec,3> axes{Vec{1,0,0},Vec{0,1,0},Vec{0,0,1}};
+    if (stock==t.shores.end()) {
+        for (auto& frame:t.shores) if (frame.span>=0) for (int pose:frame.poses) {
+            const auto& m=world.poses.at(pose);
+            const auto hit=placement_ray({point(m,{}),{m[0]*.5,m[5]*.5,m[10]*.5},axes},eye,ray,2.7);
+            if (!hit || inventory_ray_blocked(world,eye,ray,hit->first,pose)) continue;
+            auto next=frame;
+            next.span=-1;
+            return commit(frame,next);
+        }
+        return false;
+    }
+    const auto& g=t.geometry;
+    const auto side=g.spacing;
+    double reach=2.7;
+    std::size_t target=t.absent;
+    Vec normal{};
+    for (auto i:t.displayed) {
+        const auto& c=t.cells[i];
+        if (c.height<=1e-6) continue;
+        const auto center=t.cell_center(i)+Vec{0,(c.height-1.)*.5*side,0};
+        if (const auto hit=placement_ray({center,{side*.5,side*c.height*.5,side*.5},axes},eye,ray,reach)) {
+            target=i;
+            reach=hit->first;
+            normal=hit->second;
+        }
+    }
+    if (target==t.absent || inventory_ray_blocked(world,eye,ray,reach-.02,t.cells[target].soil_pose)) return false;
+    auto next=*stock;
+    next.foot=t.cells[target].at;
+    // Aiming at the heading lets a miner frame the next bay before taking
+    // its first shovel cut. A floor hit instead braces an existing opening.
+    if (normal[1]<.5)
+        next.foot[1]=int(std::round((world.position[1]-world.height()-g.origin[1])/side))-1;
+    const auto along=normal[1]>.5?ray:normal;
+    next.span=std::abs(along[0])>std::abs(along[2])?2:0;
+    const auto hit=eye+ray*reach;
+    if (hit[next.span]<t.cell_center(target)[next.span]) --next.foot[next.span];
+    if (normal[1]<-.5 || next.foot[1]+5>=int(g.dimensions[1]) || side*4>2.4+1e-6) {
+        inventory_feedback="Aim at a tunnel floor or face with 2.4 m of ground overhead";
+        return true;
+    }
+    for (auto at:{next.foot,next.other()}) {
+        for (int y=0;y<=5;++y,++at[1]) {
+            const auto i=t.ensure(at);
+            if (t.sealed(i) || (y==5 && t.cells[i].mass<1e-6)) {
+                inventory_feedback="A frame needs a soil roof over both posts";
+                return true;
+            }
+        }
+    }
+    if (!t.bearing(next)) {
+        inventory_feedback="Both posts need firm ground";
+        return true;
+    }
+    for (const auto& frame:t.shores) if (frame.span>=0 && std::abs(frame.foot[1]-next.foot[1])<4)
+        for (auto a:{next.foot,next.other()}) for (auto b:{frame.foot,frame.other()})
+            if (a[0]==b[0] && a[2]==b[2]) {
+                inventory_feedback="This bay already has a frame";
+                return true;
+            }
+    const PlacementBox player{world.position-Vec{0,world.height()*.5,0},
+        {WalkWorld::radius,world.height()*.5,WalkWorld::radius},axes};
+    std::set<int> soil;
+    for (auto i:t.displayed) soil.insert(t.cells[i].soil_pose);
+    for (const auto& pose:t.timber_poses(next)) {
+        const PlacementBox piece{point(pose,{}),{pose[0]*.5,pose[5]*.5,pose[10]*.5},axes};
+        if (box_clearance(piece,player)<0.) { inventory_feedback="Stand clear of the posts"; return true; }
+        for (const auto& box:world.colliders) {
+            if (box.maximum[1]<piece.center[1]-piece.radius[1] || box.minimum[1]>piece.center[1]+piece.radius[1] ||
+                soil.contains(box.pose)) continue;
+            if (box_clearance(piece,transformed_box(box,world.poses.at(box.pose)))<-.001) {
+                inventory_feedback="The frame would intersect another structure";
+                return true;
+            }
+        }
+    }
+    return commit(*stock,next);
+}
+
 bool Scene::save_construction(const std::filesystem::path& destination,bool assembled) const {
     const auto is_pack=[](const InventoryPart& item) { return !item.fastener_json.empty(); };
-    if (proposals.empty() && !construction_site && construction_spent.empty() && !std::ranges::any_of(inventory_parts,is_pack)) {
+    const bool shored=pond_terrain && std::ranges::any_of(pond_terrain->shores,[](const auto& f){return f.span>=0;});
+    if (!shored && proposals.empty() && !construction_site && construction_spent.empty() && !std::ranges::any_of(inventory_parts,is_pack)) {
         std::error_code error;
         std::filesystem::remove(destination/"construction-state.txt",error);
         return !error;
@@ -5135,6 +5297,9 @@ bool Scene::save_construction(const std::filesystem::path& destination,bool asse
     }
     for (const auto& item:inventory_parts) if (is_pack(item))
         state<<"pack "<<std::quoted(item.identity)<<' '<<std::quoted(item.fastener_json)<<'\n';
+    if (pond_terrain) for (const auto& f:pond_terrain->shores) if (f.span>=0)
+        state<<"shore "<<std::quoted(inventory_parts.at(f.item).identity)<<' '<<f.foot[0]<<' '
+             <<f.foot[1]<<' '<<f.foot[2]<<' '<<f.span<<'\n';
     for (const auto& item:construction_spent) state << "spent " << std::quoted(item) << '\n';
     for (const auto& item:construction_escrow) state << (assembled?"spent ":"escrow ") << std::quoted(item) << '\n';
     state.close();
@@ -5157,6 +5322,16 @@ void Scene::restore_construction() {
             const auto plan=std::ranges::find(proposals,label,&RoomProposal::key);
             if (plan==proposals.end() || !(state>>plan->published>>plan->offset) || !fits_survey(*pond_terrain,*plan))
                 throw std::runtime_error("Invalid saved room plan");
+        } else if (record=="shore" && pond_terrain && seen.insert(label).second) {
+            auto& t=*pond_terrain;
+            const auto item=std::ranges::find(inventory_parts,label,&InventoryPart::identity);
+            auto f=std::ranges::find(t.shores,std::size_t(item-inventory_parts.begin()),&PondTerrain::Shore::item);
+            if (f==t.shores.end() || !(state>>f->foot[0]>>f->foot[1]>>f->foot[2]>>f->span) ||
+                (f->span!=0 && f->span!=2) || f->foot[1]>int(t.geometry.dimensions[1])-6 ||
+                std::ranges::any_of(f->foot,[](int n){return std::abs(double(n))>std::numeric_limits<int>::max()/2.;}))
+                throw std::runtime_error("Invalid tunnel support");
+            for (auto at:{f->foot,f->other()}) for (int y=0;y<=5;++y,++at[1]) t.ensure(at);
+            map_machine->restore_construction_part(f->item);
         } else if (record=="allocation" && seen.insert(label).second) {
             std::string key;
             if (!(state>>std::quoted(key)) || !plans.contains(key)) throw std::runtime_error("Missing room plan");
@@ -5267,6 +5442,7 @@ std::string Scene::set_wall_joint(std::string_view settings) {
 
 bool Scene::use_construction(const std::filesystem::path& editions) {
     if (!map_machine || wall_press.process || !wall_press.ready.empty()) return false;
+    if (use_shoring()) return true;
     const auto slots=map_machine->inventory_slots();
     const auto selected=map_machine->inventory_selection();
     if (selected<1 || std::size_t(selected)>slots.size() || !slots[selected-1]) return false;

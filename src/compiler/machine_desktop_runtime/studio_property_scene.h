@@ -547,6 +547,17 @@ struct Scene {
         std::vector<Slab> slabs;
         std::vector<std::array<int,2>> pieces;
         std::map<std::pair<int,int>,int> cuts;
+        struct Shore {
+            std::size_t item{};
+            std::array<int,3> poses{};
+            Address foot{}; // first bearing cell underneath the posts
+            int span{-1}; // X or Z, -1 while uninstalled
+            Address other() const { auto at=foot; ++at[span]; return at; }
+        };
+        std::vector<Shore> shores;
+        bool bearing(const Shore& frame) const;
+        bool supported(const Address& at) const;
+        std::array<Mat,3> timber_poses(const Shore& frame) const;
         TerrainGeometry geometry;
         std::vector<Cell> cells;
         // Region zero is the original survey. Further regions are aligned to its
@@ -782,6 +793,8 @@ struct Scene {
     std::optional<ConstructionSite> construction_preview(std::size_t recipe) const;
     bool use_construction(const std::filesystem::path& editions);
     bool cancel_construction();
+    bool use_shoring();
+    void sync_shoring();
     bool save_construction(const std::filesystem::path& destination,bool assembled=false) const;
     void restore_construction();
     std::string paper_output;

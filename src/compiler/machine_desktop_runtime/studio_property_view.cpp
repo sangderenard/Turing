@@ -10839,6 +10839,8 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
     auto& t=scene.pond_terrain.value();
     auto& map=*scene.map_machine;
     auto& pond=scene.pond.value();
+    const bool shoring=std::getenv("NODUS_VERIFY_SHORING")!=nullptr;
+    if (shoring && t.shores.empty()) throw std::runtime_error("No lumber on the woodshop shelves");
     const auto cell=[&](int x,int y,int z) {
         const auto i=t.find({x,y,z});
         if (i==t.absent) throw std::runtime_error("Unmaterialized terrain neighbor");
@@ -10870,6 +10872,22 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
             !t.cells[cell(-12,-2,-8)].soil_pose || scene.walking().minimum[1]>=t.geometry.origin[1])
             throw std::runtime_error("Lost cross-region excavation, water, support, or slump");
         report<<"Reopened both seams, soil and water, with the liner intact."<<std::endl;
+        if (shoring) {
+            const auto& f=t.shores.front();
+            if (f.span!=0 || !t.supported({-12,2,-9}) || map.inventory_owners()[f.item]!=-1 ||
+                scene.walking().poses.at(f.poses[2])[13]>100.)
+                throw std::runtime_error("Missing shoring or duplicate lumber after reopening");
+            const auto cap=point(scene.walking().poses.at(f.poses[2]),{});
+            scene.resume_after_wall_press(cap+Vec{.24,-.18,.54},unit(Vec{-.24,.18,-.54}));
+            if (!scene.use_construction({}) || f.span!=-1 || !map.inventory_carried_here(f.item))
+                throw std::runtime_error("Cannot reclaim installed pine: "+scene.inventory_feedback);
+            scene.resume_after_wall_press(t.center+Vec{-2.6,1.65,0.},{1.,0.,0.});
+            t.clocks[0].step=0.;
+            for (int n=0;n<16 && t.cells[cell(-12,2,-9)].mass==0.;++n) scene.step_pond_terrain(.125);
+            if (t.cells[cell(-12,2,-9)].mass==0.) throw std::runtime_error("Unbraced roof stayed suspended");
+            report<<"Reopened frame, reclaimed the same bundle, then observed the roof fall."<<std::endl;
+            balance();
+        }
         return;
     }
     if (t.open || !t.cuts.empty() || t.spoil!=0.) throw std::runtime_error("Requires a fresh terrain fixture");
@@ -10927,6 +10945,33 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
     if (t.cells[above].region==t.cells[west].region || !(t.cells[west].pore>0.))
         throw std::runtime_error("No lateral transfer between two generated regions");
     report<<"Across X between generated leaves: "<<t.cells[west].pore<<" L"<<std::endl;
+    if (shoring) {
+        const auto& f=t.shores.front();
+        const auto center=scene.inventory_parts.at(f.item).center;
+        scene.resume_after_wall_press(center-Vec{.83,0,0},{1,0,0});
+        if (scene.aimed_inventory_part()!=f.item || !scene.use_inventory_part() || !map.equip_inventory_item(f.item))
+            throw std::runtime_error("Cannot collect and equip woodshop pine");
+        const auto eye=t.cell_center(cell(-12,-2,-8))+Vec{0,t.geometry.spacing*.5+WalkWorld::eye_height,0};
+        scene.resume_after_wall_press(eye,unit(Vec{-.1,0.,-1.}));
+        if (!scene.use_construction({}) || f.span!=0 || !t.supported({-12,2,-9}) ||
+            !t.supported({-13,2,-9}) || map.inventory_owners()[f.item]!=-1)
+            throw std::runtime_error("Cannot set the heading frame: "+scene.inventory_feedback);
+        if (!map.equip_inventory_item(index)) throw std::runtime_error("Lost shovel");
+        const auto cavity=cell(-12,2,-9);
+        const auto roof=cell(-12,3,-9);
+        const auto target=t.cell_center(cavity);
+        scene.resume_after_wall_press(target+Vec{0.,0.,.6},{0.,0.,-1.});
+        if (!scene.dig_excavation() || t.cells[cavity].mass!=0.)
+            throw std::runtime_error("Could not shovel below the cap");
+        stand_clear();
+        settle();
+        t.clocks[0].step=0.;
+        t.clocks[1].step=.125;
+        for (int n=0;n<8;++n) scene.step_pond_terrain(.125);
+        if (t.cells[roof].mass!=1. || t.cells[cavity].mass!=0.)
+            throw std::runtime_error("The installed frame failed to carry its roof");
+        report<<"Woodshop pickup and hotbar placement passed. Cross-region frame held for eight soil steps."<<std::endl;
+    }
     t.clocks=clocks;
     settle();
     balance();
