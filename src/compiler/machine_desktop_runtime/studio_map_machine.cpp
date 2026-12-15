@@ -3087,6 +3087,68 @@ void slime_wire(NodusHeadlessGraph* rack,const GP_CanvasEdgeDesc& ends,std::size
     if (edge<0 || !nodus_headless_configure_edge_fifo(rack,edge,&config))
         throw std::runtime_error("Cannot connect a Slime board");
 }
+
+class DtBoardChip {
+public:
+    explicit DtBoardChip(const std::filesystem::path& source) : row_(descriptor(source)) {}
+
+    void bind(nodus::python_row::TableCall call) {
+        std::string error;
+        if (!row_.bind_table_call(std::move(call), &error)) throw std::runtime_error(error);
+    }
+
+    void advance(const ToolTableObject& table, std::span<double> state,
+                 std::span<const double> controls, bool reset) {
+        struct Fields {
+            const ToolTableObject& table;
+            uint64_t state_bytes, control_bytes;
+        } fields{table, state.size_bytes(), controls.size_bytes()};
+        ToolTableObject view{};
+        view.host = &fields;
+        view.field = [](void* host, const char* name, uint64_t* count, const char** storage) -> void* {
+            auto& fields = *static_cast<Fields*>(host);
+            auto* data = fields.table.field(fields.table.host, name, count, storage);
+            const std::string_view key(name);
+            const uint64_t used = key == "state" ? fields.state_bytes : key == "controls" ? fields.control_bytes : 0;
+            if (used) {
+                if (!data || *count < used || !*storage || std::string_view(*storage) != "uint8") return nullptr;
+                *count = used;
+            }
+            return data;
+        };
+        uint64_t size{};
+        const char* storage{};
+        auto* state_field = view.field(view.host, "state", &size, &storage);
+        auto* control_field = view.field(view.host, "controls", &size, &storage);
+        auto* reset_field = view.field(view.host, "reset", &size, &storage);
+        if (!state_field || !control_field || !reset_field || size != 1 ||
+            !storage || std::string_view(storage) != "int64")
+            throw std::runtime_error("Invalid interpreted dt chip table");
+        std::memcpy(state_field, state.data(), state.size_bytes());
+        std::memcpy(control_field, controls.data(), controls.size_bytes());
+        *static_cast<int64_t*>(reset_field) = reset;
+        std::string error;
+        if (row_.execute_table(view, &error) != nodus::python_row::Interpreter::TableResult::Executed)
+            throw std::runtime_error("Interpreted dt chip: " + error);
+        std::memcpy(state.data(), state_field, state.size_bytes());
+    }
+
+private:
+    static nodus::python_row::Descriptor descriptor(const std::filesystem::path& source) {
+        using namespace nodus::python_row;
+        Descriptor d;
+        d.tool_id = "nodus.studio.dt";
+        d.tool_name = "Interpreted dt chip";
+        d.source_path = source.string();
+        d.module_name = "_nodus_dt_board";
+        d.callable_name = "advance";
+        d.inputs = {{"state", PrimitiveType::Bytes}, {"controls", PrimitiveType::Bytes}, {"reset", PrimitiveType::Int64}};
+        d.outputs = {{"state", PrimitiveType::Bytes}};
+        return d;
+    }
+
+    nodus::python_row::Interpreter row_;
+};
 }
 
 struct MapMachine::Slime {
@@ -3094,6 +3156,10 @@ struct MapMachine::Slime {
     struct Dial { double value{}, low{}, high{}, step{}; bool installed{}; };
     std::array<Dial,slime_dials.size()> dials{};
     std::string core, geometry, library, entry;
+    std::string dt_table, dt_program;
+    std::unique_ptr<DtBoardChip> dt_chip;
+    bool reset_dt{true};
+    std::vector<double> next_state, tick_controls;
     struct Fiber {
         std::string plug;
         std::optional<std::size_t> part;
@@ -3169,6 +3235,7 @@ struct MapMachine::Slime {
     }
 
     void reset() {
+        reset_dt=true;
         const int scene=int(dials[slime_scene_dial].value);
         state.cloud.count=particles && scene ? SLIME_PARTICLE_COUNT : 0;
         if (state.cloud.count) {
@@ -3192,6 +3259,42 @@ struct MapMachine::Slime {
         held_drop=-1;
         next_drop=0;
         dirty=true;
+    }
+
+    void bind_law(const std::map<std::string, std::string>& binds, unsigned width, const char* name) {
+        using nodus::python_row::PrimitiveType;
+        constexpr std::array input_names{"x","y","vx","vy","fill","size","length","pointer_x","pointer_y",
+            "held","drop","break_margin","drop_scale","drop_carry","reset_scale","reset_kick","refill_after_break"};
+        // dx_dt and dy_dt are aliases in the baked ABI.
+        constexpr std::array output_names{"vx","vy","dvx_dt","dvy_dt","dfill_dt"};
+        nodus::python_row::TableCall call;
+        call.name = name;
+        for (auto pin : input_names) call.inputs.push_back({binds.at(pin), PrimitiveType::Float64, width});
+        for (auto pin : output_names) call.outputs.push_back({binds.at(pin), PrimitiveType::Float64, width});
+        call.invoke = [this, binds, width](const ToolTableObject& object) {
+            const bool batched = card == batch;
+            if (card == empty || (batched && width != SLIME_PARTICLE_COUNT))
+                throw std::runtime_error("The seated law chip cannot serve this dt board call");
+            const auto& ordered = batched ? batch_order : order;
+            std::array<double*,slime_ports.size()> data{};
+            for (std::size_t i=0; i<ordered.size(); ++i) {
+                uint64_t count{};
+                const char* storage{};
+                data[i] = static_cast<double*>(object.field(object.host, binds.at(ordered[i]).c_str(), &count, &storage));
+                const auto need = ordered[i] == "reset_vx" ? 1u : width;
+                if (!data[i] || count < need || !storage || std::string_view(storage) != "float64")
+                    throw std::runtime_error("Incompatible native law bind for " + ordered[i]);
+            }
+            std::array<void*,slime_ports.size()> buffers{};
+            const std::int32_t extent{};
+            const auto call_count = batched ? 1u : width;
+            for (unsigned lane=0; lane<call_count; ++lane) {
+                for (std::size_t i=0; i<ordered.size(); ++i)
+                    buffers[i]=data[i]+(ordered[i]=="reset_vx" ? 0 : lane);
+                (batched ? batch_law : law)(buffers.data(),&extent);
+            }
+        };
+        dt_chip->bind(std::move(call));
     }
 
     void evaluate(const SlimeParticle& particle, bool grabbed, bool drop) {
@@ -3226,14 +3329,27 @@ struct MapMachine::Slime {
         }
     }
 
-    void integrate_particles() {
+    void integrate_particles(const ToolTableObject& table) {
         auto& p=*particles;
         slime_force(&p.view,dials[7].value,dials[8].value,held);
         for (std::size_t pin=0;pin<slime_event_inputs;++pin)
             std::fill_n(p.view.port[SL_MARGIN+pin],p.view.count,dials[slime_original_dials+1+pin].value);
+        const auto lanes = p.view.count;
+        next_state.resize(5 * std::size_t(lanes));
+        tick_controls.resize(12 * std::size_t(lanes));
+        for (std::size_t i=0; i<5; ++i)
+            std::copy_n(p.view.port[i],lanes,next_state.data()+i*lanes);
+        for (std::size_t i=0; i<6; ++i) {
+            std::copy_n(p.view.port[SL_SIZE+i],lanes,tick_controls.data()+i*lanes);
+            std::copy_n(p.view.port[SL_MARGIN+i],lanes,tick_controls.data()+(i+6)*lanes);
+        }
+        dt_chip->advance(table,next_state,tick_controls,reset_dt);
+        reset_dt=false;
+        for (std::size_t i=0; i<4; ++i)
+            std::copy_n(next_state.data()+i*lanes,lanes,p.view.port[i]);
         evaluate_particles();
         const int mode=int(break_mode());
-        const auto events=slime_advance(&p.view,mode);
+        const auto events=slime_finish_tick(&p.view,mode,next_state.data()+4*lanes);
         if (events) {
             evaluate_particles();
             slime_apply_events(&p.view,mode);
@@ -3250,32 +3366,44 @@ struct MapMachine::Slime {
             state.cloud.points[i]={float(view.port[SL_X][i]),float(view.port[SL_Y][i]),float(view.port[SL_DROP][i])};
     }
 
-    void integrate() {
+    void integrate(const ToolTableObject& table) {
         if (card==empty) return;
         if (state.cloud.count) {
-            integrate_particles();
+            integrate_particles(table);
             return;
         }
         auto& strand = state.strand;
+        std::array<SlimeParticle*, SlimeGeometry::drops + 1> points{&strand};
+        std::array<bool, SlimeGeometry::drops + 1> grabbed{held && held_drop<0};
+        std::size_t lanes=1;
         for (std::size_t i=0;i<state.drops.size();++i) {
-            auto& drop=state.drops[i];
-            if (!drop.radius) continue;
-            const bool grabbed=held && int(i)==held_drop;
-            evaluate(drop,grabbed,true);
-            drop.vx+=fields[11]*slime_dt;
-            drop.vy+=fields[12]*slime_dt;
-            drop.x+=drop.vx*slime_dt;
-            drop.y+=drop.vy*slime_dt;
-            if (!grabbed && drop.y+drop.radius>=330.) drop={};
+            if (!state.drops[i].radius) continue;
+            grabbed[lanes]=held && int(i)==held_drop;
+            points[lanes++]=&state.drops[i];
         }
-        evaluate(strand,held && held_drop<0,false);
-        strand.vx+=fields[11]*slime_dt;
-        strand.vy+=fields[12]*slime_dt;
-        strand.x+=strand.vx*slime_dt;
-        strand.y=std::max(fields[14],strand.y+strand.vy*slime_dt);
+        next_state.resize(5*lanes);
+        tick_controls.resize(12*lanes);
+        for (std::size_t i=0; i<lanes; ++i) {
+            const auto& point=*points[i];
+            const std::array values{point.x,point.y,point.vx,point.vy,fill};
+            const std::array controls{dials[5].value,dials[6].value,dials[7].value,dials[8].value,
+                grabbed[i] ? 1. : 0., i ? 1. : 0.,
+                dials[10].value,dials[11].value,dials[12].value,dials[13].value,dials[14].value,dials[15].value};
+            for (std::size_t col=0; col<values.size(); ++col) next_state[col*lanes+i]=values[col];
+            for (std::size_t col=0; col<controls.size(); ++col) tick_controls[col*lanes+i]=controls[col];
+        }
+        dt_chip->advance(table,next_state,tick_controls,reset_dt);
+        reset_dt=false;
+        for (std::size_t i=0; i<lanes; ++i) {
+            auto& point=*points[i];
+            point.x=next_state[i]; point.y=next_state[lanes+i];
+            point.vx=next_state[2*lanes+i]; point.vy=next_state[3*lanes+i];
+            if (i && !grabbed[i] && point.y+point.radius>=330.) point={};
+        }
+        evaluate(strand,grabbed[0],false);
+        strand.y=std::max(fields[14],strand.y);
         strand.radius=dials[5].value;
         state.rest_length=dials[6].value;
-        const auto refill=fields[13];
         const auto mode=break_mode();
         if (mode!=SlimeBreakMode::disabled && std::hypot(strand.x,strand.y)>fields[15]) {
             // Evaluate the event at the integrated tip with the pre-step fill.
@@ -3291,12 +3419,12 @@ struct MapMachine::Slime {
             strand={fields[17],fields[18],fields[19],fields[20],strand.radius};
             fill=has_event_card() ? fields[slime_reset_fill] : 0.;
             ++splits;
-        } else fill=std::min(1.,fill+refill*slime_dt);
+        } else fill=std::min(1.,next_state[4*lanes]);
         ++steps;
         dirty=true;
     }
 
-    void command(const SlimeCommand& order) {
+    void command(const SlimeCommand& order, const ToolTableObject& table) {
         if (order.dial>=0 && order.dial<int(dials.size())) {
             auto& dial=dials[order.dial];
             dial.value=std::clamp(dial.value+dial.step*order.steps,dial.low,dial.high);
@@ -3320,13 +3448,13 @@ struct MapMachine::Slime {
             }
         } else if (order.dial==int(dials.size()+1)) reset();
         else if (order.dial==int(dials.size()+2)) running=!running;
-        else if (order.dial==int(dials.size()+3) && !running) integrate();
+        else if (order.dial==int(dials.size()+3) && !running) integrate(table);
         if (running && order.elapsed>0. && std::isfinite(order.elapsed)) {
             const int budget=state.cloud.count ? 1 : 8;
             remainder+=std::min(order.elapsed,budget*slime_dt);
             for (int i=0;i<budget && remainder>=slime_dt;++i) {
                 remainder-=slime_dt;
-                integrate();
+                integrate(table);
             }
         }
     }
@@ -3440,6 +3568,17 @@ void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,
         return chip;
     };
     const auto core_board=add_table(rack,core.core), geometry_board=add_table(rack,core.geometry);
+    nodus::machine::MachineTable dt_design;
+    std::string dt_error;
+    if (core.dt_table.empty() || core.dt_program.empty() ||
+        !nodus::machine::read_machine_table(packaged_file(folder,core.dt_table).string(),dt_design,&dt_error) ||
+        !nodus_headless_set_module_class(rack,core_board,dt_design.class_text.c_str()))
+        throw std::runtime_error("Cannot mount the interpreted dt board: " + dt_error);
+    const auto law_slot=std::ranges::find(dt_design.stages,std::string("slime-law"),&nodus::machine::LawStage::name);
+    if (law_slot==dt_design.stages.end()) throw std::runtime_error("Missing dt board law socket");
+    core.dt_chip=std::make_unique<DtBoardChip>(packaged_file(folder,core.dt_program));
+    core.bind_law(law_slot->bind,1,"law_scalar");
+    if (has_particles) core.bind_law(law_slot->bind,SLIME_PARTICLE_COUNT,"law_batch");
     const auto core_row=mount(0,core_board,sizeof(SlimeCommand),sizeof(SlimeState),[this,&core](auto& context) {
         if (core.card_socket) {
             const auto seated=installed_panel_boards()[*core.card_socket];
@@ -3454,7 +3593,8 @@ void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,
             }
         }
         SlimeCommand order;
-        while (slime_receive(context,order)) core.command(order);
+        if (!context.object) throw std::runtime_error("The dt chip has no board fields");
+        while (slime_receive(context,order)) core.command(order,*context.object);
         if (!core.dirty || !context.row_ports->can_publish(context.row_ports->host,1,1)) return;
         ++core.state.revision;
         core.sample_particles();
@@ -3596,7 +3736,7 @@ void MapMachine::verify_slime(std::ostream& receipt,
     if (!slime_control("run",0)) throw std::runtime_error("Slime Core did not accept Pause");
     idle(.032);
     if (core.steps!=paused) throw std::runtime_error("Slime Core continued to step while paused");
-    receipt << "Slime Core LLVM step, Geometry FIFO, drop break-off, refill reset and Pause verified.\n";
+    receipt << "Interpreted RK4 dt chip, seated LLVM Slime law, Geometry FIFO, drop break-off, refill reset and Pause verified.\n";
     if (!slime_control("hold",0) || !slime_control("size",17) || !slime_control("length",29) ||
         !slime_control("pointer_y",14) || !slime_control("pointer_x",-16) || !slime_control("reset",0))
         throw std::runtime_error("Cannot restore the Slime Core defaults");
@@ -3748,6 +3888,10 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         for (std::string pin;port_stream>>pin;) slime_->batch_order.push_back(std::move(pin));
         if (slime_->batch_order.size()!=slime_ports.size())
             throw std::runtime_error("Invalid Slime particle card pin count");
+    } else if (key == "map_slime_dt_board") {
+        if (!slime_ || !slime_->dt_table.empty() ||
+            !(row >> std::quoted(slime_->dt_table) >> std::quoted(slime_->dt_program)))
+            throw std::runtime_error("Invalid interpreted dt board placement");
     } else if (key == "map_slime_fiber") {
         if (!slime_) slime_=std::make_shared<Slime>();
         std::size_t lane{};
