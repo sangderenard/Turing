@@ -1669,6 +1669,7 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
         }
     }
     if (!map_machine) return false;
+    if (control.machine == "nodus.studio.slime.panel") return map_machine->slime_control(control.action,steps);
     if (control.machine == "nodus.studio.video.matrix" && map_machine->video_matrix()) {
         return map_machine->video_matrix()->select(control.action == "shell_source" ? 0 : 1,steps);
     }

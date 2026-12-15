@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <numbers>
 #include <locale>
 #include <cstdlib>
 #include <set>
@@ -3009,6 +3010,380 @@ void ComputeRack::verify(NodusHeadlessGraph* root, std::ostream& receipt) {
             << ", next position " << std::setprecision(12) << position << '\n';
 }
 
+namespace {
+constexpr const char* slime_rows[]{"nodus.studio.slime.core", "nodus.studio.slime.geometry",
+                                   "nodus.studio.slime.phong", "nodus.studio.slime.dvi"};
+constexpr std::array slime_ports{"x","y","vx","vy","fill","size","length","pointer_x","pointer_y","held","drop",
+    "dvx_dt","dvy_dt","dfill_dt","floor_y","break_length","drop_radius","reset_x","reset_y","reset_vx","reset_vy"};
+constexpr std::array slime_dials{"initial_x","initial_y","initial_vx","initial_vy","initial_fill",
+                                 "size","length","pointer_x","pointer_y"};
+constexpr double slime_dt = 1./250.;
+struct SlimeCommand { double elapsed{}; int dial{-1}, steps{}; };
+struct SlimeParticle { double x{}, y{}, vx{}, vy{}, radius{}; };
+struct SlimeState {
+    SlimeParticle strand;
+    std::array<SlimeParticle,SlimeGeometry::drops> drops;
+    std::uint64_t revision{};
+};
+
+class SlimeRow final : public ITool {
+public:
+    using Run = std::function<void(ToolStackContext&)>;
+    SlimeRow(const char* id, std::uint32_t input, std::uint32_t output, Run run)
+        : id_(id), input_(input), output_(output), run_(std::move(run)) {}
+    const char* id_cstr() const noexcept override { return id_; }
+    const char* name_cstr() const noexcept override { return id_; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return output_ ? 2 : 1; }
+    ToolRowPort row_port(int32_t pin) const override {
+        return {pin ? ToolPortKind::Return : ToolPortKind::Argument,
+                float(pin),.5f,pin ? "out" : "in",pin ? output_ : input_};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        if (context.row_ports) run_(context);
+        context.succeeded = true;
+    }
+private:
+    const char* id_;
+    std::uint32_t input_, output_;
+    Run run_;
+};
+
+template<class T> bool slime_receive(ToolStackContext& context,T& packet) {
+    const auto& ports = *context.row_ports;
+    std::size_t bytes{};
+    if (!ports.consume(ports.host,0,&packet,sizeof(packet),&bytes)) return false;
+    if (bytes != sizeof(packet)) throw std::runtime_error("Invalid Slime FIFO packet size");
+    return true;
+}
+
+template<class T> void slime_send(ToolStackContext& context,const T& packet) {
+    const auto& ports = *context.row_ports;
+    if (!ports.publish(ports.host,1,&packet,sizeof(packet)))
+        throw std::runtime_error("Slime output FIFO rejected a packet");
+}
+
+void slime_wire(NodusHeadlessGraph* rack,const GP_CanvasEdgeDesc& ends,std::size_t bytes,bool latest,int slots=8) {
+    const auto edge = nodus_headless_add_edge(rack,&ends,0);
+    const NodusHeadlessFifoConfig config{static_cast<std::int32_t>(bytes),slots,latest ? slots : 0,-1,2,0,0};
+    if (edge<0 || !nodus_headless_configure_edge_fifo(rack,edge,&config))
+        throw std::runtime_error("Cannot connect a Slime board");
+}
+}
+
+struct MapMachine::Slime {
+    using Law = void (*)(void**, const std::int32_t*);
+    struct Dial { double value{}, low{}, high{}, step{}; bool installed{}; };
+    std::array<Dial,slime_dials.size()> dials{};
+    std::string core, geometry, library, entry;
+    struct Fiber {
+        std::string plug;
+        std::optional<std::size_t> part;
+        GP_CanvasEdgeDesc ends{};
+        std::size_t bytes{};
+        int slots{};
+    };
+    std::array<Fiber,2> fibers;
+    std::array<std::string,slime_ports.size()> order;
+    std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> object{nullptr,SDL_UnloadObject};
+    Law law{};
+    NodusHeadlessGraph* rack{};
+    std::array<bool,4> registered{};
+    SlimeState state;
+    SlimeGeometry frame;
+    double fill{}, remainder{};
+    int held_drop{-1};
+    bool held{}, running{true}, dirty{true};
+    std::size_t next_drop{};
+    std::uint64_t steps{}, splits{};
+    std::array<std::size_t,slime_ports.size()> port_indices{};
+    std::array<double,slime_ports.size()> fields{};
+
+    ~Slime() {
+        for (std::size_t i=0;i<registered.size();++i)
+            if (registered[i]) tool_registry_global().unregister_tool(slime_rows[i]);
+    }
+
+    void seat_fiber(Fiber& fiber,bool seated) {
+        const auto edge=gp_canvas_find_edge(nodus_headless_canvas_context(rack),&fiber.ends);
+        if (seated && edge<0) {
+            slime_wire(rack,fiber.ends,fiber.bytes,true,fiber.slots);
+            dirty=true;
+        }
+        if (!seated && edge>=0 && !nodus_headless_remove_edge(rack,edge))
+            throw std::runtime_error("Cannot unplug the Slime optical fiber");
+    }
+
+    void reset() {
+        state.strand = {dials[0].value,dials[1].value,dials[2].value,dials[3].value,dials[5].value};
+        state.drops = {};
+        fill=dials[4].value;
+        remainder=0.;
+        held_drop=-1;
+        next_drop=0;
+        dirty=true;
+    }
+
+    void evaluate(const SlimeParticle& particle, bool grabbed, bool drop) {
+        const std::array inputs{particle.x,particle.y,particle.vx,particle.vy,fill,dials[5].value,
+            dials[6].value,dials[7].value,dials[8].value,grabbed ? 1. : 0.,drop ? 1. : 0.};
+        std::ranges::copy(inputs,fields.begin());
+        std::array<void*,slime_ports.size()> buffers{};
+        for (std::size_t i=0;i<buffers.size();++i) buffers[i]=&fields[port_indices[i]];
+        const std::int32_t scalar_extent{};
+        law(buffers.data(),&scalar_extent);
+    }
+
+    void integrate() {
+        auto& strand = state.strand;
+        for (std::size_t i=0;i<state.drops.size();++i) {
+            auto& drop=state.drops[i];
+            if (!drop.radius) continue;
+            const bool grabbed=held && int(i)==held_drop;
+            evaluate(drop,grabbed,true);
+            drop.vx+=fields[11]*slime_dt;
+            drop.vy+=fields[12]*slime_dt;
+            drop.x+=drop.vx*slime_dt;
+            drop.y+=drop.vy*slime_dt;
+            if (!grabbed && drop.y+drop.radius>=330.) drop={};
+        }
+        evaluate(strand,held && held_drop<0,false);
+        strand.vx+=fields[11]*slime_dt;
+        strand.vy+=fields[12]*slime_dt;
+        strand.x+=strand.vx*slime_dt;
+        strand.y=std::max(fields[14],strand.y+strand.vy*slime_dt);
+        strand.radius=dials[5].value;
+        const auto refill=fields[13];
+        if (std::hypot(strand.x,strand.y)>fields[15]) {
+            // Reset coordinates use the updated strand. Drop radius uses the
+            // fill at the beginning of the step, including when a strand refills.
+            evaluate(strand,held && held_drop<0,false);
+            std::size_t slot=next_drop;
+            if (held && int(slot)==held_drop) slot=(slot+1)%state.drops.size();
+            next_drop=(slot+1)%state.drops.size();
+            state.drops[slot]={strand.x,strand.y,strand.vx*.5,strand.vy*.5,fields[16]};
+            strand={fields[17],fields[18],fields[19],fields[20],strand.radius};
+            fill=0.;
+            ++splits;
+        } else fill=std::min(1.,fill+refill*slime_dt);
+        ++steps;
+        dirty=true;
+    }
+
+    void command(const SlimeCommand& order) {
+        if (order.dial>=0 && order.dial<int(dials.size())) {
+            auto& dial=dials[order.dial];
+            dial.value=std::clamp(dial.value+dial.step*order.steps,dial.low,dial.high);
+        } else if (order.dial==int(dials.size())) {
+            held=!held;
+            held_drop=-1;
+            if (held) {
+                double nearest=std::numeric_limits<double>::infinity();
+                for (std::size_t i=0;i<state.drops.size();++i) {
+                    const auto& drop=state.drops[i];
+                    const auto distance=std::hypot(drop.x-dials[7].value,drop.y-dials[8].value);
+                    if (drop.radius && distance<=drop.radius && distance<nearest) {
+                        held_drop=int(i);
+                        nearest=distance;
+                    }
+                }
+            }
+        } else if (order.dial==int(dials.size()+1)) reset();
+        else if (order.dial==int(dials.size()+2)) running=!running;
+        if (running && order.elapsed>0. && std::isfinite(order.elapsed)) {
+            remainder+=std::min(order.elapsed,8.*slime_dt);
+            for (int i=0;i<8 && remainder>=slime_dt;++i) {
+                remainder-=slime_dt;
+                integrate();
+            }
+        }
+    }
+
+    static SlimeGeometry model(const SlimeState& sample) {
+        SlimeGeometry result;
+        result.revision=sample.revision;
+        result.poses[0]=studio::identity;
+        const auto bead = [](double x,double y,double z,double r) {
+            auto pose=studio::identity;
+            pose[0]=pose[5]=pose[10]=float(r/120.);
+            pose[12]=float(x/120.);
+            pose[13]=float((330.-y)/120.);
+            pose[14]=float(z/120.);
+            return pose;
+        };
+        for (std::size_t i=0;i<SlimeGeometry::beads;++i) {
+            const auto t=double(i)/(SlimeGeometry::beads-1);
+            const auto& strand=sample.strand;
+            const auto radius=std::max(strand.radius*(.65+.35*t),std::hypot(strand.x,strand.y)/64.);
+            result.poses[1+i]=bead(strand.x*t*t,strand.y*t,5.*std::sin(t*std::numbers::pi),radius);
+        }
+        for (std::size_t i=0;i<sample.drops.size();++i) {
+            const auto& drop=sample.drops[i];
+            result.poses[1+SlimeGeometry::beads+i]=bead(drop.x,drop.y,drop.radius ? 17. : 10000.,
+                                                       drop.radius ? drop.radius : 1.);
+        }
+        return result;
+    }
+};
+
+void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,int holder,int row,
+                            const std::filesystem::path& folder) {
+    if (!slime_) return;
+    auto& core=*slime_;
+    auto* phong=compute ? compute->phong() : nullptr;
+    if (!rack || !matrix || !phong || !video_matrix_ || core.core.empty() || core.geometry.empty() ||
+        std::ranges::any_of(core.dials,[](const auto& dial) { return !dial.installed; }))
+        throw std::runtime_error("Incomplete Slime Core / Geometry / Phong assembly");
+    core.rack=rack;
+    const auto file=packaged_file(folder,core.library).u8string();
+    core.object.reset(SDL_LoadObject(reinterpret_cast<const char*>(file.c_str())));
+    if (core.object) core.law=reinterpret_cast<Slime::Law>(SDL_LoadFunction(core.object.get(),core.entry.c_str()));
+    if (!core.law) throw std::runtime_error("Cannot load Slime Core LLVM chip: "+std::string(SDL_GetError()));
+    std::set<std::string_view> seen;
+    for (std::size_t i=0;i<core.order.size();++i) {
+        const auto slot=std::ranges::find(slime_ports,core.order[i]);
+        if (slot==slime_ports.end() || !seen.insert(*slot).second)
+            throw std::runtime_error("Invalid port in the Slime Core LLVM chip");
+        core.port_indices[i]=slot-slime_ports.begin();
+    }
+    core.reset();
+    const auto mount=[&](std::size_t kind,int table,std::uint32_t in,std::uint32_t out,SlimeRow::Run run) {
+        const auto* id=slime_rows[kind];
+        auto& registry=tool_registry_global();
+        core.registered[kind]=registry.register_tool({id,id,ToolCaps::None,{},[id,in,out,run=std::move(run)] {
+            return ToolRegistry::Factory::result_type(new SlimeRow(id,in,out,run),[](ITool* tool) { delete tool; });
+        }});
+        const auto chip=core.registered[kind] && table>=0 ? nodus_headless_bind_plugin_tool(rack,table,id) : -1;
+        if (chip<0) throw std::runtime_error("Cannot mount "+std::string(id));
+        return chip;
+    };
+    const auto core_board=add_table(rack,core.core), geometry_board=add_table(rack,core.geometry);
+    const auto core_row=mount(0,core_board,sizeof(SlimeCommand),sizeof(SlimeState),[&core](auto& context) {
+        SlimeCommand order;
+        while (slime_receive(context,order)) core.command(order);
+        if (!core.dirty || !context.row_ports->can_publish(context.row_ports->host,1,1)) return;
+        ++core.state.revision;
+        slime_send(context,core.state);
+        core.dirty=false;
+    });
+    const auto geometry_row=mount(1,geometry_board,sizeof(SlimeState),sizeof(SlimeGeometry),[](auto& context) {
+        SlimeState sample{}, latest{};
+        while (slime_receive(context,sample)) latest=sample;
+        if (latest.revision && context.row_ports->can_publish(context.row_ports->host,1,1))
+            slime_send(context,Slime::model(latest));
+    });
+    const auto scene_row=mount(2,phong->table,sizeof(SlimeGeometry),0,[&core](auto& context) {
+        SlimeGeometry sample{};
+        while (slime_receive(context,sample)) core.frame=sample;
+    });
+    const auto dvi_row=mount(3,phong->table,sizeof(VideoFrame),sizeof(VideoFrame),[](auto& context) {
+        VideoFrame frame{}, latest{};
+        while (slime_receive(context,frame)) latest=frame;
+        if (latest.sequence && context.row_ports->can_publish(context.row_ports->host,1,1))
+            slime_send(context,latest);
+    });
+    const auto boundary=nodus_headless_canvas_root_module(rack);
+    const auto commands=nodus_headless_declare_canvas_port(rack,"slime_command",1,1);
+    const auto frames=nodus_headless_declare_canvas_port(rack,"slime_frame",1,1);
+    if (commands<0 || frames<0) throw std::runtime_error("Cannot expose Slime Core and Phong contacts");
+    slime_wire(rack,{boundary,commands,core_board,board_port(core_row)},sizeof(SlimeCommand),false);
+    core.fibers[0].ends={core_board,board_port(core_row,1),geometry_board,board_port(geometry_row)};
+    core.fibers[0].bytes=sizeof(SlimeState);
+    core.fibers[1].ends={geometry_board,board_port(geometry_row,1),phong->table,board_port(scene_row)};
+    core.fibers[1].bytes=sizeof(SlimeGeometry);
+    for (auto& fiber:core.fibers) {
+        if (fiber.plug.empty() || fiber.slots<2) throw std::runtime_error("Missing placed Slime optical fiber");
+        core.seat_fiber(fiber,true);
+    }
+    slime_wire(rack,{boundary,frames,phong->table,board_port(dvi_row)},sizeof(VideoFrame),true);
+    video_matrix_->attach_slime_dvi(rack,{phong->table,board_port(dvi_row,1),holder,0},holder,row);
+}
+
+void MapMachine::feed_slime(double dt) {
+    if (!slime_ || !slime_->rack || !(dt>0.)) return;
+    const SlimeCommand order{dt};
+    if (!nodus_headless_canvas_port_publish(slime_->rack,"slime_command",&order,sizeof(order)))
+        throw std::runtime_error("Slime Core clock FIFO is full");
+}
+
+bool MapMachine::slime_control(std::string_view action,int steps) {
+    if (!slime_ || !slime_->rack) return false;
+    const auto dial=std::ranges::find(slime_dials,action);
+    int pin=int(dial-slime_dials.begin());
+    if (dial==slime_dials.end()) {
+        constexpr std::array buttons{"hold","reset","run"};
+        const auto button=std::ranges::find(buttons,action);
+        if (button==buttons.end() || steps) return false;
+        pin+=int(button-buttons.begin());
+    }
+    const SlimeCommand order{0.,pin,steps ? steps : 1};
+    return nodus_headless_canvas_port_publish(slime_->rack,"slime_command",&order,sizeof(order)) &&
+           nodus_headless_step(root.get(),0.);
+}
+
+std::optional<double> MapMachine::slime_position(std::string_view action) const {
+    if (!slime_) return std::nullopt;
+    const auto dial=std::ranges::find(slime_dials,action);
+    if (dial==slime_dials.end()) return std::nullopt;
+    const auto& setting=slime_->dials[dial-slime_dials.begin()];
+    return (setting.value-setting.low)/(setting.high-setting.low);
+}
+
+const SlimeGeometry* MapMachine::slime_geometry() const {
+    return slime_ && slime_->frame.revision ? &slime_->frame : nullptr;
+}
+
+std::string MapMachine::slime_readout(std::string_view action) const {
+    if (!slime_) return {};
+    if (action=="hold") return slime_->held ? "Held" : "Released";
+    if (action=="run") return slime_->running ? "Running" : "Paused";
+    const auto pin=std::ranges::find(slime_dials,action);
+    if (pin==slime_dials.end()) return {};
+    std::ostringstream out;
+    out << slime_->dials[pin-slime_dials.begin()].value;
+    if (action!="initial_fill") out << (action.ends_with("vx") || action.ends_with("vy") ? " px/s" : " px");
+    return out.str();
+}
+
+void MapMachine::verify_slime(std::ostream& receipt) {
+    if (!slime_geometry()) throw std::runtime_error("The Slime Geometry board did not receive the LLVM core state");
+    auto& core=*slime_;
+    for (int tick=0;tick<8;++tick) idle(0.);
+    const auto initial=core.state.strand;
+    const auto before=core.steps;
+    idle(.004);
+    for (int tick=0;tick<8 && (core.steps==before || core.frame.revision!=core.state.revision);++tick) idle(0.);
+    if (core.steps!=before+1 || core.state.strand.x==initial.x ||
+        !std::isfinite(core.state.strand.y) || core.frame.revision!=core.state.revision) {
+        std::ostringstream error;
+        error << "Slime fixed-step state: steps " << before << " to " << core.steps << ", x "
+              << initial.x << " to " << core.state.strand.x << ", state revision "
+              << core.state.revision << ", Phong revision " << core.frame.revision;
+        throw std::runtime_error(error.str());
+    }
+    if (!slime_control("size",-100) || !slime_control("length",-100) || !slime_control("pointer_x",100) ||
+        !slime_control("pointer_y",-14) || !slime_control("hold",0))
+        throw std::runtime_error("Slime Core panel input did not reach its board");
+    const auto splits=core.splits;
+    for (int tick=0;tick<250 && core.splits==splits;++tick) idle(.004);
+    if (core.splits==splits ||
+        std::ranges::none_of(core.state.drops,[](const auto& drop) { return drop.radius>0.; }) ||
+        core.fill!=0.)
+        throw std::runtime_error("The Slime chip did not split off a drop and reset refill");
+    const auto paused=core.steps;
+    if (!slime_control("run",0)) throw std::runtime_error("Slime Core did not accept Pause");
+    idle(.032);
+    if (core.steps!=paused) throw std::runtime_error("Slime Core continued to step while paused");
+    receipt << "Slime Core LLVM step, Geometry FIFO, drop break-off, refill reset and Pause verified.\n";
+    if (!slime_control("hold",0) || !slime_control("size",17) || !slime_control("length",29) ||
+        !slime_control("pointer_y",14) || !slime_control("pointer_x",-16) || !slime_control("reset",0) ||
+        !slime_control("run",0))
+        throw std::runtime_error("Cannot restore the Slime Core defaults");
+}
+
 void MapMachine::record(const std::string& key, std::istream& row) {
     const auto vector = [&](Vec& v) { row >> v[0] >> v[1] >> v[2]; };
     if (key.starts_with("map_compute_")) {
@@ -3035,6 +3410,34 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key == "map_video_console_buffer") {
         if (!(row >> std::quoted(video_feed_boards_[VideoMatrix::map_console_feed]) >> std::quoted(map_dvi_plug_)))
             throw std::runtime_error("Missing the placed Map Console video buffer");
+    } else if (key == "map_video_slime_buffer") {
+        if (!(row >> std::quoted(video_feed_boards_[VideoMatrix::slime_feed]) >> std::quoted(slime_dvi_plug_)))
+            throw std::runtime_error("Missing the placed Slime video buffer");
+    } else if (key == "map_slime_core") {
+        if (!slime_) slime_=std::make_shared<Slime>();
+        else if (!slime_->core.empty()) throw std::runtime_error("Duplicate Slime Core");
+        auto& slime=*slime_;
+        row >> std::quoted(slime.core) >> std::quoted(slime.geometry)
+            >> std::quoted(slime.library) >> std::quoted(slime.entry);
+        for (auto& pin:slime.order) row >> pin;
+        if (!row) throw std::runtime_error("Invalid Slime LLVM socket");
+    } else if (key == "map_slime_fiber") {
+        if (!slime_) slime_=std::make_shared<Slime>();
+        std::size_t lane{};
+        if (!(row >> lane) || lane>=slime_->fibers.size()) throw std::runtime_error("Invalid Slime fiber lane");
+        auto& fiber=slime_->fibers[lane];
+        if (!fiber.plug.empty() || !(row >> std::quoted(fiber.plug) >> fiber.slots))
+            throw std::runtime_error("Invalid Slime fiber");
+    } else if (key == "map_slime_dial") {
+        std::string name;
+        row >> std::quoted(name);
+        const auto pin=std::ranges::find(slime_dials,name);
+        if (pin==slime_dials.end() || !slime_) throw std::runtime_error("Unknown Slime Core dial");
+        auto& dial=slime_->dials[pin-slime_dials.begin()];
+        row >> dial.value >> dial.low >> dial.high >> dial.step;
+        if (!row || dial.installed || !(dial.low<=dial.value && dial.value<=dial.high && dial.high>dial.low && dial.step>0.))
+            throw std::runtime_error("Invalid Slime Core dial");
+        dial.installed=true;
     } else if (key == "map_view_rack") {
         row >> std::quoted(camera_board) >> std::quoted(filter_board);
     } else if (key == "map_table_mode") {
@@ -3252,6 +3655,7 @@ MapMachine::~MapMachine() {
         tool_registry_global().unregister_tool(event_dispatch);
     }
     root.reset();
+    slime_.reset();
     for (auto token:nn.inputs) if (token) nodus_headless_tensor_destroy(token);
     for (const auto* tool:terrain_tools) tool_registry_global().unregister_tool(tool);
     for (const auto& tool:tone_tools) tool_registry_global().unregister_tool(tool);
@@ -3980,6 +4384,10 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
             for (const auto& [name,cable] : resident_rack.cables)
                 if (cable.plug == parts[i].identity) resident_rack.plugs.emplace(i,name);
         if (parts[i].lead && parts[i].identity == map_dvi_plug_) map_dvi_part_ = i;
+        if (parts[i].lead && parts[i].identity == slime_dvi_plug_) slime_dvi_part_ = i;
+        if (slime_ && parts[i].lead)
+            for (auto& fiber:slime_->fibers)
+                if (fiber.plug==parts[i].identity) fiber.part=i;
         for (auto* wifi : {&printer_wifi,&paper_wifi})
             if (parts[i].lead && std::ranges::find(wifi->plugs,parts[i].identity) != wifi->plugs.end())
                 wifi->inventory.push_back(i);
@@ -4145,6 +4553,10 @@ int MapMachine::use_inventory_part(std::size_t index) {
         throw std::runtime_error("The compute cable could not update its Nodus FIFO: "+cable->second);
     if (const auto plug = resident_rack.plugs.find(index); plug != resident_rack.plugs.end())
         seat_resident_cable(plug->second,result == 2);
+    if (slime_) for (auto& fiber:slime_->fibers)
+        if (fiber.part==index) slime_->seat_fiber(fiber,result==2);
+    if (slime_dvi_part_ == index && (!video_matrix_ || !video_matrix_->seat_slime_dvi(result == 2)))
+        throw std::runtime_error("Cannot change the Slime DVI FIFO");
     if (map_dvi_part_ == index && (!video_matrix_ || !video_matrix_->seat_map_dvi(result == 2)))
         throw std::runtime_error("Cannot change the Map Console DVI FIFO");
     return result;
@@ -5809,8 +6221,8 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     if (!video_matrix_board_.empty()) {
         if (!compute_endpoint.canvas) throw std::runtime_error("The video matrix needs its compute rack");
         auto* matrix = add_canvas(compute_endpoint.canvas,video_matrix_board_,empty_canvas,&matrix_endpoint);
-        std::array<NodusHeadlessGraph*,3> buffers{};
-        std::array<int,3> holders{}, rows{};
+        std::array<NodusHeadlessGraph*,VideoMatrix::max_sources> buffers{};
+        std::array<int,VideoMatrix::max_sources> holders{}, rows{};
         for (int feed=0; feed<int(buffers.size()); ++feed) {
             if (video_feed_boards_[feed].empty()) continue;
             BlueprintMachine::Endpoint endpoint;
@@ -5820,6 +6232,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         }
         video_matrix_ = std::make_unique<VideoMatrix>();
         video_matrix_->boot(matrix,buffers,holders,rows,video_feed_slots_);
+        boot_slime(compute_endpoint.canvas,matrix,matrix_endpoint.holder,matrix_endpoint.row,folder);
     }
     if (compute && compute->light()) {
         if (!rest_route) throw std::runtime_error("Light's Ethernet board needs the placed RestRoute service");
@@ -6553,6 +6966,7 @@ std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiv
     refresh_socketed_boards(command.operation == WalkOperation::doors ? dt : 0.);
     if (command.operation == WalkOperation::doors) {
         feed_learning();
+        feed_slime(dt);
         feed_curtain_cards(dt);
         feed_tones(dt);
         feed_sheet_motion(dt);
@@ -6823,6 +7237,7 @@ std::optional<double> MapMachine::hdr_position(std::string_view action) const {
 
 void MapMachine::idle(double dt) {
     feed_learning();
+    feed_slime(dt);
     refresh_socketed_boards(dt);
     feed_tones(dt);
     feed_sheet_motion(dt);

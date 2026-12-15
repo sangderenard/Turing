@@ -257,7 +257,7 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 retrofit_controls.get(control["id"],-1))
 
 
-def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server=""):
+def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server="", origin=None):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
     add("map_compute_rack", quoted(rack["identity"]))
@@ -270,6 +270,9 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             if not map_video["to"].startswith(matrix["board"].rsplit("/", 1)[0] + "/"):
                 raise ValueError("Map DVI must connect to the placed Video Mixer")
             buffers.append(matrix["buffers"]["map"])
+        slime_video = matrix.get("slime_video") if rack.get("slime", {}).get("law") else None
+        if slime_video:
+            buffers.append(matrix["buffers"]["slime"])
         settings = [part["circuit"]["boards"][0]["chips"][0]["settings"] for part in buffers]
         if any(setting != settings[0] for setting in settings) or settings[0]["slots"] < 2 or settings[0]["keep"] != 0:
             raise ValueError("Live video requires matching lossless double buffers")
@@ -277,6 +280,31 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             settings[0]["slots"])
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
+        if slime_video:
+            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
+            if (slime_video["format"] != "DVI-D" or slime_video["pixels"] != [640, 360]
+                    or not slime_video["from"].startswith(phong.rsplit("/", 1)[0]+"/")
+                    or not slime_video["to"].startswith(matrix["board"].rsplit("/", 1)[0]+"/")):
+                raise ValueError("Slime DVI must connect Phong to the placed Video Mixer")
+            add("map_video_slime_buffer", quoted(matrix["buffers"]["slime"]["board"]),
+                quoted(plugs[slime_video["jacket"]]))
+            slime = rack["slime"]
+            core, geometry = (slime[key] for key in ("slime-core", "slime-geometry"))
+            links = {(link["from"].split("/")[0],link["to"].split("/")[0]):link for link in slime["links"]}
+            for index, pair in enumerate((("slime-core", "slime-geometry"), ("slime-geometry", "phong-renderer"))):
+                link = links.get(pair)
+                if not link or link["slots"] < 2 or link["medium"] != "lc-simplex":
+                    raise ValueError("Slime Core must reach Geometry and Phong over the two optical fibers")
+                add("map_slime_fiber", index, quoted(plugs[link["jacket"]]), link["slots"])
+            law = slime["law"]
+            (out/"slime").mkdir(exist_ok=True)
+            for key in ("library", "llvm"):
+                name = Path(law[key]).name
+                _package_static_file(origin/"slime"/name, out/"slime"/name)
+            add("map_slime_core", quoted(core), quoted(geometry), quoted("slime/"+law["library"]),
+                quoted(law["entry"]), *law["ports"])
+            for key, _label, default, low, high, step in slime["controls"]:
+                add("map_slime_dial", quoted(key), default, low, high, step)
     for placement, machine in rack["boards"].items():
         chips = [chip for card in machine["boards"] for chip in card["chips"]]
         phong = machine["name"] == "phong-renderer"
@@ -1030,7 +1058,7 @@ void main() {""")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
-                             data.get("map_machine", {}).get("board", ""))
+                             data.get("map_machine", {}).get("board", ""), manifest.parent)
             if light:
                 thermal = light["thermal"]
                 if tuple(thermal["outputs"]) != ("temperature_next",):

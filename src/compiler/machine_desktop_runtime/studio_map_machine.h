@@ -2,6 +2,7 @@
 
 #include "studio_property_scene.h"
 #include "studio_terrain.h"
+#include "studio_slime.h"
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
 
@@ -370,6 +371,11 @@ public:
     double light_rate() const;
     std::optional<double> light_position(std::string_view action) const;
     BlueprintMachine* blueprint() const { return blueprint_machine.get(); }
+    bool slime_control(std::string_view action, int steps);
+    std::optional<double> slime_position(std::string_view action) const;
+    const SlimeGeometry* slime_geometry() const;
+    std::string slime_readout(std::string_view action) const;
+    void verify_slime(std::ostream& receipt);
     VideoMatrix* video_matrix() const { return video_matrix_.get(); }
     ViewRack* views() const { return view_rack.get(); }
 
@@ -591,10 +597,17 @@ private:
     int blueprint_video_slots{};
     std::unique_ptr<VideoMatrix> video_matrix_;
     std::string video_matrix_board_;
-    std::array<std::string,3> video_feed_boards_;
+    std::array<std::string,4> video_feed_boards_;
     int video_feed_slots_{};
     std::string map_dvi_plug_;
     std::optional<std::size_t> map_dvi_part_;
+    std::string slime_dvi_plug_;
+    std::optional<std::size_t> slime_dvi_part_;
+    struct Slime;
+    std::shared_ptr<Slime> slime_;
+    void boot_slime(NodusHeadlessGraph* rack, NodusHeadlessGraph* matrix, int holder, int row,
+                    const std::filesystem::path& folder);
+    void feed_slime(double dt);
     std::string camera_board, filter_board;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;

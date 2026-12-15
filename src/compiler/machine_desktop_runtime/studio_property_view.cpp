@@ -1663,6 +1663,7 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
         if (scene.safety_mode() && !position) continue;
         if (!position) position = map->light_position(knob.action);
         if (!position) position = map->hdr_position(knob.action);
+        if (!position) position = map->slime_position(knob.action);
         if (const auto* views = map->views()) {
             if (!position) position = views->camera_position(knob.action);
             if (knob.action == "detail" || knob.action == "mesh_detail")
@@ -2630,6 +2631,100 @@ void render_inventory_image(Renderer& renderer, const std::filesystem::path& sou
     std::filesystem::rename(pending,destination);
 }
 
+class SlimePhongMesh {
+public:
+    SlimePhongMesh(Renderer& renderer,int material) : gl_(renderer.gl) {
+        constexpr int rings=10, slices=16;
+        std::vector<float> points;
+        const auto vertex=[&](int ring,int slice) {
+            const double a=std::numbers::pi*ring/rings, b=2.*std::numbers::pi*slice/slices;
+            const std::array point{float(std::sin(a)*std::cos(b)),float(std::cos(a)),float(std::sin(a)*std::sin(b))};
+            points.insert(points.end(),point.begin(),point.end());
+            points.insert(points.end(),point.begin(),point.end());
+        };
+        for (int ring=0;ring<rings;++ring) for (int slice=0;slice<slices;++slice) {
+            if (ring) { vertex(ring,slice); vertex(ring,slice+1); vertex(ring+1,slice); }
+            if (ring+1<rings) { vertex(ring,slice+1); vertex(ring+1,slice+1); vertex(ring+1,slice); }
+        }
+        std::array<Instance,SlimeGeometry::beads+SlimeGeometry::drops> instances;
+        for (std::size_t i=0;i<instances.size();++i)
+            instances[i]={identity,material,int(i+1),-1,0};
+        const Draw draw{GLuint(points.size()/6),GLuint(instances.size()),0,0};
+        gl_.GenVertexArrays(1,&vao_);
+        gl_.BindVertexArray(vao_);
+        gl_.GenBuffers(GLsizei(buffers_.size()),buffers_.data());
+        gl_.BindBuffer(GL_ARRAY_BUFFER,buffers_[0]);
+        gl_.BufferData(GL_ARRAY_BUFFER,points.size()*sizeof(float),points.data(),GL_STATIC_DRAW);
+        for (GLuint slot : {0u,1u}) {
+            gl_.EnableVertexAttribArray(slot);
+            gl_.VertexAttribPointer(slot,3,GL_FLOAT,GL_FALSE,6*sizeof(float),
+                                    reinterpret_cast<const void*>(slot*3*sizeof(float)));
+        }
+        gl_.BindBuffer(GL_ARRAY_BUFFER,buffers_[1]);
+        gl_.BufferData(GL_ARRAY_BUFFER,sizeof(instances),instances.data(),GL_STATIC_DRAW);
+        for (GLuint col=0;col<4;++col) {
+            gl_.EnableVertexAttribArray(8+col);
+            gl_.VertexAttribPointer(8+col,4,GL_FLOAT,GL_FALSE,sizeof(Instance),
+                                    reinterpret_cast<const void*>(offsetof(Instance,transform)+col*4*sizeof(float)));
+            gl_.VertexAttribDivisor(8+col,1);
+        }
+        for (const auto& [slot,offset] : {std::pair{2u,offsetof(Instance,material)}, {12u,offsetof(Instance,pose)},
+                                         {13u,offsetof(Instance,phong_segment)}, {14u,offsetof(Instance,light_surface)}}) {
+            gl_.EnableVertexAttribArray(slot);
+            gl_.VertexAttribIPointer(slot,1,GL_INT,sizeof(Instance),reinterpret_cast<const void*>(offset));
+            gl_.VertexAttribDivisor(slot,1);
+        }
+        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,buffers_[2]);
+        gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,sizeof(draw),&draw,GL_STATIC_DRAW);
+        glGenTextures(1,&poses_);
+    }
+
+    ~SlimePhongMesh() {
+        gl_.DeleteVertexArrays(1,&vao_);
+        gl_.DeleteBuffers(GLsizei(buffers_.size()),buffers_.data());
+        glDeleteTextures(1,&poses_);
+    }
+
+    void draw(Renderer& renderer,const SlimeGeometry& geometry,GLuint target) const {
+        gl_.BindVertexArray(vao_);
+        gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,buffers_[2]);
+        gl_.BindBuffer(GL_TEXTURE_BUFFER,buffers_[3]);
+        gl_.BufferData(GL_TEXTURE_BUFFER,sizeof(geometry.poses),geometry.poses.data(),GL_STREAM_DRAW);
+        gl_.ActiveTexture(GL_TEXTURE11);
+        GLint previous{};
+        glGetIntegerv(GL_TEXTURE_BINDING_BUFFER,&previous);
+        glBindTexture(GL_TEXTURE_BUFFER,poses_);
+        gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RGBA32F,buffers_[3]);
+        gl_.BindFramebuffer(GL_FRAMEBUFFER,target);
+        glViewport(0,0,SlimeGeometry::width,SlimeGeometry::height);
+        glEnable(GL_DEPTH_TEST);
+        glClearColor(.018f,.032f,.044f,1.f);
+        glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        const Vec eye{.20,1.52,5.6}, direction=Vec{0.,1.35,0.}-eye;
+        const auto view=eye_view(eye,direction);
+        const auto projection=camera_projection(double(SlimeGeometry::width)/SlimeGeometry::height,32.);
+        auto& phong=renderer.phong;
+        gl_.UseProgram(phong.id);
+        phong.matrix("uMV",view);
+        phong.matrix("uMVP",multiply(projection,view));
+        phong.integer("uLinearOutput",0);
+        phong.integer("uShadowEnabled",0);
+        phong.scalar("uExposure",1.f);
+        const std::array<Light,2> lights{{
+            {{0.,0.,0.},{.75,1.,.90},{},1.7,{-1,-1}},
+            {{-1.1,2.7,2.7},{.43,.76,1.},{},12.,{}}}};
+        renderer.upload_lights(view,false,std::span(lights).first(1),std::span(lights).last(1),true);
+        gl_.MultiDrawArraysIndirect(GL_TRIANGLES,nullptr,1,0);
+        phong.integer("uShadowEnabled",1);
+        glBindTexture(GL_TEXTURE_BUFFER,GLuint(previous));
+    }
+
+private:
+    const Gl& gl_;
+    GLuint vao_{}, poses_{};
+    std::array<GLuint,4> buffers_{};
+};
+
 struct PhongWorkerGraphics {
     struct LiveSlot {
         VideoFrame frame{};
@@ -2651,9 +2746,9 @@ struct PhongWorkerGraphics {
     Renderer* renderer{};
     GLuint color{}, read_target{};
     GLsync rendered{}, presented{};
-    std::array<std::array<LiveSlot,2>,3> live_slots{};
-    std::array<bool,3> live_changes{};
-    uint64_t sent_console{};
+    std::array<std::array<LiveSlot,2>,VideoMatrix::max_sources> live_slots{};
+    std::array<bool,VideoMatrix::max_sources> live_changes{};
+    uint64_t sent_console{}, sent_slime{};
     uint64_t live_sequence{};
     bool buffered{};
     std::optional<StudioHdrCapture> shot;
@@ -2727,6 +2822,11 @@ struct PhongWorkerGraphics {
         if (!matrix.map_dvi_seated()) {
             sent_console = 0;
             for (auto& slot : live_slots[VideoMatrix::map_console_feed])
+                if (slot.ready) gl.DeleteSync(std::exchange(slot.ready,nullptr));
+        }
+        if (!matrix.slime_dvi_seated()) {
+            sent_slime = 0;
+            for (auto& slot : live_slots[VideoMatrix::slime_feed])
                 if (slot.ready) gl.DeleteSync(std::exchange(slot.ready,nullptr));
         }
         for (auto& feed : live_slots) {
@@ -2829,6 +2929,7 @@ public:
         }
         if (target_) renderer_->gl.DeleteFramebuffers(1,&target_);
         glDeleteTextures(2,attachments_.data());
+        slime_mesh_.reset();
         renderer_.reset();
         inputs_.reset();
         gp_mem_backend_unregister_gl_context(reinterpret_cast<uintptr_t>(graphics_.context));
@@ -2967,17 +3068,21 @@ private:
         for (int feed=0; feed<matrix.sources(); ++feed) {
             if (matrix.selected(0) != feed && matrix.selected(1) != feed) continue;
             const bool console = feed == VideoMatrix::map_console_feed;
+            const bool slime = feed == VideoMatrix::slime_feed;
+            const auto* geometry = slime ? scene.map_machine->slime_geometry() : nullptr;
+            if (slime && (!matrix.slime_dvi_seated() || !geometry || graphics_.sent_slime==geometry->revision))
+                continue;
             if (console) {
                 if (!matrix.map_dvi_seated() || !scene.monitor || !scene.monitor->roster) continue;
                 gl.UseProgram(renderer_->phong.id);
                 renderer_->update_console();
                 if (graphics_.sent_console == renderer_->console_revision) continue;
             }
-            const int width = console ? scene.monitor->width : int(frame[0]);
-            const int height = console ? scene.monitor->height : int(frame[1]);
-            const auto camera = console ? std::nullopt :
+            const int width = slime ? SlimeGeometry::width : console ? scene.monitor->width : int(frame[0]);
+            const int height = slime ? SlimeGeometry::height : console ? scene.monitor->height : int(frame[1]);
+            const auto camera = (console || slime) ? std::nullopt :
                 views->video_camera(scene.view_pose(),scene.fov,double(width)/height,feed);
-            if (!console && !camera) continue;
+            if (!console && !slime && !camera) continue;
             auto& pool = graphics_.live_slots[feed];
             const auto slot = std::find_if(pool.begin(),pool.end(),[&](const auto& item) {
                 return !item.ready && (!item.published || !matrix.retains(item.frame)) &&
@@ -2996,6 +3101,18 @@ private:
             if (console) {
                 renderer_->upload_console_video(slot->attachments[0]);
                 graphics_.sent_console = renderer_->console_revision;
+            } else if (slime) {
+                if (!slime_mesh_) {
+                    std::ifstream catalogue(scene.folder/"inventory-materials.txt");
+                    std::string name;
+                    int material{};
+                    while (catalogue >> std::quoted(name) >> material)
+                        if (name=="earth_wire_green") break;
+                    if (name!="earth_wire_green") throw std::runtime_error("Missing Slime Phong material");
+                    slime_mesh_=std::make_unique<SlimePhongMesh>(*renderer_,material);
+                }
+                slime_mesh_->draw(*renderer_,*geometry,slot->target);
+                graphics_.sent_slime=geometry->revision;
             } else renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,false,&*camera);
             slot->ready = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
             glFlush();
@@ -3010,6 +3127,7 @@ private:
     bool registered_{};
     std::unique_ptr<PhongInputs> inputs_;
     std::unique_ptr<Renderer> renderer_;
+    std::unique_ptr<SlimePhongMesh> slime_mesh_;
     GLuint target_{};
     std::array<GLuint,2> attachments_{};
     int width_{},height_{};
@@ -8825,6 +8943,62 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             throw std::runtime_error("The projector did not receive the same resident Map Console texture");
         report << "Physical Screen and Projector dials routed the live 1920x1080 Map Console DVI feed independently.\n";
     }
+    if (matrix->sources()>VideoMatrix::slime_feed) {
+        const auto aim_slime=[&](std::string_view action,int steps) {
+            const auto control=std::ranges::find_if(scene.face_controls,[&](const auto& part) {
+                return part.machine=="nodus.studio.slime.panel" && part.action==action;
+            });
+            if (control==scene.face_controls.end()) throw std::runtime_error("Missing Slime Core faceplate control");
+            scene.place_for_verification(control->center+control->normal*.43);
+            const auto forward=unit(control->center-scene.walking().eye());
+            const auto& walk=scene.walking();
+            scene.look((std::atan2(forward[2],forward[0])-walk.yaw)/walk.sensitivity,
+                       (walk.pitch-std::asin(forward[1]))/walk.sensitivity);
+            if (scene.aimed_face_control()!=&*control || !scene.use_face_control(steps))
+                throw std::runtime_error("Cannot operate Slime Core's "+std::string(action)+" control");
+        };
+        aim_slime("initial_x",1);
+        aim_slime("reset",0);
+        map.verify_slime(report);
+        select(0,VideoMatrix::slime_feed);
+        select(1,VideoMatrix::slime_feed);
+        std::uint64_t last{};
+        int delivered{};
+        VideoFrame frame{};
+        for (int tick=0;tick<240 && delivered<4;++tick) {
+            map.idle(1./120.);
+            worker.poll_video(*matrix);
+            frame=matrix->output(0);
+            const auto projector=matrix->output(1);
+            if (frame.feed==VideoMatrix::slime_feed && frame.texture && frame.sequence!=last &&
+                projector.sequence==frame.sequence && worker.present_video(frame,320,180)) {
+                last=frame.sequence;
+                ++delivered;
+                if (!SDL_GL_SwapWindow(window.window)) throw std::runtime_error(SDL_GetError());
+            }
+            worker.submit({320.,180.,0.,0.});
+            SDL_Delay(1);
+        }
+        if (delivered!=4 || frame.width!=SlimeGeometry::width || frame.height!=SlimeGeometry::height)
+            throw std::runtime_error("Slime Phong DVI did not deliver both mixer routes");
+        const Gl gl;
+        GLuint read{};
+        gl.GenFramebuffers(1,&read);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read);
+        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frame.texture,0);
+        read_camera(frame.width,frame.height,receipt.parent_path()/"slime-dvi.bmp");
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+        gl.DeleteFramebuffers(1,&read);
+        if (!matrix->seat_slime_dvi(false)) throw std::runtime_error("Slime DVI did not disconnect");
+        for (int tick=0;tick<8;++tick) {
+            map.idle(1./120.);
+            worker.poll_video(*matrix);
+        }
+        if (matrix->output(0).texture || matrix->output(1).texture || !matrix->seat_slime_dvi(true))
+            throw std::runtime_error("An unplugged Slime DVI held a live signal");
+        report << "Slime Geometry to Studio Phong to both physical mixer outputs, 640x360 DVI-D. "
+                  "Unplugging the DVI cleared both outputs.\n";
+    }
     report << "Both routes used resident GPU textures. The SDL blit used ready frames without a producer fence wait.\n";
 }
 
@@ -11245,6 +11419,12 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             aimed ? ("Marble Studio | "+aimed->label+
             (aimed->machine.empty() ? " · mapped" : aimed->drag ? " · drag or wheel" : " · click")) :
             captured ? walk_title : idle_title;
+        if (aimed && aimed->machine=="nodus.studio.slime.panel" && scene.map_machine) {
+            const auto value=scene.map_machine->slime_readout(aimed->action);
+            if (!value.empty())
+                title="Marble Studio | Slime Core · "+aimed->label+" · "+value+
+                    (aimed->drag ? " · drag or wheel" : " · click");
+        }
         if (aimed && aimed->is_phong()) {
             if (const auto* map = scene.inventory_machine()) {
                 const auto panel = map->phong_panel();

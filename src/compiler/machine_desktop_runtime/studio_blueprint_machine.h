@@ -14,16 +14,19 @@ struct VideoFrame {
 
 class VideoMatrix {
 public:
-    static constexpr int map_console_feed = 2;
+    static constexpr int map_console_feed = 2, slime_feed = 3, max_sources = 4;
     ~VideoMatrix();
-    void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,3>& buffers,
-              const std::array<int,3>& holders, const std::array<int,3>& rows, int slots);
+    void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,max_sources>& buffers,
+              const std::array<int,max_sources>& holders, const std::array<int,max_sources>& rows, int slots);
     bool publish(VideoFrame frame);
     void receive();
     void attach_projector(NodusHeadlessGraph* projector) { projector_ = projector; }
     void attach_map_console(NodusHeadlessGraph* map_console) { map_console_ = map_console; }
     bool map_dvi_seated() const;
     bool seat_map_dvi(bool seated);
+    void attach_slime_dvi(NodusHeadlessGraph* rack, GP_CanvasEdgeDesc source, int matrix_holder, int matrix_row);
+    bool slime_dvi_seated() const;
+    bool seat_slime_dvi(bool seated);
     int selected(int sink) const { return int(*selection_.at(sink)); }
     int sources() const { return sources_; }
     int map_input_contact() const { return map_input_contact_; }
@@ -41,10 +44,13 @@ private:
     NodusHeadlessGraph* map_link_{};
     GP_CanvasEdgeDesc map_edge_{};
     int sources_{2};
+    int slime_input_contact_{-1};
+    NodusHeadlessGraph* slime_rack_{};
+    GP_CanvasEdgeDesc slime_edge_{};
     int map_input_contact_{-1};
     bool registered_{};
     std::array<std::int64_t*,2> selection_{};
-    std::array<VideoFrame,3> inputs_{};
+    std::array<VideoFrame,max_sources> inputs_{};
     std::array<VideoFrame,2> outputs_{};
     std::array<std::uint64_t,2> delivered_{};
     std::array<int,2> routes_{-1,-1};

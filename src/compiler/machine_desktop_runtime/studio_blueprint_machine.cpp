@@ -81,7 +81,7 @@ struct FiberTool : ITool {
 
 namespace {
 constexpr char video_matrix_tool[] = "nodus.studio.video.matrix";
-constexpr const char* video_inputs[]{"player_video","studio_video","map_video"};
+constexpr const char* video_inputs[]{"player_video","studio_video","map_video","slime_video"};
 constexpr const char* video_outputs[]{"shell_video","projector_video"};
 constexpr const char* video_routes[]{"shell_source","projector_source"};
 constexpr const char* video_controls[]{"shell_selector","projector_selector"};
@@ -145,10 +145,12 @@ VideoMatrix::~VideoMatrix() {
     if (registered_) tool_registry_global().unregister_tool(video_matrix_tool);
 }
 
-void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadlessGraph*,3>& buffers,
-                       const std::array<int,3>& holders,const std::array<int,3>& rows,int slots) {
+void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadlessGraph*,max_sources>& buffers,
+                       const std::array<int,max_sources>& holders,const std::array<int,max_sources>& rows,int slots) {
     canvas_ = canvas;
-    sources_ = buffers[map_console_feed] ? 3 : 2;
+    sources_ = buffers[slime_feed] ? max_sources : buffers[map_console_feed] ? 3 : 2;
+    if (std::any_of(buffers.begin(),buffers.begin()+sources_,[](auto* buffer) { return !buffer; }))
+        throw std::runtime_error("Missing intermediate video matrix input");
     registered_ = tool_registry_global().register_tool({video_matrix_tool,"Video matrix switch",ToolCaps::None,{},
         [this] { return row(new Switch(*this)); }});
     const auto table = module(canvas_,"Video matrix board");
@@ -171,6 +173,7 @@ void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadless
     for (int feed=0; feed<sources_; ++feed) {
         auto* buffer = buffers[feed];
         if (feed == map_console_feed) map_input_contact_ = nodus_headless_canvas_port_count(canvas_);
+        if (feed == slime_feed) slime_input_contact_ = nodus_headless_canvas_port_count(canvas_);
         const auto input = nodus_headless_declare_canvas_port(canvas_,video_inputs[feed],1,1);
         const auto in = nodus_headless_declare_canvas_port(buffer,"frame_in",1,1);
         const auto out = nodus_headless_declare_canvas_port(buffer,"frame_out",0,1);
@@ -204,7 +207,7 @@ bool VideoMatrix::select(int sink,int steps) {
 std::string_view VideoMatrix::source_label(int sink) const {
     const auto index = selected(sink);
     if (index == sources_) return "Blueprint";
-    constexpr std::string_view labels[]{"Player","Studio","Map"};
+    constexpr std::string_view labels[]{"Player","Studio","Map","Slime"};
     return labels[index];
 }
 
@@ -212,6 +215,9 @@ bool VideoMatrix::publish(VideoFrame frame) {
     if (frame.feed == map_console_feed)
         return map_dvi_seated() &&
             nodus_headless_canvas_port_publish(map_console_,"console_frame",&frame,sizeof(frame));
+    if (frame.feed == slime_feed)
+        return slime_dvi_seated() &&
+            nodus_headless_canvas_port_publish(slime_rack_,"slime_frame",&frame,sizeof(frame));
     return frame.feed < unsigned(sources_) &&
         nodus_headless_canvas_port_publish(canvas_,video_inputs[frame.feed],&frame,sizeof(frame));
 }
@@ -254,6 +260,30 @@ bool VideoMatrix::seat_map_dvi(bool seated) {
     }
     return true;
 }
+void VideoMatrix::attach_slime_dvi(NodusHeadlessGraph* rack, GP_CanvasEdgeDesc source,
+                                    int matrix_holder, int matrix_row) {
+    slime_rack_ = rack;
+    slime_edge_ = {source.a_module,source.a_contact_idx,matrix_holder,port(matrix_row,slime_input_contact_)};
+    seat_slime_dvi(true);
+}
+
+bool VideoMatrix::slime_dvi_seated() const {
+    return slime_rack_ && gp_canvas_find_edge(nodus_headless_canvas_context(slime_rack_),&slime_edge_) >= 0;
+}
+
+bool VideoMatrix::seat_slime_dvi(bool seated) {
+    if (!slime_rack_) return false;
+    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(slime_rack_),&slime_edge_);
+    if (seated && edge < 0)
+        connect_fifo(slime_rack_,slime_edge_.a_module,slime_edge_.a_contact_idx,
+                     slime_edge_.b_module,slime_edge_.b_contact_idx,video_fifo);
+    if (!seated && edge >= 0) {
+        inputs_[slime_feed] = {};
+        return nodus_headless_remove_edge(slime_rack_,edge) != 0;
+    }
+    return true;
+}
+
 void VideoMatrix::receive() {
     for (int sink=0; sink<2; ++sink) {
         VideoFrame frame{};
