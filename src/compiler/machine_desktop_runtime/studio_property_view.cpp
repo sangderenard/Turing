@@ -7427,17 +7427,12 @@ void verify_office_paper_printer(Window& window,Scene& scene,const std::filesyst
         throw std::runtime_error("The office paper did not transfer exactly once to Living Map inventory");
     if (ConstructionGhost::selected(scene) != &*sheet)
         throw std::runtime_error("The equipped wall sheet did not select its placement preview");
+    const Vec target{28.89,3.,1.65};
+    const Vec offset_to_eye{-1.1,1.65,0.};
+    scene.resume_after_wall_press(target+offset_to_eye,unit(offset_to_eye*-1.));
+    if (!scene.construction_preview(sheet-scene.paper_sheets.begin()))
+        throw std::runtime_error("Cannot aim the construction sheet at the clear garage floor");
     const auto& world = scene.walking();
-    const auto floor = std::ranges::find_if(world.surfaces,[](const Support& support) {
-        return dot(support.u,support.u)>9. && dot(support.v,support.v)>9. && support.pose==0;
-    });
-    if (floor==world.surfaces.end()) throw std::runtime_error("No open floor for the construction preview");
-    const Vec target = floor->origin+floor->u*.5+floor->v*.5;
-    const Vec offset_to_eye{0.,1.65,1.65};
-    const auto down = unit(offset_to_eye*-1.);
-    scene.place_for_verification(target+offset_to_eye);
-    scene.look((std::atan2(down[2],down[0])-world.yaw)/world.sensitivity,
-               (world.pitch-std::asin(down[1]))/world.sensitivity);
     int width{},height{};
     if (!SDL_GetWindowSizeInPixels(window.window,&width,&height) || width<1 || height<1)
         throw std::runtime_error("No display surface for the construction preview");
@@ -8257,7 +8252,12 @@ void verify_bench_printer(Scene& scene,const std::filesystem::path& receipt) {
     std::ofstream report(receipt,std::ios::app);
     std::string first_identity;
     for (const std::string_view recipe : {"knob","bracket","knob"}) {
-        if (map.sheet_status(owner)->recipe != recipe) press("select");
+        std::set<std::string> visited;
+        while (map.sheet_status(owner)->recipe != recipe) {
+            if (!visited.emplace(map.sheet_status(owner)->recipe).second)
+                throw std::runtime_error("Cannot select the printer recipe " + std::string(recipe));
+            press("select");
+        }
         const auto profile = std::find_if(scene.inventory_parts.begin(),scene.inventory_parts.end(),[&](const auto& item) {
             return item.print_template && item.output_recipe == recipe && item.output_producer.starts_with(owner+"/");
         });
@@ -8265,8 +8265,7 @@ void verify_bench_printer(Scene& scene,const std::filesystem::path& receipt) {
         const auto template_id = static_cast<std::size_t>(profile-scene.inventory_parts.begin());
         const auto bin_id = *profile->pickup_bin;
         const auto template_pose = profile->pose;
-        if (map.sheet_status(owner)->recipe != recipe || map.prints_in_tray(template_id) ||
-            scene.walking().poses.at(template_pose)[13] < 1000.)
+        if (map.prints_in_tray(template_id) || scene.walking().poses.at(template_pose)[13] < 1000.)
             throw std::runtime_error("The printer exposed its output before printing");
         const auto before = map.printer_filament(owner).value();
         press("start");
