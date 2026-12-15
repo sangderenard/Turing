@@ -61,15 +61,10 @@ static inline void slime_force(SlimeParticleColumns *s, double x, double y, int 
     }
 }
 
-static inline unsigned slime_advance(SlimeParticleColumns *s, int break_mode) {
+static inline unsigned slime_finish_tick(SlimeParticleColumns *s, int break_mode, const double *fill_next) {
     double **p = s->port;
-    const double dt = 1.0/250.0;
     unsigned events = 0;
     for (unsigned i=0; i<s->count; ++i) {
-        p[SL_VX][i] += p[SL_AX][i]*dt;
-        p[SL_VY][i] += p[SL_AY][i]*dt;
-        p[SL_X][i] += p[SL_VX][i]*dt;
-        p[SL_Y][i] += p[SL_VY][i]*dt;
         s->broken[i] = 0;
         if (p[SL_DROP][i]) {
             if (!p[SL_HELD][i] && p[SL_Y][i]+p[SL_SIZE][i]>=330.0) {
@@ -86,7 +81,7 @@ static inline unsigned slime_advance(SlimeParticleColumns *s, int break_mode) {
             s->broken[i] = 1;
             ++events;
         } else {
-            const double refill = p[SL_FILL][i]+p[SL_REFILL][i]*dt;
+            const double refill = fill_next[i];
             p[SL_FILL][i] = refill<1.0 ? refill : 1.0;
         }
     }

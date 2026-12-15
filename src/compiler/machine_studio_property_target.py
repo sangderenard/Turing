@@ -257,6 +257,49 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 retrofit_controls.get(control["id"],-1))
 
 
+def _package_dt_board(circuit, out, *, driver, law, lanes, scalar_outputs, state_width, control_width, program):
+    """Lower the installed board's pin traces to a Nodus table and bind records."""
+    chips = {chip["name"]: chip for board in circuit["boards"] for chip in board["chips"]}
+    fields = {}
+    port_fields = {}
+    for board in circuit["boards"]:
+        for trace in board["traces"]:
+            writer = trace["writer"]
+            source, pin_name = writer.split(".", 1)
+            signal = next(pin["signal"] for pin in chips[source]["pins"] if pin["name"] == pin_name)
+            if signal["element"] != "f64":
+                raise ValueError(f"{writer}: native law trace requires float64 storage")
+            width = 1 if source == law and pin_name in scalar_outputs else lanes
+            fields[writer] = ("float64", width * signal["lanes"] * signal["frame"])
+            for pin in (writer, *trace["readers"]):
+                if pin in port_fields:
+                    raise ValueError(f"{pin}: dt board pin connects to multiple fields")
+                port_fields[pin] = writer
+    fields.update({
+        "state": ("uint8", 8 * lanes * state_width),
+        "controls": ("uint8", 8 * lanes * control_width),
+        "reset": ("int64", 1),
+    })
+    sources = Path(__file__).with_name("machine_desktop_runtime")
+    name = circuit["name"]
+    table_class = f"{name}.table-class.txt"
+    table = f"{name}.machine-table.txt"
+    (out / table_class).write_text("\n".join([
+        "nodus.table-class.v1", f"class {name}",
+        *(f"field {key} {dtype} {width}" for key, (dtype, width) in fields.items()),
+    ]) + "\n", encoding="utf-8")
+    (out / table).write_text("\n".join([
+        "nodus.machine-table.v1", f"machine {name}", "frame 1",
+        f"rate {chips[law]['pins'][0]['signal']['rate_hz']}", f"class ./{table_class}",
+        f"socket {driver}", f"socket {law}",
+        *(f"bind {law} {port} {port_fields[law + '.' + port]}"
+          for port in (pin["name"] for pin in chips[law]["pins"])),
+        "output state state",
+    ]) + "\n", encoding="utf-8")
+    shutil.copy2(sources / program, out)
+    return table, program
+
+
 def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server="", origin=None):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
@@ -320,6 +363,12 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                     _package_static_file(origin/"slime"/particles[key], out/"slime"/Path(particles[key]).name)
                 add("map_slime_particles", quoted("slime/"+Path(particles["library"]).name),
                     quoted(particles["entry"]), particles["batch"], *particles["ports"])
+            if circuit := slime.get("circuit"):
+                table, program = _package_dt_board(
+                    circuit, out, driver="controller", law="slime-law",
+                    lanes=particles["batch"] if particles else 25, scalar_outputs={"reset_vx"},
+                    state_width=5, control_width=12, program="slime_dt_chip.py")
+                add("map_slime_dt_board", quoted(table), quoted(program))
             for key, _label, default, low, high, step in slime["controls"]:
                 add("map_slime_dial", quoted(key), default, low, high, step)
     for placement, machine in rack["boards"].items():
