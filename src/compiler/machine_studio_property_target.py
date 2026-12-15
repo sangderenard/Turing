@@ -279,6 +279,10 @@ def _package_dt_board(circuit, out, *, driver, law, lanes, scalar_outputs, state
         "state": ("uint8", 8 * lanes * state_width),
         "controls": ("uint8", 8 * lanes * control_width),
         "reset": ("int64", 1),
+        "window_s": ("float64", 1),
+        "step_limit_s": ("float64", 1),
+        "next_dt_s": ("float64", 1),
+        "substeps": ("int64", 1),
     })
     sources = Path(__file__).with_name("machine_desktop_runtime")
     name = circuit["name"]
@@ -290,7 +294,9 @@ def _package_dt_board(circuit, out, *, driver, law, lanes, scalar_outputs, state
     ]) + "\n", encoding="utf-8")
     (out / table).write_text("\n".join([
         "nodus.machine-table.v1", f"machine {name}", "frame 1",
-        f"rate {chips[law]['pins'][0]['signal']['rate_hz']}", f"class ./{table_class}",
+        f"class ./{table_class}",
+        f"value window_s {1.0 / chips[law]['pins'][0]['signal']['rate_hz']:.17g}",
+        f"value step_limit_s {1.0 / chips[law]['pins'][0]['signal']['rate_hz']:.17g}",
         f"socket {driver}", f"socket {law}",
         *(f"bind {law} {port} {port_fields[law + '.' + port]}"
           for port in (pin["name"] for pin in chips[law]["pins"])),

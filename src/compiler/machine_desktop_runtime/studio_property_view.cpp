@@ -5347,6 +5347,28 @@ public:
     }
     ~HouseClockPage() { if (tower_) scene_.map_machine->observe_office_timing(nullptr); }
     void visual() { if (!tower_) analysis(analysis_==Analysis::graph ? Analysis::none : Analysis::graph); }
+    bool find_slime() {
+        if (tower_) return false;
+        for (int canvas=0;canvas<int(canvases_.size());++canvas) {
+            auto* graph=canvases_[canvas].graph;
+            for (int module=0;module<nodus_headless_get_module_count(graph);++module) {
+                if (!scene_.map_machine->is_slime_table(graph,module)) continue;
+                select(canvas-selected_);
+                module_=module;
+                analysis(Analysis::graph);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool slime_command(std::string_view action,int steps) {
+        if (!at_slime()) return false;
+        const bool accepted=scene_.map_machine->slime_control(action,steps);
+        slime_command_refused_=!accepted;
+        paint();
+        return accepted;
+    }
 
     void select(int offset) {
         if (canvases_.empty()) return;
@@ -5397,11 +5419,7 @@ public:
     }
     void cadence(int step) {
         if (canvases_.empty() || tower_ || (analysis_==Analysis::none && (edge_list_ || trace_))) return;
-        auto* canvas=nodus_headless_canvas_context(canvases_[selected_].graph);
-        int skip{};
-        if (!gp_canvas_get_module_exec_skip_count(canvas,module_,&skip)) return;
-        const auto next=std::clamp<int64_t>(int64_t(skip)+step,0,std::numeric_limits<int>::max());
-        if (gp_canvas_set_module_exec_skip_count(canvas,module_,int(next))) paint();
+        if (scene_.map_machine->adjust_table_cadence(canvases_[selected_].graph,module_,step)) paint();
     }
     void edges() {
         if (tower_) return;
@@ -5520,7 +5538,11 @@ private:
     Analysis analysis_{Analysis::none};
     std::vector<WorkSample> work_;
     std::vector<std::pair<int,SDL_FRect>> graph_hits_;
-    bool tower_{};
+    bool tower_{}, slime_command_refused_{};
+    bool at_slime() const {
+        return !tower_ && analysis_==Analysis::graph && !canvases_.empty() &&
+            scene_.map_machine->is_slime_table(canvases_[selected_].graph,module_);
+    }
     static constexpr int trace_top=114,trace_rows=10,trace_stride=51;
 
     void analysis(Analysis view) {
@@ -5702,7 +5724,18 @@ private:
                 text_at(canvas,719,485,"V opens the route readings",1.f,quiet);
             }
         }
-        text_at(canvas,24,680,"Click a table or use Up/Down     PgUp/PgDn moves between canvases",1.f,quiet);
+        if (at_slime()) {
+            const auto& map=*scene_.map_machine;
+            text_at(canvas,719,545,"SLIME MANAGED DT",1.25f,quiet);
+            text_at(canvas,719,570,"[ / ]  Window   "+map.slime_readout("dt_window"),1.f,ink);
+            text_at(canvas,719,589,"J / K  Step cap "+map.slime_readout("dt_max_step"),1.f,ink);
+            text_at(canvas,719,608,"Next "+map.slime_readout("dt_proposed")+"   "+map.slime_readout("dt_substeps")+" substeps",1.f,quiet);
+            text_at(canvas,719,627,"- / + Delay   "+map.slime_readout("dt_delay")+"   . Step",1.f,ink);
+            text_at(canvas,719,646,slime_command_refused_ ? "Control FIFO could not take command" :
+                "Space   "+map.slime_readout("run"),1.f,slime_command_refused_ ? amber : ink);
+        }
+        text_at(canvas,24,680,tower_ ? "Click a table or use Up/Down     PgUp/PgDn moves between canvases" :
+                "Click a table or use Up/Down    PgUp/PgDn Canvas    S Slime Core",1.f,quiet);
     }
 
     void paint_trace(SDL_Renderer* canvas) {
@@ -10116,6 +10149,29 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             if (scene.aimed_inventory_part()!=std::size_t(&part-scene.inventory_parts.data()))
                 throw std::runtime_error("Cannot reach "+part.label+" on the Slime faceplate");
         }
+        const auto has_timing_knobs=std::ranges::any_of(scene.face_controls,[](const auto& part) {
+            return part.machine=="nodus.studio.slime.panel" && part.action=="dt_window";
+        });
+        if (has_timing_knobs) {
+            for (const auto* action : {"dt_window","dt_max_step"}) {
+                const auto start=map.slime_readout(action);
+                aim_slime(action,1);
+                if (map.slime_readout(action)==start)
+                    throw std::runtime_error("Slime timing knob did not reach the dt board");
+                aim_slime(action,-1);
+            }
+            report << "Both physical timing knobs changed and restored their dt board parameters.\n";
+            if (std::ranges::any_of(scene.face_controls,[](const auto& part) {
+                return part.machine=="nodus.studio.slime.panel" && part.action=="dt_delay";
+            })) {
+                const auto start=map.slime_readout("dt_delay");
+                aim_slime("dt_delay",2);
+                if (map.slime_readout("dt_delay")==start)
+                    throw std::runtime_error("The physical Delay knob did not change the Nodus run ratio");
+                aim_slime("dt_delay",-2);
+                report << "The physical Delay knob changed and restored the native Nodus table run ratio.\n";
+            }
+        }
         aim_slime("initial_x",1);
         aim_slime("reset",0);
         map.verify_slime(report,aim_slime);
@@ -10577,6 +10633,25 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
     page.trace();
     page.visual();
 
+    if (page.find_slime()) {
+        auto& map=*scene.map_machine;
+        const auto original_dt=map.slime_readout("dt_window");
+        const auto original_ratio=map.slime_readout("dt_delay");
+        page.cadence(2);
+        const auto adjusted_ratio=map.slime_readout("dt_delay");
+        if (adjusted_ratio==original_ratio || !page.slime_command("dt_delay",-2) ||
+            map.slime_readout("dt_delay")!=original_ratio)
+            throw std::runtime_error("The clock and physical Delay action do not share the same Nodus run ratio");
+        page.execution_mode(3);
+        for (int tick=0;tick<4;++tick) map.idle(0.);
+        if (!page.slime_command("dt_window",1)) throw std::runtime_error("The clock could not adjust the Slime dt board");
+        for (int tick=0;tick<4;++tick) map.idle(0.);
+        if (map.slime_readout("dt_window")==original_dt || !page.slime_command("dt_window",-1))
+            throw std::runtime_error("The Slime dt board did not act on the clock's command");
+        for (int tick=0;tick<4;++tick) map.idle(0.);
+        if (map.slime_readout("dt_window")!=original_dt)
+            throw std::runtime_error("The Slime dt setting did not restore");
+    }
     const auto* meter=scene.house_power.control("meter");
     if (!meter || !scene.house_power.ready()) throw std::runtime_error("Missing the house utility meter");
     HousePowerPage meter_page(scene.house_power,*meter);
@@ -13079,6 +13154,13 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                         house_clock->cadence(1);
                     else if (e.key.scancode == SDL_SCANCODE_R) house_clock->rows();
                     else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_V) house_clock->visual();
+                    else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_S) house_clock->find_slime();
+                    else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_SPACE) house_clock->slime_command("run",0);
+                    else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_PERIOD) house_clock->slime_command("step",0);
+                    else if (e.key.scancode == SDL_SCANCODE_LEFTBRACKET) house_clock->slime_command("dt_window",-1);
+                    else if (e.key.scancode == SDL_SCANCODE_RIGHTBRACKET) house_clock->slime_command("dt_window",1);
+                    else if (e.key.scancode == SDL_SCANCODE_J) house_clock->slime_command("dt_max_step",-1);
+                    else if (e.key.scancode == SDL_SCANCODE_K) house_clock->slime_command("dt_max_step",1);
                     else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_E) house_clock->edges();
                     else if (!e.key.repeat && (e.key.scancode == SDL_SCANCODE_T || e.key.scancode == SDL_SCANCODE_RETURN))
                         house_clock->trace();

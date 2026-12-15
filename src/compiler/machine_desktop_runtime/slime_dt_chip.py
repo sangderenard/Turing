@@ -13,14 +13,22 @@ def dynamics(_time, state):
                        for i in range(state.shape[1])], dtype=np.float64).T
 
 
-_board = DtBoard(dynamics, rate=250, algorithm="rk4", dx=1.0,
+def measure(metrics, previous, current):
+    if not np.isfinite(current).all():
+        raise FloatingPointError("Slime law produced non-finite state")
+    metrics.max_vel = max(float(np.hypot(*previous[2:4]).max()),
+                          float(np.hypot(*current[2:4]).max()))
+
+
+_board = DtBoard(dynamics, algorithm="rk4", dx=1.0, measure=measure,
                  targets=Targets(cfl=1.0, div_max=1.0, mass_max=1.0))
 
 
-def advance(state, controls, reset):
+def advance(state, controls, reset, window_s, step_limit_s):
     global _control
     columns = np.frombuffer(state, np.float64).reshape(5, -1)
     _control = np.frombuffer(controls, np.float64).reshape(12, columns.shape[1])
     if reset:
         _board.reset()
-    return _board.advance(columns).tobytes()
+    state, report = _board.advance(columns, window_s, step_limit_s)
+    return state.tobytes(), report.dt_next, report.steps

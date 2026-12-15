@@ -3018,7 +3018,7 @@ constexpr std::array slime_ports{"x","y","vx","vy","fill","size","length","point
     "reset_fill","drop_vx","drop_vy"};
 constexpr std::array slime_dials{"initial_x","initial_y","initial_vx","initial_vy","initial_fill",
     "size","length","pointer_x","pointer_y","break_mode","break_margin","drop_scale","drop_carry",
-    "reset_scale","reset_kick","refill_after_break","particle_scene"};
+    "reset_scale","reset_kick","refill_after_break","particle_scene","dt_window","dt_max_step"};
 constexpr std::array slime_buttons{"hold","reset","run","step"};
 constexpr std::size_t slime_original_ports=21, slime_original_dials=9, slime_event_inputs=6;
 enum SlimeEventOutput : std::size_t {
@@ -3027,9 +3027,9 @@ enum SlimeEventOutput : std::size_t {
 enum class SlimeBreakMode { disabled, reset_only, detach_drop };
 constexpr std::array slime_break_modes{"Disabled", "Reset only", "Detach drop"};
 constexpr std::array slime_scenes{"Strand", "Fan release", "Falling curtain", "Crosscurrent"};
-constexpr std::size_t slime_scene_dial=slime_dials.size()-1;
+constexpr std::size_t slime_limit_dial=slime_dials.size()-1, slime_window_dial=slime_limit_dial-1,
+                      slime_scene_dial=slime_window_dial-1;
 static_assert(slime_ports.size()==SL_COLUMNS);
-constexpr double slime_dt = 1./250.;
 struct SlimeCommand { double elapsed{}; int dial{-1}, steps{}; };
 struct SlimeParticle { double x{}, y{}, vx{}, vy{}, radius{}; };
 struct SlimeState {
@@ -3097,8 +3097,10 @@ public:
         if (!row_.bind_table_call(std::move(call), &error)) throw std::runtime_error(error);
     }
 
-    void advance(const ToolTableObject& table, std::span<double> state,
-                 std::span<const double> controls, bool reset) {
+    struct Timing { double next_dt{}; int64_t substeps{}; };
+
+    Timing advance(const ToolTableObject& table, std::span<double> state,
+                   std::span<const double> controls, bool reset,double window,double step_limit) {
         struct Fields {
             const ToolTableObject& table;
             uint64_t state_bytes, control_bytes;
@@ -3127,10 +3129,23 @@ public:
         std::memcpy(state_field, state.data(), state.size_bytes());
         std::memcpy(control_field, controls.data(), controls.size_bytes());
         *static_cast<int64_t*>(reset_field) = reset;
+        const auto scalar_double=[&](const char* name) -> double& {
+            auto* field=view.field(view.host,name,&size,&storage);
+            if (!field || size!=1 || !storage || std::string_view(storage)!="float64")
+                throw std::runtime_error(std::string("Missing dt board field: ")+name);
+            return *static_cast<double*>(field);
+        };
+        scalar_double("window_s")=window;
+        scalar_double("step_limit_s")=step_limit;
         std::string error;
         if (row_.execute_table(view, &error) != nodus::python_row::Interpreter::TableResult::Executed)
             throw std::runtime_error("Interpreted dt chip: " + error);
         std::memcpy(state.data(), state_field, state.size_bytes());
+        const auto next_dt=scalar_double("next_dt_s");
+        auto* substeps=view.field(view.host,"substeps",&size,&storage);
+        if (!substeps || size!=1 || !storage || std::string_view(storage)!="int64")
+            throw std::runtime_error("Missing dt board substep count");
+        return {next_dt,*static_cast<int64_t*>(substeps)};
     }
 
 private:
@@ -3142,8 +3157,11 @@ private:
         d.source_path = source.string();
         d.module_name = "_nodus_dt_board";
         d.callable_name = "advance";
-        d.inputs = {{"state", PrimitiveType::Bytes}, {"controls", PrimitiveType::Bytes}, {"reset", PrimitiveType::Int64}};
-        d.outputs = {{"state", PrimitiveType::Bytes}};
+        d.inputs = {{"state", PrimitiveType::Bytes}, {"controls", PrimitiveType::Bytes},
+                    {"reset", PrimitiveType::Int64}, {"window_s", PrimitiveType::Float64},
+                    {"step_limit_s", PrimitiveType::Float64}};
+        d.outputs = {{"state", PrimitiveType::Bytes}, {"next_dt_s", PrimitiveType::Float64},
+                     {"substeps", PrimitiveType::Int64}};
         return d;
     }
 
@@ -3158,6 +3176,10 @@ struct MapMachine::Slime {
     std::string core, geometry, library, entry;
     std::string dt_table, dt_program;
     std::unique_ptr<DtBoardChip> dt_chip;
+    int table{-1};
+    double interval() const { return dials[slime_window_dial].value; }
+    double step_limit() const { return dials[slime_limit_dial].value; }
+    DtBoardChip::Timing timing{};
     bool reset_dt{true};
     std::vector<double> next_state, tick_controls;
     struct Fiber {
@@ -3343,7 +3365,7 @@ struct MapMachine::Slime {
             std::copy_n(p.view.port[SL_SIZE+i],lanes,tick_controls.data()+i*lanes);
             std::copy_n(p.view.port[SL_MARGIN+i],lanes,tick_controls.data()+(i+6)*lanes);
         }
-        dt_chip->advance(table,next_state,tick_controls,reset_dt);
+        timing=dt_chip->advance(table,next_state,tick_controls,reset_dt,interval(),step_limit());
         reset_dt=false;
         for (std::size_t i=0; i<4; ++i)
             std::copy_n(next_state.data()+i*lanes,lanes,p.view.port[i]);
@@ -3392,7 +3414,7 @@ struct MapMachine::Slime {
             for (std::size_t col=0; col<values.size(); ++col) next_state[col*lanes+i]=values[col];
             for (std::size_t col=0; col<controls.size(); ++col) tick_controls[col*lanes+i]=controls[col];
         }
-        dt_chip->advance(table,next_state,tick_controls,reset_dt);
+        timing=dt_chip->advance(table,next_state,tick_controls,reset_dt,interval(),step_limit());
         reset_dt=false;
         for (std::size_t i=0; i<lanes; ++i) {
             auto& point=*points[i];
@@ -3451,9 +3473,10 @@ struct MapMachine::Slime {
         else if (order.dial==int(dials.size()+3) && !running) integrate(table);
         if (running && order.elapsed>0. && std::isfinite(order.elapsed)) {
             const int budget=state.cloud.count ? 1 : 8;
-            remainder+=std::min(order.elapsed,budget*slime_dt);
-            for (int i=0;i<budget && remainder>=slime_dt;++i) {
-                remainder-=slime_dt;
+            const double dt=interval();
+            remainder+=std::min(order.elapsed,budget*dt);
+            for (int i=0;i<budget && remainder>=dt;++i) {
+                remainder-=dt;
                 integrate(table);
             }
         }
@@ -3574,6 +3597,19 @@ void MapMachine::boot_slime(NodusHeadlessGraph* rack,NodusHeadlessGraph* matrix,
         !nodus::machine::read_machine_table(packaged_file(folder,core.dt_table).string(),dt_design,&dt_error) ||
         !nodus_headless_set_module_class(rack,core_board,dt_design.class_text.c_str()))
         throw std::runtime_error("Cannot mount the interpreted dt board: " + dt_error);
+    core.table=core_board;
+    const auto install_dt_dial=[&](std::size_t pin,const char* field) {
+        const auto nominal=dt_design.values.find(field);
+        if (nominal==dt_design.values.end() || !std::isfinite(nominal->second) || nominal->second<=0.)
+            throw std::runtime_error(std::string("Missing dt board default: ")+field);
+        auto& dial=core.dials[pin];
+        const double dt=nominal->second;
+        if (!dial.installed) dial={dt,dt/4,dt*2,dt/4,true};
+        else if (std::abs(dial.value-dt)>1.e-12)
+            throw std::runtime_error(std::string("Slime faceplate and dt board defaults differ: ")+field);
+    };
+    install_dt_dial(slime_window_dial,"window_s");
+    install_dt_dial(slime_limit_dial,"step_limit_s");
     const auto law_slot=std::ranges::find(dt_design.stages,std::string("slime-law"),&nodus::machine::LawStage::name);
     if (law_slot==dt_design.stages.end()) throw std::runtime_error("Missing dt board law socket");
     core.dt_chip=std::make_unique<DtBoardChip>(packaged_file(folder,core.dt_program));
@@ -3657,8 +3693,22 @@ void MapMachine::feed_slime(double dt) {
         throw std::runtime_error("Slime Core clock FIFO is full");
 }
 
+bool MapMachine::is_slime_table(const NodusHeadlessGraph* graph,int module) const {
+    return slime_ && slime_->rack==graph && slime_->table==module;
+}
+
+bool MapMachine::adjust_table_cadence(NodusHeadlessGraph* graph,int module,int steps) {
+    auto* context=nodus_headless_canvas_context(graph);
+    int skip{};
+    if (!gp_canvas_get_module_exec_skip_count(context,module,&skip)) return false;
+    const auto limit=std::numeric_limits<int>::max();
+    const auto next=std::clamp(int64_t(skip)+steps,int64_t{0},int64_t(limit));
+    return gp_canvas_set_module_exec_skip_count(context,module,int(next));
+}
+
 bool MapMachine::slime_control(std::string_view action,int steps) {
     if (!slime_ || !slime_->rack) return false;
+    if (action=="dt_delay") return adjust_table_cadence(slime_->rack,slime_->table,steps);
     const auto dial=std::ranges::find(slime_dials,action);
     int pin=int(dial-slime_dials.begin());
     if (dial==slime_dials.end()) {
@@ -3673,6 +3723,12 @@ bool MapMachine::slime_control(std::string_view action,int steps) {
 
 std::optional<double> MapMachine::slime_position(std::string_view action) const {
     if (!slime_) return std::nullopt;
+    if (action=="dt_delay") {
+        int skip{};
+        if (!gp_canvas_get_module_exec_skip_count(nodus_headless_canvas_context(slime_->rack),slime_->table,&skip))
+            return std::nullopt;
+        return double(skip)/(double(skip)+4.);
+    }
     const auto dial=std::ranges::find(slime_dials,action);
     if (dial==slime_dials.end()) return std::nullopt;
     const auto& setting=slime_->dials[dial-slime_dials.begin()];
@@ -3686,9 +3742,24 @@ const SlimeGeometry* MapMachine::slime_geometry() const {
 
 std::string MapMachine::slime_readout(std::string_view action) const {
     if (!slime_) return {};
+    if (action=="dt_delay") {
+        int skip{};
+        if (!gp_canvas_get_module_exec_skip_count(nodus_headless_canvas_context(slime_->rack),slime_->table,&skip))
+            return {};
+        return "1 / "+std::to_string(int64_t(skip)+1);
+    }
     if (action=="hold") return slime_->held ? "Held" : "Released";
     if (action=="run") return slime_->running ? "Running" : "Paused";
-    if (action=="step") return slime_->running ? "Pause to step" : "Advance 4 ms";
+    if (action=="dt_window" || action=="dt_max_step" || action=="dt_proposed") {
+        const double seconds=action=="dt_window" ? slime_->interval() :
+            action=="dt_max_step" ? slime_->step_limit() : slime_->timing.next_dt;
+        if (!(seconds>0.)) return "--";
+        std::ostringstream label;
+        label << std::fixed << std::setprecision(2) << seconds*1000. << " ms";
+        return label.str();
+    }
+    if (action=="dt_substeps") return std::to_string(slime_->timing.substeps);
+    if (action=="step") return slime_->running ? "Pause to step" : "Advance "+slime_readout("dt_window");
     const auto pin=std::ranges::find(slime_dials,action);
     if (pin==slime_dials.end()) return {};
     const auto index=std::size_t(pin-slime_dials.begin());
@@ -3713,7 +3784,7 @@ void MapMachine::verify_slime(std::ostream& receipt,
     for (int tick=0;tick<8;++tick) idle(0.);
     const auto initial=core.state.strand;
     const auto before=core.steps;
-    idle(.004);
+    idle(core.interval());
     for (int tick=0;tick<8 && (core.steps==before || core.frame.revision!=core.state.revision);++tick) idle(0.);
     if (core.steps!=before+1 || core.state.strand.x==initial.x ||
         !std::isfinite(core.state.strand.y) || core.frame.revision!=core.state.revision) {
@@ -3799,6 +3870,19 @@ void MapMachine::verify_slime(std::ostream& receipt,
                 << "All three break modes, the adjusted threshold, drop size and speed, "
                 << "and the programmed reset position, velocity and fill verified.\n";
     }
+    const double original_window=core.interval(), original_cap=core.step_limit();
+    const auto initial_vx=core.dials[2].value;
+    if (!slime_control("dt_window",2) || !slime_control("dt_max_step",-1) ||
+        !slime_control("initial_vx",20) || !slime_control("reset",0) || !slime_control("step",0) ||
+        core.interval()<=original_window || core.step_limit()>=original_cap ||
+        core.timing.substeps<2 || !(core.timing.next_dt>0. && core.timing.next_dt<core.step_limit()))
+        throw std::runtime_error("Slime did not adapt its managed substeps from measured speed");
+    receipt << "Adaptive Slime window " << core.interval()*1000. << " ms, cap " << core.step_limit()*1000.
+            << " ms, next proposal " << core.timing.next_dt*1000. << " ms across " << core.timing.substeps << " substeps.\n";
+    if (!slime_control("dt_window",-2) || !slime_control("dt_max_step",1) ||
+        !slime_control("initial_vx",int(std::round((initial_vx-core.dials[2].value)/core.dials[2].step))) ||
+        !slime_control("reset",0))
+        throw std::runtime_error("Cannot restore the Slime dt controls");
     if (core.card_socket) {
         const auto socket=*core.card_socket, scalar=*core.scalar_item, batch=*core.batch_item;
         use_control("particle_scene",1);

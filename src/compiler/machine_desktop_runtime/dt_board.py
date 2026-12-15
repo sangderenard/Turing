@@ -1,4 +1,4 @@
-"""Interpreted timestep chip for a board with a synchronous dynamics provider."""
+"""Interpreted board for a managed-dt integrator and a synchronous dynamics provider."""
 
 from src.common.dt_system.dt import SuperstepPlan
 from src.common.dt_system.dt_controller import STController, Targets, run_superstep_plan
@@ -6,27 +6,33 @@ from src.common.dt_system.integrator.integrator import Integrator
 
 
 class DtBoard:
-    def __init__(self, dynamics, *, rate, algorithm, dx, targets):
-        interval = 1.0 / rate
+    def __init__(self, dynamics, *, algorithm, dx, targets, measure):
         self.integrator = Integrator(dynamics, algorithm=algorithm)
-        self.plan = SuperstepPlan(interval, interval, allow_increase_mid_round=False, rollback=False)
-        self.controller = STController(dt_min=interval, dt_max=interval)
         self.dx = dx
         self.targets = targets
+        self.measure = measure
+        self.reset()
 
     def reset(self):
         self.integrator.world_time = 0.0
+        self.controller = STController()
+        self.next_dt = None
 
-    def advance(self, state):
+    def advance(self, state, window, step_limit):
         next_state = state
+        first_dt = step_limit if self.next_dt is None else min(self.next_dt, step_limit)
+        plan = SuperstepPlan(window, first_dt, rollback=False)
+        self.integrator.dt_limit_hint = step_limit
 
         def advance(engine, dt):
             nonlocal next_state
-            ok, metrics, next_state = engine.step(dt, state)
+            previous = next_state
+            ok, metrics, next_state = engine.step(dt, previous)
+            self.measure(metrics, previous, next_state)
+            metrics.dt_limit = step_limit
             return ok, metrics
 
-        result = run_superstep_plan(self.integrator, self.plan, self.dx,
+        result = run_superstep_plan(self.integrator, plan, self.dx,
                                     self.targets, self.controller, advance)
-        if result.accepted_dts != (self.plan.round_max,):
-            raise RuntimeError("The dt board did not accept its fixed tick")
-        return next_state
+        self.next_dt = result.dt_next
+        return next_state, result

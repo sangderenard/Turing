@@ -392,6 +392,8 @@ public:
     std::optional<double> light_position(std::string_view action) const;
     BlueprintMachine* blueprint() const { return blueprint_machine.get(); }
     bool slime_control(std::string_view action, int steps);
+    bool is_slime_table(const NodusHeadlessGraph* graph, int module) const;
+    bool adjust_table_cadence(NodusHeadlessGraph* graph,int module,int steps);
     std::optional<double> slime_position(std::string_view action) const;
     const SlimeGeometry* slime_geometry() const;
     std::string slime_readout(std::string_view action) const;
