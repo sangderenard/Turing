@@ -184,7 +184,14 @@ byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pat
 byId("new-ticket").onclick = openForm;
 byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
 byId("refresh").onclick = async () => { await load(); if (selected) await show(selected); };
-byId("scope").onchange = byId("filter").onchange = () => load();
+byId("scope").onchange = byId("filter").onchange = () => {
+  // A failed first page must not leave another filter's rows or offset available.
+  nextOffset = null;
+  byId("more").hidden = true;
+  byId("list").replaceChildren();
+  status("Loading tickets…");
+  return load();
+};
 byId("more").onclick = () => load(true);
 try {
   const who = await request("/api/whoami");
