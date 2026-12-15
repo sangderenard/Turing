@@ -2814,7 +2814,12 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         wall.inward,wall.forward,wall.soil_start,wall.cavity,wall.saved_heave,wall.area,0.});
     if (!reply || (*reply)[3]<1.-1e-8) return fail("The Room edit card did not return wall clearance");
     const auto [distance,frontier,heave,allowed]=*reply;
-    if (std::abs(distance*wall.sign-job.distance)<1e-7) {
+    constexpr double tolerance=1e-7;
+    if (distance < -wall.inward-tolerance || distance > wall.forward+tolerance ||
+        frontier < std::max(wall.soil_start,distance)-tolerance ||
+        heave < wall.saved_heave-tolerance)
+        return fail("The Room edit card returned a result outside the wall's limits");
+    if (std::abs(distance*wall.sign-job.distance)<tolerance) {
         job.feedback="Wall at its clearance limit";
         return false;
     }
