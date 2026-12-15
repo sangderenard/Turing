@@ -7982,7 +7982,7 @@ struct WallPressReload {
     Vec eye{}, heading{};
     MapMachine::InventoryReload inventory;
     std::vector<std::string> items;
-    bool quit{};
+    bool quit{}, memory_card{};
 };
 
 WallPressReload wall_press_reload(Scene& scene,const std::filesystem::path& path,bool quit=false) {
@@ -8016,28 +8016,198 @@ void commit_wall_edition(const std::filesystem::path& editions,const std::filesy
     std::filesystem::rename(temporary,marker);
 }
 
-void save_for_wall_reload(Scene& scene,const std::filesystem::path& target) {
+constexpr std::array game_state_files{
+    "house-power-state.txt","engine-shop.txt","garden-soil.txt","garden-irrigation.txt",
+    "basement-soil.txt","pond-state.txt","portable-items.txt","room-edit-card.txt"
+};
+
+void flush_game_state(Scene& scene) {
     scene.house_power.save();
-    scene.save_garden_soil();
-    scene.save_irrigation();
-    if (scene.map_machine && !scene.map_machine->save_room_edit_card(scene.folder))
-        throw std::runtime_error("Could not save the fitted Room edit card");
-    for (const auto* name:{"house-power-state.txt","engine-shop.txt","garden-soil.txt","garden-irrigation.txt",
-                          "portable-items.txt","room-edit-card.txt"}) {
+    if (!scene.save_garden_soil() || !scene.save_irrigation() || !scene.save_excavations() || !scene.save_pond() ||
+        (scene.map_machine && !scene.map_machine->save_socketed_cards(scene.folder)))
+        throw std::runtime_error("Could not save the game state");
+}
+
+void save_for_wall_reload(Scene& scene,const std::filesystem::path& target) {
+    flush_game_state(scene);
+    for (const auto* name:game_state_files) {
         const auto file=scene.folder/name;
         if (std::filesystem::is_regular_file(file))
             std::filesystem::copy_file(file,target.parent_path()/name,std::filesystem::copy_options::overwrite_existing);
     }
 }
 
-void verify_room_edit_card(Scene& scene) {
+std::filesystem::path memory_bay(const std::filesystem::path& editions,int bay) {
+    return editions.parent_path()/"memory-cards"/std::to_string(bay+1);
+}
+
+void show_memory_cards(Scene& scene,const std::filesystem::path& editions) {
+    if (!scene.game_io || !scene.map_machine) return;
+    for (std::size_t bay=0;bay<scene.game_io->cards.size();++bay) {
+        auto pose=identity;
+        if (std::filesystem::exists(memory_bay(editions,int(bay))/"ejected")) pose[13]=1024.f;
+        scene.map_machine->set_inventory_pose(scene.game_io->cards[bay],pose);
+    }
+}
+
+void write_memory_save(Scene& scene,const std::filesystem::path& editions,int bay) {
+    if (scene.wall_press.active) throw std::runtime_error("Wait for the wall edit to finish before saving");
+    const auto card=memory_bay(editions,bay);
+    if (std::filesystem::exists(card/"ejected")) throw std::runtime_error("Insert this memory card first");
+    flush_game_state(scene);
+    std::filesystem::create_directories(card);
+    const auto now=std::chrono::system_clock::now().time_since_epoch().count();
+    const auto label=std::to_string(now);
+    const auto pending=card/(label+".tmp"),destination=card/label;
+    std::filesystem::create_directory(pending);
+    try {
+        const auto state=wall_press_reload(scene,scene.folder/"studio-property.sdl.txt");
+        std::ofstream output(pending/"state.txt");
+        const auto origin=std::filesystem::weakly_canonical(editions.parent_path());
+        const auto relative=std::filesystem::weakly_canonical(state.path).lexically_relative(origin);
+        output << "studio-memory-card-v1\n" << std::quoted(relative.generic_string()) << '\n' << std::setprecision(17);
+        for (const auto& vector:{state.eye,state.heading}) output<<vector[0]<<' '<<vector[1]<<' '<<vector[2]<<'\n';
+        output << state.items.size() << '\n';
+        for (const auto& item:state.items) output << std::quoted(item) << '\n';
+        output << state.inventory.size() << '\n';
+        for (const auto& [field,values]:state.inventory) {
+            output << std::quoted(field) << ' ' << values.size();
+            for (const auto value:values) output << ' ' << value;
+            output << '\n';
+        }
+        output.close();
+        if (!output) throw std::runtime_error("Could not write memory card");
+        for (const auto* name:game_state_files)
+            if (std::filesystem::is_regular_file(scene.folder/name))
+                std::filesystem::copy_file(scene.folder/name,pending/name);
+        std::uintmax_t used{};
+        for (const auto& entry:std::filesystem::recursive_directory_iterator(card))
+            if (entry.is_regular_file()) used+=entry.file_size();
+        if (used>8*1024*1024) throw std::runtime_error("This 8 MB memory card is full");
+        std::filesystem::rename(pending,destination);
+    } catch (...) {
+        std::filesystem::remove_all(pending);
+        throw;
+    }
+}
+
+WallPressReload read_memory_save(const std::filesystem::path& save,const std::filesystem::path& editions) {
+    WallPressReload load;
+    load.memory_card=true;
+    std::ifstream input(save/"state.txt");
+    std::string schema,edition;
+    if (!(input>>schema>>std::quoted(edition)) || schema!="studio-memory-card-v1")
+        throw std::runtime_error("Memory card save is unreadable");
+    for (auto* vector:{&load.eye,&load.heading})
+        for (auto& value:*vector) if (!(input>>value) || !std::isfinite(value)) throw std::runtime_error("Invalid save pose");
+    std::size_t items{},fields{};
+    if (!(input>>items) || items>100000) throw std::runtime_error("Invalid saved inventory size");
+    load.items.resize(items);
+    for (auto& item:load.items)
+        if (!(input>>std::quoted(item))) throw std::runtime_error("Invalid saved inventory");
+    if (!(input>>fields) || fields>12) throw std::runtime_error("Invalid saved inventory fields");
+    for (std::size_t i=0;i<fields;++i) {
+        std::size_t size{};
+        std::string field;
+        if (!(input>>std::quoted(field)>>size) || size>100000 || load.inventory.contains(field))
+            throw std::runtime_error("Invalid memory card field");
+        auto& values=load.inventory[field];
+        values.resize(size);
+        for (auto& value:values) if (!(input>>value)) throw std::runtime_error("Invalid memory card value");
+    }
+    const auto base=std::filesystem::weakly_canonical(editions.parent_path());
+    const auto asset=std::filesystem::weakly_canonical(base/edition);
+    const auto relative=asset.lexically_relative(base);
+    if (relative.empty() || *relative.begin()==".." || asset.filename()!="studio-property.sdl.txt" ||
+        !std::filesystem::is_regular_file(asset)) throw std::runtime_error("Saved property edition is unavailable");
+    const auto root=editions/("card-"+std::to_string(SDL_GetTicksNS()))/"native";
+    std::filesystem::create_directories(root);
+    for (const auto& file:std::filesystem::directory_iterator(asset.parent_path())) {
+        const auto name=file.path().filename();
+        if (name=="wall-edits" || name=="memory-cards" || std::ranges::any_of(game_state_files,[&](const char* state) { return name==state; }))
+            continue;
+        std::filesystem::copy(file.path(),root/name,std::filesystem::copy_options::recursive);
+    }
+    for (const auto* name:game_state_files)
+        if (std::filesystem::is_regular_file(save/name)) std::filesystem::copy_file(save/name,root/name);
+    load.path=root/asset.filename();
+    return load;
+}
+
+class MemoryCardPage {
+public:
+    MemoryCardPage(Scene& scene,const std::filesystem::path& editions):scene_(scene),editions_(editions) { scan(); }
+    std::optional<WallPressReload> key(SDL_Scancode code) {
+        try {
+            if (code>=SDL_SCANCODE_1 && code<=SDL_SCANCODE_4) { bay_=code-SDL_SCANCODE_1; selected_=0; }
+            if (code==SDL_SCANCODE_TAB) {
+                auto path=memory_bay(editions_,bay_)/"ejected";
+                if (std::filesystem::exists(path)) std::filesystem::remove(path);
+                else {
+                    std::filesystem::create_directories(path.parent_path());
+                    if (!std::ofstream(path)) throw std::runtime_error("Could not eject the card");
+                }
+                show_memory_cards(scene_,editions_);
+            }
+            if (code==SDL_SCANCODE_UP && selected_>0) --selected_;
+            if (code==SDL_SCANCODE_DOWN && selected_+1<saves_.size()) ++selected_;
+            if (code==SDL_SCANCODE_SPACE) {
+                write_memory_save(scene_,editions_,bay_);
+                feedback_="Game saved to memory card";
+                selected_=0;
+            }
+            if (code==SDL_SCANCODE_RETURN && !saves_.empty() &&
+                !std::filesystem::exists(memory_bay(editions_,bay_)/"ejected"))
+                return read_memory_save(saves_.at(selected_),editions_);
+        } catch (const std::exception& error) {
+            feedback_=error.what();
+        }
+        scan();
+        return {};
+    }
+    void present(int width,int height) const { surface_.present(width,height); }
+private:
+    void scan() {
+        saves_.clear();
+        const auto card=memory_bay(editions_,bay_);
+        const bool inserted=!std::filesystem::exists(card/"ejected");
+        if (inserted && std::filesystem::is_directory(card)) for (const auto& file:std::filesystem::directory_iterator(card))
+            if (file.is_directory() && file.path().extension()!=".tmp" && std::filesystem::is_regular_file(file.path()/"state.txt"))
+                saves_.push_back(file.path());
+        std::ranges::sort(saves_,std::greater{});
+        selected_=saves_.empty()?0:std::min(selected_,saves_.size()-1);
+        constexpr SDL_Color paper{231,236,237,255},ink{26,35,45,255},active{22,85,99,255};
+        auto* canvas=surface_.canvas();
+        color(canvas,paper);
+        SDL_RenderClear(canvas);
+        text_at(canvas,42,34,"Game I/O",3,ink);
+        text_at(canvas,42,85,"Memory card "+std::to_string(bay_+1)+
+                (inserted?"  ·  8 MB":"  ·  Ejected"),2,active);
+        if (saves_.empty()) text_at(canvas,42,155,inserted?"Empty card":"Insert card with Tab",2,ink);
+        const auto first=selected_>7?selected_-7:0;
+        for (std::size_t i=first;i<std::min(first+8,saves_.size());++i)
+            text_at(canvas,42,155+float(i-first)*45,"Save "+std::to_string(saves_.size()-i),2,
+                    i==selected_?active:ink);
+        text_at(canvas,42,570,feedback_,1.6f,active);
+        text_at(canvas,42,626,"1–4 Bay     Tab Insert/eject     Space Save     Enter Load     Esc Close",1.6f,ink);
+        surface_.upload();
+    }
+    Scene& scene_;
+    std::filesystem::path editions_;
+    PageSurface surface_;
+    int bay_{};
+    std::size_t selected_{};
+    std::vector<std::filesystem::path> saves_;
+    std::string feedback_;
+};
+
+std::pair<std::size_t,std::string> verify_fabricate_card(Scene& scene,std::string_view label) {
     auto* inventory=scene.inventory_machine();
     if (!inventory) throw std::runtime_error("Room editing needs the Living Map inventory");
-    if (inventory->room_edit_card_ready()) return;
-    for (std::size_t i=0;i<inventory->notebook_count() && inventory->notebook_label()!="Room edit card";++i)
+    for (std::size_t i=0;i<inventory->notebook_count() && inventory->notebook_label()!=label;++i)
         inventory->cycle_notebook(1);
-    if (inventory->notebook_label()!="Room edit card")
-        throw std::runtime_error("The Room edit card is missing from the fabricator notebook");
+    if (inventory->notebook_label()!=label)
+        throw std::runtime_error("Missing Fabricator notebook: "+std::string(label));
     const std::string board(inventory->notebook_board());
     std::string feedback;
     if (!inventory->program_notebook(feedback)) throw std::runtime_error(feedback);
@@ -8051,11 +8221,18 @@ void verify_room_edit_card(Scene& scene) {
         if (chip) break;
         const auto status=inventory->notebook_status();
         if (status.starts_with("Job ") || status.starts_with("Chip Programmer stock:") || SDL_GetTicks()-start>240000)
-            throw std::runtime_error("Room edit fabrication did not complete: "+status);
+            throw std::runtime_error("Card fabrication did not complete: "+status);
         SDL_Delay(16);
     }
     if (inventory->collect_fabricator_output(*chip)!=1)
-        throw std::runtime_error("Could not pick up the fabricated Room edit card");
+        throw std::runtime_error("Could not pick up the fabricated card");
+    return {*chip,board};
+}
+
+void verify_room_edit_card(Scene& scene) {
+    auto* inventory=scene.inventory_machine();
+    if (inventory && inventory->room_edit_card_ready()) return;
+    const auto [card_item,board]=verify_fabricate_card(scene,"Room edit card");
     const auto& parts=scene.inventory_parts;
     const auto seat=std::ranges::find(parts,board,&InventoryPart::chip_board);
     const auto driver=std::ranges::find(parts,true,&InventoryPart::tool);
@@ -8076,7 +8253,7 @@ void verify_room_edit_card(Scene& scene) {
         !inventory->equip_inventory_item(driver_item)) throw std::runtime_error("Room edit machine did not reach the bench");
     for (const auto item:parts[cover].release) remove(item);
     remove(cover);
-    if (!inventory->equip_inventory_item(*chip) || inventory->use_inventory_part(seat-parts.begin())!=2)
+    if (!inventory->equip_inventory_item(card_item) || inventory->use_inventory_part(seat-parts.begin())!=2)
         throw std::runtime_error("The fabricated Room edit card did not seat");
     if (!inventory->equip_inventory_item(cover) || inventory->use_inventory_part(cover)!=2 ||
         !inventory->equip_inventory_item(driver_item)) throw std::runtime_error("Could not close the Room edit machine");
@@ -8090,7 +8267,7 @@ void verify_room_edit_card(Scene& scene) {
     scene.move_doors(1./120.);
     if (!inventory->room_edit_card_ready() || inventory->edit_clearance(-.01) || !inventory->edit_clearance(.01))
         throw std::runtime_error("The fabricated card did not answer its Nodus FIFO work orders");
-    if (!inventory->save_room_edit_card(scene.folder)) throw std::runtime_error("Could not persist the fabricated card");
+    if (!inventory->save_socketed_cards(scene.folder)) throw std::runtime_error("Could not persist the fabricated card");
 }
 
 void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const std::filesystem::path& editions,
@@ -8332,6 +8509,167 @@ void verify_edit_tools(Scene& scene,const std::filesystem::path& receipt) {
     if (!report) throw std::runtime_error("Could not write the edit tools receipt");
 }
 
+void verify_basement(Scene& scene,const std::filesystem::path& receipt,bool restore) {
+    if (restore) {
+        const auto site=std::ranges::find(scene.excavations,true,&Scene::Excavation::open);
+        if (site==scene.excavations.end() || site->mound<=0. ||
+            !std::ranges::any_of(site->cells,[](const auto& cell) { return cell.mass==0.; }))
+            throw std::runtime_error("Basement opening and dug soil did not reload");
+        std::ofstream(receipt,std::ios::app) << "Restored the removed wall, soil cells and spoil in a new process.\n";
+        return;
+    }
+    verify_room_edit_card(scene);
+    auto* map=scene.inventory_machine();
+    if (!map || !map->excavation_ready()) throw std::runtime_error("The fabricated card has no soil simulation");
+    const auto equip=[&](auto match) {
+        const auto part=std::ranges::find_if(scene.inventory_parts,match);
+        if (part==scene.inventory_parts.end()) throw std::runtime_error("Missing an excavation tool");
+        const auto item=std::size_t(part-scene.inventory_parts.begin());
+        if ((!map->inventory_carried_here(item) && map->use_inventory_part(item)!=1) || !map->equip_inventory_item(item))
+            throw std::runtime_error("Could not equip "+part->label);
+    };
+    equip([](const auto& part) { return part.interaction_tool=="room"; });
+    const auto look_at=[&](Vec from,Vec to) {
+        scene.place_for_verification(from);
+        const auto& view=scene.walking();
+        const auto direction=unit(to-view.eye());
+        scene.look((std::atan2(direction[2],direction[0])-view.yaw)/view.sensitivity,
+                   (view.pitch-std::asin(direction[1]))/view.sensitivity);
+    };
+    const Scene::WallPress::Target* wall=nullptr;
+    Scene::Excavation* site=nullptr;
+    Vec start{},direction{};
+    std::size_t start_cell{};
+    for (auto& candidate:scene.excavations) {
+        const auto entry=std::ranges::find(scene.wall_press.targets,candidate.wall,&Scene::WallPress::Target::key);
+        if (entry==scene.wall_press.targets.end()) continue;
+        const auto axis=entry->axis;
+        for (std::size_t column=candidate.layers;column<candidate.cells.size()/4-candidate.layers;
+             column+=candidate.layers) {
+            Vec front=candidate.cells[column].center;
+            front[axis]=entry->plane;
+            front[1]+=1.;
+            Vec eye=front;
+            eye[axis]-=entry->sign*.85;
+            eye[1]=candidate.cells[column].center[1]-candidate.cells[column].size[1]*.5+WalkWorld::eye_height;
+            look_at(eye,front);
+            if (scene.aimed_wall_press()==&*entry && scene.open_excavation() && candidate.open) {
+                wall=&*entry;
+                site=&candidate;
+                start=eye;
+                direction[axis]=entry->sign;
+                start_cell=column;
+                break;
+            }
+        }
+        if (site) break;
+    }
+    if (!site) throw std::runtime_error("Could not reach a removable basement wall: "+scene.inventory_feedback);
+    equip([&](const auto& part) { return part.identity==scene.garden_shovel; });
+    bool compacted=false;
+    const auto dig_column=[&](Vec eye,std::size_t column) {
+        for (std::size_t i=0;i<site->layers;++i) {
+            const auto& lowest=site->cells[column];
+            auto soil_face=lowest.center;
+            soil_face[wall->axis]=wall->plane+wall->sign*.02;
+            look_at(eye,soil_face);
+            if (!scene.dig_excavation()) throw std::runtime_error("The shovel could not reach excavated soil");
+            for (int tick=0;tick<240;++tick) scene.step_excavation(1./120.);
+            compacted=compacted || (lowest.mass>0. && lowest.height<lowest.mass);
+        }
+        if (site->cells[column].mass>0.) throw std::runtime_error("The soil column did not clear");
+    };
+    const double side_step=site->cells[start_cell].size[2-wall->axis];
+    for (int offset=-1;offset<=1;++offset) {
+        auto eye=start;
+        eye[2-wall->axis]+=offset*side_step;
+        dig_column(eye,start_cell+offset*std::ptrdiff_t(site->layers));
+    }
+    if (!compacted) throw std::runtime_error("Fallen soil did not compact");
+    look_at(start,start+direction);
+    for (int i=0;i<110;++i) scene.walk(1./120.,1.,0.,false,false);
+    if ((scene.walking().position[wall->axis]-wall->plane)*wall->sign<=.25 || site->mound<=0.)
+        throw std::runtime_error("Digging did not leave walkable space and a spoil mound");
+    std::ofstream(receipt) << "Fabricated the Nodus soil card, removed a basement wall, dug three soil columns "
+                            "with falling and compacting soil, walked into the new space and saved its spoil mound.\n";
+}
+
+void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
+    if (!scene.pond) throw std::runtime_error("The pond is missing its city-water service");
+    auto& pond=*scene.pond;
+    const auto start=pond.liters;
+    pond.supply=true;
+    for (int i=0;i<20;++i) scene.step_pond(.125);
+    if (!(pond.flow>0. && pond.liters>start)) throw std::runtime_error("The factory pond pipe did not deliver water");
+    if (pond.float_pose) {
+        pond.liters=pond.fill_low-1.;
+        scene.step_pond(.125);
+        if (!(pond.float_contact && pond.fill_flow>0.))
+            throw std::runtime_error("The low pond float did not energize the fill coil");
+        pond.liters=pond.fill_high+1.;
+        scene.step_pond(.125);
+        if (pond.float_contact || pond.fill_flow!=0. || pond.flow<=0.)
+            throw std::runtime_error("The high pond float did not close the dedicated fill valve independently");
+        pond.liters=start;
+    }
+    pond.supply=false;
+    const auto isolated=pond.liters;
+    for (int i=0;i<10;++i) scene.step_pond(.125);
+    if (pond.flow!=0. || pond.liters!=isolated || !scene.save_pond())
+        throw std::runtime_error("The pond city shutoff did not stop water");
+    const auto seats=std::ranges::count_if(scene.inventory_parts,[](const auto& part) {
+        return part.chip_board.find("garden.pond.")!=std::string::npos && !part.panel_cover;
+    });
+    if (seats!=3) throw std::runtime_error("The pond does not have three accessible card slots");
+    auto* map=scene.inventory_machine();
+    const auto [card,board]=verify_fabricate_card(scene,"Pond valve card");
+    const auto seat=std::ranges::find(scene.inventory_parts,board,&InventoryPart::chip_board);
+    if (seat==scene.inventory_parts.end() || !map->equip_inventory_item(card) ||
+        map->use_inventory_part(seat-scene.inventory_parts.begin())!=2)
+        throw std::runtime_error("The pond did not accept its fabricated valve card");
+    scene.move_doors(1./120.);
+    const auto overridden=map->pond_card_output(board,std::array{.5,pond.angle});
+    if (!overridden || std::abs(*overridden-.5)>1e-7 || !map->save_socketed_cards(scene.folder))
+        throw std::runtime_error("The fabricated valve card did not replace the factory aperture law");
+    std::ofstream report(receipt);
+    report << "The pond filled from its direct city branch, stopped at its shutoff, and ran a fabricated "
+              "valve card in its own slot.\n";
+    if (pond.float_pose)
+        report << "Low water energized the separate fill coil through the float's signal FIFO. "
+                  "High water closed that valve while the fountain kept running.\n";
+}
+
+void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
+                    const std::filesystem::path& editions,WallPressReload& reload) {
+    if (!scene.game_io || !scene.map_machine) throw std::runtime_error("The game I/O rack did not load");
+    std::array<int,4> packet{1,2,3,4};
+    if (!scene.map_machine->route_game_event(packet.data(),sizeof(packet)) || packet!=std::array{1,2,3,4})
+        throw std::runtime_error("The controller event did not cross the game event FIFO");
+    const auto before=scene.walking().yaw;
+    scene.look(10.,0.);
+    if (scene.walking().yaw==before) throw std::runtime_error("The routed event did not reach Walk / Collide");
+    const auto human_heading=scene.walking().yaw;
+    if (scene.map_machine->has_ai_walk() &&
+        (!scene.map_machine->submit_ai_walk({WalkOperation::look,{10.,0.}}) ||
+         scene.walking().yaw==human_heading ||
+         scene.map_machine->submit_ai_walk({WalkOperation::place,{0.,0.,0.}})))
+        throw std::runtime_error("The AI fiber did not deliver its limited control frame to Walk / Collide");
+    write_memory_save(scene,editions,0);
+    const auto directory=memory_bay(editions,0);
+    std::filesystem::path record;
+    for (const auto& entry:std::filesystem::directory_iterator(directory))
+        if (entry.is_directory() && std::filesystem::is_regular_file(entry.path()/"state.txt") && entry.path()>record)
+            record=entry.path();
+    reload=read_memory_save(record,editions);
+    if (reload.inventory!=scene.map_machine->inventory_for_reload() || !std::filesystem::is_regular_file(reload.path))
+        throw std::runtime_error("The memory card did not restore the captured state and edition");
+    std::ofstream report(receipt);
+    report << "The controller packet crossed the event FIFO, Look changed the walk pose, "
+              "and memory bay 1 saved the game state.\n";
+    if (scene.map_machine->has_ai_walk())
+        report << "The resident AI used its fiber to turn through Walk / Collide. The input rejected direct placement.\n";
+}
+
 void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
               const std::filesystem::path& editions, WallPressReload& reload, bool resume) {
     worker.buffered = scene.map_machine && scene.map_machine->video_matrix();
@@ -8345,6 +8683,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     std::unique_ptr<HouseClockPage> house_clock;
     std::unique_ptr<HousePowerPage> house_power;
     std::unique_ptr<IrrigationPage> irrigation;
+    std::unique_ptr<MemoryCardPage> memory_cards;
+    show_memory_cards(scene,editions);
     std::optional<HotbarOverlay> hotbar;
     PlacementGimbal gimbal;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false, quit_after_press = false;
@@ -8376,18 +8716,27 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         } else running=false;
     };
     const SDL_WindowID id = SDL_GetWindowID(window.window);
-    SDL_Gamepad* pad = nullptr;
-    const auto close_pad = [&] { if (pad) SDL_CloseGamepad(pad); pad = nullptr; };
-    const auto connect_pad = [&] {
-        int count = 0;
-        SDL_JoystickID* ids = SDL_GetGamepads(&count);
-        if (count) pad = SDL_OpenGamepad(ids[0]);
+    std::array<SDL_Gamepad*,2> pads{};
+    const auto close_pad=[&] { for (auto*& pad:pads) if (pad) SDL_CloseGamepad(std::exchange(pad,nullptr)); };
+    const auto connect_pad=[&] {
+        int count=0;
+        SDL_JoystickID* ids=SDL_GetGamepads(&count);
+        for (int i=0;i<count;++i) {
+            const auto empty=std::ranges::find(pads,nullptr);
+            if (empty==pads.end()) break;
+            if (std::ranges::none_of(pads,[&](auto* pad) { return pad && SDL_GetGamepadID(pad)==ids[i]; }))
+                *empty=SDL_OpenGamepad(ids[i]);
+        }
         SDL_free(ids);
     };
     connect_pad();
-    const auto axis = [&](SDL_GamepadAxis index) {
-        const double value = pad ? SDL_GetGamepadAxis(pad, index)/32768.0 : 0;
-        return std::abs(value) < .12 ? 0 : value;
+    const auto axis=[&](SDL_GamepadAxis index) {
+        double value{};
+        for (auto* pad:pads) if (pad) {
+            const auto sample=SDL_GetGamepadAxis(pad,index)/32768.0;
+            if (std::abs(sample)>std::abs(value)) value=sample;
+        }
+        return std::abs(value)<.12?0.:value;
     };
     bool pad_respawn = false;
     const auto open_house_clock = [&] {
@@ -8414,6 +8763,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (!scene.safety_mode() && scene.using_walk_recovery()) scene.retry_machine_walk();
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            const bool controller_event=(e.type>=SDL_EVENT_KEY_DOWN && e.type<=SDL_EVENT_TEXT_EDITING) ||
+                (e.type>=SDL_EVENT_MOUSE_MOTION && e.type<=SDL_EVENT_MOUSE_WHEEL) ||
+                (e.type>=SDL_EVENT_GAMEPAD_AXIS_MOTION && e.type<=SDL_EVENT_GAMEPAD_BUTTON_UP);
+            if (controller_event && scene.map_machine && !scene.map_machine->route_game_event(&e,sizeof(e))) continue;
             if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == id)) {
                 if ((!notebook || notebook->save()) && (!sketchbook || sketchbook->save()) &&
                     (!circuit || circuit->save())) quit();
@@ -8422,6 +8775,17 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 if (sketchbook) sketchbook->release();
                 if (circuit) circuit->release();
                 capture(false);
+            }
+            else if (memory_cards) {
+                if (e.type==SDL_EVENT_KEY_DOWN && e.key.windowID==id && !e.key.repeat) {
+                    if (e.key.scancode==SDL_SCANCODE_ESCAPE) {
+                        memory_cards.reset();
+                        capture(true);
+                    } else if (auto state=memory_cards->key(e.key.scancode)) {
+                        reload=std::move(*state);
+                        running=false;
+                    }
+                }
             }
             else if (circuit) {
                 if (e.type == SDL_EVENT_TEXT_INPUT && e.text.windowID == id) circuit->text(e.text.text);
@@ -8636,9 +9000,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 } else if (!scene.drag_face_control(e.motion.yrel,e.motion.xrel) && !scene.drag_map_dial(e.motion.yrel))
                     scene.look(e.motion.xrel,e.motion.yrel);
             }
-            else if (e.type == SDL_EVENT_GAMEPAD_ADDED && !pad) connect_pad();
-            else if (e.type == SDL_EVENT_GAMEPAD_REMOVED && pad && e.gdevice.which == SDL_GetGamepadID(pad)) {
-                close_pad();
+            else if (e.type==SDL_EVENT_GAMEPAD_ADDED) connect_pad();
+            else if (e.type==SDL_EVENT_GAMEPAD_REMOVED) {
+                for (auto*& pad:pads) if (pad && e.gdevice.which==SDL_GetGamepadID(pad))
+                    SDL_CloseGamepad(std::exchange(pad,nullptr));
                 connect_pad();
             } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id && !e.key.repeat) {
                 if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
@@ -8706,9 +9071,17 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     resume_after_manual = captured;
                     capture(false);
                     manual = std::make_unique<RackPage>(scene,nullptr,true);
+                } else if (captured && e.key.scancode==SDL_SCANCODE_BACKSPACE &&
+                           scene.equipped_edit_tool()=="room") {
+                    dirty=scene.open_excavation() || dirty;
                 } else if (captured && e.key.scancode == SDL_SCANCODE_F) {
                     dirty=scene.edit_garden_soil((e.key.mod&SDL_KMOD_SHIFT)?0:1) || dirty;
                 } else if (captured && e.key.scancode == SDL_SCANCODE_E) {
+                    if (scene.aimed_game_io()) {
+                        capture(false);
+                        memory_cards=std::make_unique<MemoryCardPage>(scene,editions);
+                        continue;
+                    }
                     if (const auto target=scene.aimed_garden_control()) {
                         capture(false);
                         irrigation=std::make_unique<IrrigationPage>(scene,*target);
@@ -8758,7 +9131,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                         }
                         continue;
                     }
-                    if (scene.use_engine_shop() || scene.edit_garden_soil(-1) ||
+                    if (scene.dig_excavation() || scene.use_pond_control() || scene.use_engine_shop() || scene.edit_garden_soil(-1) ||
                         scene.place_inventory_part() || scene.use_inventory_part()) {
                         dirty = true;
                         continue;
@@ -8793,7 +9166,9 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         last = now;
         constexpr double dt = 1.0/120;
         const bool* keys = SDL_GetKeyboardState(nullptr);
-        const bool reset_button = captured && pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_NORTH);
+        const bool reset_button=captured && std::ranges::any_of(pads,[](auto* pad) {
+            return pad && SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_NORTH);
+        });
         if (reset_button && !pad_respawn) respawn = true;
         pad_respawn = reset_button;
         const auto edit_tool=captured && !scene.safety_mode()?scene.equipped_edit_tool():std::string_view{};
@@ -8812,6 +9187,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             dirty = scene.move_doors(dt) || dirty;
             dirty = scene.step_house_power(dt) || dirty;
             scene.step_irrigation(dt);
+            dirty=scene.step_pond(dt) || dirty;
+            dirty=scene.step_excavation(dt) || dirty;
             const int press=edit_tool=="room"?int(bool(buttons&SDL_BUTTON_LMASK))-int(bool(buttons&SDL_BUTTON_RMASK)):0;
             dirty=scene.step_wall_press(dt,press,editions) || dirty;
             if (!apply_after_exit && !scene.wall_press.ready.empty()) {
@@ -8908,6 +9285,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             title = "Marble Studio | E open workbench notebook";
         if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
+        if (captured && scene.aimed_game_io()) title="Marble Studio | Game I/O · E open memory cards";
         if (captured && scene.aimed_case_booklet()) title = "Marble Studio | Table booklet · E open";
         if (captured) if (const auto target=scene.aimed_garden_control())
             title="Marble Studio | "+std::string(IrrigationPage::label(*target))+" · E open";
@@ -8919,7 +9297,12 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             wall_hint=scene.wall_press.feedback;
         } else if (edit_tool=="room") {
             wall_hint="Aim at a wall · Hold left to push or right to pull";
-            if (const auto* target=scene.aimed_wall_press()) title="Marble Studio | "+target->label;
+            if (const auto* target=scene.aimed_wall_press()) {
+                title="Marble Studio | "+target->label;
+                const auto site=std::ranges::find(scene.excavations,target->key,&Scene::Excavation::wall);
+                if (site!=scene.excavations.end() && !site->open)
+                    wall_hint="Backspace remove wall · Hold left to push or right to pull";
+            }
         } else if (edit_tool=="placement") {
             const auto& preview=scene.placement_tool;
             if (preview.item) title="Marble Studio | Place "+scene.inventory_parts[*preview.item].label;
@@ -9005,6 +9388,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (notebook) notebook->present(width,height);
         else if (circuit) circuit->present(width,height);
         else if (sketchbook) sketchbook->present(width,height);
+        else if (memory_cards) memory_cards->present(width,height);
         else if (irrigation) irrigation->present(width,height);
         else if (house_power) house_power->present(width,height);
         else if (house_clock) house_clock->present(width,height);
@@ -9126,7 +9510,8 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
         window.emplace(!receipt.empty() || !hdr.output.empty());
         if (scene.map_machine && scene.map_machine->phong_worker_connected()) worker.attach(*window,scene);
         const auto* verify_press=receipt.empty()?nullptr:std::getenv("NODUS_VERIFY_WALL_PRESS");
-        if ((receipt.empty() && hdr.output.empty()) || verify_press) {
+        const bool verify_memory=!receipt.empty() && std::getenv("NODUS_VERIFY_GAME_IO");
+        if ((receipt.empty() && hdr.output.empty()) || verify_press || verify_memory) {
             if (resume) {
                 std::vector<std::string> items;
                 for (const auto& item:scene.inventory_parts) items.push_back(item.identity);
@@ -9139,7 +9524,8 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                 scene.resume_after_wall_press(resume->eye,resume->heading);
                 if (!resume->path.empty()) {
                     studio::commit_wall_edition(editions,property);
-                    scene.inventory_feedback="House saved. Plumbing and wiring rebuilt.";
+                    scene.inventory_feedback=resume->memory_card?"Loaded game from memory card":
+                        "House saved. Plumbing and wiring rebuilt.";
                 } else scene.inventory_feedback="Could not open the rebuilt house. The previous layout was restored.";
                 if (verify_press) {
                     if (resume->path.empty()) return 1;
@@ -9148,10 +9534,20 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                            << "with the equipped room tool still in the same selected slot.\n";
                     return report?0:1;
                 }
+                if (verify_memory) {
+                    if (resume->path.empty()) return 1;
+                    std::ofstream report(receipt,std::ios::app);
+                    report << "Loaded the staged property and restored inventory and pose from the memory card.\n";
+                    return report?0:1;
+                }
                 if (resume->quit) return 0;
             }
             if (verify_press) {
                 studio::verify_wall_press(scene,receipt,editions,reload,verify_press);
+                return 0;
+            }
+            if (verify_memory) {
+                studio::verify_game_io(scene,receipt,editions,reload);
                 return 0;
             }
             studio::interact(*window,scene,worker,editions,reload,resume.has_value());
@@ -9242,6 +9638,14 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (std::getenv("NODUS_VERIFY_IRRIGATION")) {
                 studio::verify_irrigation(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_POND")) {
+                studio::verify_pond(scene,receipt);
+                return 0;
+            }
+            if (const auto* basement=std::getenv("NODUS_VERIFY_BASEMENT")) {
+                studio::verify_basement(scene,receipt,std::string_view(basement)=="restore");
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_EDIT_TOOLS")) {
@@ -9383,7 +9787,8 @@ int run_studio_property(const std::filesystem::path& property,const std::filesys
                         const StudioHdrCapture& hdr,bool benchmark_cull,bool safety,bool benchmark_render,
                         bool benchmark_live) {
     studio::WallPressReload reload;
-    if ((!receipt.empty() || !hdr.output.empty()) && !std::getenv("NODUS_VERIFY_WALL_PRESS"))
+    if ((!receipt.empty() || !hdr.output.empty()) && !std::getenv("NODUS_VERIFY_WALL_PRESS") &&
+        !std::getenv("NODUS_VERIFY_GAME_IO"))
         return run_studio_edition(property,receipt,hdr,benchmark_cull,safety,benchmark_render,benchmark_live,{},{},reload);
     const auto origin=std::filesystem::weakly_canonical(property);
     const auto editions=origin.parent_path()/"wall-edits";
@@ -9402,7 +9807,8 @@ int run_studio_property(const std::filesystem::path& property,const std::filesys
                                            editions,resume,reload);
         if (code && resume && !resume->path.empty()) {
             current=previous;
-            resume->path.clear();
+            if (resume->memory_card) resume.reset();
+            else resume->path.clear();
             continue;
         }
         if (code && !resume && current!=origin) {

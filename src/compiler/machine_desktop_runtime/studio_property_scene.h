@@ -407,6 +407,50 @@ struct Scene {
     const WallPress::Target* aimed_wall_press() const;
     bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
     void preview_wall_press(double distance, const std::vector<Mat>& tiles);
+    struct GameIo { Vec position; std::array<int,4> cards{}; };
+    std::optional<GameIo> game_io;
+    bool aimed_game_io() const;
+    struct Pond {
+        struct Kernel {
+            std::string library, entry, board;
+            std::array<int,4> inputs{};
+            std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> object{nullptr,SDL_UnloadObject};
+            PhysicsLaw law{};
+        };
+        std::array<Kernel,4> kernels;
+        int water_pose{}, jet_pose{}, float_pose{};
+        Vec jet_origin{}, shutoff{}, program{};
+        double length{}, initial{}, capacity{}, area{}, angle{};
+        double liters{}, flow{}, phase{}, elapsed{}, save_elapsed{};
+        double fill_length{}, fill_low{}, fill_high{}, fill_flow{};
+        bool supply{true}, music{}, float_contact{};
+    };
+    std::optional<Pond> pond;
+    bool use_pond_control();
+    bool step_pond(double dt);
+    bool save_pond() const;
+    void restore_pond(WalkWorld& world);
+    struct Excavation {
+        struct Cell {
+            int pose{};
+            Vec center{}, size{};
+            double mass{1.}, height{1.}, falling{};
+        };
+        struct Spoil { int pose{}; double x{},z{},width{},depth{},weight{}; };
+        std::string wall;
+        std::size_t layers{};
+        double packing{}, cavity{}, grade{}, mound{}, cadence{};
+        bool open{};
+        std::vector<Cell> cells;
+        std::vector<Spoil> spoil;
+    };
+    std::vector<Excavation> excavations;
+    bool open_excavation();
+    bool dig_excavation();
+    bool step_excavation(double dt);
+    bool save_excavations() const;
+    void restore_excavations(WalkWorld& world);
+    void update_excavation(Excavation& site,WalkWorld* initial=nullptr);
     struct ObjectPlacement {
         std::optional<std::size_t> item;
         Vec center{}, normal{};

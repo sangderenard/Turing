@@ -119,6 +119,8 @@ public:
     void boot(const std::filesystem::path& folder);
     bool boot_walk(std::shared_ptr<WalkWorld> state);
     std::optional<int> walk(const WalkCommand& command);
+    bool has_ai_walk() const { return !walk_ai_board.empty(); }
+    bool submit_ai_walk(const WalkCommand& command);
     std::shared_ptr<WalkWorld> release_walk();
     void resume_walk(std::shared_ptr<WalkWorld> state);
     const WalkWorld& walking() const;
@@ -157,11 +159,18 @@ public:
     using EditWork=std::array<double,11>;
     using EditResult=std::array<double,4>;
     std::optional<EditResult> edit_property(const EditWork& work);
+    struct SoilResult {
+        double mass, overhead, packed_height, mound, cavity;
+    };
+    bool excavation_ready() const { return excavation_card; }
+    std::optional<SoilResult> edit_soil(const std::array<double,6>& work);
     bool edit_clearance(double margin);
+    bool route_game_event(void* event,std::size_t size);
+    std::optional<double> pond_card_output(std::string_view board,std::span<const double> work);
+    std::optional<double> pond_tone_hz() const;
+    bool pond_fill_contact(bool closed);
     bool room_edit_card_ready() const { return bool(edit_machine); }
-    bool save_room_edit_card(const std::filesystem::path& folder) const;
-    bool stage_room_edit_card(const std::filesystem::path& folder);
-    void restore_room_edit_card_slot(std::size_t item);
+    bool save_socketed_cards(const std::filesystem::path& folder) const;
     bool mounted_room_edit_card(std::size_t item) const;
     int collect_fabricator_output(std::size_t index);
     struct FabricatorPickup { int64_t number; std::string identity, name, revision; };
@@ -180,6 +189,9 @@ public:
     const std::optional<ProgrammedPickup>& next_programmed_pickup() const;
     void register_programmed_pickup(std::size_t index);
     std::optional<std::size_t> programmed_chip_in_socket(int site) const;
+    std::vector<ProgrammedPickup> saved_socketed_cards(const std::filesystem::path& folder) const;
+    void stage_saved_card(const ProgrammedPickup& product);
+    void restore_saved_card_slot(std::size_t item);
     const ProgrammedPickup* programmed_chip(std::size_t index) const;
     bool dimmer_control(std::string_view owner, std::string_view pin, int steps);
     std::optional<double> dimmer_voltage(std::string_view board, std::size_t channel) const;
@@ -476,7 +488,9 @@ private:
     std::string camera_board, filter_board;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;
-    std::string walk_board, walk_tool;
+    std::string walk_board, walk_tool, walk_ai_board;
+    std::int64_t* ai_walk_sequence{};
+    bool ai_walk_registered{};
     std::uint64_t walk_count{};
     std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};
     NodusHeadlessGraph* canvas{};
@@ -496,8 +510,15 @@ private:
     std::map<std::string,std::vector<std::size_t>> panel_boards;
     std::span<int64_t> inventory_field(const char* name, std::size_t size) const;
     std::string inventory_class(std::size_t items) const;
+    std::array<std::string,2> pond_float_endpoints;
+    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_wire{nullptr,nodus_headless_destroy};
+    std::string game_io_part;
+    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> game_io_graph{nullptr,nodus_headless_destroy};
+    bool boot_game_io();
     std::string edit_clearance_board;
     std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> edit_machine{nullptr,nodus_headless_destroy};
+    bool excavation_ports{}, excavation_card{};
+    bool exchange_edit_work(std::span<const double> work,std::span<double> result);
     void mount_edit_card(const nodus::machine::MachineTable& socket, const std::filesystem::path& receipt);
     void unmount_edit_card();
     void append_inventory_pickup(std::size_t index, std::string revision);

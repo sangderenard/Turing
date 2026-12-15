@@ -897,6 +897,13 @@ void main() {""")
             card, = walking["circuit"]["boards"]
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")
             add("map_walk_board", quoted(walking["board"]), quoted(chip["source"]))
+            if ai := walking.get("ai"):
+                link=ai["fiber"]
+                if (link["transport"]!="nodus-fifo" or
+                        not link["from"].startswith(ai["board"].removesuffix(".main")+".control_out.") or
+                        not link["to"].startswith(walking["board"].removesuffix(".walk_board")+".ai_input.")):
+                    raise ValueError("AI control must connect to the Walk / Collide input over fiber")
+                add("map_walk_ai",quoted(ai["board"]))
         if view_rack:
             boards = (blueprint["board"], data["walk_machine"]["board"], view_rack["camera"], view_rack["geometry-filter"])
             desk, walk_box, camera, filter_box = (board.rsplit("/", 1)[0]+"/" for board in boards)
@@ -1078,7 +1085,8 @@ void main() {""")
                     add("inventory_service", index, indexes[parent], int(entry.get("cover", False)),
                         *(indexes[part] for part in entry.get("release", ())))
                 if board := entry.get("chip_board"):
-                    add("inventory_chip_seat",index,indexes[entry["panel_cover"]],quoted(board),quoted(entry["machine_owner"]))
+                    add("inventory_chip_seat",index,indexes[entry["panel_cover"]] if entry.get("panel_cover") else -1,
+                        quoted(board),quoted(entry["machine_owner"]))
                 elif cover := entry.get("panel_cover"):
                     add("inventory_panel_board",index,indexes[cover],quoted(entry["fabrication_key"]),
                         quoted(entry["machine_owner"]),int(entry.get("rear_board",False)))
@@ -1266,6 +1274,87 @@ void main() {""")
                 add("surface", -.5,.5,-.5, .5,.5,-.5, -.5,.5,.5, next_pose)
                 add("box", next_pose, 1, 0,0,0, .5,.5,.5, 1,0,0,0,1,0,0,0,1, 1, 1)
                 next_pose += 1
+        for site in press.get("excavations", ()):
+            axis,sign,plane=site["axis"],site["sign"],site["plane"]
+            cross=2-axis
+            across=site["across"]/site["columns"]
+            height=site["rise"]*site["layers"]
+            add("excavation_site",quoted(site["wall"]),site["layers"],site["packing"],site["cavity"],site["grade"])
+
+            def part(name, center, size, *, moving=False, turf=False, support=False):
+                nonlocal next_pose
+                mesh=list(press["tile" if turf else "excavation_tile"])
+                if moving:
+                    mesh[3]=f'@excavation/{site["wall"]}/{name}'
+                    pose=owners[mesh[3]]=next_pose
+                    next_pose+=1
+                    add("box",pose,int(support),0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+                else:
+                    pose=0
+                    mesh[4]=[[s if i==j else 0. for j in range(3)] for i,s in enumerate(size)]
+                    mesh[5]=center
+                    add("box",0,int(support),*center,*(s*.5 for s in size),1,0,0,0,1,0,0,0,1,1,1)
+                if support:
+                    x,y,z=(0.,.5,0.) if moving else (center[0],center[1]+size[1]*.5,center[2])
+                    a,b=(.5,.5) if moving else (size[0]*.5,size[2]*.5)
+                    add("surface",x-a,y,z-b,x+a,y,z-b,x-a,y,z+b,pose)
+                data["placements"].append(mesh)
+                return pose
+
+            def box_at(along,y,side,d,h,w):
+                center,size=[0.]*3,[0.]*3
+                center[axis],center[1],center[cross]=plane+sign*along,y,site["left"]+side
+                size[axis],size[1],size[cross]=d,h,w
+                return center,size
+
+            depth=site["depth"]*site["depth_cells"]
+            floor=site["floor"]
+            part("floor",*box_at(depth*.5,floor-.12,site["across"]*.5,depth,.24,site["across"]),support=True)
+            part("ceiling",*box_at(depth*.5,floor+height+.16,site["across"]*.5,depth,.32,site["across"]+.48))
+            part("end",*box_at(depth+.12,floor+height*.5,site["across"]*.5,.24,height,site["across"]+.48))
+            for index,side in enumerate((-.12,site["across"]+.12)):
+                part(f"side-{index}",*box_at(depth*.5,floor+height*.5,side,depth,height,.24))
+            for depth_index in range(site["depth_cells"]):
+                for column in range(site["columns"]):
+                    for level in range(site["layers"]):
+                        center,size=box_at((depth_index+.5)*site["depth"],floor+(level+.5)*site["rise"],
+                                           (column+.5)*across,site["depth"],site["rise"],across)
+                        pose=part(f"cell-{depth_index}-{column}-{level}",center,size,moving=True)
+                        add("excavation_cell",pose,*center,*size)
+            left,right,back,front=site["lawn"]
+            dx,dz=(right-left)/3,(front-back)/3
+            for i in range(3):
+                for j in range(3):
+                    x,z=left+(i+.5)*dx,back+(j+.5)*dz
+                    pose=part(f"spoil-{i}-{j}",(x,0.,z),(dx,1.,dz),moving=True,turf=True,support=True)
+                    add("excavation_spoil",pose,x,z,dx,dz,min(i+1,3-i)*min(j+1,3-j))
+    if (game_io := data.get("game_io")) and data.get("map_machine"):
+        add("map_game_io",quoted(game_io["part"]))
+        for card in game_io["cards"]:
+            owners[card]=next_pose
+            next_pose+=1
+        add("game_io",*game_io["at"],*(owners[card] for card in game_io["cards"]))
+    if (pond := data.get("pond")) and data.get("map_machine"):
+        for name in (pond["water"],pond["jet"]):
+            owners[name]=next_pose
+            next_pose+=1
+        add("pond_service",owners[pond["water"]],owners[pond["jet"]],*pond["origin"],pond["length"],
+            pond["initial"],pond["capacity"],pond["area"],pond["angle"],
+            *pond["controls"]["shutoff"],*pond["controls"]["program"])
+        fields={"valve":("gate","angle"),"pipe":("pressure","aperture","length"),
+                "water":("volume","flow","dt","capacity")}
+        if level := pond.get("float"):
+            owners[level["ball"]]=next_pose
+            next_pose+=1
+            add("map_pond_float",quoted(level["source"]),quoted(level["coil"]))
+            add("pond_float",owners[level["ball"]],level["low"],level["high"],level["length"])
+            fields["float"]=("volume","low","high","closed_loop")
+        for index,(stage,inputs) in enumerate(fields.items()):
+            kernel=pond["kernels"][stage]
+            name=Path(kernel["library"]).name
+            shutil.copyfile(manifest.parent/"native"/name,out/name)
+            add("pond_kernel",index,quoted(name),quoted(kernel["entry"]),quoted(pond["boards"].get(stage,"")),
+                *(kernel["inputs"].index(field) for field in inputs))
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
