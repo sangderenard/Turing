@@ -5362,6 +5362,12 @@ public:
         return false;
     }
 
+    int selected_execution_mode() const {
+        int mode{-1};
+        if (!canvases_.empty()) nodus_headless_get_module_exec_mode(canvases_[selected_].graph,module_,&mode);
+        return mode;
+    }
+
     bool slime_command(std::string_view action,int steps) {
         if (!at_slime()) return false;
         const bool accepted=scene_.map_machine->slime_control(action,steps);
@@ -10633,8 +10639,10 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
     page.trace();
     page.visual();
 
-    if (page.find_slime()) {
+    const bool slime_timing=page.find_slime();
+    if (slime_timing) {
         auto& map=*scene.map_machine;
+        const auto original_mode=page.selected_execution_mode();
         const auto original_dt=map.slime_readout("dt_window");
         const auto original_ratio=map.slime_readout("dt_delay");
         page.cadence(2);
@@ -10651,6 +10659,10 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
         for (int tick=0;tick<4;++tick) map.idle(0.);
         if (map.slime_readout("dt_window")!=original_dt)
             throw std::runtime_error("The Slime dt setting did not restore");
+        for (int tick=0;tick<12;++tick) map.idle(1./120.);
+        page.execution_mode(original_mode);
+        if (page.selected_execution_mode()!=original_mode)
+            throw std::runtime_error("The clock did not restore Slime's execution mode");
     }
     const auto* meter=scene.house_power.control("meter");
     if (!meter || !scene.house_power.ready()) throw std::runtime_error("Missing the house utility meter");
@@ -10680,6 +10692,9 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
         if (!tower.observed_memory()) throw std::runtime_error("The office CPU tower could not find retained board fields");
     }
     std::ofstream report(receipt);
+    if (slime_timing)
+        report << "The clock and physical Delay action edited the same native Slime run ratio. "
+                  "The clock adjusted the managed window, exercised Free and restored the table settings.\n";
     report << "Opened the clock timing graph and utility-meter power graph. The placed office CPU tower "
               "opened through Game Events and displayed live table wall time and retained field bytes.\n";
     report << "Aimed at the vestibule clock. Opened the live house Nodus graph and "

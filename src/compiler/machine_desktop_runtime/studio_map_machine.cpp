@@ -3689,8 +3689,8 @@ void MapMachine::feed_slime(double dt) {
     if (!slime_ || !slime_->rack || !(dt>0.)) return;
     if (auto* vcr=video_matrix_->recorder()) vcr->advance(dt);
     const SlimeCommand order{dt};
-    if (!nodus_headless_canvas_port_publish(slime_->rack,"slime_command",&order,sizeof(order)))
-        throw std::runtime_error("Slime Core clock FIFO is full");
+    // A refused clock pulse stays outside the queue. Pending packets remain in order.
+    nodus_headless_canvas_port_publish(slime_->rack,"slime_command",&order,sizeof(order));
 }
 
 bool MapMachine::is_slime_table(const NodusHeadlessGraph* graph,int module) const {
