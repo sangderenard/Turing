@@ -678,7 +678,7 @@ struct Renderer {
     std::array<float,3> lamp_radiance{};
     struct KeyLamp { size_t source,instance; GLint off,last; std::array<double,3> rgb{}; };
     std::vector<KeyLamp> key_lamps;
-    struct Throw { std::string branch; size_t instance; float center; int last{}; };
+    struct Throw { std::string panel; size_t instance; float center; int last{}; };
     std::vector<Throw> transfer_throws;
     std::map<unsigned,std::string> sheet_revisions;
     GLuint live_shadow_texture{};
@@ -1707,7 +1707,7 @@ void Renderer::upload_poses(int seek) {
 
 void Renderer::upload_poses(std::span<const Mat> poses) {
     for (auto& blade:transfer_throws) {
-        const int position=scene.house_power.backed(blade.branch)?1:-1;
+        const int position=int(scene.house_power.supply(blade.panel));
         if (position==blade.last) continue;
         const float y=blade.center+position*.026f;
         const auto offset=blade.instance*sizeof(Instance)+offsetof(Instance,transform)+13*sizeof(float);
@@ -4571,8 +4571,9 @@ private:
 
 class HousePowerPage {
 public:
-    HousePowerPage(HousePower& power, const HousePower::Control& control)
-        : power_(power), id_(control.id), title_(control.label), rows_(power.breakers(control.id)) { paint(); }
+    HousePowerPage(HousePower& power, const HousePower::Control& control,bool handheld=false)
+        : power_(power), id_(control.id), title_(control.label), rows_(power.breakers(control.id)),
+          outlet_(id_.starts_with("outlet/")), handheld_(handheld) { paint(); }
 
     void key(SDL_Scancode key) {
         if (auto* unit=power_.transformer(id_)) {
@@ -4581,11 +4582,23 @@ public:
         }
         if (id_=="meter" && key==SDL_SCANCODE_U) power_.switch_utility();
         if (id_=="generator" && key==SDL_SCANCODE_G) power_.cycle_generator();
+        if (id_=="branch-transfer" && key==SDL_SCANCODE_W) guide_=!guide_;
+        if (guide_) { paint(); return; }
         if (!rows_.empty()) {
+            auto& b=*rows_[selected_];
+            if (key==SDL_SCANCODE_M || key==SDL_SCANCODE_RIGHT) mode_=(mode_+1)%5;
+            if (key==SDL_SCANCODE_LEFT) mode_=(mode_+4)%5;
+            if (handheld_ && key==SDL_SCANCODE_COMMA) offset_=std::max(-3.,offset_-.25);
+            if (handheld_ && key==SDL_SCANCODE_PERIOD) offset_=std::min(3.,offset_+.25);
+            if (outlet_==(b.protection==HousePower::Protection::outlet)) {
+                if (key==SDL_SCANCODE_T) power_.test_ground(b);
+                if (key==SDL_SCANCODE_R) power_.reset_ground(b);
+            }
+            if (outlet_) { paint(); return; }
+            if (key==SDL_SCANCODE_LEFTBRACKET) power_.adjust_reactive(b,-50.);
+            if (key==SDL_SCANCODE_RIGHTBRACKET) power_.adjust_reactive(b,50.);
             if (key==SDL_SCANCODE_UP) selected_=std::max(0,selected_-1);
             if (key==SDL_SCANCODE_DOWN) selected_=std::min(int(rows_.size())-1,selected_+1);
-            if (id_=="branch-transfer" && (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT))
-                power_.select_supply(*rows_[selected_],key==SDL_SCANCODE_RIGHT);
             if (key==SDL_SCANCODE_SPACE) power_.switch_branch(*rows_[selected_]);
             if (key==SDL_SCANCODE_C) power_.swap_card(*rows_[selected_]);
             if (key==SDL_SCANCODE_EQUALS || key==SDL_SCANCODE_KP_PLUS)
@@ -4593,6 +4606,15 @@ public:
             if (key==SDL_SCANCODE_MINUS || key==SDL_SCANCODE_KP_MINUS)
                 power_.adjust_card(*rows_[selected_],-100.);
         }
+        if (id_=="branch-transfer" && !power_.feeders().empty()) {
+            if (key==SDL_SCANCODE_UP) selected_=std::max(0,selected_-1);
+            if (key==SDL_SCANCODE_DOWN) selected_=std::min(int(power_.feeders().size())-1,selected_+1);
+            const auto& feeder=power_.feeders().at(selected_).id;
+            if (key==SDL_SCANCODE_LEFT) power_.select_supply(feeder,HousePower::Supply::utility);
+            if (key==SDL_SCANCODE_SPACE) power_.select_supply(feeder,HousePower::Supply::off);
+            if (key==SDL_SCANCODE_RIGHT) power_.select_supply(feeder,HousePower::Supply::battery);
+        }
+        if (key==SDL_SCANCODE_B && id_=="branch-transfer") power_.switch_transfer();
         if (key==SDL_SCANCODE_B && power_.panels().contains(id_)) power_.switch_panel(id_);
         paint();
     }
@@ -4646,36 +4668,110 @@ public:
             if (power_.generator_available()) text_at(canvas,42,293,fmt(power_.read("gen_rpm"),0)+" rpm",2,ink);
             text_at(canvas,42,682,"G  Change start selector    Esc  Close",2,ink);
         } else {
-            constexpr int rows=12;
-            const auto& panel=power_.panels().at(id_);
-            text_at(canvas,42,124,fmt(panel.rating,0)+" A main    "+
-                (panel.tripped?"Tripped":panel.closed?"Closed":"Open"),2,panel.tripped?trip:ink);
-            if (id_=="utility-junction")
-                text_at(canvas,42,175,"Feeds the chip lab panel",2,accent);
-            const int first=std::max(0,selected_-rows+1);
-            for (int i=first; i<std::min(int(rows_.size()),first+rows); ++i) {
-                const auto* branch=rows_[i];
-                const float y=176.f+(i-first)*36.f;
-                if (i==selected_) box(canvas,36,y-8,950,32,line);
-                text_at(canvas,42,y,branch->label,2,ink);
-                text_at(canvas,369,y,branch->backed?"Backed":"Utility",2,accent);
-                text_at(canvas,480,y,branch->tripped?"TRIPPED":branch->closed?"On":"Off",2,branch->tripped?trip:ink);
-                text_at(canvas,602,y,fmt(branch->volts,0)+" V",2,ink);
-                text_at(canvas,707,y,fmt(branch->amps)+"/"+fmt(branch->rating,0)+" A",2,ink);
-                text_at(canvas,878,y,branch->card_installed?"Card":"Meter",2,accent);
+            if (id_=="branch-transfer") {
+                text_at(canvas,42,125,power_.transfer_closed()?"MASTER   CLOSED":"MASTER   OPEN",2,ink);
+                text_at(canvas,610,125,guide_?"W   Back to switches":"W   Wire guide",2,accent);
+                text_at(canvas,42,177,guide_?"DESTINATION             MAIN      FEEDER":"PANEL FEEDER",2,accent);
+                for (int i=0;i<int(power_.feeders().size());++i) {
+                    const auto& feed=power_.feeders()[i];
+                    const float y=224.f+i*65.f;
+                    if (!guide_ && selected_==i) box(canvas,32,y-12,950,50,line);
+                    text_at(canvas,42,y,feed.label,1.75f,ink);
+                    if (guide_) {
+                        text_at(canvas,425,y,fmt(power_.panels().at(feed.panel).rating,0)+" A",2,ink);
+                        const auto wire=feed.gauge.empty()?std::string("Interior run"):
+                            feed.gauge+" Cu "+feed.insulation+" / PVC  "+fmt(feed.length_m)+" m";
+                        text_at(canvas,565,y,wire,1.65f,ink);
+                        text_at(canvas,42,y+24,feed.panel+"    "+fmt(feed.amps,2)+" A    "+(feed.length_m>0.?
+                            fmt(feed.drop_v,3)+" V line + neutral drop":"No cable model"),1.5f,accent);
+                        continue;
+                    }
+                    int position=-1;
+                    for (const auto* label:{"SERVICE","OFF","BATTERY"}) {
+                        const auto x=565.f+(position+1)*140.f;
+                        const bool engaged=int(feed.source)==position++;
+                        if (engaged) box(canvas,x-9,y-7,126,32,accent);
+                        text_at(canvas,x,y,label,2,engaged?paper:ink);
+                    }
+                }
+                text_at(canvas,42,568,guide_?"Buried sets   BLACK line    WHITE neutral    GREEN earth":
+                    "Battery selects the backed bus. Its source switches automatically.",1.75f,ink);
+                if (guide_) text_at(canvas,42,604,"Line and neutral move together. Earth stays connected.",1.75f,ink);
+                text_at(canvas,42,676,guide_?"W  Close wire guide      Esc  Close box":
+                    "Up/Down Select   Left Service   Space Off   Right Battery   B Main",1.75f,ink);
+            } else if (!rows_.empty()) {
+                const auto& selected=*rows_[selected_];
+                if (!outlet_) {
+                    const auto& panel=power_.panels().at(id_);
+                    text_at(canvas,42,123,fmt(panel.rating,0)+" A main    "+
+                        (panel.tripped?"Tripped":panel.closed?"Closed":"Open"),2,panel.tripped?trip:ink);
+                }
+                const auto m=power_.measure(selected,outlet_,offset_);
+                static constexpr const char* units[]={"W","A","V","var inductive","ohm resistive"};
+                const double values[]={m.watts,m.amps,m.volts,m.vars,m.ohms};
+                const bool visible=!outlet_ || handheld_;
+                if (visible) {
+                    box(canvas,40,158,934,92,SDL_Color{13,29,32,255});
+                    led(canvas,values[mode_]<0.?"----":fmt(values[mode_],mode_==1?3:1));
+                    text_at(canvas,354,176,units[mode_],2,paper);
+                    text_at(canvas,354,211,handheld_?"Probe  "+fmt(offset_,2)+" sigma   , / .  Move":
+                        "Gaussian pickup   /   "+selected.label,1.5f,paper);
+                    text_at(canvas,781,175,"< METER >",2,paper);
+                    text_at(canvas,781,209,"M  Cycle",1.5f,paper);
+                } else text_at(canvas,42,181,"Equip a multimeter to measure this outlet.",2,accent);
+                if (!outlet_) {
+                    constexpr int limit=9;
+                    const int first=std::max(0,selected_-limit+1);
+                    for (int i=first;i<std::min(int(rows_.size()),first+limit);++i) {
+                        const auto& row=*rows_[i];
+                        const float y=275.f+(i-first)*32.f;
+                        if (i==selected_) box(canvas,36,y-6,950,28,line);
+                        text_at(canvas,42,y,row.label,1.75f,ink);
+                        text_at(canvas,365,y,power_.supply_label(row.feeder),1.75f,accent);
+                        text_at(canvas,485,y,row.ground_open?(row.outlet_open()?"GFI OUT":"GFI TRIP"):
+                            row.tripped?"TRIPPED":row.closed?"On":"Off",1.75f,row.tripped||row.ground_open?trip:ink);
+                        text_at(canvas,615,y,fmt(row.volts,0)+" V",1.75f,ink);
+                        text_at(canvas,717,y,fmt(row.amps)+"/"+fmt(row.rating,0)+" A",1.75f,ink);
+                        text_at(canvas,887,y,row.card_installed?"Card":"Meter",1.5f,accent);
+                    }
+                    if (selected.card_installed)
+                        text_at(canvas,42,571,"Card   "+fmt(selected.card_w,0)+" W   "+fmt(selected.card_var,0)+" var",1.75f,accent);
+                }
+                if (selected.protection!=HousePower::Protection::none) {
+                    const bool local=outlet_==(selected.protection==HousePower::Protection::outlet);
+                    const std::string where=selected.protection==HousePower::Protection::outlet?"outlet":"breaker";
+                    text_at(canvas,42,611,"GFCI "+where+(selected.ground_open?"   TRIPPED":"   Closed")+
+                        (local?"    T Test    R Reset":"    Test/reset at "+where),1.75f,selected.ground_open?trip:accent);
+                }
+                if (!outlet_) text_at(canvas,42,648,"Up/Down Circuit    Space Breaker    B Main    C Load card",1.75f,ink);
+                text_at(canvas,42,680,outlet_?"Esc  Close":"+/- Watts    [ ] Inductive var    Left/Right Meter    Esc Close",1.75f,ink);
             }
-            if (!rows_.empty() && rows_[selected_]->card_installed)
-                text_at(canvas,42,625,"Room card    "+fmt(rows_[selected_]->card_w,0)+" W demand",2,accent);
-            text_at(canvas,42,677,id_=="branch-transfer"?
-                "Up/Down  Channel    Left  Utility    Right  Backed    Space  Breaker    B  Main":
-                "Up/Down  Room    Space  Breaker    C  Card    +/-  Demand    B  Main    Esc  Close",2,ink);
         }
         sheet_.upload();
     }
 private:
+    static void led(SDL_Renderer* canvas,const std::string& digits) {
+        static constexpr std::string_view segments[]={"abcdef","bc","abdeg","abcdg","bcfg",
+            "acdfg","acdefg","abc","abcdefg","abcdfg"};
+        float x=319.f;
+        const SDL_Color on{99,255,197,255},off{25,54,52,255};
+        for (auto it=digits.rbegin();it!=digits.rend();++it) {
+            if (*it=='.') { dot_at(canvas,x-4,227,3,on); x-=10; continue; }
+            const auto mask=*it=='-'?std::string_view("g"):segments[*it-'0'];
+            const auto lit=[&](char c){return mask.find(c)==std::string_view::npos?off:on;};
+            x-=34;
+            box(canvas,x+5,177,18,4,lit('a')); box(canvas,x+24,182,4,19,lit('b'));
+            box(canvas,x+24,206,4,19,lit('c')); box(canvas,x+5,226,18,4,lit('d'));
+            box(canvas,x,206,4,19,lit('e')); box(canvas,x,182,4,19,lit('f'));
+            box(canvas,x+5,202,18,4,lit('g'));
+        }
+    }
     HousePower& power_;
     std::string id_, title_;
     std::vector<HousePower::Breaker*> rows_;
+    bool outlet_{},handheld_{},guide_{};
+    int mode_{};
+    double offset_{};
     Uint64 last_paint_{};
     int selected_{};
     PageSurface sheet_;
@@ -9095,7 +9191,7 @@ void verify_rack_power(Scene& scene, const std::filesystem::path& receipt) {
             throw std::runtime_error("The equipment breaker did not restore the strips and transformer");
     }
     power.switch_utility();
-    if (power.rack_volts(tone).value_or(-1.)!=0. || power.volts_at("studio-lighting")<100.)
+    if (power.rack_volts(tone).value_or(-1.)!=0. || power.volts_at("equipment-receptacles")<100.)
         throw std::runtime_error("The lab rack did not stay isolated from backup power");
     power.switch_utility();
     std::ofstream report(receipt);
@@ -10491,6 +10587,72 @@ void verify_controller_receivers(Scene& scene) {
     scene.resume_after_wall_press(player_origin,player_heading);
 }
 
+void verify_power_controls(Scene& scene,std::ostream& report) {
+    HousePowerPage guide(scene.house_power,*scene.house_power.control("branch-transfer"));
+    guide.key(SDL_SCANCODE_W);
+    guide.key(SDL_SCANCODE_B);
+    guide.key(SDL_SCANCODE_W);
+    auto& power=scene.house_power;
+    const auto& feeds=power.feeders();
+    if (power.panels().contains("branch-transfer") || feeds.size()!=5 || scene.transfer_throws.size()!=3*feeds.size() || !power.breakers("branch-transfer").empty())
+        throw std::runtime_error("Transfer handles do not match the panel mains");
+    guide.key(SDL_SCANCODE_B);
+    for (const auto& branch:power.branches())
+        if (branch.volts!=0.) throw std::runtime_error("Master isolation failed");
+    guide.key(SDL_SCANCODE_B);
+    report<<feeds.size()<<" panel feeder handles and paired blades. Master isolated every branch."<<std::endl;
+    const auto meter=std::ranges::find(scene.inventory_parts,"multimeter",&InventoryPart::interaction_tool);
+    if (meter==scene.inventory_parts.end()) throw std::runtime_error("Portable meter absent");
+    auto* inventory=scene.inventory_machine();
+    const auto index=static_cast<size_t>(meter-scene.inventory_parts.begin());
+    if (!inventory || inventory->use_inventory_part(index)!=1 || !inventory->equip_inventory_item(index) ||
+        scene.equipped_edit_tool()!="multimeter") throw std::runtime_error("Meter pickup/equip failed");
+    report<<"Equipped "<<meter->identity<<std::endl;
+    for (const auto& f:feeds) {
+        HousePowerPage page(power,*power.control(f.panel));
+        for (int mode=0;mode<5;++mode) page.key(SDL_SCANCODE_M);
+        if (f.id=="barn" || f.id=="woodshop") {
+            if (power.panels().at(f.panel).rating!=175. || f.gauge!="2/0" || f.insulation!="THWN-2" ||
+                f.loop_ohm<=0. || f.amps<=0. || f.drop_v<=0.) throw std::runtime_error("Unloaded underground feeder "+f.id);
+            report<<f.label<<" 175 A, 2/0 Cu, length "<<f.length_m<<" m, "<<f.amps<<" A, drop "<<f.drop_v<<" V"<<std::endl;
+        }
+    }
+    for (const auto& id:{"barn-panel","outlet/kitchen-receptacles"}) {
+        const auto* control=power.control(id);
+        const auto rows=power.breakers(id);
+        if (!control || rows.size()!=1) throw std::runtime_error("Missing protected circuit "+std::string(id));
+        auto& b=*rows.front();
+        const bool outlet=b.protection==HousePower::Protection::outlet;
+        HousePowerPage page(power,*control,true);
+        page.key(SDL_SCANCODE_PERIOD);
+        page.key(SDL_SCANCODE_M);
+        if (!b.card_installed) power.swap_card(b);
+        power.adjust_card(b,100.);
+        power.adjust_reactive(b,50.);
+        const auto reading=power.measure(b,outlet);
+        if (reading.watts<99. || reading.vars<49. || reading.ohms<=0. ||
+            power.measure(b,outlet,1.).amps>=reading.amps) throw std::runtime_error("Meter pickup law failed");
+        page.key(SDL_SCANCODE_T);
+        if (!b.ground_open || b.outlet_v()!=0. || (b.volts>0.)!=outlet)
+            throw std::runtime_error("GFCI opened wrong load "+b.id);
+        power.select_supply(b.feeder,HousePower::Supply::off);
+        page.key(SDL_SCANCODE_R);
+        if (!b.ground_open) throw std::runtime_error("Unpowered GFCI reset");
+        power.select_supply(b.feeder,HousePower::Supply::utility);
+        page.key(SDL_SCANCODE_R);
+        if (b.outlet_v()<=0.) throw std::runtime_error("GFCI did not reset");
+        power.set_leakage(b,.004);
+        if (b.ground_open) throw std::runtime_error("Early GFCI trip");
+        power.set_leakage(b,.006);
+        page.key(SDL_SCANCODE_R);
+        if (!b.ground_open) throw std::runtime_error("Reset into live leakage");
+        power.set_leakage(b,0.);
+        page.key(SDL_SCANCODE_R);
+        if (b.outlet_v()<=0.) throw std::runtime_error("GFCI failed to restore service");
+        report<<id<<" TEST, source loss, reset lockout, 4/6 mA, recovery passed"<<std::endl;
+    }
+}
+
 void verify_hal_controls(Scene& scene,std::ostream& report) {
     auto& map=*scene.map_machine;
     const auto press=[&](const std::string& key) {
@@ -10517,13 +10679,7 @@ void verify_hal_controls(Scene& scene,std::ostream& report) {
     if (!scene.shop_reverse || !scene.shop_glue || !scene.shop_clamp || !ConstructionGhost::selected(scene))
         throw std::runtime_error("Woodshop projector or joinery controls failed");
     report<<scene.shop_status()<<std::endl;
-    const auto feeds=scene.house_power.breakers("branch-transfer");
-    if (scene.transfer_throws.size()!=3*feeds.size()) throw std::runtime_error("Missing paired blades or grips");
-    scene.house_power.switch_panel("branch-transfer");
-    const bool isolated=std::ranges::all_of(feeds,[](const auto* feed){return feed->volts==0.;});
-    scene.house_power.switch_panel("branch-transfer");
-    if (!isolated) throw std::runtime_error("Master isolation failed");
-    report<<feeds.size()<<" physical transfer handles and paired blades. Master isolated every branch."<<std::endl;
+
 }
 
 void verify_learning(Scene& scene,const std::filesystem::path& receipt) {
@@ -10836,7 +10992,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             return;
         case GamePopup::power:
             capture(false);
-            house_power=std::make_unique<HousePowerPage>(scene.house_power,*power);
+            house_power=std::make_unique<HousePowerPage>(scene.house_power,*power,scene.equipped_edit_tool()=="multimeter");
             return;
         case GamePopup::booklet:
             capture(false);
@@ -11415,8 +11571,9 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             title=status.str();
             if (action.starts_with("hal.")) title="Marble Studio | E "+std::string(action.substr(4))+" | "+scene.map_machine->hal_status();
             if (action.starts_with("shop.")) title=scene.shop_status()+" | E "+std::string(action.substr(5))+" | "+scene.inventory_feedback;
-            if (action.starts_with("feed.")) for (auto* b:scene.house_power.breakers("branch-transfer"))
-                if (b->id==action.substr(5)) title=b->label+(b->backed?" | Backed | E select utility":" | Utility | E select backup");
+            if (action.starts_with("feed.")) for (const auto& feed:scene.house_power.feeders())
+                if (feed.id==action.substr(5)) title=feed.label+" | "+
+                    scene.house_power.supply_label(feed.id)+" | Click to change feeder";
         }
         if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
@@ -11885,6 +12042,7 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                 std::ofstream report(receipt);
                 scene.map_machine->verify_hal(report);
                 studio::verify_hal_controls(scene,report);
+                studio::verify_power_controls(scene,report);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_LEARNING")) {

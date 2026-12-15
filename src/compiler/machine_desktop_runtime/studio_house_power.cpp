@@ -52,17 +52,32 @@ void HousePower::record(std::string_view key,std::istream& row) {
             row >> panel.rating;
         }
         controls_.push_back(std::move(control));
+    } else if (key=="house_power_feeder") {
+        std::string feed,label,panel;
+        double loop{};
+        if (!(row>>std::quoted(id)>>std::quoted(label)>>panel>>feed>>loop) ||
+            !panels_.contains(panel) || !(loop>=0.) || id.empty() || (feed!="utility" && feed!="transfer") ||
+            std::ranges::find(feeders_,panel,&Feeder::panel)!=feeders_.end() ||
+            std::ranges::find(feeders_,id,&Feeder::id)!=feeders_.end())
+            throw std::runtime_error("Invalid generator room feeder "+id);
+        feeders_.push_back({id,label,panel,feed=="transfer"?Supply::battery:Supply::utility,loop});
+        auto& f=feeders_.back();
+        row>>std::quoted(f.gauge)>>std::quoted(f.insulation)>>f.length_m;
     } else if (key=="house_power_branch") {
         Breaker branch;
-        std::string feed;
         row >> std::quoted(branch.id) >> std::quoted(branch.label) >> branch.panel >> std::quoted(branch.room)
-            >> feed >> branch.rating >> branch.meter_w >> std::quoted(branch.card);
-        branch.backed=feed=="transfer";
-        if ((feed!="transfer" && feed!="utility") || !panels_.contains(branch.panel) ||
-            !(branch.rating>0) || !(branch.meter_w>=0))
+            >> branch.feeder >> branch.rating >> branch.meter_w >> std::quoted(branch.card);
+        const bool valid=feeders_.empty()?(branch.feeder=="transfer" || branch.feeder=="utility"):
+            std::ranges::any_of(feeders_,[&](const Feeder& f){return f.id==branch.feeder && f.panel==branch.panel;});
+        if (!valid || !panels_.contains(branch.panel) || !(branch.rating>0) || !(branch.meter_w>=0))
             throw std::runtime_error("Invalid house breaker "+branch.id);
         branch.card_w=branch.meter_w;
         branches_.push_back(std::move(branch));
+    } else if (key=="house_power_gfci") {
+        row>>std::quoted(id)>>name;
+        if (branches_.empty() || branches_.back().id!=id || (name!="breaker" && name!="outlet"))
+            throw std::runtime_error("Unbound ground-fault protection "+id);
+        branches_.back().protection=name=="outlet"?Protection::outlet:Protection::breaker;
     } else if (key=="house_power_light") {
         row >> std::quoted(name) >> std::quoted(id);
         light_branches_.emplace(name,id);
@@ -133,18 +148,15 @@ double HousePower::read(std::string_view column) const {
 }
 
 bool HousePower::panel_closed(std::string_view panel) const {
-    if (auto it=panels_.find("branch-transfer"); it!=panels_.end() &&
-        (!it->second.closed || it->second.tripped)) return false;
     const auto& own=panels_.at(std::string(panel));
-    if (!own.closed || own.tripped) return false;
-    if (panel!="grotto-panel") return true;
-    const auto& junction=panels_.at("utility-junction");
-    return junction.closed && !junction.tripped;
+    return transfer_closed_ && own.closed && !own.tripped;
 }
 
 double HousePower::branch_feed(const Breaker& branch) const {
-    if (!branch.closed || branch.tripped || !panel_closed(branch.panel)) return 0.;
-    return read(branch.backed?"panel_v":"mains_v");
+    if ((branch.ground_open && !branch.outlet_open()) || !branch.closed || branch.tripped || !panel_closed(branch.panel) || supply(branch.feeder)==Supply::off) return 0.;
+    const auto f=std::ranges::find(feeders_,branch.feeder,&Feeder::id);
+    const auto source_v=read(supply(branch.feeder)==Supply::battery?"panel_v":"mains_v");
+    return std::max(0.,source_v-(f==feeders_.end()?0.:f->drop_v));
 }
 
 void HousePower::step(double seconds) {
@@ -153,19 +165,21 @@ void HousePower::step(double seconds) {
     s["utility_v"]=utility_closed_?grid_voltage_:0.;
     s["load_w"]=s["utility_load_w"]=0.;
     for (const auto& branch:branches_) {
-        if (!branch.closed || branch.tripped || !panel_closed(branch.panel)) continue;
-        auto& demand=s[branch.backed?"load_w":"utility_load_w"];
-        demand+=branch.card_installed?branch.card_w:branch.meter_w;
+        if ((branch.ground_open && !branch.outlet_open()) || !branch.closed || branch.tripped || !panel_closed(branch.panel) || supply(branch.feeder)==Supply::off) continue;
+        auto& demand=s[supply(branch.feeder)==Supply::battery?"load_w":"utility_load_w"];
+        demand+=branch.card_installed?(branch.outlet_open()?0.:branch.card_w):branch.meter_w;
         for (const auto& unit:transformers_) if (unit.branch==branch.id) demand+=unit.primary_w;
         for (const auto& rack:racks_) if (rack.branch==branch.id) demand+=rack.wall_w;
     }
+    for (const auto& f:feeders_) if (panel_closed(f.panel) && f.source!=Supply::off)
+        s[f.source==Supply::battery?"load_w":"utility_load_w"]+=f.amps*f.drop_v;
     kernels_.at("start").run(s);
     kernels_.at("transfer").run(s);
     kernels_.at("feeder").run(s);
     s["source"]=s.at("selected_source");
-    Columns supply{{"utility_v",s.at("transfer_utility_v")},{"utility_ohm",s.at("transfer_utility_ohm")}};
-    if (s.at("battery_soc")>=1.) supply.emplace("bank_charge_limit_a",0.);
-    kernels_.at("supply").run(s,supply);
+    Columns supply_inputs{{"utility_v",s.at("transfer_utility_v")},{"utility_ohm",s.at("transfer_utility_ohm")}};
+    if (s.at("battery_soc")>=1.) supply_inputs.emplace("bank_charge_limit_a",0.);
+    kernels_.at("supply").run(s,supply_inputs);
     s["utility_out_t"]=s.at("utility_out_t_next");
     s["ags_latch"]=s.at("ags_latch_next");
     s["gen_ok_t"]=s.at("gen_ok_t_next");
@@ -185,12 +199,17 @@ void HousePower::step(double seconds) {
         unit.primary_w=s.at("primary_w");
     }
 
-    std::map<std::string,double> panel_amps;
+    std::map<std::string,double> panel_amps, panel_quadrature;
     double utility_w=0., transfer_w=0.;
     for (auto& branch:branches_) {
         branch.volts=branch_feed(branch);
+        if (branch.protection!=Protection::none && branch.volts>0. && !branch.ground_open &&
+            branch.leakage_a>0. && detect(branch.volts,0.,0.,branch.leakage_a).trip) {
+            branch.ground_open=true;
+            if (!branch.outlet_open()) branch.volts=0.;
+        }
         kernels_.at("room").run(s,{{"room_v",branch.volts},{"room_limit_a",branch.rating},
-            {"room_card",branch.card_installed?1.:0.},{"room_meter_w",branch.meter_w},{"room_card_w",branch.card_w}});
+            {"room_card",branch.card_installed?1.:0.},{"room_meter_w",branch.meter_w},{"room_card_w",branch.outlet_open()?0.:branch.card_w}});
         branch.amps=s.at("room_amps");
         for (const auto& unit:transformers_)
             if (unit.branch==branch.id && unit.primary_v>0.) branch.amps+=unit.primary_w/unit.primary_v;
@@ -206,19 +225,30 @@ void HousePower::step(double seconds) {
             for (auto& outlet:rack.outlets)
                 outlet.volts=outlet.connected?rack.columns.at("outlet_"+std::to_string(outlet.index)+"_v"):0.;
         }
+        branch.active_a=branch.amps;
+        branch.reactive_a=branch.card_installed && branch.outlet_v()>=96.?branch.card_var/branch.volts:0.;
+        branch.amps=std::hypot(branch.active_a,branch.reactive_a);
         if (s.at("room_trip")>.5 || branch.amps>branch.rating) branch.tripped=true;
         if (branch.tripped) branch.amps=0.;
         if (branch.tripped) branch.volts=0.;
-        panel_amps[branch.panel]+=branch.amps;
-        if (panels_.contains("branch-transfer")) panel_amps["branch-transfer"]+=branch.amps;
-        if (branch.panel=="grotto-panel") panel_amps["utility-junction"]+=branch.amps;
+        if (!branch.tripped) {
+            panel_amps[branch.panel]+=branch.active_a;
+            panel_quadrature[branch.panel]+=branch.reactive_a;
+        }
     }
-    for (auto& [id,panel]:panels_)
+    for (auto& [id,panel]:panels_) {
+        panel_amps[id]=std::hypot(panel_amps[id],panel_quadrature[id]);
         if (panel_amps[id]>panel.rating) panel.tripped=true;
+    }
+    for (auto& f:feeders_) {
+        f.amps=panel_closed(f.panel)?panel_amps[f.panel]:0.;
+        f.drop_v=f.amps*f.loop_ohm;
+        (f.source==Supply::battery?transfer_w:utility_w)+=f.amps*f.drop_v;
+    }
     for (auto& branch:branches_) {
         branch.volts=branch_feed(branch);
         if (branch.volts==0.) {
-            branch.amps=0.;
+            branch.active_a=branch.reactive_a=branch.amps=0.;
             for (auto& unit:transformers_) if (unit.branch==branch.id)
                 unit.primary_v=unit.primary_w=unit.secondary_v=unit.secondary_a=unit.load_ohm=0.;
             for (auto& rack:racks_) if (rack.branch==branch.id) {
@@ -226,7 +256,7 @@ void HousePower::step(double seconds) {
                 for (auto& outlet:rack.outlets) outlet.volts=0.;
             }
         }
-        (branch.backed?transfer_w:utility_w)+=branch.volts*branch.amps;
+        (supply(branch.feeder)==Supply::battery?transfer_w:utility_w)+=branch.volts*branch.active_a;
     }
     // Meter final outlet deliveries after room and panel trips. Preserve the compiled charger draw.
     const double nominal_transfer_w=s.at("panel_v")*s.at("load_a");
@@ -382,7 +412,7 @@ void HousePower::sample_rack_connections(const std::function<bool(std::string_vi
 
 std::vector<HousePower::Breaker*> HousePower::breakers(std::string_view panel) {
     std::vector<Breaker*> result;
-    for (auto& branch:branches_) if (branch.panel==panel || panel=="branch-transfer") result.push_back(&branch);
+    for (auto& branch:branches_) if (branch.panel==panel || panel=="outlet/"+branch.id) result.push_back(&branch);
     return result;
 }
 
@@ -392,24 +422,81 @@ void HousePower::set_sunlight_fraction(double fraction) {
     if (ready()) state_["pv_available_a"]=authored_pv_amps_*std::clamp(fraction,0.,1.);
 }
 
+HousePower::Reading HousePower::detect(double v,double i,double q,double leakage,double offset) {
+    auto& detector=kernels_.at("gaussian-current-detector");
+    const auto current=std::hypot(i,q);
+    detector.run(state_,{{"sense_v",v},{"active_a",i},{"quadrature_a",q},{"offset_sigma",offset},
+                         {"line_a",current+leakage},{"return_a",current}});
+    return {read("detected_w"),read("detected_a"),read("detected_v"),read("inductive_var"),
+            read("resistive_ohm"),read("imbalance_a"),read("ground_trip")>.5};
+}
+
+HousePower::Reading HousePower::measure(const Breaker& b,bool outlet,double offset) {
+    const double v=outlet?b.outlet_v():b.volts;
+    // The mounted room load card is the addressable receptacle load.
+    // Fixed lights, transformers and rack feeds remain on the branch.
+    const double active=outlet?(b.card_installed && v>=96.?b.card_w/v:0.):b.active_a;
+    return detect(v,active,v>0.?b.reactive_a:0.,b.outlet_v()>0.?b.leakage_a:0.,offset);
+}
+
+void HousePower::set_leakage(Breaker& b,double amps) {
+    if (b.protection==Protection::none || !std::isfinite(amps) || amps<0.) return;
+    b.leakage_a=amps;
+    apply();
+}
+
+void HousePower::test_ground(Breaker& b) {
+    if (b.protection==Protection::none || b.outlet_v()<=0.) return;
+    if (detect(b.volts,b.active_a,b.reactive_a,.006).trip) b.ground_open=true;
+    apply();
+}
+
+void HousePower::reset_ground(Breaker& b) {
+    if (!b.ground_open) return;
+    b.ground_open=false;
+    const double v=branch_feed(b);
+    if (v<=0. || detect(v,0.,0.,b.leakage_a).trip) b.ground_open=true;
+    apply();
+}
+
+void HousePower::adjust_reactive(Breaker& b,double delta) {
+    if (!b.card_installed) return;
+    b.card_var=std::clamp(b.card_var+delta,0.,240.*b.rating);
+    apply();
+}
+
 void HousePower::switch_branch(Breaker& branch) {
     if (branch.tripped) { branch.tripped=false; branch.closed=true; }
     else branch.closed=!branch.closed;
     apply();
 }
 
-bool HousePower::backed(std::string_view id) const {
-    const auto found=std::ranges::find(branches_,id,&Breaker::id);
-    return found!=branches_.end() && found->backed;
+HousePower::Supply HousePower::supply(const std::string& id) const {
+    if (feeders_.empty()) return id=="transfer"?Supply::battery:Supply::utility;
+    auto it=std::ranges::find(feeders_,id,&Feeder::id);
+    return it==feeders_.end()?Supply::off:it->source;
 }
 
-void HousePower::select_supply(Breaker& branch,bool backed) {
-    if (!panels_.contains("branch-transfer") || branch.backed==backed) return;
-    const bool was_closed=branch.closed;
-    branch.closed=false;
-    step(0.);
-    branch.backed=backed;
-    branch.closed=was_closed;
+std::string HousePower::supply_label(const std::string& id) const {
+    switch (supply(id)) {
+    case Supply::utility: return "Utility";
+    case Supply::battery: return "Backed";
+    default: return "Off";
+    }
+}
+
+void HousePower::select_supply(const std::string& id,Supply source) {
+    auto it=std::ranges::find(feeders_,id,&Feeder::id);
+    if (it==feeders_.end()) return;
+    auto& feed=it->source;
+    if (feed==source) return;
+    // Open both poles before engaging the opposite bus. Downstream
+    // mains, trips and branch breaker handles keep their own positions.
+    if (feed!=Supply::off && source!=Supply::off) {
+        feed=Supply::off;
+        step(0.);
+    }
+    feed=source;
     apply();
 }
 
@@ -485,9 +572,12 @@ void HousePower::save() const {
     std::ofstream out(temporary);
     out << "house-power-v1\n" << std::setprecision(17)
         << "service " << utility_closed_ << ' ' << read("gen_mode") << ' ' << read("utility_kwh") << ' ' << read("battery_soc") << '\n';
+    out << "disconnect " << transfer_closed_ << '\n';
     for (const auto& [id,panel]:panels_) out << "panel " << id << ' ' << panel.closed << ' ' << panel.tripped << '\n';
+    for (const auto& feed:feeders_) out << "feeder " << feed.id << ' ' << int(feed.source) << '\n';
     for (const auto& row:branches_) out << "branch " << row.id << ' ' << row.closed << ' ' << row.tripped
-        << ' ' << row.card_installed << ' ' << row.card_w << ' ' << row.backed << '\n';
+        << ' ' << row.card_installed << ' ' << row.card_w << ' ' << row.card_var
+        << ' ' << row.ground_open << ' ' << row.leakage_a << '\n';
     for (const auto& unit:transformers_) out << "transformer " << unit.id << ' ' << unit.card_installed << ' ' << unit.timing << '\n';
     out.close();
     if (!out) return;
@@ -514,9 +604,14 @@ void HousePower::restore() {
                 state_["battery_soc"]=soc;
                 state_["bank_ocv"]=41.6+12.8*soc;
             }
+        } else if (type=="disconnect") {
+            bool closed{};
+            if (row>>closed) transfer_closed_=closed;
         } else if (type=="panel") {
             bool closed{},tripped{};
-            if (row >> id >> closed >> tripped; row && panels_.contains(id)) {
+            if (!(row >> id >> closed >> tripped)) continue;
+            if (id=="branch-transfer") transfer_closed_=closed && !tripped;
+            else if (panels_.contains(id)) {
                 panels_.at(id).closed=closed; panels_.at(id).tripped=tripped;
             }
         } else if (type=="transformer") {
@@ -525,18 +620,31 @@ void HousePower::restore() {
                 unit->card_installed=card;
                 unit->timing=timing;
             }
+        } else if (type=="feeder") {
+            int position{};
+            if (row>>id>>position && position>=-1 && position<=1) {
+                auto it=std::ranges::find(feeders_,id,&Feeder::id);
+                if (it!=feeders_.end()) it->source=static_cast<Supply>(position);
+            }
         } else if (type=="branch") {
             bool closed{},tripped{},card{};
             double demand{};
             if (!(row >> id >> closed >> tripped >> card >> demand)) continue;
             const auto branch=std::find_if(branches_.begin(),branches_.end(),[&](const auto& b){return b.id==id;});
             if (branch==branches_.end() || !std::isfinite(demand)) continue;
-            bool backed{};
-            if (row >> backed) branch->backed=backed;
             branch->closed=closed;
             branch->tripped=tripped;
             branch->card_installed=card && !branch->card.empty();
             branch->card_w=std::clamp(demand,0.,240.*branch->rating);
+            double vars{},leakage{};
+            bool ground{};
+            if (row>>vars>>ground>>leakage && std::isfinite(vars) && std::isfinite(leakage)) {
+                branch->card_var=std::clamp(vars,0.,240.*branch->rating);
+                if (branch->protection!=Protection::none) {
+                    branch->ground_open=ground;
+                    branch->leakage_a=std::max(0.,leakage);
+                }
+            }
         }
     }
 }

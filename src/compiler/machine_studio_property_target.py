@@ -443,12 +443,23 @@ def _package_house_electrical(electric, native, out, add, quoted):
     for panel in electric["panels"]:
         add("house_power_panel",panel["id"],quoted(panel["label"]),*panel["position"],
             *panel["half"],*panel["normal"],panel["amps"])
+    by_panel = {}
+    for feeder in electric.get("feeders",()):
+        by_panel[feeder["panel"]] = feeder["id"]
+        cable = feeder.get("cable", {})
+        loop = sum(c["resistance_ohm"] for c in cable.get("conductors", ())
+                   if c["service_role"] in ("line", "neutral"))
+        add("house_power_feeder",quoted(feeder["id"]),quoted(feeder["label"]),
+            feeder["panel"],feeder["feed"],loop,
+            quoted(cable.get("gauge","")), quoted(cable.get("insulation","")), cable.get("cable_length_m",0.))
     for device in electric["controls"]:
         add("house_power_control",device["id"],quoted(device["label"]),*device["position"],
             *device["half"],*device["normal"])
     for branch in electric["branches"]:
         add("house_power_branch",quoted(branch["id"]),quoted(branch["label"]),branch["panel"],
-            quoted(branch["room"]),branch["feed"],branch["amps"],branch["meter_w"],quoted(branch["card"]))
+            quoted(branch["room"]),by_panel[branch["panel"]] if by_panel else branch["feed"],branch["amps"],branch["meter_w"],quoted(branch["card"]))
+        if branch.get("gfci"):
+            add("house_power_gfci",quoted(branch["id"]),branch["gfci"])
     for scope, branch in electric["light_branches"].items():
         add("house_power_light",quoted(scope),quoted(branch))
     for transformer in electric.get("transformers", ()):
@@ -1834,8 +1845,8 @@ void main() {""")
                 vertex_count += reservation or len(vertices)
             return shapes[key]
 
-        handles={branch["selector"]+suffix:branch["id"]
-                 for branch in data.get("house_electrical",{}).get("branches",[]) if branch.get("selector")
+        handles={feed["selector"]+suffix:feed["id"]
+                 for feed in data.get("house_electrical",{}).get("feeders",[])
                  for suffix in (".grip",".blade_-1",".blade_1")}
         keys={button["part"]:key for key,button in data.get("hal_panel",{}).get("keys",{}).items()}
         for placed, (offset, count, name, part, axes, translation, *readout) in enumerate(data["placements"]):

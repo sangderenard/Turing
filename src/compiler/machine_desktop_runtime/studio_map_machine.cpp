@@ -6206,14 +6206,32 @@ void MapMachine::verify_hal(std::ostream& report) {
     check(hal.received.count==1 && hal.received.frames[0].height>0,"Received house geometry");
     press("clear");
     check(house_power_!=nullptr,"House power available");
-    const auto feeds=house_power_->breakers("branch-transfer");
-    for (std::string name:{"barn","woodshop"}) {
-        const auto found=std::ranges::find_if(feeds,[&](auto* branch){return branch->room==name;});
-        check(found!=feeds.end() && (*found)->backed,name+" starts on backup");
-        auto& branch=**found;
-        house_power_->select_supply(branch,false);
-        check(!branch.backed,name+" selected utility");
-        house_power_->select_supply(branch,true);
+    auto& power=*house_power_;
+    using Supply=HousePower::Supply;
+    const std::array<std::string_view,5> zones{"barn","woodshop","downstairs","upstairs","secret-lab"};
+    check(std::ranges::equal(power.feeders(),zones,{},&HousePower::Feeder::id),
+          "Five supply lines in cabinet order");
+    for (const auto& feeder:power.feeders()) {
+        const auto& id=feeder.id;
+        const auto original=feeder.source;
+        const auto before=power.branches();
+        power.select_supply(id,Supply::off);
+        size_t count{};
+        for (size_t i=0;i<before.size();++i) {
+            const auto& branch=power.branches()[i];
+            if (branch.feeder==id) ++count;
+            if (before[i].closed!=branch.closed || before[i].tripped!=branch.tripped ||
+                (branch.feeder==id ? branch.volts!=0. : (before[i].volts>1.)!=(branch.volts>1.)))
+                throw std::runtime_error("Feeder isolation mismatch: "+branch.id);
+        }
+        check(count>0,feeder.label+" isolated only its own circuits");
+        for (const auto source:{Supply::utility,Supply::battery}) {
+            power.select_supply(id,source);
+            check(std::ranges::all_of(power.branches(),[&](const auto& branch){
+                return branch.feeder!=id || !branch.closed || branch.tripped || branch.volts>1.;
+            }),feeder.label+" on "+power.supply_label(id));
+        }
+        power.select_supply(id,original);
     }
     report<<hal_status()<<std::endl;
 }

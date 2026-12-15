@@ -2445,9 +2445,13 @@ bool Scene::use_learning() {
     const auto action=aimed_learning();
     if (action.empty()) return false;
     if (action.starts_with("feed.")) {
-        for (auto* b:house_power.breakers("branch-transfer")) if (b->id==action.substr(5)) {
-            house_power.select_supply(*b,!b->backed);
-            inventory_feedback=b->label+(b->backed?" on backup bus":" on utility only");
+        for (const auto& feed:house_power.feeders()) if (feed.id==action.substr(5)) {
+            const auto& id=feed.id;
+            using Supply=HousePower::Supply;
+            const auto current=house_power.supply(id);
+            house_power.select_supply(id,current==Supply::utility?Supply::off:
+                current==Supply::off?Supply::battery:Supply::utility);
+            inventory_feedback=feed.label+" | "+house_power.supply_label(id);
             step_house_power(0.);
             return true;
         }
