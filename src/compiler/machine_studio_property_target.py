@@ -1616,7 +1616,7 @@ void main() {""")
             add("map_terrain_geometry", quoted(publishers.pop()))
             for fiber, record in zip(terrain_links, updates, strict=True):
                 if (fiber.get("transport") != "nodus-fifo" or not fiber.get("from") or not fiber.get("to") or
-                    record.get("payload") != "terrain-region-v1" or record.get("bytes") != 192 or
+                    (record.get("payload"),record.get("bytes")) not in {("terrain-region-v1",192),("terrain-region-v2",832)} or
                     type(record.get("slots")) is not int or not 1 <= record["slots"] <= 16 or
                     record.get("keep") != record["slots"] or not record["receiver"]):
                     raise ValueError("Terrain geometry must use a drop-oldest inline snapshot FIFO")
@@ -1650,7 +1650,7 @@ void main() {""")
         region = pond_terrain
         origin, dimensions, spacing = region["origin"], region["dimensions"], region["spacing"]
         if (not all(type(n) is int and n > 0 for n in dimensions) or len(dimensions) != 3 or
-            math.prod(dimensions) > 512 or not .1 <= spacing <= 2.):
+            math.prod(dimensions) > 3072 or not .1 <= spacing <= 2.):
             raise ValueError("Invalid pond excavation lattice")
         floor_pose = owners[region["floor_part"]] = next_pose
         next_pose += 1
@@ -1676,7 +1676,11 @@ void main() {""")
             ("collapse", ("donor_mass","donor_water_l","donor_pore_capacity_l","receiver_mass","gravity_open",
                           "exposed","saturation_limit","motion_limit","packing"),
                          ("moved_mass","moved_water_l","packed_height")),
+            ("port", ("source_l","room_l","head_m","area_m2","dt_s","open_fraction","closed_permeability",
+                      "backing_permeability"),("transfer_l","port_permeability")),
         ):
+            if kind not in region["laws"] and kind=="port":
+                continue
             law = region["laws"][kind]
             library = Path(law["library"]).name
             shutil.copyfile(manifest.parent/"native"/library,out/library)
@@ -1692,15 +1696,60 @@ void main() {""")
                 next_pose += 1
             add("pond_terrain_cell",next_pose-2,next_pose-1)
             add("box",next_pose-2,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+        for leaf in region.get("quadrants",()):
+            add("pond_quadrant",leaf["key"],leaf["x"],leaf["z"],leaf["size"])
         if layout := data.get("pond_aquarium_layout"):
             add("pond_aquarium", int(layout["installed"]), layout.get("shell_allowable_pa", 80000.),
                 *(value for corner in layout["chamber_clearance_m"] for value in corner),
                 *(value for corner in layout["entrance_clearance_m"] for value in corner),
                 *layout["anchor_m"], *layout["approach_m"], owners.get("pond_aquarium/entry_hatch/leaf", 0))
+            if stack:=layout.get("stack"):
+                roles=("top","bottom","lock","column","plunger")
+                members={**stack["ports"],**stack["motion"]}
+                if layout["installed"] and set(members)!=set(roles):
+                    raise ValueError("Incomplete airlock pose set")
+                for role in ("lock","column","plunger"):
+                    if role in members:
+                        owners[members[role]]=next_pose
+                        next_pose+=1
+                add("aquarium_stack",layout["section"]["radius_m"],layout["section"]["height_m"],
+                    stack["radius"],stack["storeys"]*stack["pitch"],stack["collar"],stack["piston_radius"],
+                    stack["stroke"],stack["aperture"],stack["seal"],stack["grate"],
+                    *(owners[members[tag]] if tag in members else 0 for tag in roles),
+                    *(v for tag in ("raise","lower") for v in stack["controls"].get(tag,(0.,0.,0.))))
     if blueprint and (cards := blueprint.get("structural_cards")):
-        if set(cards) != {"integrity", "breakage"} or not all(cards.values()):
+        if set(cards)-{"planner"} != {"integrity", "breakage"} or not all(cards.values()):
             raise ValueError("Invalid Blueprint Desk structural card sockets")
         add("pond_structure_cards",quoted(cards["integrity"]),quoted(cards["breakage"]))
+        if plans:=blueprint.get("room_plans"):
+            add("desk_planner",quoted(cards["planner"]),*plans["button"])
+            for plan in plans["rooms"]:
+                add("desk_room",plan["key"],quoted(plan["label"]),*plan["colour"],*plan["low"],*plan["high"])
+                for box in plan["boxes"]:
+                    add("desk_projection",box["kind"],*box["center"],*box["half"])
+                for job in plan["jobs"]:
+                    add("desk_job",quoted(job["label"]),quoted(job["material"]),job["count"])
+    if pond_terrain and (press:=data.get("wall_press")):
+        # Keep irrigation's already editable plots on their existing soil controls.
+        for box in walk["collision_boxes"]:
+            part=box["part"]
+            if (box.get("role") not in {"yard-grade","yard-soil"} or part in owners or
+                not part.startswith("site/house-site.") or not part.endswith(("_soil","_turf"))):
+                continue
+            terrain[part]=owners[part]=next_pose
+            add("grade_slab",next_pose,int(box["role"]=="yard-grade"),*box["center_m"],*box["half_extent_m"])
+            next_pose+=1
+        # Spare mesh instances, unrelated to lot area. Only touched columns split.
+        for i in range(384):
+            for layer,name in enumerate(("tile","excavation_tile")):
+                mesh=list(press[name])
+                mesh[3]=f"@grade/{i}/{layer}"
+                owners[mesh[3]]=next_pose
+                data["placements"].append(mesh)
+                add("surface",-.5,.5,-.5,.5,.5,-.5,-.5,.5,.5,next_pose)
+                add("box",next_pose,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+                next_pose+=1
+            add("grade_piece",next_pose-2,next_pose-1)
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))

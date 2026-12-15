@@ -4569,6 +4569,81 @@ private:
     bool saved_{true};
 };
 
+class RoomPlanPage {
+    Scene& scene_;
+    PageSurface sheet_;
+    std::size_t page_{};
+    std::uint64_t painted_{};
+public:
+    explicit RoomPlanPage(Scene& scene):scene_(scene) { scene_.inventory_feedback.clear(); paint(); }
+    void key(SDL_Scancode key) {
+        auto& room=scene_.proposals.at(page_);
+        switch (key) {
+            case SDL_SCANCODE_TAB: page_=(page_+1)%scene_.proposals.size(); scene_.inventory_feedback.clear(); break;
+            case SDL_SCANCODE_RIGHT: scene_.plan_room(room,1,0,false); break;
+            case SDL_SCANCODE_LEFT: scene_.plan_room(room,-1,0,false); break;
+            case SDL_SCANCODE_UP: scene_.plan_room(room,0,-1,false); break;
+            case SDL_SCANCODE_DOWN: scene_.plan_room(room,0,1,false); break;
+            case SDL_SCANCODE_RETURN: scene_.plan_room(room,0,0,true); break;
+            case SDL_SCANCODE_SPACE: scene_.room_stock(room,false); break;
+            case SDL_SCANCODE_DELETE: scene_.room_stock(room,true); break;
+            default: return;
+        }
+        paint();
+    }
+    void present(int width,int height) {
+        if (SDL_GetTicks()-painted_>1000) paint();
+        sheet_.present(width,height);
+    }
+    void paint() {
+        painted_=SDL_GetTicks();
+        auto& room=scene_.proposals.at(page_);
+        const auto& ground=*scene_.pond_terrain;
+        const auto& grid=ground.geometry;
+        std::array<double,4> status{};
+        const bool live=scene_.proposal_status(room,status);
+        constexpr SDL_Color ink{225,237,242,255}, muted{150,179,195,255}, navy{12,27,42,255};
+        const SDL_Color accent{Uint8(room.colour[0]*255),Uint8(room.colour[1]*255),Uint8(room.colour[2]*255),255};
+        auto* c=sheet_.canvas();
+        color(c,navy);
+        SDL_RenderClear(c);
+        text_at(c,40,34,"BLUEPRINT DESK   /   ROOM PLANS",2,muted);
+        text_at(c,40,78,room.label,4,accent);
+        text_at(c,748,81,room.published?"PROJECTING":"DRAFT",3,room.published?accent:muted);
+        const auto px=[&](double x){return int(std::round((x-grid.origin[0])/grid.spacing*26))+40;};
+        const auto pz=[&](double z){return int(std::round((z-grid.origin[2])/grid.spacing*26))+146;};
+        for (const auto& quad:ground.quadrants) {
+            box(c,40+int(quad.x)*26,146+int(quad.z)*26,int(quad.size)*26-2,int(quad.size)*26-2,{24,47,65,255});
+            text_at(c,45+int(quad.x)*26,152+int(quad.z)*26,quad.key,1,muted);
+        }
+        if (ground.aquarium) for (const auto& bounds:ground.aquarium->clearance) {
+            const auto& a=bounds[0]; const auto& b=bounds[1];
+            box(c,px(a[0]),pz(a[2]),px(b[0])-px(a[0]),pz(b[2])-pz(a[2]),{43,95,127,255});
+        }
+        for (const auto& piece:room.pieces) {
+            const auto a=piece.center+room.offset-piece.half,b=piece.center+room.offset+piece.half;
+            const auto hue=piece.kind=="floor"?SDL_Color{39,66,79,255}:piece.kind=="wall"?ink:accent;
+            box(c,px(a[0]),pz(a[2]),std::max(2,px(b[0])-px(a[0])),std::max(2,pz(b[2])-pz(a[2])),hue);
+        }
+        text_at(c,497,147,"EXCAVATION    /    0.6 M GRID",2,muted);
+        text_at(c,497,186,live?std::to_string(int(status[0]))+" cells to clear":"Fit Room planner card",3,ink);
+        text_at(c,497,250,"ASSEMBLY ORDERS",2,muted);
+        for (std::size_t n=0;n<room.jobs.size();++n) {
+            const auto& job=room.jobs[n];
+            const int y=293+int(n)*88;
+            text_at(c,497,y,job.label,2,ink);
+            text_at(c,497,y+28,std::to_string(job.quantity)+" x "+job.material,2,muted);
+            text_at(c,851,y,!live?"OFFLINE":!room.published?"DRAFT":status[n+1]>.5?"READY":
+                    job.stock.empty()?"NEEDED":"HELD",2,accent);
+        }
+        text_at(c,40,585,scene_.inventory_feedback.empty()?"Blue marks the aquarium. Aim at the projection with a kit and use E.":
+                scene_.inventory_feedback.substr(0,73),2,accent);
+        text_at(c,40,636,"TAB  Room      ARROWS  Move      ENTER  Publish / withdraw",2,ink);
+        text_at(c,40,674,"SPACE  Reserve kit     DELETE  Return kit     ESC  Close",2,muted);
+        sheet_.upload();
+    }
+};
+
 class HousePowerPage {
 public:
     HousePowerPage(HousePower& power, const HousePower::Control& control,bool handheld=false)
@@ -6529,7 +6604,7 @@ public:
     ConstructionGhost() : program_(gl_,
         "#version 430 core\nlayout(location=0) in vec3 point; uniform mat4 view;"
         "void main(){gl_Position=view*vec4(point,1.0);}",
-        "#version 430 core\nout vec4 colour; void main(){colour=vec4(.24,.79,1.0,.62);}") {
+        "#version 430 core\nuniform float r,g,b,a; out vec4 colour; void main(){colour=vec4(r,g,b,a);}") {
         gl_.GenVertexArrays(1,&vao_);
         gl_.BindVertexArray(vao_);
         gl_.GenBuffers(1,&buffer_);
@@ -6573,7 +6648,6 @@ public:
         if (!site) return;
         const auto yaw=site->yaw*std::numbers::pi/180.;
         const Vec normal{std::sin(yaw),0.,std::cos(yaw)},right{std::cos(yaw),0.,-std::sin(yaw)};
-        const auto [eye,forward]=scene.view_pose();
         const auto local_origin=site->origin;
         std::vector<std::array<float,3>> lines;
         lines.reserve(sheet.boxes.size()*24);
@@ -6591,6 +6665,37 @@ public:
                         lines.push_back(corner(corner_index|axis));
                     }
         }
+        draw(scene,width,height,lines,{.24,.79,1.},.62f,GL_LINES);
+    }
+
+    void present_plans(const Scene& scene,int width,int height) {
+        if (height<1 || !scene.map_machine) return;
+        if (const auto* matrix=scene.map_machine->video_matrix();matrix && matrix->selected(0)!=0) return;
+        const auto eye=scene.view_pose().eye;
+        for (const auto& room:scene.proposals) if (room.published) {
+            const auto delta=(room.high+room.low)*.5+room.offset-eye;
+            if (dot(delta,delta)>196.) continue;
+            using Point=std::array<float,3>;
+            std::vector<Point> edges,faces;
+            for (const auto& piece:room.pieces) {
+                std::array<Point,8> points{};
+                for (int corner=0;corner<8;++corner) for (int axis=0;axis<3;++axis)
+                    points[corner][axis]=float(piece.center[axis]+room.offset[axis]+
+                                              ((corner&(1<<axis))?1.:-1.)*piece.half[axis]);
+                for (int i=0;i<8;++i) for (int bit:{1,2,4}) if (!(i&bit))
+                    edges.insert(edges.end(),{points[i],points[i|bit]});
+                for (int a:{1,2,4}) {
+                    const int b=a==4?1:a*2, d=7-a-b;
+                    for (int i:{0,d}) for (int k:{0,a,a|b,0,a|b,b}) faces.push_back(points[i|k]);
+                }
+            }
+            draw(scene,width,height,faces,room.colour,.055f,GL_TRIANGLES);
+            draw(scene,width,height,edges,room.colour,.67f,GL_LINES);
+        }
+    }
+    void draw(const Scene& scene,int width,int height,const std::vector<std::array<float,3>>& lines,
+              Vec tint,float alpha,GLenum mode) {
+        const auto [eye,forward]=scene.view_pose();
         const double aspect = double(width)/height;
         const auto* views = scene.map_machine->views();
         const auto optics = views ? views->camera_optics() : std::nullopt;
@@ -6598,6 +6703,10 @@ public:
         gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
         glViewport(0,0,width,height);
         gl_.UseProgram(program_.id);
+        program_.scalar("r",float(tint[0]));
+        program_.scalar("g",float(tint[1]));
+        program_.scalar("b",float(tint[2]));
+        program_.scalar("a",alpha);
         program_.matrix("view",multiply(camera_projection(aspect,fov),eye_view(eye,forward)));
         gl_.BindVertexArray(vao_);
         gl_.BindBuffer(GL_ARRAY_BUFFER,buffer_);
@@ -6605,7 +6714,7 @@ public:
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-        glDrawArrays(GL_LINES,0,GLsizei(lines.size()));
+        glDrawArrays(mode,0,GLsizei(lines.size()));
         glDisable(GL_BLEND);
     }
 
@@ -9772,6 +9881,172 @@ std::pair<std::size_t,std::string> verify_fabricate_card(Scene& scene,std::strin
     return {*chip,board};
 }
 
+void verify_airlock(Scene& scene,const std::filesystem::path& receipt) {
+    if (!scene.pond || !scene.pond_terrain || !scene.pond_terrain->aquarium ||
+        !scene.pond_terrain->aquarium->installed || !scene.pond_terrain->aquarium->stack)
+        throw std::runtime_error("Fit the stacked aquarium before the port test");
+    std::ofstream report(receipt);
+    auto& tank=*scene.pond_terrain->aquarium->stack;
+    const auto total=[&]{return scene.pond->liters+tank.lock_l+tank.tank_l;};
+    const double initial=total(), pond=scene.pond->liters;
+    const auto tick=[&]{
+        scene.step_airlock(.125);
+        if (std::abs(total()-initial)>1.e-6 || tank.tank_l<0 || tank.lock_l<0 ||
+            tank.tank_l+1000.*tank.displacement()>tank.capacity()+1.e-6)
+            throw std::runtime_error("Airlock volume balance failed");
+    };
+    const auto open=[&](int pose) {
+        const auto& doors=scene.walking().doors;
+        const auto found=std::ranges::find(doors,pose,&Door::pose);
+        if (found==doors.end()) throw std::runtime_error("Missing pressure door");
+        const auto i=found-doors.begin();
+        scene.open_for_verification(i);
+        for (int n=0;n<16;++n) scene.move_doors(.08);
+        const auto& d=scene.walking().doors.at(i);
+        if (d.value!=d.open) throw std::runtime_error("Pressure door stopped short");
+        report<<"Opened "<<d.name<<" to "<<d.value<<" degrees"<<std::endl;
+    };
+    tick();
+    if (scene.pond->liters!=pond || tank.lock_l!=0.) throw std::runtime_error("Sealed airlock leaks");
+    open(tank.poses[0]);
+    tick();
+    if (tank.lock_l<=0. || scene.pond->liters>=pond) throw std::runtime_error("Upper port blocked");
+    report<<"Upper port admitted "<<tank.lock_l<<" L"<<std::endl;
+    const auto before=tank.tank_l;
+    open(tank.poses[1]);
+    tick();
+    if (tank.tank_l<=before) throw std::runtime_error("Lower port blocked");
+    report<<"Lower port and open grate passed "<<tank.tank_l-before<<" L"<<std::endl;
+    for (int i=0;i<40;++i) tick();
+    const auto button=[&](int i) {
+        const auto face=tank.controls[i];
+        const auto eye=face+Vec{0.,.12,.60};
+        scene.resume_after_wall_press(eye,unit(face-eye));
+        if (!scene.use_pond_timing()) throw std::runtime_error("Displacer control unreachable");
+    };
+    for (int n=0;n<6;++n) button(0);
+    if (tank.target!=6.) throw std::runtime_error("Displacer did not accept six increments");
+    // The grate throttles motion once the lower chamber fills. Wait for actual travel.
+    const auto traverse=[&]{
+        for (int n=1;n<=1200;++n) {
+            tick();
+            if (n==150 || std::abs(tank.target-tank.extension)<1.e-7)
+                report<<"At "<<n*.125<<" s plunger "<<tank.extension<<" m, lock "<<tank.lock_l<<" L"<<std::endl;
+            if (std::abs(tank.target-tank.extension)<1.e-7) return;
+        }
+        throw std::runtime_error("Hydraulic stroke stalled at "+std::to_string(tank.extension));
+    };
+    traverse();
+    const auto lifted=tank.lock_l;
+    if (lifted<=0.) throw std::runtime_error("Displacer did not lift water through the grate");
+    report<<"Plunger "<<tank.extension<<" m, lock "<<lifted<<" L"<<std::endl;
+    for (int n=0;n<6;++n) button(1);
+    traverse();
+    for (int n=0;n<30;++n) tick();
+    if (tank.extension!=0. || tank.lock_l>=lifted) throw std::runtime_error("Displacer did not lower water");
+    report<<"Retracted to zero, lock "<<tank.lock_l<<" L, conservation error "<<total()-initial<<" L"<<std::endl;
+}
+
+void verify_room_planner(Scene& scene,const std::filesystem::path& receipt) {
+    std::ofstream report(receipt);
+    auto& map=*scene.map_machine;
+    if (!scene.pond_terrain || scene.proposals.size()!=2 || scene.pond_terrain->quadrants.size()!=16)
+        throw std::runtime_error("Missing underground plans or quadrants");
+    for (const auto* name:{"mail_entry","vehicle_entry"}) {
+        const auto& doors=scene.walking().doors;
+        const auto it=std::ranges::find(doors,name,&Door::name);
+        if (it==doors.end() || it->pose<=0 || it->open==it->initial ||
+            std::ranges::none_of(scene.walking().colliders,[&](const auto& box){return box.pose==it->pose;}))
+            throw std::runtime_error(std::string("Missing gate or collision ")+name);
+        report<<name<<" width "<<it->width<<" hinge "<<it->open<<" pose "<<it->pose<<std::endl;
+    }
+    auto& terrain=*scene.pond_terrain;
+    report<<"Survey "<<terrain.cells.size()<<" cells, "<<terrain.quadrants.size()<<" quadrants"<<std::endl;
+    const auto& desk=scene.planner_key;
+    scene.resume_after_wall_press(desk+Vec{.1,.7,.6},unit(Vec{-.1,-.7,-.6}));
+    if (!scene.aimed_planner()) throw std::runtime_error("Room planner key unreachable");
+    auto& room=scene.proposals.front();
+    std::array<double,4> status{};
+    if (room.published) {
+        if (!scene.proposal_status(room,status) || status!=std::array<double,4>{0,1,1,1} ||
+            !scene.proposals.back().published || terrain.spoil<240.)
+            throw std::runtime_error("Room orders, excavation or socket lost on reload");
+        report<<"Reopened planner, excavation and three ready orders."<<std::endl;
+        for (int i=0;i<3;++i) if (!scene.room_stock(room,true)) throw std::runtime_error(scene.inventory_feedback);
+        report<<"Returned all three bundles."<<std::endl;
+        return;
+    }
+    if (!map.socket_card_active(scene.planner_board)) {
+        const auto [card,board]=verify_fabricate_card(scene,"Room planner card");
+        auto seat=std::ranges::find(scene.inventory_parts,board,&InventoryPart::chip_board);
+        if (board!=scene.planner_board || seat==scene.inventory_parts.end() || !map.equip_inventory_item(card) ||
+            map.use_inventory_part(seat-scene.inventory_parts.begin())!=2) throw std::runtime_error("Cannot seat "+board);
+        scene.move_doors(0.);
+        if (!map.socket_card_active(board) || !map.save_socketed_cards(scene.folder))
+            throw std::runtime_error("Inactive "+board);
+        report<<"Programmed and seated "<<board<<std::endl;
+    }
+    for (auto& plan:scene.proposals) {
+        if (!scene.plan_room(plan,0,1,false) || !scene.plan_room(plan,0,-1,false) || !scene.plan_room(plan,0,0,true) ||
+            !scene.proposal_status(plan,status) || status!=std::array<double,4>{240,0,0,0})
+            throw std::runtime_error("Cannot project "+plan.label+" "+scene.inventory_feedback+" soil "+std::to_string(status[0]));
+        report<<plan.label<<" published in "<<status[0]<<" occupied cells"<<std::endl;
+    }
+    const auto equip=[&](auto item) {
+        if (item==scene.inventory_parts.end()) throw std::runtime_error("Missing inventory item");
+        const auto i=std::size_t(item-scene.inventory_parts.begin());
+        if ((!map.inventory_carried_here(i) && map.use_inventory_part(i)!=1) || !map.equip_inventory_item(i))
+            throw std::runtime_error("Cannot equip "+item->identity);
+    };
+    const auto aim=[&](const Vec& target) {
+        const auto eye=target+Vec{.14,1.55,.04};
+        scene.resume_after_wall_press(eye,unit(target-eye));
+    };
+    for (auto& job:room.jobs) {
+        equip(std::ranges::find(scene.inventory_parts,job.material,&InventoryPart::construction_material));
+        auto target=(room.low+room.high)*.5;
+        target[1]=room.high[1];
+        aim(target);
+        if (!scene.stock_ghost() || job.stock.empty()) throw std::runtime_error("Ghost stock failed "+scene.inventory_feedback);
+    }
+    if (scene.plan_room(room,0,1,false) || !scene.proposal_status(room,status) || status[1]!=0.)
+        throw std::runtime_error("Moved or released blocked job");
+    report<<"Reserved kits, blocked premature assembly."<<std::endl;
+    equip(std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity));
+    for (const auto fraction:{0.,.5,1.}) {
+        std::array<double,2> result{};
+        terrain.laws[2].evaluate(std::array{10000.,10000.,.3,1.,.1,fraction,0.,1.},result);
+        if (std::abs(result[1]-fraction)>1.e-10 || std::abs(result[0]-100.*fraction*std::sqrt(19.62*.3))>1.e-6)
+            throw std::runtime_error("Incorrect aperture permeability");
+        report<<"Port "<<fraction<<" permeability "<<result[1]<<" transferred "<<result[0]<<" L"<<std::endl;
+    }
+    auto surface=terrain.cell_center(terrain.index(10,11,3));
+    surface[1]=2.994;
+    aim(surface);
+    if (!scene.dig_excavation() || terrain.open || !terrain.cuts.contains({10,3}))
+        throw std::runtime_error("Could not dig through turf with the liner intact");
+    report<<"Opened turf with the pond liner intact."<<std::endl;
+    const auto cut=[&](std::size_t x,std::size_t y,std::size_t z,Vec from) {
+        const auto i=terrain.index(x,y,z);
+        const auto at=terrain.cell_center(i);
+        if (terrain.cells[i].mass<=1e-6) return;
+        scene.resume_after_wall_press(at+from,unit(from*(-1.)));
+        if (!scene.dig_excavation() || terrain.cells[i].mass>1e-6)
+            throw std::runtime_error("Shovel blocked at "+std::to_string(i)+" spoil "+std::to_string(terrain.spoil));
+    };
+    cut(10,11,3,{.02,1.55,.04});
+    for (int z=2;z>=0;--z) cut(10,11,z,{0.,0.,.6});
+    for (int z=4;z<=5;++z) cut(10,11,z,{0.,0.,-.6});
+    for (int z=0;z<=5;++z) {
+        for (int x=9;x>=5;--x) cut(x,11,z,{.6,0.,0.});
+        for (int x=11;x<=14;++x) cut(x,11,z,{-.6,0.,0.});
+        for (int x=5;x<=14;++x) for (int y=10;y>=7;--y) cut(x,y,z,{.015,.6,.015});
+    }
+    if (!scene.proposal_status(room,status) || status!=std::array<double,4>{0,1,1,1})
+        throw std::runtime_error("Excavation failed to release assembly orders");
+    report<<"Shovel cleared "<<terrain.spoil<<" cells, three ready orders."<<std::endl;
+}
+
 void verify_room_edit_card(Scene& scene) {
     auto* inventory=scene.inventory_machine();
     if (inventory && inventory->room_edit_card_ready()) return;
@@ -10918,6 +11193,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     std::unique_ptr<StockPage> stock;
     std::unique_ptr<GeometryGroupsPage> geometry_groups;
     std::unique_ptr<HouseClockPage> house_clock;
+    std::unique_ptr<RoomPlanPage> room_plans;
     std::unique_ptr<HousePowerPage> house_power;
     std::unique_ptr<IrrigationPage> irrigation;
     std::unique_ptr<MemoryCardPage> memory_cards;
@@ -11001,7 +11277,12 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         return false;
     };
     const auto use_context = [&] {
-        if (scene.use_learning() || scene.swap_game_receivers() || scene.use_construction(editions) || scene.use_pond_timing() ||
+        if (scene.aimed_planner()) {
+            capture(false);
+            room_plans=std::make_unique<RoomPlanPage>(scene);
+            return;
+        }
+        if (scene.use_learning() || scene.swap_game_receivers() || scene.stock_ghost() || scene.use_construction(editions) || scene.use_pond_timing() ||
             scene.build_pond_aquarium(editions)) {
             dirty=true;
             return;
@@ -11108,7 +11389,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             if (e.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN && std::ranges::any_of(pads,[&](auto* pad) {
                     return pad && SDL_GetGamepadID(pad)==e.gbutton.which;
                 })) {
-                const bool popup=memory_cards || irrigation || house_power || house_clock || geometry_groups ||
+                const bool popup=room_plans || memory_cards || irrigation || house_power || house_clock || geometry_groups ||
                                  manual || stock || circuit || sketchbook || notebook;
                 const auto key=e.gbutton.button==SDL_GAMEPAD_BUTTON_WEST && captured && !popup ? SDL_SCANCODE_E :
                                e.gbutton.button==SDL_GAMEPAD_BUTTON_EAST && popup ? SDL_SCANCODE_ESCAPE :
@@ -11237,6 +11518,15 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     }
                 }
             }
+            else if (room_plans) {
+                if (e.type==SDL_EVENT_KEY_DOWN && e.key.windowID==id && !e.key.repeat) {
+                    if (e.key.scancode==SDL_SCANCODE_ESCAPE) {
+                        room_plans.reset();
+                        capture(true);
+                    } else room_plans->key(e.key.scancode);
+                    dirty=true;
+                }
+            }
             else if (house_clock) {
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id) {
                     if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
@@ -11335,6 +11625,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             }
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id && e.button.button == SDL_BUTTON_LEFT) {
                 if (captured) {
+                    if (scene.aimed_planner()) { use_context(); continue; }
                     if (const int target = scene.aimed_fabricator_terminal()) {
                         terminal = std::make_unique<FabricatorTerminalPage>(scene,target==1);
                         if (!SDL_StartTextInput(window.window)) throw std::runtime_error(SDL_GetError());
@@ -11718,11 +12009,16 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             title += " · Projector ";
             title += matrix->source_label(1);
         }
+        if (captured && scene.aimed_planner()) title+="   [E] Room plans";
         if (title != last_title) {
             SDL_SetWindowTitle(window.window,title.c_str());
             last_title = std::move(title);
         }
         if (captured) {
+            if (std::ranges::any_of(scene.proposals,&Scene::RoomProposal::published)) {
+                if (!construction_ghost) construction_ghost.emplace();
+                construction_ghost->present_plans(scene,width,height);
+            }
             if (const auto* paper = ConstructionGhost::selected(scene)) {
                 if (!construction_ghost) construction_ghost.emplace();
                 construction_ghost->present(scene,*paper,width,height);
@@ -11744,6 +12040,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         else if (memory_cards) memory_cards->present(width,height);
         else if (irrigation) irrigation->present(width,height);
         else if (house_power) house_power->present(width,height);
+        else if (room_plans) room_plans->present(width,height);
         else if (house_clock) house_clock->present(width,height);
         else if (geometry_groups) geometry_groups->present(width,height);
         else if (manual) manual->present(width,height,&worker);
@@ -12077,6 +12374,14 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (const auto* timing=std::getenv("NODUS_VERIFY_POND_TIMING")) {
                 studio::verify_pond_timing(scene,receipt,std::string_view(timing)=="restore");
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_AQUARIUM_STACK")) {
+                studio::verify_airlock(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_ROOM_PLANS")) {
+                studio::verify_room_planner(scene,receipt);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_HAL_PANEL")) {

@@ -1,4 +1,5 @@
 #pragma once
+#include <numbers>
 
 #include "studio_terrain.h"
 
@@ -522,11 +523,27 @@ struct Scene {
             std::array<std::array<Vec,2>,2> clearance{};
             Vec anchor{}, approach{};
             int hatch_pose{};
+            struct Stack {
+                double radius{},height{},tank{},depth{},collar{},piston{},stroke{},aperture{},seal{},grate{};
+                std::array<int,5> poses{};
+                std::array<Vec,2> controls{};
+                double lock_l{},tank_l{},extension{},target{};
+                double area() const { return std::numbers::pi*tank*tank; }
+                double displacement() const { return std::numbers::pi*piston*piston*extension; }
+                double capacity() const { return 1000.*area()*depth; }
+            };
+            std::optional<Stack> stack;
             bool intersects(const Vec& center,double half) const;
         };
+        struct Quadrant { std::string key; std::size_t x{},z{},size{}; };
+        std::vector<Quadrant> quadrants;
+        struct Slab { int pose{}; bool grass{}; Vec center{},half{}; };
+        std::vector<Slab> slabs;
+        std::vector<std::array<int,2>> pieces;
+        std::map<std::pair<int,int>,int> cuts;
         TerrainGeometry geometry;
         std::vector<Cell> cells;
-        std::array<Law,2> laws;
+        std::array<Law,3> laws;
         int floor_pose{}, spill_steps{};
         Vec center{};
         std::optional<Vec> spill_control;
@@ -540,7 +557,27 @@ struct Scene {
     };
     std::optional<PondTerrain> pond_terrain;
     std::array<std::string,2> pond_structure_cards;
+    struct RoomProposal {
+        struct Piece { std::string kind; Vec center{},half{}; };
+        struct Job { std::string label,material; int quantity{}; std::string stock; };
+        std::string key,label;
+        Vec colour{},low{},high{},offset{};
+        std::vector<Piece> pieces;
+        std::vector<Job> jobs;
+        bool published{};
+    };
+    std::vector<RoomProposal> proposals;
+    std::string planner_board;
+    Vec planner_key{};
+    bool aimed_planner() const;
+    bool proposal_status(const RoomProposal&,std::array<double,4>&);
+    bool plan_room(RoomProposal&,int x,int z,bool toggle);
+    bool room_stock(RoomProposal&,bool give_back);
+    bool stock_ghost();
+    std::vector<std::size_t> proposal_soil(const RoomProposal&) const;
     bool dig_pond_terrain();
+    bool dig_grade();
+    bool layout_grade(WalkWorld* initial=nullptr,bool validate=false);
     bool build_pond_aquarium(const std::filesystem::path& editions);
     std::map<std::string,Vec> learning_controls;
     struct Indicator { std::string key; int slot{}; };
@@ -554,6 +591,8 @@ struct Scene {
     void load_pond_terrain(WalkWorld& world);
     bool save_pond_terrain() const;
     bool step_pond_terrain(double elapsed);
+    bool step_airlock(double dt);
+    void update_airlock(WalkWorld* initial=nullptr);
     void update_pond_cell(std::size_t index,WalkWorld* initial=nullptr);
     struct Excavation {
         struct Cell {
