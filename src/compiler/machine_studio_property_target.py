@@ -257,7 +257,7 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 retrofit_controls.get(control["id"],-1))
 
 
-def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server=""):
+def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server="", origin=None):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
     add("map_compute_rack", quoted(rack["identity"]))
@@ -270,13 +270,47 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             if not map_video["to"].startswith(matrix["board"].rsplit("/", 1)[0] + "/"):
                 raise ValueError("Map DVI must connect to the placed Video Mixer")
             buffers.append(matrix["buffers"]["map"])
+        slime_video = matrix.get("slime_video") if rack.get("slime", {}).get("law") else None
+        if slime_video:
+            buffers.append(matrix["buffers"]["slime"])
         settings = [part["circuit"]["boards"][0]["chips"][0]["settings"] for part in buffers]
         if any(setting != settings[0] for setting in settings) or settings[0]["slots"] < 2 or settings[0]["keep"] != 0:
             raise ValueError("Live video requires matching lossless double buffers")
         add("map_video_matrix", quoted(matrix["board"]), *(quoted(part["board"]) for part in buffers[:2]),
             settings[0]["slots"])
+        if tv := matrix.get("tv_video"):
+            if (tv["format"] != "DVI-D" or tv["pixels"] != [640, 360]
+                    or not tv["from"].startswith(matrix["board"].rsplit("/", 1)[0]+"/")
+                    or not tv["to"].startswith(tv["board"].rsplit("/", 1)[0]+"/")):
+                raise ValueError("Lab TV DVI must run from the Video Mixer to the placed TV")
+            add("map_video_lab_tv", quoted(tv["board"]), quoted(plugs[tv["jacket"]]))
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
+        if slime_video:
+            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
+            if (slime_video["format"] != "DVI-D" or slime_video["pixels"] != [640, 360]
+                    or not slime_video["from"].startswith(phong.rsplit("/", 1)[0]+"/")
+                    or not slime_video["to"].startswith(matrix["board"].rsplit("/", 1)[0]+"/")):
+                raise ValueError("Slime DVI must connect Phong to the placed Video Mixer")
+            add("map_video_slime_buffer", quoted(matrix["buffers"]["slime"]["board"]),
+                quoted(plugs[slime_video["jacket"]]))
+            slime = rack["slime"]
+            core, geometry = (slime[key] for key in ("slime-core", "slime-geometry"))
+            links = {(link["from"].split("/")[0],link["to"].split("/")[0]):link for link in slime["links"]}
+            for index, pair in enumerate((("slime-core", "slime-geometry"), ("slime-geometry", "phong-renderer"))):
+                link = links.get(pair)
+                if not link or link["slots"] < 2 or link["medium"] != "lc-simplex":
+                    raise ValueError("Slime Core must reach Geometry and Phong over the two optical fibers")
+                add("map_slime_fiber", index, quoted(plugs[link["jacket"]]), link["slots"])
+            law = slime["law"]
+            (out/"slime").mkdir(exist_ok=True)
+            for key in ("library", "llvm"):
+                name = Path(law[key]).name
+                _package_static_file(origin/"slime"/name, out/"slime"/name)
+            add("map_slime_core", quoted(core), quoted(geometry), quoted("slime/"+law["library"]),
+                quoted(law["entry"]), *law["ports"])
+            for key, _label, default, low, high, step in slime["controls"]:
+                add("map_slime_dial", quoted(key), default, low, high, step)
     for placement, machine in rack["boards"].items():
         chips = [chip for card in machine["boards"] for chip in card["chips"]]
         phong = machine["name"] == "phong-renderer"
@@ -722,6 +756,22 @@ void main() {""")
         if view_rack:
             rack_emission = "(uCapturePass == 0 ? rackMonitorEmission(id) : vec3(0.0))"
         frag = _replace(frag, anchor, anchor + " + " + rack_emission)
+    if data.get("lab_tv"):
+        frag = _replace(frag, "void main() {", """uniform int uLabTvMaterial;
+uniform bool uLabTvEnabled;
+uniform sampler2D uLabTvFrame;
+uniform vec3 uLabTvCenter, uLabTvRight, uLabTvUp, uLabTvNormal;
+vec3 labTvEmission(int material) {
+    if (!uLabTvEnabled || material != uLabTvMaterial) return vec3(0.0);
+    vec3 delta = vPosObj - uLabTvCenter;
+    vec2 uv = vec2(.5 + dot(delta, uLabTvRight), .5 + dot(delta, uLabTvUp));
+    if (abs(dot(delta, uLabTvNormal)) > .001 || any(lessThan(uv, vec2(0.0))) ||
+        any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    return pow(texture(uLabTvFrame, uv).rgb, vec3(2.2));
+}
+void main() {""")
+        anchor = "vec3  emit_mix = emit_dir + emit_dif"
+        frag = _replace(frag, anchor, anchor + " + labTvEmission(id)")
     if blueprint:
         frag = _replace(frag, "void main() {", """uniform int uBlueprintMaterial;
 uniform sampler2D uBlueprintFrame;
@@ -738,11 +788,13 @@ void main() {""")
         frag = _replace(frag, anchor, anchor + " + blueprintEmission(id)")
     if projector:
         frag = _replace(frag, "void main() {", """uniform sampler2D uWallFrame;
+uniform bool uWallLiveVideo;
 vec3 wallProjectionColor() {
     vec4 clip = uShadowMatrices[1] * vec4(vPosObj, 1.0);
     if (clip.w <= 0.0 || abs(clip.z) >= clip.w) return vec3(0.0);
     vec2 uv = .5 + .5 * (clip.xy / clip.w) * vec2(1.0, -1.0);
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    if (uWallLiveVideo) uv.y = 1.0 - uv.y;
     return texture(uWallFrame, uv).rgb;
 }
 void main() {""")
@@ -1064,7 +1116,7 @@ void main() {""")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
-                             data.get("map_machine", {}).get("board", ""))
+                             data.get("map_machine", {}).get("board", ""), manifest.parent)
             if light:
                 thermal = light["thermal"]
                 if tuple(thermal["outputs"]) != ("temperature_next",):
@@ -1791,6 +1843,9 @@ void main() {""")
     if screen := data.get("light_profile_display"):
         add("light_profile_display", material_ids["display_screen"], *screen["pixels"], *screen["center"],
             *screen["right"], *screen["up"], *screen["normal"])
+    if tv := data.get("lab_tv"):
+        add("lab_tv", material_ids["display_screen"], *tv["pixels"], *tv["center"], *tv["right"],
+            *tv["up"], *tv["normal"])
     for layer, monitor in data.get("hdr_monitors", {}).items():
         add("hdr_monitor", layer, material_ids["display_screen"], *monitor["pixels"], *monitor["center"],
             *monitor["right"], *monitor["up"], *monitor["normal"])

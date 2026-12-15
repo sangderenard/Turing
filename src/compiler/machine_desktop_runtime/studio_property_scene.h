@@ -824,6 +824,8 @@ struct Scene {
     std::array<std::optional<MonitorSurface>,2> hdr_monitors;
     int hdr_monitor_material{-1};
     std::optional<WallProjection> wall_projection;
+    std::optional<MonitorSurface> lab_tv;
+    int lab_tv_material{-1};
     std::optional<MonitorSurface> light_profile_screen;
     int light_profile_material{-1};
     std::shared_ptr<const std::vector<float>> fiber_geometry;
