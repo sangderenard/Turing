@@ -670,7 +670,7 @@ struct Renderer {
     Vec shadow_sun_direction{};
     std::optional<Mat> wall;
     GLuint vao{}, pose_buffer{}, draws{}, visible_draws{}, glass_draws{}, fbo{}, shadow_texture{}, projector_slide{};
-    uint64_t projected_video{};
+    uint64_t projected_video{}, televised_video{};
     GLuint shadow_draws{};
     std::vector<Draw> caster_draws;
     GLuint mesh_buffer{};
@@ -770,6 +770,7 @@ constexpr int fixed_shadow_size = 2048, mesh_shadow_size = 128;
 constexpr int studio_light_slots = 100;
 constexpr int live_shadow_unit = 18;
 constexpr int light_profile_unit = 25;
+constexpr int lab_tv_unit = 26;
 constexpr double point_near = .02;
 
 void shadow_atlas(const Gl& gl, GLuint texture, int unit, int size, int layers) {
@@ -1252,6 +1253,13 @@ Renderer::Renderer(Scene& scene, PhongInputs* resident) : scene(scene), inputs(r
                  {"uLightProfileRight",panel->right},{"uLightProfileUp",panel->up},{"uLightProfileNormal",panel->normal}})
             gl.Uniform3f(phong.location(name),float(v[0]),float(v[1]),float(v[2]));
     }
+    if (const auto& screen = scene.lab_tv) {
+        phong.integer("uLabTvFrame",lab_tv_unit);
+        phong.integer("uLabTvMaterial",scene.lab_tv_material);
+        for (const auto& [name,v] : {std::pair{"uLabTvCenter",screen->center},{"uLabTvRight",screen->right},
+                                     {"uLabTvUp",screen->up},{"uLabTvNormal",screen->normal}})
+            gl.Uniform3f(phong.location(name),float(v[0]),float(v[1]),float(v[2]));
+    }
     if (scene.hdr_monitor_material >= 0) {
         phong.integer("uRackMonitorMaterial",scene.hdr_monitor_material);
         glGenTextures(GLsizei(hdr_textures.size()),hdr_textures.data());
@@ -1674,6 +1682,8 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
         if (const auto* video = map->video_matrix()) {
             if (knob.action == "shell_source") position = double(video->selected(0))/(video->source_positions(0)-1);
             if (knob.action == "projector_source") position = double(video->selected(1))/(video->source_positions(1)-1);
+            if (knob.action == "tv_source" && video->sink_count()>VideoMatrix::tv_sink)
+                position = double(video->selected(VideoMatrix::tv_sink))/(video->source_positions(VideoMatrix::tv_sink)-1);
         }
         if (!position) continue;
         const auto pose = rigid(knob.normal,(.5-*position)*1.5*std::numbers::pi,knob.center,knob.center);
@@ -1723,7 +1733,15 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
         const auto& frame = scene.map_machine->video_matrix()->output(1);
         gl.ActiveTexture(GL_TEXTURE17);
         glBindTexture(GL_TEXTURE_2D,frame.texture ? frame.texture : projector_slide);
+        phong.integer("uWallLiveVideo",frame.texture != 0);
         projected_video = frame.sequence;
+    }
+    if (scene.lab_tv && inputs && scene.map_machine && scene.map_machine->video_matrix()) {
+        const auto& frame = scene.map_machine->video_matrix()->output(VideoMatrix::tv_sink);
+        gl.ActiveTexture(GL_TEXTURE0+lab_tv_unit);
+        glBindTexture(GL_TEXTURE_2D,frame.texture);
+        phong.integer("uLabTvEnabled",frame.texture != 0);
+        televised_video = frame.sequence;
     }
     if (scene.map_machine) for (int i = 0; i < 2; ++i) {
         if (!hdr_textures[i]) continue;
@@ -2469,6 +2487,10 @@ GLuint capture_target(Renderer& renderer, int width, int height, std::array<GLui
     glGenTextures(2, textures);
     glBindTexture(GL_TEXTURE_2D, textures[0]);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
     glBindTexture(GL_TEXTURE_2D, textures[1]);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width, height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
@@ -3066,7 +3088,7 @@ private:
         const auto& gl = renderer_->gl;
         if (frame[2]!=0.) graphics_.live_changes.fill(true);
         for (int feed=0; feed<matrix.sources(); ++feed) {
-            if (matrix.selected(0) != feed && matrix.selected(1) != feed) continue;
+            if (!matrix.needs_feed(feed)) continue;
             const bool console = feed == VideoMatrix::map_console_feed;
             const bool slime = feed == VideoMatrix::slime_feed;
             const auto* geometry = slime ? scene.map_machine->slime_geometry() : nullptr;
@@ -8863,7 +8885,8 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         const int steps = source-matrix->selected(sink);
         if (!steps) return;
         if (matrix->sources() > VideoMatrix::map_console_feed) {
-            const auto action = sink ? "projector_source" : "shell_source";
+            const auto action = sink == VideoMatrix::tv_sink ? "tv_source" :
+                                sink == VideoMatrix::projector_sink ? "projector_source" : "shell_source";
             const auto dial = std::find_if(scene.face_controls.begin(),scene.face_controls.end(),[&](const auto& region) {
                 return region.machine == "nodus.studio.video.matrix" && region.action == action &&
                        region.owner.ends_with("/video-mixer");
@@ -8998,6 +9021,72 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             throw std::runtime_error("An unplugged Slime DVI held a live signal");
         report << "Slime Geometry to Studio Phong to both physical mixer outputs, 640x360 DVI-D. "
                   "Unplugging the DVI cleared both outputs.\n";
+    }
+    if (matrix->sink_count()>VideoMatrix::tv_sink && matrix->sources()>VideoMatrix::slime_feed) {
+        constexpr auto tv=VideoMatrix::tv_sink;
+        select(VideoMatrix::shell_sink,0);
+        select(VideoMatrix::projector_sink,matrix->sources());
+        select(tv,VideoMatrix::slime_feed);
+        int received{};
+        std::uint64_t last{};
+        bool sampled=false;
+        for (int tick=0;tick<240 && (received<4 || !sampled);++tick) {
+            map.idle(1./120.);
+            worker.poll_video(*matrix);
+            const auto frame=matrix->output(tv);
+            const auto player=matrix->output(VideoMatrix::shell_sink);
+            if (player.texture && player.feed==0) worker.present_video(player,320,180);
+            worker.submit({640.,360.,0.,0.});
+            if (frame.feed==VideoMatrix::slime_feed && frame.texture) {
+                if (frame.sequence!=last) {
+                    last=frame.sequence;
+                    ++received;
+                }
+                sampled=sampled || (worker.renderer && worker.renderer->televised_video==frame.sequence);
+            }
+            SDL_Delay(1);
+        }
+        if (received<4 || !sampled || matrix->output(VideoMatrix::shell_sink).feed!=0 ||
+            matrix->output(VideoMatrix::projector_sink).sequence)
+            throw std::runtime_error("The Lab TV did not show Slime independently of the Screen and Projector");
+        if (!scene.lab_tv) throw std::runtime_error("The Lab TV has no physical display");
+        const auto& screen=*scene.lab_tv;
+        scene.place_for_verification(screen.center+screen.normal*.72);
+        const auto heading=unit(screen.center-scene.walking().eye());
+        const auto& walk=scene.walking();
+        scene.look((std::atan2(heading[2],heading[0])-walk.yaw)/walk.sensitivity,
+                   (walk.pitch-std::asin(heading[1]))/walk.sensitivity);
+        const auto photograph = [&](const std::filesystem::path& path) {
+            const auto old=matrix->output(VideoMatrix::shell_sink).sequence;
+            for (int tick=0;tick<100;++tick) {
+                worker.submit({640.,360.,tick==0 ? 1. : 0.,0.});
+                map.idle(1./120.);
+                worker.poll_video(*matrix);
+                const auto view=matrix->output(VideoMatrix::shell_sink);
+                if (view.texture && view.feed==0 && view.sequence!=old && view.width==640 && view.height==360) {
+                    const Gl gl;
+                    GLuint framebuffer{};
+                    gl.GenFramebuffers(1,&framebuffer);
+                    gl.BindFramebuffer(GL_READ_FRAMEBUFFER,framebuffer);
+                    gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,view.texture,0);
+                    auto pixels=read_camera(view.width,view.height,path);
+                    gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+                    gl.DeleteFramebuffers(1,&framebuffer);
+                    return pixels;
+                }
+                SDL_Delay(1);
+            }
+            throw std::runtime_error("The Player feed did not render the Lab TV");
+        };
+        const auto on=photograph(receipt.parent_path()/"lab-tv-slime.bmp");
+        if (!matrix->seat_tv_dvi(false) || matrix->output(tv).texture)
+            throw std::runtime_error("The Lab TV's unplugged DVI did not clear the screen");
+        const auto off=photograph({});
+        if (std::ranges::equal(on,off) || !matrix->seat_tv_dvi(true))
+            throw std::runtime_error("The rendered Lab TV did not respond to its DVI cable");
+        report << "The Lab TV selector routed four Slime frames to its physical screen while the player "
+                  "and Blueprint projector stayed on their own feeds. Unplugging cleared the TV, including "
+                  "in the rendered Player view.\n";
     }
     report << "Both routes used resident GPU textures. The SDL blit used ready frames without a producer fence wait.\n";
 }
@@ -11419,6 +11508,14 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             aimed ? ("Marble Studio | "+aimed->label+
             (aimed->machine.empty() ? " · mapped" : aimed->drag ? " · drag or wheel" : " · click")) :
             captured ? walk_title : idle_title;
+        if (aimed && aimed->machine=="nodus.studio.video.matrix" && scene.map_machine) {
+            if (const auto* matrix = scene.map_machine->video_matrix()) {
+                const auto sink = aimed->action=="tv_source" ? VideoMatrix::tv_sink :
+                                  aimed->action=="projector_source" ? VideoMatrix::projector_sink : VideoMatrix::shell_sink;
+                if (sink<matrix->sink_count())
+                    title="Marble Studio | "+aimed->label+" · "+std::string(matrix->source_label(sink))+" · drag or wheel";
+            }
+        }
         if (aimed && aimed->machine=="nodus.studio.slime.panel" && scene.map_machine) {
             const auto value=scene.map_machine->slime_readout(aimed->action);
             if (!value.empty())

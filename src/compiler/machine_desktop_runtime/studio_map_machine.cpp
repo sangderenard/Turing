@@ -3410,6 +3410,10 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key == "map_video_console_buffer") {
         if (!(row >> std::quoted(video_feed_boards_[VideoMatrix::map_console_feed]) >> std::quoted(map_dvi_plug_)))
             throw std::runtime_error("Missing the placed Map Console video buffer");
+    } else if (key == "map_video_lab_tv") {
+        if (!(row >> std::quoted(lab_tv_board_) >> std::quoted(lab_tv_plug_)) ||
+            lab_tv_board_.empty() || lab_tv_plug_.empty())
+            throw std::runtime_error("Missing the Lab TV DVI assembly");
     } else if (key == "map_video_slime_buffer") {
         if (!(row >> std::quoted(video_feed_boards_[VideoMatrix::slime_feed]) >> std::quoted(slime_dvi_plug_)))
             throw std::runtime_error("Missing the placed Slime video buffer");
@@ -4385,6 +4389,7 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
                 if (cable.plug == parts[i].identity) resident_rack.plugs.emplace(i,name);
         if (parts[i].lead && parts[i].identity == map_dvi_plug_) map_dvi_part_ = i;
         if (parts[i].lead && parts[i].identity == slime_dvi_plug_) slime_dvi_part_ = i;
+        if (parts[i].lead && parts[i].identity == lab_tv_plug_) lab_tv_part_ = i;
         if (slime_ && parts[i].lead)
             for (auto& fiber:slime_->fibers)
                 if (fiber.plug==parts[i].identity) fiber.part=i;
@@ -4396,6 +4401,8 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
         throw std::runtime_error("The Phong render fiber is missing its inventory plug");
     if (resident_rack.plugs.size() != resident_rack.cables.size())
         throw std::runtime_error("A Resident rack fiber is missing its inventory plug");
+    if (!lab_tv_plug_.empty() && !lab_tv_part_)
+        throw std::runtime_error("The Lab TV DVI is missing its inventory plug");
     if (!map_dvi_plug_.empty() && !map_dvi_part_)
         throw std::runtime_error("The Map Console DVI is missing its inventory plug");
 }
@@ -4555,6 +4562,8 @@ int MapMachine::use_inventory_part(std::size_t index) {
         seat_resident_cable(plug->second,result == 2);
     if (slime_) for (auto& fiber:slime_->fibers)
         if (fiber.part==index) slime_->seat_fiber(fiber,result==2);
+    if (lab_tv_part_ == index && (!video_matrix_ || !video_matrix_->seat_tv_dvi(result == 2)))
+        throw std::runtime_error("Cannot change the Lab TV DVI FIFO");
     if (slime_dvi_part_ == index && (!video_matrix_ || !video_matrix_->seat_slime_dvi(result == 2)))
         throw std::runtime_error("Cannot change the Slime DVI FIFO");
     if (map_dvi_part_ == index && (!video_matrix_ || !video_matrix_->seat_map_dvi(result == 2)))
@@ -6231,7 +6240,13 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             rows[feed] = endpoint.row;
         }
         video_matrix_ = std::make_unique<VideoMatrix>();
-        video_matrix_->boot(matrix,buffers,holders,rows,video_feed_slots_);
+        video_matrix_->boot(matrix,buffers,holders,rows,video_feed_slots_,!lab_tv_board_.empty());
+        if (!lab_tv_board_.empty()) {
+            BlueprintMachine::Endpoint tv;
+            add_canvas(compute_endpoint.canvas,lab_tv_board_,empty_canvas,&tv);
+            video_matrix_->attach_tv(compute_endpoint.canvas,matrix_endpoint.holder,matrix_endpoint.row,
+                                     tv.canvas,tv.holder,tv.row);
+        }
         boot_slime(compute_endpoint.canvas,matrix,matrix_endpoint.holder,matrix_endpoint.row,folder);
     }
     if (compute && compute->light()) {

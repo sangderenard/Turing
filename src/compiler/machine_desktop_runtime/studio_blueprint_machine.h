@@ -15,9 +15,10 @@ struct VideoFrame {
 class VideoMatrix {
 public:
     static constexpr int map_console_feed = 2, slime_feed = 3, max_sources = 4;
+    static constexpr int shell_sink = 0, projector_sink = 1, tv_sink = 2;
     ~VideoMatrix();
     void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,max_sources>& buffers,
-              const std::array<int,max_sources>& holders, const std::array<int,max_sources>& rows, int slots);
+              const std::array<int,max_sources>& holders, const std::array<int,max_sources>& rows, int slots, bool tv = false);
     bool publish(VideoFrame frame);
     void receive();
     void attach_projector(NodusHeadlessGraph* projector) { projector_ = projector; }
@@ -30,7 +31,12 @@ public:
     int selected(int sink) const { return int(*selection_.at(sink)); }
     int sources() const { return sources_; }
     int map_input_contact() const { return map_input_contact_; }
-    int source_positions(int sink) const { return sources_+sink; }
+    int sink_count() const { return sink_count_; }
+    int source_positions(int sink) const { return sources_+(sink!=shell_sink); }
+    bool needs_feed(int feed) const;
+    void attach_tv(NodusHeadlessGraph* rack,int matrix_holder,int matrix_row,
+                   NodusHeadlessGraph* receiver,int tv_holder,int tv_row);
+    bool seat_tv_dvi(bool seated);
     bool select(int sink,int steps);
     std::string_view source_label(int sink) const;
     const VideoFrame& output(int sink) const { return outputs_.at(sink); }
@@ -48,12 +54,17 @@ private:
     NodusHeadlessGraph* slime_rack_{};
     GP_CanvasEdgeDesc slime_edge_{};
     int map_input_contact_{-1};
+    NodusHeadlessGraph* tv_rack_{}, *tv_{};
+    GP_CanvasEdgeDesc tv_edge_{};
+    bool tv_connected_{};
     bool registered_{};
-    std::array<std::int64_t*,2> selection_{};
+    int sink_count_{2};
+    std::array<int,3> output_contacts_{};
+    std::array<std::int64_t*,3> selection_{};
     std::array<VideoFrame,max_sources> inputs_{};
-    std::array<VideoFrame,2> outputs_{};
-    std::array<std::uint64_t,2> delivered_{};
-    std::array<int,2> routes_{-1,-1};
+    std::array<VideoFrame,3> outputs_{};
+    std::array<std::uint64_t,3> delivered_{};
+    std::array<int,3> routes_{-1,-1,-1};
     friend class BlueprintMachine;
 };
 

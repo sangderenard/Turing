@@ -278,6 +278,12 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             raise ValueError("Live video requires matching lossless double buffers")
         add("map_video_matrix", quoted(matrix["board"]), *(quoted(part["board"]) for part in buffers[:2]),
             settings[0]["slots"])
+        if tv := matrix.get("tv_video"):
+            if (tv["format"] != "DVI-D" or tv["pixels"] != [640, 360]
+                    or not tv["from"].startswith(matrix["board"].rsplit("/", 1)[0]+"/")
+                    or not tv["to"].startswith(tv["board"].rsplit("/", 1)[0]+"/")):
+                raise ValueError("Lab TV DVI must run from the Video Mixer to the placed TV")
+            add("map_video_lab_tv", quoted(tv["board"]), quoted(plugs[tv["jacket"]]))
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
         if slime_video:
@@ -732,6 +738,22 @@ void main() {""")
         if view_rack:
             rack_emission = "(uCapturePass == 0 ? rackMonitorEmission(id) : vec3(0.0))"
         frag = _replace(frag, anchor, anchor + " + " + rack_emission)
+    if data.get("lab_tv"):
+        frag = _replace(frag, "void main() {", """uniform int uLabTvMaterial;
+uniform bool uLabTvEnabled;
+uniform sampler2D uLabTvFrame;
+uniform vec3 uLabTvCenter, uLabTvRight, uLabTvUp, uLabTvNormal;
+vec3 labTvEmission(int material) {
+    if (!uLabTvEnabled || material != uLabTvMaterial) return vec3(0.0);
+    vec3 delta = vPosObj - uLabTvCenter;
+    vec2 uv = vec2(.5 + dot(delta, uLabTvRight), .5 + dot(delta, uLabTvUp));
+    if (abs(dot(delta, uLabTvNormal)) > .001 || any(lessThan(uv, vec2(0.0))) ||
+        any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    return pow(texture(uLabTvFrame, uv).rgb, vec3(2.2));
+}
+void main() {""")
+        anchor = "vec3  emit_mix = emit_dir + emit_dif"
+        frag = _replace(frag, anchor, anchor + " + labTvEmission(id)")
     if blueprint:
         frag = _replace(frag, "void main() {", """uniform int uBlueprintMaterial;
 uniform sampler2D uBlueprintFrame;
@@ -748,11 +770,13 @@ void main() {""")
         frag = _replace(frag, anchor, anchor + " + blueprintEmission(id)")
     if projector:
         frag = _replace(frag, "void main() {", """uniform sampler2D uWallFrame;
+uniform bool uWallLiveVideo;
 vec3 wallProjectionColor() {
     vec4 clip = uShadowMatrices[1] * vec4(vPosObj, 1.0);
     if (clip.w <= 0.0 || abs(clip.z) >= clip.w) return vec3(0.0);
     vec2 uv = .5 + .5 * (clip.xy / clip.w) * vec2(1.0, -1.0);
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec3(0.0);
+    if (uWallLiveVideo) uv.y = 1.0 - uv.y;
     return texture(uWallFrame, uv).rgb;
 }
 void main() {""")
@@ -1734,6 +1758,9 @@ void main() {""")
     if screen := data.get("light_profile_display"):
         add("light_profile_display", material_ids["display_screen"], *screen["pixels"], *screen["center"],
             *screen["right"], *screen["up"], *screen["normal"])
+    if tv := data.get("lab_tv"):
+        add("lab_tv", material_ids["display_screen"], *tv["pixels"], *tv["center"], *tv["right"],
+            *tv["up"], *tv["normal"])
     for layer, monitor in data.get("hdr_monitors", {}).items():
         add("hdr_monitor", layer, material_ids["display_screen"], *monitor["pixels"], *monitor["center"],
             *monitor["right"], *monitor["up"], *monitor["normal"])

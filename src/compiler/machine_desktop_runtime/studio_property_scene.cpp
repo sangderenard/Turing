@@ -917,6 +917,12 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             if (control.half[0] <= 0 || control.half[1] <= 0)
                 throw std::runtime_error("Invalid faceplate control " + control.identity);
         }
+        else if (key == "lab_tv") {
+            auto& panel = lab_tv.emplace();
+            row >> lab_tv_material >> panel.width >> panel.height >> panel.center >> panel.right >> panel.up >> panel.normal;
+            if (!row || lab_tv_material < 0 || panel.width < 1 || panel.height < 1)
+                throw std::runtime_error("Invalid Lab TV screen");
+        }
         else if (key == "hdr_monitor") {
             std::string layer;
             int material{};
@@ -1671,7 +1677,9 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
     if (!map_machine) return false;
     if (control.machine == "nodus.studio.slime.panel") return map_machine->slime_control(control.action,steps);
     if (control.machine == "nodus.studio.video.matrix" && map_machine->video_matrix()) {
-        return map_machine->video_matrix()->select(control.action == "shell_source" ? 0 : 1,steps);
+        const auto sink = control.action == "shell_source" ? VideoMatrix::shell_sink :
+            control.action == "tv_source" ? VideoMatrix::tv_sink : VideoMatrix::projector_sink;
+        return map_machine->video_matrix()->select(sink,steps);
     }
     if (!steps && control.action == "go" && map_machine->programmer_owner(control.owner)) {
         map_machine->program_notebook(inventory_feedback);
