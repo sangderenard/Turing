@@ -9345,7 +9345,7 @@ void commit_wall_edition(const std::filesystem::path& editions,const std::filesy
 
 constexpr std::array game_state_files{
     "house-power-state.txt","engine-shop.txt","garden-soil.txt","garden-irrigation.txt",
-    "basement-soil.txt","pond-state.txt","portable-items.txt","room-edit-card.txt","inventory-custody.txt",
+    "basement-soil.txt","pond-state.txt","pond-terrain.txt","portable-items.txt","room-edit-card.txt","inventory-custody.txt",
     "game-io-receivers.txt","construction-state.txt"
 };
 
@@ -10048,6 +10048,80 @@ void verify_weather(Scene& scene,const std::filesystem::path& receipt,bool resto
                              "Rain, sunlight, season and moonlight drove the live property.\n";
 }
 
+void verify_pond_terrain(Scene& scene,const std::filesystem::path& receipt,bool restore) {
+    if (!scene.pond || !scene.pond_terrain || !scene.map_machine)
+        throw std::runtime_error("The pond terrain and Geometry fibers must be installed");
+    auto& terrain=*scene.pond_terrain;
+    auto& map=*scene.map_machine;
+    if (restore) {
+        const auto pore=std::accumulate(terrain.cells.begin(),terrain.cells.end(),0.,
+            [](double sum,const auto& cell) { return sum+cell.pore; });
+        const auto dry=std::accumulate(terrain.cells.begin(),terrain.cells.end(),terrain.spoil,
+            [](double sum,const auto& cell) { return sum+cell.mass; });
+        if (!terrain.open || terrain.spoil<=0. || pore<=0. || std::abs(dry-double(terrain.cells.size()))>1e-7 ||
+            scene.walking().poses.at(terrain.floor_pose)[13]<1000.)
+            throw std::runtime_error("The reopened pond lost its opening, spoil, or moisture");
+        std::ofstream(receipt)<<"Reopened the pond with the liner removed, the wet soil and spoil intact, and "
+                              <<scene.pond->liters<<" L remaining in the pond.\n";
+        return;
+    }
+    auto packet=terrain.geometry;
+    packet.revision=1;
+    if (!map.publish_terrain_geometry(packet)) throw std::runtime_error("The Geometry ingress rejected its first frame");
+    packet.revision=2;
+    if (!map.publish_terrain_geometry(packet)) throw std::runtime_error("The full Geometry ingress did not evict its old frame");
+    for (int tick=0;tick<4;++tick) map.idle(0.);
+    for (const auto role:{TerrainReceiver::pond,TerrainReceiver::soil,TerrainReceiver::irrigation}) {
+        const auto* delivered=map.terrain_geometry(role);
+        if (!delivered || delivered->revision!=2) throw std::runtime_error("A placed terrain receiver did not use the newest frame");
+    }
+    terrain.geometry.revision=packet.revision;
+    const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
+    if (shovel==scene.inventory_parts.end()) throw std::runtime_error("The shed shovel is missing");
+    const auto item=std::size_t(shovel-scene.inventory_parts.begin());
+    if (map.use_inventory_part(item)!=1 || !map.equip_inventory_item(item))
+        throw std::runtime_error("The shed shovel did not enter the selected inventory slot");
+    const auto aim=[&](const Vec& at) {
+        const auto eye=at+Vec{.40,1.55,.10};
+        scene.resume_after_wall_press(eye,unit(at-eye));
+    };
+    aim(terrain.center);
+    if (!scene.dig_excavation() || !terrain.open) throw std::runtime_error("The equipped shovel did not open the pond liner");
+    const auto [nx,ny,nz]=terrain.geometry.dimensions;
+    const auto top=terrain.index(nx/2,ny-1,nz/2);
+    aim(terrain.cell_center(top));
+    if (!scene.dig_excavation() || terrain.cells[top].mass>1e-6)
+        throw std::runtime_error("The liner did not expose diggable soil");
+    scene.pond->supply=false;
+    scene.resume_after_wall_press(terrain.center+Vec{-2.6,1.65,0.},{1.,0.,0.});
+    const auto water_before=scene.pond->liters;
+    double peak_standing{}, slump{};
+    for (int i=0;i<240;++i) {
+        scene.step_pond(.125);
+        peak_standing=std::max(peak_standing,std::accumulate(terrain.cells.begin(),terrain.cells.end(),0.,
+            [](double sum,const auto& cell) { return sum+cell.standing; }));
+        slump=std::max(slump,terrain.cells[top].mass);
+    }
+    double pore{}, standing{}, soil=terrain.spoil;
+    std::size_t wet{};
+    for (std::size_t i=0;i<terrain.cells.size();++i) {
+        const auto& cell=terrain.cells[i];
+        pore+=cell.pore;
+        standing+=cell.standing;
+        soil+=cell.mass;
+        wet+=(cell.pore+cell.standing)>1e-6;
+    }
+    if (!(pore>0. && peak_standing>0. && wet>1 && slump>.01 && scene.pond->liters<water_before) ||
+        std::abs(soil-double(terrain.cells.size()))>1e-7 ||
+        std::abs(scene.pond->liters+pore+standing-water_before)>1e-6 || !scene.save_pond())
+        throw std::runtime_error("Pond spill, moisture-driven cave-in, or conserved soil did not settle");
+    std::ofstream proof(receipt);
+    proof << "Three placed terrain receivers drained to the newest complete Geometry frame. The shovel opened the liner "
+          << "and dug out soil. Water spread to " << wet << " cells with " << pore << " L in pores and a peak of "
+          << peak_standing << " L standing. " << slump << " cell-equivalents of wet soil fell into the opening. "
+          << "Water and dry soil plus dug spoil were conserved. State saved.\n";
+}
+
 void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
     if (!scene.pond) throw std::runtime_error("The pond is missing its city-water service");
     auto& pond=*scene.pond;
@@ -10127,6 +10201,40 @@ void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
     if (pond.clock_contact)
         report << "The labeled Clock In contact patched a studio tone through a Nodus FIFO, restored its saved "
                   "source, waited when the source was unavailable, and returned to the local clock.\n";
+}
+
+void verify_installed_aquarium(Scene& scene,const std::filesystem::path& receipt) {
+    if (!scene.pond_terrain || !scene.pond_terrain->aquarium || !scene.pond_terrain->aquarium->installed)
+        throw std::runtime_error("The installed aquarium was missing from the reopened property");
+    auto& terrain=*scene.pond_terrain;
+    const auto& aquarium=*terrain.aquarium;
+    const auto& doors=scene.walking().doors;
+    const auto hatch=std::ranges::find(doors,aquarium.hatch_pose,&Door::pose);
+    if (hatch==doors.end() || !std::ranges::any_of(terrain.geometry.sealed,[](auto word) { return word!=0; }))
+        throw std::runtime_error("The aquarium needs its physical hatch and sealed terrain cells");
+    const auto forward=unit(Vec{aquarium.anchor[0]-aquarium.approach[0],0.,aquarium.anchor[2]-aquarium.approach[2]});
+    scene.resume_after_wall_press(aquarium.approach+Vec{0,WalkWorld::eye_height,0},forward);
+    for (int frame=0;frame<620;++frame) scene.walk(1./120.,1.,0.,false,false);
+    const auto position=scene.walking().position;
+    const auto delta=hatch->threshold-position;
+    const auto advance=dot(delta,forward);
+    if (advance<-.06 || advance>1.25 || position[1]>aquarium.anchor[1]+WalkWorld::eye_height+.42)
+        throw std::runtime_error("The stairs did not reach the closed pressure hatch");
+    scene.resume_after_wall_press(position,unit(hatch->threshold+Vec{0,1.1,0}-position));
+    if (scene.use()!=&*hatch) throw std::runtime_error("The player could not open the physical porthole hatch");
+    for (int frame=0;frame<120;++frame) scene.move_doors(1./120.);
+    scene.resume_after_wall_press(position,forward);
+    for (int frame=0;frame<170;++frame) {
+        scene.walk(1./120.,1.,0.,false,false);
+        const auto offset=scene.walking().position-aquarium.anchor;
+        if (std::hypot(offset[0],offset[2])<.65) {
+            std::ofstream(receipt)<<"Reopened the installed first aquarium section, walked down from the courtyard, "
+                                     "stopped at the closed porthole hatch and entered after opening it. "
+                                     "The shell excluded water from its sealed terrain cells.\n";
+            return;
+        }
+    }
+    throw std::runtime_error("Walk / Collide did not cross the opened porthole hatch");
 }
 
 void verify_controller_receivers(Scene& scene) {
@@ -10418,7 +10526,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         return false;
     };
     const auto use_context = [&] {
-        if (scene.swap_game_receivers() || scene.use_construction(editions)) {
+        if (scene.swap_game_receivers() || scene.use_construction(editions) || scene.build_pond_aquarium(editions)) {
             dirty=true;
             return;
         }
@@ -11437,6 +11545,14 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (std::getenv("NODUS_VERIFY_POND")) {
                 studio::verify_pond(scene,receipt);
+                return 0;
+            }
+            if (const auto* terrain=std::getenv("NODUS_VERIFY_POND_TERRAIN")) {
+                studio::verify_pond_terrain(scene,receipt,std::string_view(terrain)=="restore");
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_AQUARIUM")) {
+                studio::verify_installed_aquarium(scene,receipt);
                 return 0;
             }
             if (const auto* basement=std::getenv("NODUS_VERIFY_BASEMENT")) {

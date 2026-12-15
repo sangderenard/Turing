@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -1544,6 +1545,23 @@ void main() {""")
             access=weather["access"]
             add("roof_weather", *access["bottom"], *access["top"], *access["from"], *access["to"],
                 *(quoted(boards[stage]) for stage in ("cloud","sun","season","moon")))
+    if data.get("map_machine") and not standalone_walk:
+        terrain_links = [fiber for fiber in data.get("fiber_backbone", ()) if fiber.get("updates")]
+        if terrain_links:
+            updates = [fiber["updates"] for fiber in terrain_links]
+            publishers = {record["publisher"] for record in updates}
+            if (len(publishers) != 1 or not all(publishers) or len(updates) != 3 or
+                {record["service"] for record in updates} != {"pond", "irrigation", "soil"} or
+                len({record["receiver"] for record in updates}) != 3):
+                raise ValueError("Terrain geometry needs one publisher and three placed receivers")
+            add("map_terrain_geometry", quoted(publishers.pop()))
+            for fiber, record in zip(terrain_links, updates, strict=True):
+                if (fiber.get("transport") != "nodus-fifo" or not fiber.get("from") or not fiber.get("to") or
+                    record.get("payload") != "terrain-region-v1" or record.get("bytes") != 192 or
+                    type(record.get("slots")) is not int or not 1 <= record["slots"] <= 16 or
+                    record.get("keep") != record["slots"] or not record["receiver"]):
+                    raise ValueError("Terrain geometry must use a drop-oldest inline snapshot FIFO")
+                add("map_terrain_fiber", quoted(record["service"]), quoted(record["receiver"]), record["slots"])
     if (pond := data.get("pond")) and data.get("map_machine"):
         for name in (pond["water"],pond["jet"]):
             owners[name]=next_pose
@@ -1568,6 +1586,54 @@ void main() {""")
             shutil.copyfile(manifest.parent/"native"/name,out/name)
             add("pond_kernel",index,quoted(name),quoted(kernel["entry"]),quoted(pond["boards"].get(stage,"")),
                 *(kernel["inputs"].index(field) for field in inputs))
+    pond_terrain = data.get("pond_excavation") if data.get("map_machine") and not standalone_walk else None
+    if pond_terrain:
+        region = pond_terrain
+        origin, dimensions, spacing = region["origin"], region["dimensions"], region["spacing"]
+        if (not all(type(n) is int and n > 0 for n in dimensions) or len(dimensions) != 3 or
+            math.prod(dimensions) > 512 or not .1 <= spacing <= 2.):
+            raise ValueError("Invalid pond excavation lattice")
+        floor_pose = owners[region["floor_part"]] = next_pose
+        next_pose += 1
+        add("pond_terrain", region["site"], floor_pose, *origin, *dimensions, spacing, *region["center"],
+            region["intake_radius"], region["pore_fraction"], region["spill_steps"], region["terrain_strength_pa"])
+        if spill := region.get("spill_control"):
+            add("pond_spill_control", *spill["position"])
+        x,y,z = region["center"]
+        reach = region["intake_radius"] * .7071
+        add("box",floor_pose,1,x,y-.02,z,reach,.02,reach,1,0,0,0,1,0,0,0,1,1,1)
+        add("surface",x-reach,y,z-reach,x+reach,y,z-reach,x-reach,y,z+reach,floor_pose)
+        for kind, inputs, outputs in (
+            ("balance", ("pore_water_l","free_water_l","pore_capacity_l","incoming_l","infiltration_limit_l",
+                         "drainage_limit_l","free_capacity_l"),("pore_next_l","free_next_l","spill_l","drained_l")),
+            ("collapse", ("donor_mass","donor_water_l","donor_pore_capacity_l","receiver_mass","gravity_open",
+                          "exposed","saturation_limit","motion_limit","packing"),
+                         ("moved_mass","moved_water_l","packed_height")),
+        ):
+            law = region["laws"][kind]
+            library = Path(law["library"]).name
+            shutil.copyfile(manifest.parent/"native"/library,out/library)
+            add("pond_terrain_law",kind,quoted(library),quoted(law["entry"]),
+                *(law["inputs"].index(name) for name in inputs),*(law["outputs"].index(name) for name in outputs))
+        tile = data["wall_press"]["excavation_tile"]
+        for i in range(math.prod(dimensions)):
+            for layer, material in (("soil",tile[2]),("water","marble_clear_glass")):
+                mesh = list(tile)
+                mesh[2], mesh[3] = material, f"@pond-terrain/{i}/{layer}"
+                owners[mesh[3]] = next_pose
+                data["placements"].append(mesh)
+                next_pose += 1
+            add("pond_terrain_cell",next_pose-2,next_pose-1)
+            add("box",next_pose-2,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+        if layout := data.get("pond_aquarium_layout"):
+            add("pond_aquarium", int(layout["installed"]), layout.get("shell_allowable_pa", 80000.),
+                *(value for corner in layout["chamber_clearance_m"] for value in corner),
+                *(value for corner in layout["entrance_clearance_m"] for value in corner),
+                *layout["anchor_m"], *layout["approach_m"], owners.get("pond_aquarium/entry_hatch/leaf", 0))
+    if blueprint and (cards := blueprint.get("structural_cards")):
+        if set(cards) != {"integrity", "breakage"} or not all(cards.values()):
+            raise ValueError("Invalid Blueprint Desk structural card sockets")
+        add("pond_structure_cards",quoted(cards["integrity"]),quoted(cards["breakage"]))
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
@@ -1585,7 +1651,10 @@ void main() {""")
                 add("box",part_poses[i],0,*((a+b)*.5 for a,b in zip(low,high)),
                     *((b-a)*.5 for a,b in zip(low,high)),1,0,0,0,1,0,0,0,1,1,1)
     lot = walk["site"]["lot_m"]
-    add("minimum", min(p[0] for p in lot), min(s["polygon_m"][0][1] for s in surfaces) - .30,
+    lowest = min(s["polygon_m"][0][1] for s in surfaces)
+    if pond_terrain:
+        lowest = min(lowest, pond_terrain["origin"][1])
+    add("minimum", min(p[0] for p in lot), lowest - .30,
         min(p[1] for p in lot))
     add("maximum", max(p[0] for p in lot),
         max(b["center_m"][1] + sum(abs(a[1]) * r for a, r in zip(b["axes"], b["half_extent_m"]))

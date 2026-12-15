@@ -1,5 +1,7 @@
 #pragma once
 
+#include "studio_terrain.h"
+
 #include "studio_house_power.h"
 
 #include <SDL3/SDL.h>
@@ -500,6 +502,46 @@ struct Scene {
     bool save_pond() const;
     void restore_pond_settings();
     void restore_pond(WalkWorld& world);
+    struct PondTerrain {
+        struct Cell {
+            int soil_pose{}, water_pose{};
+            double mass{1.}, height{1.}, pore{}, standing{};
+        };
+        struct Law {
+            std::string library, entry;
+            std::vector<std::size_t> inputs, outputs;
+            std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> object{nullptr,SDL_UnloadObject};
+            PhysicsLaw run{};
+            void evaluate(std::span<const double> input,std::span<double> output) const;
+        };
+        struct Aquarium {
+            bool installed{};
+            double allowable{};
+            std::array<std::array<Vec,2>,2> clearance{};
+            Vec anchor{}, approach{};
+            int hatch_pose{};
+            bool intersects(const Vec& center,double half) const;
+        };
+        TerrainGeometry geometry;
+        std::vector<Cell> cells;
+        std::array<Law,2> laws;
+        int floor_pose{}, spill_steps{};
+        Vec center{};
+        std::optional<Vec> spill_control;
+        std::optional<Aquarium> aquarium;
+        double intake_radius{}, porosity{}, strength{}, spoil{}, damage{}, shell_damage{};
+        bool open{}, pending{true};
+        std::size_t index(std::size_t x,std::size_t y,std::size_t z) const;
+        Vec cell_center(std::size_t index) const;
+    };
+    std::optional<PondTerrain> pond_terrain;
+    std::array<std::string,2> pond_structure_cards;
+    bool dig_pond_terrain();
+    bool build_pond_aquarium(const std::filesystem::path& editions);
+    void load_pond_terrain(WalkWorld& world);
+    bool save_pond_terrain() const;
+    bool step_pond_terrain(double elapsed);
+    void update_pond_cell(std::size_t index,WalkWorld* initial=nullptr);
     struct Excavation {
         struct Cell {
             int pose{};

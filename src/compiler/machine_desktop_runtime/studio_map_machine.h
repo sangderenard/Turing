@@ -1,6 +1,7 @@
 #pragma once
 
 #include "studio_property_scene.h"
+#include "studio_terrain.h"
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
 
@@ -202,6 +203,8 @@ public:
     std::string next_pond_clock_source(const std::string& current) const;
     std::optional<double> pond_clock_hz(const std::string& source);
     bool pond_fill_contact(bool closed);
+    bool publish_terrain_geometry(const TerrainGeometry& geometry);
+    const TerrainGeometry* terrain_geometry(TerrainReceiver receiver) const;
     bool room_edit_card_ready() const { return bool(edit_machine); }
     bool save_socketed_cards(const std::filesystem::path& folder) const;
     bool mounted_room_edit_card(std::size_t item) const;
@@ -632,6 +635,16 @@ private:
     std::span<int64_t> inventory_field(const char* name, std::size_t size) const;
     std::string inventory_class(std::size_t items) const;
     std::array<std::string,2> pond_float_endpoints;
+    struct TerrainFiber {
+        std::string receiver;
+        int slots{};
+        std::optional<TerrainGeometry> latest;
+    };
+    std::string terrain_geometry_board;
+    std::array<TerrainFiber,std::size_t(TerrainReceiver::count)> terrain_fibers;
+    std::vector<const char*> terrain_tools;
+    NodusHeadlessGraph* terrain_canvas{};
+    void boot_terrain_fibers(NodusHeadlessGraph* house);
     std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_wire{nullptr,nodus_headless_destroy};
     std::string pond_clock_terminal{"Pond valve sequencer"}, pond_clock_source;
     std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_clock_wire{nullptr,nodus_headless_destroy};

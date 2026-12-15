@@ -1007,6 +1007,45 @@ private:
     std::optional<GamePacket> pending_;
 };
 
+class TerrainGeometryTool final : public ITool {
+public:
+    using Receive=std::function<void(const TerrainGeometry&)>;
+    TerrainGeometryTool(const char* name,Receive receive):name_(name),receive_(std::move(receive)) {}
+    const char* id_cstr() const noexcept override { return name_; }
+    const char* name_cstr() const noexcept override { return "Terrain geometry"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return receive_?1:4; }
+    ToolRowPort row_port(int32_t pin) const override {
+        constexpr const char* names[]{"Topology in","Pond","Irrigation","Soil"};
+        return {pin?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,
+                names[pin],sizeof(TerrainGeometry)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        if (!context.row_ports) return;
+        const auto& ports=*context.row_ports;
+        TerrainGeometry packet{}, newest{};
+        std::size_t size{};
+        while (ports.consume(ports.host,0,&packet,sizeof(packet),&size)) {
+            if (size!=sizeof(packet)) throw std::runtime_error("Invalid terrain geometry frame");
+            if (packet.revision>newest.revision) newest=packet;
+        }
+        if (newest.revision) {
+            if (receive_) receive_(newest);
+            else for (int pin=1;pin<row_port_count();++pin) {
+                if (!ports.publish(ports.host,pin,&newest,sizeof(newest)))
+                    throw std::runtime_error("The terrain fiber rejected its latest geometry frame");
+            }
+        }
+        context.succeeded=true;
+    }
+private:
+    const char* name_;
+    Receive receive_;
+};
+
 bool wire_signal_pair(NodusHeadlessGraph* graph,
                       const char* source_tool,const char* target_tool,
                       const std::string& source_name,const std::string& target_name,SignalSink sink={}) {
@@ -3160,6 +3199,21 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key=="map_pond_clock") {
         if (!(row >> std::quoted(pond_clock_terminal)) || pond_clock_terminal.empty())
             throw std::runtime_error("Invalid pond clock contact");
+    } else if (key=="map_terrain_geometry") {
+        if (!terrain_geometry_board.empty() || !(row>>std::quoted(terrain_geometry_board)) || terrain_geometry_board.empty())
+            throw std::runtime_error("Invalid terrain Geometry board");
+    } else if (key=="map_terrain_fiber") {
+        std::string service,board;
+        int slots{};
+        if (!(row>>std::quoted(service)>>std::quoted(board)>>slots) || board.empty() || slots<1 || slots>16)
+            throw std::runtime_error("Invalid terrain geometry fiber");
+        constexpr std::array<std::string_view,3> names{"pond","irrigation","soil"};
+        const auto found=std::ranges::find(names,service);
+        if (found==names.end()) throw std::runtime_error("Unknown terrain receiver "+service);
+        auto& fiber=terrain_fibers[found-names.begin()];
+        if (!fiber.receiver.empty()) throw std::runtime_error("Duplicate terrain receiver "+service);
+        fiber.receiver=std::move(board);
+        fiber.slots=slots;
     } else if (key=="map_game_io") {
         row >> std::quoted(game_io_part);
     } else if (key=="map_edit_clearance") {
@@ -3195,6 +3249,7 @@ MapMachine::~MapMachine() {
         tool_registry_global().unregister_tool(event_dispatch);
     }
     root.reset();
+    for (const auto* tool:terrain_tools) tool_registry_global().unregister_tool(tool);
     for (const auto& tool:tone_tools) tool_registry_global().unregister_tool(tool);
     if (ai_walk_registered) tool_registry_global().unregister_tool(ai_motion_tool);
     if (ai_receiver_registered) tool_registry_global().unregister_tool(ai_receiver_tool);
@@ -4620,7 +4675,8 @@ std::span<double> MapMachine::SocketedBoard::field(const char* name) const {
 }
 
 static bool self_powered_socket(std::string_view name) {
-    return name.starts_with("pond-") || name.starts_with("weather-") || name=="soil-wheelbarrow";
+    return name.starts_with("pond-") || name.starts_with("weather-") || name.starts_with("structure-") ||
+           name=="soil-wheelbarrow";
 }
 
 void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder) {
@@ -5507,6 +5563,56 @@ void MapMachine::step_sheet_for_verification(double dt) {
     publish_sheet_motion();
 }
 
+void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
+    constexpr const char* sender="nodus.studio.terrain.geometry";
+    constexpr std::array<const char*,3> receivers{"nodus.studio.terrain.pond", "nodus.studio.terrain.irrigation",
+                                                  "nodus.studio.terrain.soil"};
+    terrain_canvas=add_canvas(house,"Terrain Geometry fibers",empty_canvas);
+    if (!nodus_headless_set_scheduler_mode(terrain_canvas,1))
+        throw std::runtime_error("Cannot schedule the terrain fibers");
+    const auto board=[&](const char* name,const std::string& placement,TerrainGeometryTool::Receive receive={}) {
+        if (!tool_registry_global().register_tool({name,name,ToolCaps::None,{},[name,receive=std::move(receive)] {
+            return ToolRegistry::Factory::result_type(new TerrainGeometryTool(name,receive),[](ITool* tool) { delete tool; });
+        }})) throw std::runtime_error("Cannot register the terrain geometry row");
+        terrain_tools.push_back(name);
+        const auto module=add_table(terrain_canvas,placement);
+        const auto row=nodus_headless_bind_plugin_tool(terrain_canvas,module,name);
+        if (row<0) throw std::runtime_error("Cannot bind the terrain row to "+placement);
+        return std::pair{module,row};
+    };
+    const auto wire=[&](GP_CanvasEdgeDesc ends,int slots) {
+        const auto edge=nodus_headless_add_edge(terrain_canvas,&ends,0);
+        NodusHeadlessFifoConfig fifo{sizeof(TerrainGeometry),slots,slots,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(terrain_canvas,edge,&fifo))
+            throw std::runtime_error("Cannot configure the terrain geometry FIFO");
+    };
+    const auto [geometry,source]=board(sender,terrain_geometry_board);
+    const auto ingress=nodus_headless_declare_canvas_port(terrain_canvas,"geometry-snapshot",1,1);
+    const auto root_module=nodus_headless_canvas_root_module(terrain_canvas);
+    if (ingress<0) throw std::runtime_error("Cannot expose the Geometry terrain output");
+    wire({root_module,ingress,geometry,board_port(source,0)},1);
+    for (std::size_t i=0;i<terrain_fibers.size();++i) {
+        auto& fiber=terrain_fibers[i];
+        if (fiber.receiver.empty()) continue;
+        const auto [receiver,row]=board(receivers[i],fiber.receiver,[this,i](const TerrainGeometry& frame) {
+            auto& latest=terrain_fibers[i].latest;
+            if (!latest || latest->revision<frame.revision) latest=frame;
+        });
+        wire({geometry,board_port(source,int(i)+1),receiver,board_port(row,0)},fiber.slots);
+    }
+}
+
+bool MapMachine::publish_terrain_geometry(const TerrainGeometry& geometry) {
+    return terrain_canvas && geometry.revision && geometry.spacing>0. && geometry.cells()>0 &&
+        geometry.cells()<=TerrainGeometry::max_cells &&
+        nodus_headless_canvas_port_publish(terrain_canvas,"geometry-snapshot",&geometry,sizeof(geometry));
+}
+
+const TerrainGeometry* MapMachine::terrain_geometry(TerrainReceiver receiver) const {
+    const auto& frame=terrain_fibers.at(std::size_t(receiver)).latest;
+    return frame?&*frame:nullptr;
+}
+
 void MapMachine::boot(const std::filesystem::path& folder) {
     if (machine.empty() || placement.empty() || chip.empty() || places.empty() || crossings.empty() ||
         service_port <= 0 || loopback.empty() || reads.empty())
@@ -5536,6 +5642,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
                    !tones.empty() || !socketed_boards.empty() || !sheet_motion.empty() || !programmer.board.empty() || !panel_order.board.empty()) ?
         add_canvas(root.get(), "House", empty_canvas) : root.get();
     house_canvas = house;
+    if (!terrain_geometry_board.empty()) boot_terrain_fibers(house);
     if (!curtain_library.empty()) curtain_library = packaged_file(folder,curtain_library).string();
     boot_tones(house,folder);
     boot_socketed_boards(house,folder);
@@ -6567,7 +6674,8 @@ void MapMachine::idle(double dt) {
     if (panel_order.period) *panel_order.period = dt;
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
-    if ((compute || blueprint_machine || !tones.empty() || !socketed_boards.empty() || !sheet_motion.empty() || programmer.acquired || panel_order.period) &&
+    if ((compute || blueprint_machine || terrain_canvas || !tones.empty() || !socketed_boards.empty() ||
+         !sheet_motion.empty() || programmer.acquired || panel_order.period) &&
         !nodus_headless_step(root.get(), dt))
         throw std::runtime_error("Cannot step the house canvas");
     refresh_socketed_boards(0.);
