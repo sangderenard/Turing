@@ -921,20 +921,25 @@ void BlueprintMachine::verify_video_buffer(std::ostream& receipt) {
 
 const std::vector<uint8_t>& BlueprintMachine::send_video(std::vector<uint8_t> pixels) {
     if (!video_tx_registered_ || pixels.empty()) throw std::runtime_error("Ceiling projector has no DVI-D signal");
-    const auto frame = packet_->video_frames;
+    // The DVI transmitter carries the frame on the house's own ticks; the
+    // projector shows whatever frame last arrived.
     const auto size = pixels.size();
     packet_->video_source = std::move(pixels);
-    for (int i = 0; i < 24 && packet_->video_frames == frame; ++i)
-        if (!nodus_headless_step(root_, 1./120.)) break;
-    if (packet_->video_frames != frame+1 || packet_->video_sink.size() != size)
-        throw std::runtime_error("The ceiling projector did not receive its DVI-D frame");
+    if (packet_->video_sink.size() != size) packet_->video_sink.assign(size,0);
     return packet_->video_sink;
 }
 
 void BlueprintMachine::control(int command) {
-    field("control") = command;
-    if (!nodus_headless_step(root_, 1./120.) || field("control"))
-        throw std::runtime_error("Blueprint controls did not reach their Nodus table");
+    // Presses wait in order; the table reads one per tick from its control slot.
+    controls_.push_back(command);
+    feed();
+}
+
+void BlueprintMachine::feed() {
+    if (!controls_.empty() && !field("control")) {
+        field("control") = controls_.front();
+        controls_.pop_front();
+    }
 }
 
 void BlueprintMachine::verify(std::ostream& receipt) {

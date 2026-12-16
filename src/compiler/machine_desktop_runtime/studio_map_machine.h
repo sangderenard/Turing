@@ -734,6 +734,7 @@ private:
     bool ai_walk_registered{}, ai_receiver_registered{}, ai_receivers_swapped{};
     std::optional<std::array<double,8>> ai_resident_receipt;
     std::uint64_t walk_count{};
+    std::vector<double*> pulses;   // one-tick control pulses, cleared after the frame tick
     std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};
     NodusHeadlessGraph* canvas{};
     int table{-1};

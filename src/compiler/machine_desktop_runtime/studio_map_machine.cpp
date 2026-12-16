@@ -4363,8 +4363,7 @@ bool MapMachine::slime_control(std::string_view action,int steps) {
     } else if (!slime_->dials[pin].installed) return false;
     const SlimeCommand order{0.,pin,steps ? steps : 1};
     const bool dt=action=="dt_window" || action=="dt_max_step" || action=="run" || action=="step";
-    return nodus_headless_canvas_port_publish(slime_->rack,dt ? "dt_command" : "slime_command",&order,sizeof(order)) &&
-           nodus_headless_step(root.get(),0.);
+    return nodus_headless_canvas_port_publish(slime_->rack,dt ? "dt_command" : "slime_command",&order,sizeof(order)) != 0;
 }
 
 std::optional<double> MapMachine::slime_position(std::string_view action) const {
@@ -6820,11 +6819,11 @@ bool MapMachine::dimmer_control(std::string_view owner,std::string_view pin,int 
         auto& mode = board.field("mode")[channel-1];
         mode = steps ? std::clamp(mode+steps,0.,2.) : std::fmod(mode+1.,3.);
     } else if (control == "breaker_reset" && !steps) {
+        // A pulse: the pack reads it on the house's next tick, then it is cleared.
         auto& reset = board.field("reset")[channel-1];
         reset = 1.;
-        const auto stepped = nodus_headless_step(root.get(),0.);
-        reset = 0.;
-        return stepped != 0;
+        pulses.push_back(&reset);
+        return true;
     } else return false;
     return true;
 }
@@ -6843,12 +6842,8 @@ bool MapMachine::tone_control(const std::string& owner, const std::string& pin, 
     if (target == tone->second.controls.end()) return false;
     const auto& control = target->second;
     if (!steps && !control.positions) return false;
-    int mode{};
-    if (!nodus_headless_get_module_exec_mode(tone->second.graph,tone->second.table,&mode)) return false;
-    if (mode == 3 && (!tone->second.request_mode(0) || !nodus_headless_step(root.get(),0.))) {
-        tone->second.request_mode(mode);
-        return false;
-    }
+    // The control writes its own column; the generator's table reads it on its
+    // own ticks, Free-running or not. Nothing is stepped to make it take effect.
     auto* value = tone->second.scalar(control.field);
     if (value && !steps) {
         *value = std::fmod(*value + 1., double(control.positions));
@@ -6857,7 +6852,7 @@ bool MapMachine::tone_control(const std::string& owner, const std::string& pin, 
             control.field == "frequency" ? tone->second.rate * .5 : std::numeric_limits<double>::max();
         *value = std::clamp(*value + control.increment * steps, 0., maximum);
     }
-    return (mode != 3 || tone->second.request_mode(mode)) && value;
+    return value != nullptr;
 }
 
 bool MapMachine::tone_powered(const std::string& owner) const {
@@ -6984,7 +6979,8 @@ bool MapMachine::set_rack_table_mode(const std::string& rack, const std::string&
         owner = graph;
         module = candidate;
     });
-    return owner && !duplicate && request_execution_mode(owner,module,mode) && nodus_headless_step(root.get(),0.);
+    // The mode change is a canvas action nodus applies at its own next step boundary.
+    return owner && !duplicate && request_execution_mode(owner,module,mode);
 }
 
 bool MapMachine::set_rack_policy(const std::string& rack, int mode) {
@@ -7551,13 +7547,18 @@ bool MapMachine::sheet_control(std::string_view owner, std::string_view pin, std
     }
     feed_sheet_motion(0.);
     auto& button = card->field<uint8_t>(std::string(pin).c_str(),"uint8")[0];
-    button = 1;
-    if (!nodus_headless_step(root.get(),0.) || button) {
-        button = 0;
-        throw std::runtime_error("The placed sheet motion chip did not read its control");
+    if (button) {
+        feedback = "Waiting for the motion card";
+        return true;
     }
-    publish_sheet_motion();
+    // Pressed: the chip reads the button on the house's next tick. The feedback
+    // below reports the chip's latest answer, which that tick replaces.
+    button = 1;
     const int result = card->field<int32_t>("result","int32")[0];
+    if (!result) {
+        feedback = "Sent to the motion card";
+        return true;
+    }
     switch (result) {
         case 1: feedback = card->filament ? "Printing " + card->jobs[card->selected()].label :
             card->source.empty() ? "Cutting sheet" : "Folding cut blank"; break;
@@ -8800,6 +8801,7 @@ std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiv
     const double dt = timed ? command.parameters[0] : 1. / 120.;
     refresh_socketed_boards(command.operation == WalkOperation::doors ? dt : 0.);
     if (command.operation == WalkOperation::doors) {
+        if (blueprint_machine) blueprint_machine->feed();
         feed_learning();
         feed_slime(dt);
         feed_curtain_cards(dt);
@@ -8810,6 +8812,7 @@ std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiv
         if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
     }
     nodus_headless_step(root.get(), dt);
+    for (auto* pulse : std::exchange(pulses,{})) *pulse = 0.;
     refresh_socketed_boards(0.);
     if (command.operation == WalkOperation::doors) {
         receive_learning();
@@ -9073,6 +9076,7 @@ std::optional<double> MapMachine::hdr_position(std::string_view action) const {
 }
 
 void MapMachine::idle(double dt) {
+    if (blueprint_machine) blueprint_machine->feed();
     feed_learning();
     feed_slime(dt);
     refresh_socketed_boards(dt);
@@ -9085,6 +9089,7 @@ void MapMachine::idle(double dt) {
          !sheet_motion.empty() || programmer.acquired || panel_order.period) &&
         !nodus_headless_step(root.get(), dt))
         throw std::runtime_error("Cannot step the house canvas");
+    for (auto* pulse : std::exchange(pulses,{})) *pulse = 0.;
     receive_learning();
     refresh_socketed_boards(0.);
     if (panel_order.period) *panel_order.period = 0.;
@@ -9106,24 +9111,15 @@ bool MapMachine::light_control(std::string_view action, int steps) {
     }
     if (action == "rate") {
         const auto rate = std::clamp(light_rate()+.15*(steps ? steps : 1),.05,4.);
-        return nodus_headless_canvas_port_publish(light->canvas,"light_rate",&rate,sizeof(rate)) &&
-            nodus_headless_step(root.get(),1./120.) && light_rate() == rate;
+        return nodus_headless_canvas_port_publish(light->canvas,"light_rate",&rate,sizeof(rate)) != 0;
     }
     const uint8_t pressed = 1;
     if (action == "hold") {
-        const auto* held = light->columns<int64_t>("hold");
-        const auto before = *held;
-        return nodus_headless_canvas_port_publish(light->canvas,"light_hold",&pressed,sizeof(pressed)) &&
-            nodus_headless_step(root.get(),1./120.) && *held != before;
+        return nodus_headless_canvas_port_publish(light->canvas,"light_hold",&pressed,sizeof(pressed)) != 0;
     }
     if (action != "link") return false;
-    const auto before = light->route_sequence;
-    if (!nodus_headless_canvas_port_publish(light->canvas,"light_link",&pressed,sizeof(pressed))) return false;
-    for (int tick = 0; tick < 24; ++tick) {
-        if (!nodus_headless_step(root.get(),1./120.)) break;
-        if (light->route_sequence != before && light->reply) return true;
-    }
-    throw std::runtime_error("Light's RestRoute order timed out");
+    // The RestRoute reply arrives on the house's own ticks.
+    return nodus_headless_canvas_port_publish(light->canvas,"light_link",&pressed,sizeof(pressed)) != 0;
 }
 
 bool MapMachine::light_panel_control(std::string_view action, int steps) {
@@ -9143,13 +9139,9 @@ bool MapMachine::light_panel_control(std::string_view action, int steps) {
     const auto value = std::clamp(panel->value(i)+knob.step*(steps ? steps : 1),knob.low,knob.high);
     const auto position = (value-knob.low)/(knob.high-knob.low);
     if (position == panel->positions()[i]) return true;
-    if (!nodus_headless_canvas_port_publish(panel->canvas,("light_panel_" + knob.name).c_str(),&position,sizeof(position)))
-        return false;
-    for (int tick = 0; tick < 12; ++tick) {
-        if (!nodus_headless_step(root.get(),1./120.)) break;
-        if (panel->positions()[i] == position && std::abs(light->settings()[i]-value) < 1e-9) return true;
-    }
-    throw std::runtime_error("Light's DB-25 control did not reach the chamber board");
+    // The servo carries the position to the chamber board on the house's own ticks.
+    return nodus_headless_canvas_port_publish(panel->canvas,("light_panel_" + knob.name).c_str(),&position,
+                                              sizeof(position)) != 0;
 }
 
 void MapMachine::set_light_catalog(std::span<const Light> sources) {
@@ -9354,23 +9346,20 @@ MapDisplaySettings MapMachine::display_settings() const {
 
 bool MapMachine::console_action(MapConsoleAction action, int value) {
     if (!occupant_capacity) return false;
+    // One command slot, read by the map chip on the house's next tick. A second
+    // turn of the same control before then adds to it; a different one waits.
     auto& command = *field("panel_command");
-    *field("panel_value") = value;
+    if (command && command != static_cast<int64_t>(action)) return false;
+    *field("panel_value") = command ? *field("panel_value")+value : value;
     command = static_cast<int64_t>(action);
-    if (!nodus_headless_step(root.get(), 1. / 120.) || command) {
-        command = 0;
-        return false;
-    }
-    return *field("panel_result") != 0;
+    return true;
 }
 
 bool MapMachine::console_panel_input(const std::string& pin, int steps) {
     if (!panel_registered || std::find(map_console_pins.begin(),map_console_pins.end(),pin) == map_console_pins.end())
         return false;
-    *field("panel_result") = 0;
     const int64_t value = steps;
-    return nodus_headless_canvas_port_publish(canvas,pin.c_str(),&value,sizeof(value)) &&
-        nodus_headless_step(root.get(),1./120.) && *field("panel_result") != 0;
+    return nodus_headless_canvas_port_publish(canvas,pin.c_str(),&value,sizeof(value)) != 0;
 }
 
 const std::string& MapMachine::room() const {
