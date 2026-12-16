@@ -161,7 +161,8 @@ public:
     bool wall_enabled() const;
     const std::vector<uint8_t>& send_video(std::vector<uint8_t> pixels);
     void control(int command);
-    void verify(std::ostream& receipt);
+    // `frame` is the house's own tick for one frame; the new map revision crosses the fiber on it.
+    void verify(std::ostream& receipt, const std::function<void()>& frame);
     void verify_video_buffer(std::ostream& receipt);
 
 private:

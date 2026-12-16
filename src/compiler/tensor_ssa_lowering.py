@@ -7271,9 +7271,31 @@ def propagate_repository_ssa_call_metadata(
                 )
                 from .frame_identity_book import _frame_value_cell
                 _physical_book = identity_book(module)
+                # Program: ``for _ in range(n): q = p.unsqueeze(1); p = p +
+                # (q - lo).sum(dim=1)`` with ``p`` (5, 3) (engine_toy
+                # ``drape_relax``).  Wrong record: the loop body feeds the
+                # carried ``p`` to one region as its (5, 1, 3) unsqueeze view,
+                # an occurrence that declares ``ssa_storage_view`` of its own
+                # id, and to another region as itself.  This revise carried
+                # the physical dtype onto the id's ``ssa_value`` row with the
+                # OCCURRENCE's shape, so the storage's row (5, 3) became
+                # (5, 1, 3) and the second feed refused ("physical transport
+                # disagreement", producer (5, 1, 3) vs consumer (5, 3)).
+                # Rule: a declared view is keyed (storage_value_id,
+                # view_shape) and is not the storage (see
+                # ``ssa_view_structure``); the storage's row keeps its posted
+                # shape, and only the physical dtype it shares is revised.
+                _row_shape = tuple(value.shape or ())
+                if (
+                    isinstance(declared_view, Mapping)
+                    and declared_view.get("storage_value_id") is not None
+                    and int(declared_view["storage_value_id"]) == int(value.id)
+                    and view_fact is not None
+                ):
+                    _row_shape = tuple(view_fact.shape or ())
                 _revise_physical(
                     function, int(value.id), dtype=value.dtype,
-                    shape=tuple(value.shape or ()), stage=stage,
+                    shape=_row_shape, stage=stage,
                     sources=(_frame_value_cell(
                         function if source_owner is None else source_owner,
                         int(source.id),

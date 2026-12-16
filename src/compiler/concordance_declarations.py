@@ -943,6 +943,20 @@ FUNCTION_ADDRESS = declare_page("function_address", (
 SOURCE_FIELD_IDENTITY = declare_page("source_field_identity_concordance", (
     RowField("owner_key", K.SCOPE), RowField("attribute", K.NAME),
 ), object)
+#: A class field the class body cannot resolve, settled without cutting a
+#: cycle (``_resolve_class_body_field``): later reads do not re-derive it.
+#: DERIVED from the spans of the statements that state the field.
+SOURCE_FIELD_UNRESOLVED = declare_page("source_field_unresolved_concordance", (
+    RowField("owner_key", K.SCOPE), RowField("attribute", K.NAME),
+), bool)
+#: The class a method's local name holds, recovered from the method's own
+#: assignments for a field's value (``_ast_local_constructor_bindings``).
+#: Row: the method's (module, qualname, first line) -- a property getter
+#: and its setter share a qualified name -- and the local.  DERIVED from the
+#: span of the assignment that bound it.
+SOURCE_LOCAL_IDENTITY = declare_page("source_local_identity_concordance", (
+    RowField("method", K.SCOPE), RowField("local", K.NAME),
+), object)
 SOURCE_METHOD_IDENTITY = declare_page("source_method_identity_concordance", (
     RowField("source_identity", K.SCOPE), RowField("attribute", K.NAME),
 ), ast.AST)

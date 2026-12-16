@@ -978,7 +978,7 @@ void BlueprintMachine::control(int command) {
         }
 }
 
-void BlueprintMachine::verify(std::ostream& receipt) {
+void BlueprintMachine::verify(std::ostream& receipt, const std::function<void()>& frame) {
     control(2);
     if (channel() != 1) throw std::runtime_error("Blueprint reference channel did not switch");
     const auto selected = reference();
@@ -990,7 +990,7 @@ void BlueprintMachine::verify(std::ostream& receipt) {
     control(1);
     const auto previous = packet_->revision;
     control(5);
-    for (int i = 0; i < 24 && packet_->revision == previous; ++i) nodus_headless_step(root_, 1./120.);
+    for (int i = 0; i < 24 && packet_->revision == previous; ++i) frame();
     if (channel() != 0 || packet_->revision != previous + 1)
         throw std::runtime_error("Blueprint map revision did not cross the fiber");
     receipt << "Blueprint " << board_ << ", LC map " << packet_->map << ", revision " << packet_->revision

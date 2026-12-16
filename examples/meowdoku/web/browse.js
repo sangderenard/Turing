@@ -56,8 +56,9 @@ function visibleRows() {
   return rows;
 }
 
-function renderTable() {
+function renderTable(selected) {
   state.rows = visibleRows();
+  if (selected) state.sel = Math.max(0, state.rows.indexOf(selected));
   state.sel = Math.min(state.sel, Math.max(0, state.rows.length - 1));
   const body = document.querySelector("#table tbody");
   body.replaceChildren();
@@ -79,6 +80,7 @@ async function preview(e, into) {
   if (!(type.startsWith("text/") || type === "application/json")) { into.append(el("p", { class: "mut", text: "No inline preview." })); return; }
   try {
     const r = await fetch(e.href, { credentials: "same-origin" });
+    if (!r.ok) throw new Error(`Preview unavailable (HTTP ${r.status}).`);
     let text = await r.text();
     if (type === "application/json") { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* shown as is */ } }
     if (type === "text/markdown") { const box = el("div"); renderMarkdown(text, box); into.append(box); }
@@ -94,7 +96,7 @@ function renderDetail() {
   box.append(el("h2", { text: e.name }));
   if (e.sha256) {
     const copy = el("button", { text: "Copy" });
-    copy.addEventListener("click", () => navigator.clipboard && navigator.clipboard.writeText(e.sha256));
+    bindCopy(copy, () => e.sha256);
     box.append(el("p", {}, document.createTextNode("sha256 "), el("code", { text: e.sha256 }), document.createTextNode(" "), copy));
   } else if (e.hash_deferred) box.append(el("p", { class: "mut", text: "hash deferred (request hash budget)" }));
   if (e.kind === "file") box.append(el("p", {}, el("a", { href: e.href, download: e.name, text: "Download" })));
@@ -115,6 +117,33 @@ function renderCrumbs(doc) {
 function listingPath() {
   const p = location.pathname;
   return p === "/browse" || p.startsWith("/browse/") ? p : "/browse/";
+}
+
+function bindCopy(button, getText) {
+  const label = button.textContent;
+  let reset, fallback;
+  button.addEventListener("click", async () => {
+    const text = getText();
+    clearTimeout(reset);
+    fallback?.remove();
+    button.disabled = true;
+    button.textContent = "Copying…";
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+      reset = setTimeout(() => { button.textContent = label; }, 1500);
+    } catch {
+      button.textContent = label;
+      const field = el("textarea", { readonly: "", rows: 3 });
+      field.value = text;
+      field.addEventListener("keydown", (ev) => ev.stopPropagation());
+      fallback = el("label", { text: "Copy failed. Copy manually: " }, field);
+      button.after(fallback);
+      field.select();
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 function agentPrompt() {
@@ -162,9 +191,10 @@ async function load() {
 
 $("filter").addEventListener("input", (ev) => { state.filter = ev.target.value; state.sel = 0; renderTable(); });
 document.querySelectorAll("th[data-k]").forEach((th) => th.addEventListener("click", () => {
-  const k = th.dataset.k; state.sortDir = state.sortKey === k ? -state.sortDir : 1; state.sortKey = k; renderTable();
+  const k = th.dataset.k; state.sortDir = state.sortKey === k ? -state.sortDir : 1; state.sortKey = k;
+  renderTable(state.rows[state.sel]);
 }));
-$("agent").addEventListener("click", () => { if (navigator.clipboard) navigator.clipboard.writeText(agentPrompt()); $("agent").textContent = "Copied"; setTimeout(() => ($("agent").textContent = "Copy as agent prompt"), 1500); });
+bindCopy($("agent"), agentPrompt);
 $("narrate").addEventListener("click", () => {
   if (window.speechSynthesis.speaking) { window.speechSynthesis.cancel(); $("narrate").textContent = "Narrate"; return; }
   const u = new SpeechSynthesisUtterance(state.doc.narration.speak);
@@ -174,9 +204,13 @@ $("narrate").addEventListener("click", () => {
 });
 document.addEventListener("keydown", (ev) => {
   if (ev.target instanceof HTMLInputElement || ev.ctrlKey || ev.metaKey || ev.altKey || !state.doc) return;
-  if (ev.key === "j") { state.sel = Math.min(state.rows.length - 1, state.sel + 1); renderTable(); }
-  else if (ev.key === "k") { state.sel = Math.max(0, state.sel - 1); renderTable(); }
-  else if (ev.key === "Enter") { const e = state.rows[state.sel]; if (e) location.href = e.href; }
+  if (ev.key === "j" || ev.key === "k") {
+    const next = state.sel + (ev.key === "j" ? 1 : -1);
+    if (next >= 0 && next < state.rows.length) {
+      state.sel = next;
+      renderTable();
+    }
+  } else if (ev.key === "Enter") { const e = state.rows[state.sel]; if (e) location.href = e.href; }
   else if (ev.key === "Backspace") { const p = state.doc.parents; if (p.length) location.href = p[p.length - 1].href; }
   else return;
   ev.preventDefault();

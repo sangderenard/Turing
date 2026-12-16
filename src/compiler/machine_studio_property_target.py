@@ -2261,7 +2261,8 @@ void main() {""")
                         shared /= lengths
                         front = np.concatenate((positions+.0004*shared,shared),axis=2)
                         back = np.concatenate((positions-.0004*shared,-shared),axis=2)
-                        frames = np.concatenate((front[:,triangles],back[:,triangles[:,::-1]]),axis=1)
+                        # The shell reads float32 frames, whatever precision the bake carries.
+                        frames = np.concatenate((front[:,triangles],back[:,triangles[:,::-1]]),axis=1).astype("<f4")
                         name = f"curtain-{len(baked)}.f32"
                         frames.tofile(out / name)
                         baked[key] = name,frames.reshape(len(frames),-1,6)
