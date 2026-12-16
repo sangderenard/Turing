@@ -140,13 +140,34 @@ function authorBox(article) {
 function field(label, input) { const box = el("div"), l = el("label", label); input.id ||= `f-${Math.random().toString(36).slice(2)}`; l.htmlFor = input.id; box.append(l, input); return box; }
 
 async function showThread(article, place) {
-  try {
-    const { comments } = await request(`/api/comments?kind=article&ref=${article.revision_of || article.id}&tail=all`);
-    const list = el("ul"); for (const c of comments) list.append(el("li", `${c.username}: ${c.removed ? "(removed)" : c.body}`));
+  const ref = article.revision_of || article.id;
+  const list = el("ul");
+  async function refresh() {
+    const { comments } = await request(`/api/comments?kind=article&ref=${ref}&tail=all`);
+    list.replaceChildren();
+    for (const c of comments) list.append(el("li", `${c.username}: ${c.removed ? "(removed)" : c.body}`));
     if (!comments.length) list.append(el("li", "No comments yet.", "muted"));
+  }
+  try {
+    await refresh();
     const text = el("textarea"); text.style.minHeight = "80px"; const post = el("button", "Comment");
-    post.onclick = async () => { try { await request("/api/comments", { kind: "article", ref: article.revision_of || article.id, body: text.value }); showThread(article, place); } catch (error) { status(error.message); } };
-    place.replaceChildren(el("h3", "Discussion"), list, ...(who.signed_in ? [field("Your comment (@name tells someone)", text), post] : []));
+    const notice = el("p", null, "muted");
+    notice.setAttribute("role", "status");
+    post.onclick = async () => {
+      if (post.disabled) return;
+      post.disabled = true;
+      const body = text.value;
+      notice.textContent = "Sending…";
+      try {
+        await request("/api/comments", { kind: "article", ref, body });
+        if (text.value === body) text.value = "";
+        notice.textContent = "Comment sent.";
+        try { await refresh(); }
+        catch (error) { notice.textContent = `Comment sent, but the list could not refresh: ${error.message}`; }
+      } catch (error) { notice.textContent = `Could not post: ${error.message}`; }
+      finally { post.disabled = false; }
+    };
+    place.replaceChildren(el("h3", "Discussion"), list, ...(who.signed_in ? [field("Your comment (@name tells someone)", text), post, notice] : []));
   } catch (error) { place.replaceChildren(el("p", `The discussion is not open to you: ${error.message}`, "muted")); }
 }
 
