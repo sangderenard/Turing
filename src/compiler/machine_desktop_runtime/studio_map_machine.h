@@ -685,6 +685,8 @@ private:
     std::unique_ptr<RestRouteService> rest_route;
     std::shared_ptr<BlueprintMachine> blueprint_machine;
     bool blueprint_received{};
+    // Verification-only advances, taken as inputs by the house's next frame tick.
+    std::optional<double> sheet_advance, fabricator_advance;
     void receive_blueprint();
     void seed_occupants();
     std::string blueprint_map;

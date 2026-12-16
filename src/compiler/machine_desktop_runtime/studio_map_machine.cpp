@@ -5405,12 +5405,11 @@ std::string MapMachine::await_server_for_verification(const std::function<void(R
     return **reply;
 }
 
+// Verification advances the Fabricator's job clock by dt: the period is its input for the house's next frame tick.
 void MapMachine::step_fabricator_for_verification(double dt) {
     if (!panel_order.period) throw std::runtime_error("The placed Fabricator has no job clock");
-    *panel_order.period = dt;
-    const bool stepped = nodus_headless_step(panel_order.graph,dt);
-    *panel_order.period = 0.;
-    if (!stepped) throw std::runtime_error("Cannot step the placed Fabricator Server");
+    fabricator_advance = dt;
+    frame(1./120.);
 }
 
 bool MapMachine::programmer_owner(std::string_view owner) const {
@@ -7717,10 +7716,10 @@ std::optional<MapMachine::SheetStatus> MapMachine::sheet_status(std::string_view
                        card->field<uint8_t>("hold","uint8")[0] != 0,source,stage,job.label,job.name};
 }
 
+// Verification advances the sheet motion cards by dt: their elapsed time is their input for the house's next frame tick.
 void MapMachine::step_sheet_for_verification(double dt) {
-    feed_sheet_motion(dt);
-    if (!nodus_headless_step(root.get(),0.)) throw std::runtime_error("Cannot clock the placed sheet motion cards");
-    publish_sheet_motion();
+    sheet_advance = dt;
+    frame(1./120.);
 }
 
 void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
@@ -9224,9 +9223,9 @@ void MapMachine::frame(double dt) {
     refresh_socketed_boards(dt);
     feed_curtain_cards(dt);
     feed_tones(dt);
-    feed_sheet_motion(dt);
+    feed_sheet_motion(std::exchange(sheet_advance,std::nullopt).value_or(dt));
     feed_edit();
-    if (panel_order.period) *panel_order.period = dt;
+    if (panel_order.period) *panel_order.period = std::exchange(fabricator_advance,std::nullopt).value_or(dt);
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
     if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
