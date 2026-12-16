@@ -2072,7 +2072,14 @@ void Renderer::draw_materials(const ViewRack::Plan* plan, GLsizei glass_count) {
     glDisable(GL_BLEND);
 }
 
-std::string gpu_name() { return reinterpret_cast<const char*>(glGetString(GL_RENDERER)); }
+std::string gpu_name() {
+    // Through SDL's loader, like every other GL call here: the libGL symbol can belong to a different
+    // dispatch (GLX) than the context SDL made (EGL), and then reads null.
+    using GetString = const GLubyte* (APIENTRY*)(GLenum);
+    const auto get = reinterpret_cast<GetString>(SDL_GL_GetProcAddress("glGetString"));
+    const auto* name = get ? get(GL_RENDERER) : nullptr;   // null when no GL context is current on this thread
+    return name ? reinterpret_cast<const char*>(name) : std::string("(no current GL context)");
+}
 
 namespace {
 struct HdrBuffers {
@@ -13964,10 +13971,11 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 const double seconds = double(now - census_started) * 1e-9;
                 const double frames = double(census_frames);
                 std::fprintf(stderr,"[step census] %.1f fps | %.2f steps/frame | %.4f dt injected/frame "
-                             "(%.3f per wall second) | %.2f in-row steps/frame\n",
+                             "(%.3f per wall second) | %.2f in-row steps/frame | %llu nodus runtimes live\n",
                              frames/seconds,double(census.calls-census_base.calls)/frames,
                              (census.dt_sum-census_base.dt_sum)/frames,(census.dt_sum-census_base.dt_sum)/seconds,
-                             double(census.in_rows-census_base.in_rows)/frames);
+                             double(census.in_rows-census_base.in_rows)/frames,
+                             static_cast<unsigned long long>(census.runtimes_live));
                 census_base = census;
                 census_started = now;
                 census_frames = 0;
