@@ -72,7 +72,8 @@ async function show(id) {
       updating = true; save.disabled = true; select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
-        if (selected === id) await show(id); await load();
+        if (generation === detailGeneration) await show(id);
+        await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. Refresh this ticket before retrying if the outcome is uncertain.`; }
       finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; }
     };
@@ -115,7 +116,8 @@ async function show(id) {
               operator_ids: checkboxes.filter(item => item.checked).map(item => Number(item.value)),
               version: ticket.version,
             });
-            if (selected === id) await show(id); await load();
+            if (generation === detailGeneration) await show(id);
+            await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept; refresh before retrying if the ticket changed.`; }
           finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; }
         };
