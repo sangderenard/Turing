@@ -67,10 +67,36 @@ def build(name: str, equations: Sequence[Any], state: Mapping[str, str], sample_
 
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    piece = pieces_from_equations(
-        {name: tuple(equations)}, int(batch), directory=directory / "pieces",
-        precision_policies={name: precision_policy} if precision_policy is not None else None,
-    )[name]
+    # The lowered piece is kept in the law cache (``native_law_kernels.cache_root``) under its equations, and
+    # served again while the compiler that built it is the one on disk (``piece_staleness``): the idiom of
+    # ``law_kernel`` and of engine_toy's ``crt_scope_dt``.  A law with a precision policy is always lowered: the
+    # policy is not part of the key.
+    piece, kept = None, None
+    if precision_policy is None:
+        import hashlib
+
+        import sympy
+
+        from src.compiler.native_law_kernels import LLVMPiece, cache_root, piece_staleness, post_piece_book
+
+        key = hashlib.sha256(
+            f"nodus-law-row|{name}|{int(batch)}|{sympy.srepr(sympy.Tuple(*equations))}".encode("utf-8")
+        ).hexdigest()[:24]
+        root = cache_root() / name / f"row_b{int(batch)}_{key}"
+        kept = root / f"{name}.piece"
+        if kept.is_file():
+            loaded = LLVMPiece.load(kept)
+            library = loaded.artifact.library_path
+            if not piece_staleness(loaded) and library is not None and Path(library).is_file():
+                piece = loaded
+    if piece is None:
+        piece = pieces_from_equations(
+            {name: tuple(equations)}, int(batch), directory=(directory if kept is None else root) / "pieces",
+            precision_policies={name: precision_policy} if precision_policy is not None else None,
+        )[name]
+        if kept is not None:
+            piece.save(kept)
+            post_piece_book(root, name, int(batch), key, built=piece)
     artifact = piece.artifact
     arguments, outputs = tuple(piece.argument_names), tuple(piece.output_names)
     if piece.constant_outputs:
