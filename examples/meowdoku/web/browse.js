@@ -214,6 +214,7 @@ $("narrate").addEventListener("click", () => {
 });
 document.addEventListener("keydown", (ev) => {
   if (ev.target instanceof HTMLInputElement || ev.ctrlKey || ev.metaKey || ev.altKey || !state.doc) return;
+  if (ev.key === "Enter" && ev.target.closest("a, button")) return;
   if (ev.key === "j" || ev.key === "k") {
     const next = state.sel + (ev.key === "j" ? 1 : -1);
     if (next >= 0 && next < state.rows.length) {
