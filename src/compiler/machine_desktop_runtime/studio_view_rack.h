@@ -80,6 +80,13 @@ public:
     void toggle_geometry_group(std::size_t index);
     std::span<const double> geometry_group_mask() const;
     std::uint64_t geometry_group_revision() const;
+    // Never waits and never steps the graph. Posts the request for these views
+    // once and returns at once: the filtered masks when the reply for exactly
+    // these views has arrived (shadow_filtered() is then true), otherwise the
+    // Desk's unfiltered casters, or nothing when that backup is absent
+    // (shadow_filtered() is false). A caller that needs the filtered masks calls
+    // again with the same views after a later frame. standalone_still no longer
+    // waits; it only makes a failed Camera board throw here.
     std::vector<std::uint32_t> shadow_casters(std::span<const Mat> views, bool standalone_still = false);
     void invalidate_view();
     void translate_geometry(int pose, const Vec& translation);
@@ -93,6 +100,13 @@ public:
     std::optional<Optics> camera_optics() const;
     bool select_camera_head(std::string_view owner);
     bool mounted_camera() const;
+    // Never waits and never steps the graph. The first call posts the shot order
+    // and returns 0 without calling expose: not issued yet. The Camera board
+    // issues the whole schedule on a house tick. The same call (same width,
+    // height, tile and exposure_limit, same light plan) after a later frame
+    // hands every exposure to expose and returns their count, which is never 0;
+    // it keeps doing so until the light plan changes or four newer orders have
+    // displaced it. Several different orders may be outstanding at once.
     std::size_t capture(int width, int height, int tile, const std::function<void(const Exposure&)>& expose,
                         int exposure_limit = 100);
     std::uint64_t revision() const;

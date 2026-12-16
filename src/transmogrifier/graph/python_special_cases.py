@@ -1286,7 +1286,23 @@ def interpret_python_special_case(node: Any) -> SpecialCase | None:
 
     # Preserve the pre-contract convenience behavior for isolated structural
     # ingestion. Governed compilation always selects by resolved identity.
-    if receipt is None and spelling in {"float", "int", "bool"}:
+    #
+    # Program: ``def root(a, b): return (a + b).float()`` with ``a``, ``b``
+    # rank-1 float64 AbstractTensors (engine_toy ``drape_relax`` masks,
+    # ``(q > lo).float()``).  Wrong record: ``_call_spelling`` of a method
+    # call is its attribute, so the tensor method ``float`` was overlaid as
+    # the builtin cast.  The cast overlay's operands are the call's
+    # arguments, a method's receiver is not one, and the receiver expression
+    # was never given a node: the call reached the planner with no operand
+    # and refused ("region value 2 (float ...) has no settled dtype").  Rule:
+    # with no receipt, only the bare name spells the builtin; a method is its
+    # receiver's and keeps ordinary call ingestion, where its receiver is
+    # resolved and its identity is settled from the receiver's class.
+    if (
+        receipt is None
+        and isinstance(node.func, ast.Name)
+        and spelling in {"float", "int", "bool"}
+    ):
         return SpecialCase(
             spelling, {"cast": spelling}, None, terminal=False,
         )

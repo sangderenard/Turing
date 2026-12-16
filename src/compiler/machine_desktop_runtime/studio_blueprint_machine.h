@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include "studio_property_scene.h"
 #include "nodus_headless_abi.h"
 
@@ -138,6 +139,15 @@ public:
                                     Endpoint projector,VideoMatrix& router);
     static void wire_map_console(NodusHeadlessGraph* house,Endpoint map,Endpoint compute,Endpoint matrix,
                                  VideoMatrix& router);
+    // boot() wires the circuits and returns. It does not step the graph, so the
+    // map packet has not arrived when it returns: the map, the geometry and the
+    // slide cross the fiber on the house's own frame ticks.
+    // delivered() is true once all three have fully arrived. Until then
+    // spawns(), map_identity() and collision() hold whatever the last map
+    // packet delivered (empty before the first), and take_geometry() and
+    // take_slide() return empty. Each of these six throws the transmitter's or
+    // receiver's error once one is set; boot() used to throw it.
+    bool delivered() const;
     const std::vector<Spawn>& spawns() const;
     const std::string& map_identity() const;
     const std::string& collision() const;
@@ -151,7 +161,8 @@ public:
     bool wall_enabled() const;
     const std::vector<uint8_t>& send_video(std::vector<uint8_t> pixels);
     void control(int command);
-    void verify(std::ostream& receipt);
+    // `frame` is the house's own tick for one frame; the new map revision crosses the fiber on it.
+    void verify(std::ostream& receipt, const std::function<void()>& frame);
     void verify_video_buffer(std::ostream& receipt);
 
 private:

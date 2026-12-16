@@ -180,6 +180,33 @@ def _source_module_identity(tree: ast.AST, filename=None) -> str:
     return str(source_module_identity)
 
 
+def _property_accessor_name(definition):
+    """The descriptor attribute a property setter or deleter is reached by.
+
+    Program: ``EngineCycleSim.stalled``, ``@property def stalled(self) ->
+    bool`` and ``@stalled.setter def stalled(self, value: bool) -> None``.
+    Wrong record: Python gives both functions the qualified name
+    ``EngineCycleSim.stalled``; the compiler took that as their one
+    identity, and the getter's and setter's annotation and formal-order rows
+    disagreed under it.  Rule: the getter is the property's identity; the
+    setter is ``<property>.fset`` and the deleter ``<property>.fdel``, the
+    names Python itself reaches them by.  Returns ``"fset"``, ``"fdel"`` or
+    ``None``.
+    """
+
+    if not isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    for decorator in definition.decorator_list:
+        if (
+            isinstance(decorator, ast.Attribute)
+            and isinstance(decorator.value, ast.Name)
+            and decorator.value.id == definition.name
+            and decorator.attr in ("setter", "deleter")
+        ):
+            return "fset" if decorator.attr == "setter" else "fdel"
+    return None
+
+
 def _annotate_visual_source_owners(tree: ast.AST, *, module_name=None):
     """Attach lexical provenance used by observers, diagnostics and the book.
 
@@ -276,6 +303,9 @@ def _annotate_visual_source_owners(tree: ast.AST, *, module_name=None):
                     f"{self.qualname}.{node.name}" if self.qualname
                     else str(node.name),
                 )
+                accessor = _property_accessor_name(node)
+                if accessor is not None:
+                    identity = (identity[0], f"{identity[1]}.{accessor}")
             node._turing_source_module, node._turing_source_qualname = identity
             node._turing_source_span_row = (*identity, ())
             if cells_by_name:
@@ -467,6 +497,11 @@ def _class_body_field_values(definition, attribute):
                 yield statement.args[2], False, member, statement
 
 
+# Cycle cuts taken by the field resolvers.  A field resolved to nothing with
+# no cut taken is settled (SOURCE_FIELD_UNRESOLVED); one with a cut is not.
+_FIELD_CYCLE_CUTS = [0]
+
+
 def _resolve_class_body_field(
     definition, attribute, field_bindings, seen, *, owner_identity=None,
 ):
@@ -476,6 +511,41 @@ def _resolve_class_body_field(
     alternatives are merged; one unresolvable statement makes the whole
     field unresolved rather than guessed from the others.
     """
+
+    # Program: ``EngineCycleSim.step`` (engine_toy, 5000 lines).  Wrong
+    # record: every ``self.<field>`` read re-resolved the field from the
+    # class body -- a walk of every method, each assigning method's local
+    # constructor bindings, and through them every field those read -- and
+    # only then compared the result with the SOURCE_FIELD_IDENTITY row an
+    # earlier read had posted.  The recursion re-derived the same rows
+    # without end: source closure ran 40 minutes at 111 definitions without
+    # discovering another.  Rule: the concordance row is the field's
+    # identity; a field already on the book is read from it, and the body
+    # is resolved only for a field with no row.
+    from ...compiler.concordance_declarations import (
+        PURSUIT, SOURCE_FIELD_IDENTITY, SOURCE_FIELD_UNRESOLVED,
+    )
+    from ...compiler.identity_concordance import (
+        Derived, Mode, current_identity_book,
+    )
+
+    source_identity = getattr(definition, "_python_source_identity", None)
+    owner_key = owner_identity or (
+        ".".join(map(str, source_identity))
+        if source_identity else str(definition.name)
+    )
+    row = (str(owner_key), str(attribute))
+    book = current_identity_book()
+    page = book.page(SOURCE_FIELD_IDENTITY)
+    incumbent = page.latest(row)
+    if incumbent is not None:
+        return incumbent
+    # A field the body cannot resolve is as settled as one it can, unless a
+    # cycle was cut while resolving it: then a request outside that cycle
+    # may resolve it, and it is not recorded.
+    if book.page(SOURCE_FIELD_UNRESOLVED).latest(row):
+        return None
+    cuts_before = _FIELD_CYCLE_CUTS[0]
 
     values = []
     unresolved = False
@@ -495,7 +565,7 @@ def _resolve_class_body_field(
             field_bindings
             if scope is None
             else _ast_local_constructor_bindings(
-                scope, field_bindings, seen=seen,
+                scope, field_bindings, seen=seen, demand=expression,
             )
         )
         resolved = (
@@ -510,6 +580,19 @@ def _resolve_class_body_field(
         else:
             values.append(resolved)
     if unresolved or not values:
+        if _FIELD_CYCLE_CUTS[0] == cuts_before:
+            cells = tuple(
+                span for span in (
+                    post_source_span(owner, statement, stage=PURSUIT)
+                    for owner, statement in declaring_statements
+                )
+                if span is not None
+            )
+            if cells:
+                book.post(
+                    SOURCE_FIELD_UNRESOLVED, row, True, stage=PURSUIT,
+                    provenance=Derived(cells), mode=Mode.CONCORD,
+                )
         return None
     result = values[0]
     for value in values[1:]:
@@ -520,21 +603,6 @@ def _resolve_class_body_field(
     # lexical environment and silently lose constructor-parameter types.
     # Publish the exact reference once and require every later lookup to read
     # the same row from the shared concordance.
-    from ...compiler.concordance_declarations import (
-        PURSUIT, SOURCE_FIELD_IDENTITY,
-    )
-    from ...compiler.identity_concordance import (
-        Derived, Mode, current_identity_book,
-    )
-
-    source_identity = getattr(definition, "_python_source_identity", None)
-    owner_key = owner_identity or (
-        ".".join(map(str, source_identity))
-        if source_identity else str(definition.name)
-    )
-    row = (str(owner_key), str(attribute))
-    book = current_identity_book()
-    page = book.page(SOURCE_FIELD_IDENTITY)
     incumbent = page.latest(row)
     if incumbent is None:
         # DERIVED from the span of every class-body statement whose value
@@ -580,7 +648,11 @@ def _stamp_reference_class_identity(owner, definition):
             continue
         if _source_definition_identity(member) is None:
             member._turing_source_module = module_name
-            member._turing_source_qualname = f"{qualname}.{member.name}"
+            accessor = _property_accessor_name(member)
+            member._turing_source_qualname = (
+                f"{qualname}.{member.name}"
+                + (f".{accessor}" if accessor is not None else "")
+            )
 
 
 def _class_field_reference(owner, attribute, seen):
@@ -588,6 +660,7 @@ def _class_field_reference(owner, attribute, seen):
 
     key = (owner, attribute)
     if key in seen:
+        _FIELD_CYCLE_CUTS[0] += 1
         return None
     definition = _source_ast_definition(owner)
     if not isinstance(definition, ast.ClassDef):
@@ -711,6 +784,7 @@ def _source_class_field_reference(definition, attribute, bindings, seen):
 
     key = (definition, attribute)
     if key in seen:
+        _FIELD_CYCLE_CUTS[0] += 1
         return None
     method = next((
         member
@@ -2845,7 +2919,7 @@ def _ast_call_argument_bindings(
 
 
 def _ast_local_constructor_bindings(
-    definition, bindings, seen=frozenset(),
+    definition, bindings, seen=frozenset(), *, demand=None,
 ):
     """Recover local storage kinds from annotations, constructors and literals.
 
@@ -2854,6 +2928,11 @@ def _ast_local_constructor_bindings(
     ordinary ``receiver.method(...)`` resolve to authored method source.  It
     does not instantiate the class or substitute a Python object into the
     ProcessGraph; runtime storage remains governed by the record/field ABI.
+
+    ``demand`` is the one expression the caller will resolve in these
+    bindings.  Only the locals it reads, and the locals their assignments
+    read, are recovered: the same statements, in the same order, decide
+    each of those names as in the full recovery.
     """
 
     def lexical_nodes():
@@ -2868,7 +2947,66 @@ def _ast_local_constructor_bindings(
                 continue
             pending.extend(reversed(tuple(ast.iter_child_nodes(node))))
 
+    # Program: ``EngineCycleSim.step``.  Wrong record: resolving one
+    # ``self.<field> = value`` in ``_build_drivetrain`` recovered every local
+    # of that method, each local's value resolving further ``self`` fields
+    # and their methods' locals in turn: 3,929 method recoveries of 36
+    # methods in 90 s, and the source closure never finished.  Rule: a field
+    # assignment's value reads only its own names; the locals it needs are
+    # those names closed over the assignments that bind them.
+    needed = None
+    if demand is not None:
+        def names(node):
+            return {
+                child.id for child in ast.walk(node) if isinstance(child, ast.Name)
+            }
+
+        def statement_targets(statement):
+            targets = (
+                statement.targets if isinstance(statement, ast.Assign)
+                else (statement.target,)
+            )
+            return {target.id for target in targets if isinstance(target, ast.Name)}
+
+        assignments = [
+            statement for statement in lexical_nodes()
+            if isinstance(statement, (ast.Assign, ast.AnnAssign))
+        ]
+        needed = names(demand)
+        grown = True
+        while grown:
+            grown = False
+            for statement in assignments:
+                if statement.value is None or not (statement_targets(statement) & needed):
+                    continue
+                more = names(statement.value) - needed
+                if more:
+                    needed |= more
+                    grown = True
+
     resolved = dict(bindings)
+    # A local recovered for a field's value is the method's own identity
+    # fact: read from the book when an earlier field already recovered it,
+    # posted when recovered here.
+    local_scope = local_page = local_book = None
+    if needed is not None:
+        method_identity = _source_definition_identity(definition)
+        if method_identity is not None:
+            from ...compiler.concordance_declarations import (
+                PURSUIT, SOURCE_LOCAL_IDENTITY,
+            )
+            from ...compiler.identity_concordance import (
+                Derived, Mode, current_identity_book,
+            )
+
+            local_scope = (*method_identity, str(getattr(definition, "lineno", "")))
+            local_book = current_identity_book()
+            local_page = local_book.page(SOURCE_LOCAL_IDENTITY)
+            for name in needed:
+                if name not in resolved:
+                    incumbent = local_page.latest((local_scope, name))
+                    if incumbent is not None:
+                        resolved[name] = incumbent
     arguments = getattr(definition, "args", None)
     if arguments is not None:
         parameters = (
@@ -2880,7 +3018,9 @@ def _ast_local_constructor_bindings(
         )
         for parameter in parameters:
             annotation = getattr(parameter, "annotation", None)
-            if annotation is None or parameter.arg in resolved:
+            if annotation is None or parameter.arg in resolved or (
+                needed is not None and parameter.arg not in needed
+            ):
                 continue
             reference = _resolve_ast_parent_reference(
                 annotation, resolved, seen,
@@ -2892,6 +3032,8 @@ def _ast_local_constructor_bindings(
         changed = False
         for statement in lexical_nodes():
             if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                continue
+            if needed is not None and not (statement_targets(statement) & needed):
                 continue
             value = statement.value
             reference = None
@@ -2909,6 +3051,7 @@ def _ast_local_constructor_bindings(
                 )
             if reference is None:
                 continue
+            bound = []
             if isinstance(statement, ast.Assign):
                 for target_node in statement.targets:
                     if (
@@ -2916,13 +3059,24 @@ def _ast_local_constructor_bindings(
                         and target_node.id not in resolved
                     ):
                         resolved[target_node.id] = reference
+                        bound.append(target_node.id)
                         changed = True
             elif (
                 isinstance(statement.target, ast.Name)
                 and statement.target.id not in resolved
             ):
                 resolved[statement.target.id] = reference
+                bound.append(statement.target.id)
                 changed = True
+            if local_page is not None and bound:
+                span = post_source_span(definition, statement, stage=PURSUIT)
+                if span is not None:
+                    for name in bound:
+                        local_book.post(
+                            SOURCE_LOCAL_IDENTITY, (local_scope, name), reference,
+                            stage=PURSUIT, provenance=Derived((span,)),
+                            mode=Mode.CONCORD,
+                        )
     return resolved
 
 
@@ -7348,6 +7502,13 @@ class ProcessGraph(TiledObject):
                 node for node in ast.walk(definition)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             )
+            live_definition = {}
+            for function in sorted(
+                functions, key=lambda node: (node.lineno, node.col_offset),
+            ):
+                function_span = post_source_span(function, function)
+                if function_span is not None:
+                    live_definition[tuple(map(str, function_span.row[:2]))] = function
             for function in functions:
                 arguments = function.args
                 parameters = (
@@ -7361,6 +7522,15 @@ class ProcessGraph(TiledObject):
                 if function_span is None:
                     raise ValueError("parameter annotations require an authored source identity")
                 module_name, identity = function_span.row[:2]
+                # Program: ``EngineCycleSim.stalled``, a property getter
+                # ``-> bool`` and its setter ``-> None``.  Wrong record:
+                # both posted their annotations under the one qualified name
+                # and the setter's ``None`` disagreed with the getter's
+                # ``bool``.  Rule: as ``hold_authored`` holds, Python rebinds
+                # the name and the LAST definition is the live one; only it
+                # states the name's annotations.
+                if live_definition.get((module_name, str(identity))) is not function:
+                    continue
                 # Whole-book compilation pursues IdentityBook.mint_scope as
                 # a lifted top-level definition beside the module mint_scope.
                 # Its AST name is still mint_scope, but its source cell already

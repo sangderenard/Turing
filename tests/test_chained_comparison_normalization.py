@@ -5,9 +5,12 @@ normalizer spells the chain as ``a < m and m < b`` when a second
 evaluation of ``m`` is the first one's value with no effect: a pure read,
 or a builtin conversion or measure of one.  Any other middle (a user call,
 a method call, a shadowed builtin) is bound once where Python evaluates
-it, ``a < (t := m) and t < b``.  Inside a comprehension or a class body,
-where a walrus binds in another scope, it is refused by name.  Native
-value checks live in corpus c155, c211, c212, c972 and c973.
+it, ``a < (t := m) and t < b``.  That holds in a comprehension's element
+and conditions too, where Python binds the name in the enclosing scope.
+Where Python allows no such binding (a comprehension's iterable, a
+comprehension in a class body) or it would add a class attribute (a class
+body), the chain is refused by name.  Native value checks live in corpus
+c155, c211, c212, c972, c973 and c979.
 """
 
 from __future__ import annotations
@@ -135,14 +138,50 @@ def test_fresh_name_skips_names_the_module_spells():
     assert "(_chain_middle_2 := g(_chain_middle_1)) and _chain_middle_2 < 9" in text
 
 
-@pytest.mark.parametrize("source", [
-    "r = [0 < g(x) < 9 for x in xs]\n",
-    "r = {x: 0 < g(x) < 9 for x in xs}\n",
-    "r = any(0 < g(x) < 9 for x in xs)\n",
-    "class C:\n    r = 0 < g(1) < 9\n",
+@pytest.mark.parametrize("source, expected", [
+    ("r = [0 < g(x) < 9 for x in xs]\n",
+     "r = [0 < (_chain_middle_1 := g(x)) and _chain_middle_1 < 9 for x in xs]"),
+    ("r = {x: 0 < g(x) < 9 for x in xs}\n",
+     "r = {x: 0 < (_chain_middle_1 := g(x)) and _chain_middle_1 < 9 for x in xs}"),
+    ("r = any((0 < g(x) < 9 for x in xs))\n",
+     "r = any((0 < (_chain_middle_1 := g(x)) and _chain_middle_1 < 9 for x in xs))"),
+    ("r = [x for x in xs if 0 < g(x) < 9]\n",
+     "r = [x for x in xs if 0 < (_chain_middle_1 := g(x)) and _chain_middle_1 < 9]"),
 ])
-def test_comprehension_and_class_body_call_middles_are_refused(source):
-    with pytest.raises(ValueError, match="comprehension or class body"):
+def test_comprehension_call_middles_are_bound_once(source, expected):
+    text, receipts = _normalized(source)
+    assert text == expected
+    assert receipts[0]["bound_middles"][0]["name"] == "_chain_middle_1"
+
+
+def test_comprehension_bound_middle_runs_once_per_element():
+    text, _ = _normalized(
+        "def f(xs, hi):\n"
+        "    return [x for x in xs if 0 <= g(x) < hi], all(0 <= g(x) < hi for x in xs)\n"
+    )
+    calls = []
+
+    def g(value):
+        calls.append(value)
+        return value * 2
+
+    namespace = {"g": g}
+    exec(compile(ast.parse(text), "<t>", "exec"), namespace)
+    assert namespace["f"]([-1, 1, 2, 9], 6) == ([1, 2], False)
+    # Four elements in the list, then the generator stops at its first false.
+    assert calls == [-1, 1, 2, 9, -1]
+
+
+@pytest.mark.parametrize("source, where", [
+    ("class C:\n    r = 0 < g(1) < 9\n", "a class body"),
+    ("r = [x for x in h(0 < g(1) < 9)]\n", "a comprehension iterable expression"),
+    ("r = [x for y in ys for x in h(0 < g(y) < 9)]\n", "a comprehension iterable expression"),
+    ("r = [x for x in h(lambda v: 0 < g(v) < 9)]\n", "a comprehension iterable expression"),
+    ("r = [x for x in h([0 < g(v) < 9 for v in vs])]\n", "a comprehension iterable expression"),
+    ("class C:\n    r = [0 < g(x) < 9 for x in xs]\n", "a comprehension in a class body"),
+])
+def test_call_middles_python_cannot_bind_are_refused(source, where):
+    with pytest.raises(ValueError, match=where):
         _normalized(source)
 
 

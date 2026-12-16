@@ -58,6 +58,8 @@ async function render() {
   }
 }
 
+let copyAttempt = 0;
+
 function show(made, note, email) {
   const link = location.origin + made.path;
   $("link").textContent = link;
@@ -71,9 +73,20 @@ function show(made, note, email) {
   $("mail").href = `mailto:${encodeURIComponent(email || "")}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(text)}`;
   $("share").hidden = !navigator.share;
   $("share").onclick = () => navigator.share({ title: subject, text, url: link }).catch(() => {});
-  $("copy").textContent = "Copy link";
-  $("copy").onclick = () => navigator.clipboard.writeText(link).then(() => { $("copy").textContent = "Copied"; },
-    () => { $("copy").textContent = "Select the link and copy it"; });
+  // A new invitation or another click supersedes any pending clipboard feedback.
+  ++copyAttempt;
+  const copy = $("copy");
+  copy.textContent = "Copy link";
+  copy.onclick = async () => {
+    const attempt = ++copyAttempt;
+    copy.textContent = "Copying...";
+    try {
+      await navigator.clipboard.writeText(link);
+      if (attempt === copyAttempt) copy.textContent = "Copied";
+    } catch (error) {
+      if (attempt === copyAttempt) copy.textContent = "Select the link and copy it";
+    }
+  };
   $("made").hidden = false;
   $("made").scrollIntoView({ behavior: "smooth", block: "start" });
 }
