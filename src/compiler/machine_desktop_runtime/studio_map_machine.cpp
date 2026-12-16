@@ -3784,7 +3784,7 @@ struct MapMachine::RoomTiming {
         if (module<0 || !nodus_headless_set_module_class(canvas,module,design.class_text.c_str()))
             throw std::runtime_error("Cannot mount the timing card's compiled table");
         const auto field=[&](const std::string& name) {
-            unsigned long long count{};
+            std::uint64_t count{};
             const char* storage{};
             auto* value=nodus_headless_module_object_field(canvas,module,name.c_str(),&count,&storage);
             if (!value || count!=1 || !storage || std::string_view(storage)!="float64")
@@ -4067,7 +4067,7 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
     };
     const auto column=[](NodusHeadlessGraph* graph,int module,const std::string& name,
                          const char* type,std::size_t width) {
-        unsigned long long count{};
+        std::uint64_t count{};
         const char* storage{};
         auto* value=nodus_headless_module_object_field(graph,module,name.c_str(),&count,&storage);
         if (!value || count!=width || !storage || std::string_view(storage)!=type)

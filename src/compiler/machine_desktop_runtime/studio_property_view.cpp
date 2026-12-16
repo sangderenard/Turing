@@ -13950,6 +13950,29 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             }
         }
         if (swapped && !scene.safety_mode()) worker.service_images();
+        if (swapped) {
+            // Step census: how often this shell (or content inside the graph) stepped nodus, per presented frame.
+            // The target is zero: nodus schedules itself. Printed once a second while the house runs.
+            static std::uint64_t census_frames{}, census_started{};
+            static NodusHeadlessStepCensus census_base{};
+            const auto now = SDL_GetTicksNS();
+            if (!census_started) { census_started = now; nodus_headless_step_census(&census_base); }
+            ++census_frames;
+            if (now - census_started >= 1'000'000'000ull) {
+                NodusHeadlessStepCensus census{};
+                nodus_headless_step_census(&census);
+                const double seconds = double(now - census_started) * 1e-9;
+                const double frames = double(census_frames);
+                std::fprintf(stderr,"[step census] %.1f fps | %.2f steps/frame | %.4f dt injected/frame "
+                             "(%.3f per wall second) | %.2f in-row steps/frame\n",
+                             frames/seconds,double(census.calls-census_base.calls)/frames,
+                             (census.dt_sum-census_base.dt_sum)/frames,(census.dt_sum-census_base.dt_sum)/seconds,
+                             double(census.in_rows-census_base.in_rows)/frames);
+                census_base = census;
+                census_started = now;
+                census_frames = 0;
+            }
+        }
         if (swapped && scene.map_machine) {
             const auto now = SDL_GetTicksNS();
             if (!fps_window_started || fps_renderer != render_path) {
