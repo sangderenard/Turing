@@ -57,6 +57,7 @@ function visibleRows() {
 }
 
 function renderTable(selected) {
+  if (!state.doc) return; // load() applies pending filter and sort choices on success.
   state.rows = visibleRows();
   const { entries, truncated, hash_deferred } = state.doc;
   const count = state.filter ? `${state.rows.length} of ${entries.length}` : entries.length;
