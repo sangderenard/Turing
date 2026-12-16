@@ -165,14 +165,25 @@ function writeForm() {
   send.onclick = async () => {
     if (send.disabled) return;
     send.disabled = true;
+    const version = viewVersion, draft = { title: title.value, body: body.value };
     try {
-      const answer = await request("/api/newsletter", { title: title.value, body: body.value });
-      ++viewVersion;
+      const answer = await request("/api/newsletter", draft);
+      const result = answer.article.status === "published" ? "Published" : "Submitted for review";
       const key = el("p", null, "key"); key.append(el("strong", "Your key: "), el("code", answer.key));
-      view.replaceChildren(el("h2", answer.article.status === "published" ? "Published" : "Submitted for review"), key,
-        el("p", answer.note, "muted"), el("p", "Copy the key somewhere safe now.", "notice"));
-      // Keep the key visible until the author chooses another view.
-      selected = answer.article.id;
+      const receipt = [key, el("p", answer.note, "muted"), el("p", "Copy the key somewhere safe now.", "notice")];
+      if (version === viewVersion && title.value === draft.title && body.value === draft.body) {
+        ++viewVersion;
+        view.replaceChildren(el("h2", result), ...receipt);
+        selected = answer.article.id;
+      } else {
+        // A later submission or navigation can replace #view. Keep this key outside it.
+        const panel = el("section", null, "panel"), dismiss = el("button", "Dismiss this key");
+        dismiss.type = "button";
+        dismiss.onclick = () => panel.remove();
+        panel.append(el("h2", `${result}: ${draft.title} (${answer.article.id})`), ...receipt, dismiss);
+        byId("message").after(panel);
+        send.disabled = false;
+      }
       await load({ reopen: false });
     } catch (error) { send.disabled = false; status(`Not sent: ${error.message}`); }
   };
