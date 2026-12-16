@@ -18,7 +18,7 @@ The rule is broken everywhere, in five different ways:
    graph from inside that row (details in section 1). This is the inversion the rule forbids outright.
 2. **The clock is used as a remote call.** About 25 host functions publish a request, then step a graph
    repeatedly until the answer appears. Several of them run every frame.
-3. **World time runs at least twice as fast as wall time.** Each 1/120 s sub-tick steps the root graph
+3. **The host injects step dt into the graph, repeatedly.** Each 1/120 s sub-tick steps the root graph
    twice with the full dt, and input events, rendering and captures add more steps on top.
 4. **Rows call back into host code.** The host stores `std::function` callbacks in board structs, and rows
    call them mid-tick to do walking, drawing, still capture, popups and culling.
@@ -81,7 +81,12 @@ Related inversions that touch host state or the nodus ABI mid-tick without stepp
 - **VideoMatrix `Switch`** and **Blueprint `Publisher`/`Receiver`** rows (`studio_blueprint_machine.cpp:218-270, 588-764`):
   write host members and do file I/O inside the tick.
 
-## 2. World time
+## 2. Host-injected step dt
+
+This section is about one thing only: the `dt` argument the shell passes to `nodus_headless_step`. It is
+not local time (the real clock) and not game time (the in-game clock). Neither of those is a simulation dt,
+and nothing here measures them. The defect is that the shell steps the graph at all. Counting how much dt
+it injects only shows the scale.
 
 The frame loop (`studio_property_view.cpp:11727-11765`) runs a fixed 1/120 s accumulator, up to 12 sub-ticks
 per frame. In every sub-tick:
@@ -92,7 +97,7 @@ per frame. In every sub-tick:
 - Then either `scene.walk(dt, …)` → `MapMachine::walk(walk)` → `nodus_headless_step(root, dt)` again,
   or `map_machine->idle(dt)` → `nodus_headless_step(root, dt)` (7752).
 
-So root advances at least **2 × dt per dt of wall time**. On top of that, these add more root time:
+So the shell injects at least **2 × dt per 1/120 s sub-tick**. On top of that, these inject more:
 - every mouse-motion or pad-look event: `look` → `walk` → step(root, 1/120);
 - `use`, `stop`, `reset`, `place`: the same;
 - a room crossing: `traverse`, `studio_map_machine.cpp:8117`;
@@ -100,11 +105,11 @@ So root advances at least **2 × dt per dt of wall time**. On top of that, these
 - the AI-receiver path: up to 4 × 1/120;
 - light and console controls;
 - every rendered frame: `ViewRack::update` (24), `shadow_casters` (24), `send_video` (24) and `run_phong` (24),
-  each at 1/120. That is up to about 0.8 s of world time per frame in the worst case;
+  each at 1/120. That is up to 96 extra injected steps per rendered frame in the worst case;
 - a still capture: one root step per exposure tile per light group (`ViewRack::capture`, 1250-1276);
-- at load: `BlueprintMachine::boot` steps root up to 2000 times (about 16.7 s of world time).
+- at load: `BlueprintMachine::boot` steps root up to 2000 times at 1/120.
 
-Separate clocks also run outside root:
+The shell also steps or feeds dt to these outside root:
 - Side graphs stepped on their own: `game_io_graph`, `pond_wire`, `pond_clock_wire`, `edit_machine`, and
   the coax RestRoute canvas.
 - `panel_order.graph` is a child of root but is stepped independently too, so it is stepped twice.
@@ -114,8 +119,8 @@ Separate clocks also run outside root:
 - Light boards take dt from a host-written `simulation_dt` field instead of the tick
   (`studio_map_machine.cpp:1637`).
 
-This is the error that `nogodsnomasters/engine_toy/PERFORMANCE_CAUSALITY_AND_SPECULATION.md` calls out:
-host scheduling leaking into world time.
+Each of these is the host deciding when graph content runs, or handing it a step size. Under the
+owner's rule, nodus is never driven by its content or by the shell. Nodus schedules every table itself.
 
 ## 3. Clock used as a remote call (CLOCK_RPC)
 
@@ -278,8 +283,8 @@ Ordered so each phase is measurable and leaves the house working.
 16. Move the ~6,400 lines of verification code into a separate harness binary that drives the shell through
     its ports.
 
-Phases 0 and 1 are small and should bring the biggest immediate gains: speed, and world time that is
-correct. Phase 3, item 9, removes the forbidden inversion. Phases 4-5 are the long migration.
+Phases 0 and 1 are small and should bring the biggest immediate gains: speed, and no host-injected
+steps. Phase 3, item 9, removes the forbidden inversion. Phases 4-5 are the long migration.
 
 ## Open points needing runtime confirmation
 
@@ -308,16 +313,14 @@ Checked 2026-12-16 against the branches the timing agent pushed. The Turing work
   - `studio_map_machine.cpp` +1,761;
   - `studio_property_scene.cpp` +1,295;
   - new `studio_route_trace.cpp/.h` +309.
-- **A third time base.** The room clock row in the shell (`studio_map_machine.cpp` ~3749,
-  `tick_clock`) reads `std::chrono::steady_clock` inside a row and accumulates per-room seconds. The new
-  nodus row `nodus.timing.system_clock` (`module_library/source/tools/timing_system_clock.cpp`, nodus
-  `9bc22d2`) publishes wall seconds into the graph. The compiled `timing_gate` law
-  (`engine_toy/timing_card.py`) takes those seconds as `clock_seconds`.
-  - World time now has three sources: root dt (≥2× wall), host-written `simulation_dt`, and wall-clock
-    room seconds.
-  - `PERFORMANCE_CAUSALITY_AND_SPECULATION.md` says wall time "never appears inside a law". Gating offered
-    turns by wall time may be a legitimate budget decision. Deadlines that drive simulated events would
-    not be. This needs the owner's ruling.
+- **Clock readings are not a time-base defect.** The `nodus.timing.system_clock` row
+  (`module_library/source/tools/timing_system_clock.cpp`, nodus `9bc22d2`) publishes local time. The room
+  clock (`studio_map_machine.cpp` ~3749, `tick_clock`) and the `timing_gate` law
+  (`engine_toy/timing_card.py`) consume it. Local time and game time are their own quantities, unrelated to
+  simulation dt. An earlier version of this addendum lumped them together; that was wrong and has been
+  withdrawn.
+  - The only finding here is the audit's usual one: the room clock is a row implemented in shell C++
+    (`studio_map_machine.cpp`), not a row shipped with the graph.
 - **Benchmarks.** The 640×360 numbers (12.74 → 10.47 ms, 8.22 → 8.07 ms) and the 14 → 2 Slime windows came
   from `machine_shell --verify` with `idle(1/120)` plus draw-path root steps. The agent has withdrawn
   them as gameplay evidence, and that is correct.
