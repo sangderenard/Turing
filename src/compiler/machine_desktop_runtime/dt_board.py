@@ -1,38 +1,25 @@
-"""Interpreted board for a managed-dt integrator and a synchronous dynamics provider."""
+"""Managed-dt policy chip. The law board returns one measured simulation step."""
 
-from src.common.dt_system.dt import SuperstepPlan
-from src.common.dt_system.dt_controller import STController, Targets, run_superstep_plan
-from src.common.dt_system.integrator.integrator import Integrator
+from src.common.dt_system.dt_controller import STController, Targets, step_with_dt_control_used
+from src.common.dt_system.dt_scaler import Metrics
+
+_controller = STController()
+_targets = Targets(cfl=1.0, div_max=1.0, mass_max=1.0)
 
 
-class DtBoard:
-    def __init__(self, dynamics, *, algorithm, dx, targets, measure):
-        self.integrator = Integrator(dynamics, algorithm=algorithm)
-        self.dx = dx
-        self.targets = targets
-        self.measure = measure
-        self.reset()
+def steer(step_s, peak_speed, step_limit_s, reset):
+    global _controller
+    if reset:
+        _controller = STController()
+    if not step_s:
+        return step_limit_s
 
-    def reset(self):
-        self.integrator.world_time = 0.0
-        self.controller = STController()
-        self.next_dt = None
+    measured = Metrics(max_vel=peak_speed, max_flux=0.0, div_inf=0.0, mass_err=0.0,
+                       dt_limit=step_limit_s, advanced_dt=step_s)
 
-    def advance(self, state, window, step_limit):
-        next_state = state
-        first_dt = step_limit if self.next_dt is None else min(self.next_dt, step_limit)
-        plan = SuperstepPlan(window, first_dt, rollback=False)
-        self.integrator.dt_limit_hint = step_limit
+    def completed_step(_state, _dt):
+        return True, measured
 
-        def advance(engine, dt):
-            nonlocal next_state
-            previous = next_state
-            ok, metrics, next_state = engine.step(dt, previous)
-            self.measure(metrics, previous, next_state)
-            metrics.dt_limit = step_limit
-            return ok, metrics
-
-        result = run_superstep_plan(self.integrator, plan, self.dx,
-                                    self.targets, self.controller, advance)
-        self.next_dt = result.dt_next
-        return next_state, result
+    _, next_dt, _ = step_with_dt_control_used(
+        None, step_s, 1.0, _targets, _controller, completed_step, rollback=False)
+    return float(next_dt)

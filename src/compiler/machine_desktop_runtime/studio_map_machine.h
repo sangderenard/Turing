@@ -227,11 +227,13 @@ public:
         std::size_t part;
         std::string label, board;
         std::filesystem::path receipt;
+        bool factory{};
     };
     const std::optional<ProgrammedPickup>& next_programmed_pickup() const;
     void register_programmed_pickup(std::size_t index);
     std::optional<std::size_t> programmed_chip_in_socket(int site) const;
     std::vector<ProgrammedPickup> saved_socketed_cards(const std::filesystem::path& folder) const;
+    std::vector<ProgrammedPickup> default_structure_cards(const std::filesystem::path& folder) const;
     void stage_saved_card(const ProgrammedPickup& product);
     void register_restored_programmed_card(const ProgrammedPickup& product,std::size_t index,bool in_programmer);
     void register_restored_workpiece(std::size_t index,std::string revision);
@@ -392,8 +394,27 @@ public:
     std::optional<double> light_position(std::string_view action) const;
     BlueprintMachine* blueprint() const { return blueprint_machine.get(); }
     bool slime_control(std::string_view action, int steps);
-    bool is_slime_table(const NodusHeadlessGraph* graph, int module) const;
+    bool is_dt_table(const NodusHeadlessGraph* graph, int module) const;
+    bool dt_local_clock() const;
+    VideoMatrix* dt_video_matrix() { return dt_video_matrix_.get(); }
+    const VideoMatrix* dt_video_matrix() const { return dt_video_matrix_.get(); }
     bool adjust_table_cadence(NodusHeadlessGraph* graph,int module,int steps);
+    struct RoomClockReading {
+        std::string room;
+        double seconds{}, rate{}, effective_rate{};
+        int distance{-1};
+    };
+    std::vector<RoomClockReading> room_clocks() const;
+    bool adjust_room_clock(std::string_view room,int steps);
+    bool toggle_room_priority();
+    bool toggle_room_scheduling();
+    bool room_priority_enabled() const;
+    bool room_scheduling_enabled() const;
+    int room_gate_ratio() const;
+    bool adjust_room_gate(int steps);
+    std::uint64_t scheduled_toy_steps() const;
+    bool take_desk_structure_turn(bool breakage);
+    void verify_room_timing(std::ostream& report);
     std::optional<double> slime_position(std::string_view action) const;
     const SlimeGeometry* slime_geometry() const;
     std::string slime_readout(std::string_view action) const;
@@ -492,9 +513,13 @@ private:
     struct SocketedBoard {
         std::string product;
         nodus::machine::MachineTable design;
+        std::string factory_firmware;
         NodusHeadlessGraph* graph{};
         int table{-1};
         std::optional<std::size_t> seat, chassis, active_chip;
+        std::string work_gate;
+        bool work_requested{};
+        std::uint64_t evaluations{};
         CardPowerMetrics power;
         std::span<double> field(const char* name) const;
     };
@@ -503,7 +528,8 @@ private:
     std::map<NodusHeadlessGraph*,bool> power_timing_;
     NodusHeadlessGraph* office_timing_graph_{};
     double power_sample_time_{};
-    void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder);
+    void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder,
+                              const BlueprintMachine::Endpoint& desk,std::string_view desk_owner);
     void refresh_socketed_boards(double dt);
 
     struct SheetMotion {
@@ -646,13 +672,22 @@ private:
     int video_feed_slots_{};
     std::string map_dvi_plug_;
     std::optional<std::size_t> map_dvi_part_;
+    std::string dt_rack_identity_, dt_mixer_board_;
+    std::array<std::string,2> dt_video_buffers_;
+    std::unique_ptr<VideoMatrix> dt_video_matrix_;
     std::string slime_dvi_plug_;
     std::optional<std::size_t> slime_dvi_part_;
     std::string lab_tv_board_, lab_tv_plug_, lab_vcr_board_, lab_vcr_plug_;
     std::optional<std::size_t> lab_tv_part_, lab_vcr_part_;
     struct Slime;
     std::shared_ptr<Slime> slime_;
-    void boot_slime(NodusHeadlessGraph* rack, NodusHeadlessGraph* matrix, int holder, int row,
+    struct RoomTiming;
+    std::unique_ptr<RoomTiming> room_timing_;
+    void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
+                          const std::filesystem::path& folder);
+    void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);
+    void boot_slime(NodusHeadlessGraph* house, const BlueprintMachine::Endpoint& compute_rack,
+                    const BlueprintMachine::Endpoint& matrix,
                     const std::filesystem::path& folder);
     void feed_slime(double dt);
     std::string camera_board, filter_board;

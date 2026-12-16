@@ -257,7 +257,7 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 retrofit_controls.get(control["id"],-1))
 
 
-def _package_dt_board(circuit, out, *, driver, law, lanes, scalar_outputs, state_width, control_width, program):
+def _package_dt_law(circuit, out, *, driver, law, lanes, scalar_outputs, state_width, control_width, program):
     """Lower the installed board's pin traces to a Nodus table and bind records."""
     chips = {chip["name"]: chip for board in circuit["boards"] for chip in board["chips"]}
     fields = {}
@@ -279,10 +279,8 @@ def _package_dt_board(circuit, out, *, driver, law, lanes, scalar_outputs, state
         "state": ("uint8", 8 * lanes * state_width),
         "controls": ("uint8", 8 * lanes * control_width),
         "reset": ("int64", 1),
-        "window_s": ("float64", 1),
-        "step_limit_s": ("float64", 1),
-        "next_dt_s": ("float64", 1),
-        "substeps": ("int64", 1),
+        "step_s": ("float64", 1),
+        "peak_speed": ("float64", 1),
     })
     sources = Path(__file__).with_name("machine_desktop_runtime")
     name = circuit["name"]
@@ -295,14 +293,31 @@ def _package_dt_board(circuit, out, *, driver, law, lanes, scalar_outputs, state
     (out / table).write_text("\n".join([
         "nodus.machine-table.v1", f"machine {name}", "frame 1",
         f"class ./{table_class}",
-        f"value window_s {1.0 / chips[law]['pins'][0]['signal']['rate_hz']:.17g}",
-        f"value step_limit_s {1.0 / chips[law]['pins'][0]['signal']['rate_hz']:.17g}",
         f"socket {driver}", f"socket {law}",
         *(f"bind {law} {port} {port_fields[law + '.' + port]}"
           for port in (pin["name"] for pin in chips[law]["pins"])),
         "output state state",
     ]) + "\n", encoding="utf-8")
     shutil.copy2(sources / program, out)
+    return table, program
+
+
+def _package_dt_system(out, controls):
+    program = "dt_board.py"
+    table_class = "dt-system.table-class.txt"
+    (out / table_class).write_text(
+        "nodus.table-class.v1\nclass dt-system\n"
+        "field reset int64 1\nfield step_s float64 1\nfield peak_speed float64 1\n"
+        "field window_s float64 1\nfield step_limit_s float64 1\nfield next_dt_s float64 1\n",
+        encoding="utf-8")
+    table = "dt-system.machine-table.txt"
+    defaults = {key: value for key, _, value, *_ in controls}
+    (out / table).write_text(
+        f"nodus.machine-table.v1\nmachine dt-system\nframe 1\nclass ./{table_class}\nsocket timing\n"
+        f"value window_s {defaults['dt_window']:.17g}\n"
+        f"value step_limit_s {defaults['dt_max_step']:.17g}\noutput next_dt next_dt_s\n",
+        encoding="utf-8")
+    shutil.copy2(Path(__file__).with_name("machine_desktop_runtime") / program, out)
     return table, program
 
 
@@ -336,11 +351,19 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
         if slime_video:
-            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
+            slime = rack["slime"]
+            core, geometry = (slime[key] for key in ("slime-core", "slime-geometry"))
+            mixer_owner = slime["mixer"].rsplit("/", 1)[0]+"/"
             if (slime_video["format"] != "DVI-D" or slime_video["pixels"] != [640, 360]
-                    or not slime_video["from"].startswith(phong.rsplit("/", 1)[0]+"/")
+                    or not slime_video["from"].startswith(mixer_owner)
                     or not slime_video["to"].startswith(matrix["board"].rsplit("/", 1)[0]+"/")):
-                raise ValueError("Slime DVI must connect Phong to the placed Video Mixer")
+                raise ValueError("Slime DVI must connect the DT rack mixer to the house Video Mixer")
+            local_video = slime.get("video")
+            if (not local_video or local_video["format"] != "DVI-D" or local_video["pixels"] != [640, 360]
+                    or not local_video["from"].startswith(geometry.rsplit("/", 1)[0]+"/")
+                    or not local_video["to"].startswith(mixer_owner)):
+                raise ValueError("Slime Geometry must feed the placed DT rack mixer")
+            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
             if vcr := matrix.get("vcr_video"):
                 if (vcr["format"] != "DVI-D" or vcr["pixels"] != slime_video["pixels"]
                         or not vcr["from"].startswith(phong.rsplit("/", 1)[0]+"/")
@@ -349,14 +372,14 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                 add("map_video_lab_vcr", quoted(vcr["board"]), quoted(plugs[vcr["jacket"]]))
             add("map_video_slime_buffer", quoted(matrix["buffers"]["slime"]["board"]),
                 quoted(plugs[slime_video["jacket"]]))
-            slime = rack["slime"]
-            core, geometry = (slime[key] for key in ("slime-core", "slime-geometry"))
             links = {(link["from"].split("/")[0],link["to"].split("/")[0]):link for link in slime["links"]}
-            for index, pair in enumerate((("slime-core", "slime-geometry"), ("slime-geometry", "phong-renderer"))):
+            for index, pair in ((0,("slime-core", "slime-geometry")), (2,("dt-system", "slime-core")),
+                                (3,("slime-core", "dt-system"))):
                 link = links.get(pair)
                 if not link or link["slots"] < 2 or link["medium"] != "lc-simplex":
-                    raise ValueError("Slime Core must reach Geometry and Phong over the two optical fibers")
-                add("map_slime_fiber", index, quoted(plugs[link["jacket"]]), link["slots"])
+                    raise ValueError(f"Missing placed optical connection {pair[0]} -> {pair[1]}")
+                add("map_slime_fiber", index, quoted(plugs[link["jacket"]]), link["slots"],
+                    link.get("delay_frames", 0))
             law = slime["law"]
             (out/"slime").mkdir(exist_ok=True)
             for key in ("library", "llvm"):
@@ -370,11 +393,17 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                 add("map_slime_particles", quoted("slime/"+Path(particles["library"]).name),
                     quoted(particles["entry"]), particles["batch"], *particles["ports"])
             if circuit := slime.get("circuit"):
-                table, program = _package_dt_board(
+                table, program = _package_dt_law(
                     circuit, out, driver="controller", law="slime-law",
                     lanes=particles["batch"] if particles else 25, scalar_outputs={"reset_vx"},
                     state_width=5, control_width=12, program="slime_dt_chip.py")
                 add("map_slime_dt_board", quoted(table), quoted(program))
+            table, program = _package_dt_system(out, slime["controls"])
+            add("map_dt_system", quoted(slime["dt-system"]), quoted(table), quoted(program),
+                int(slime["local_clock"]))
+            add("map_dt_video", *(quoted(item) for item in
+                (slime["rack"], slime["mixer"], slime["buffers"]["player"], slime["buffers"]["studio"],
+                 plugs[slime["video"]["jacket"]])))
             for key, _label, default, low, high, step in slime["controls"]:
                 add("map_slime_dial", quoted(key), default, low, high, step)
     for placement, machine in rack["boards"].items():
@@ -483,11 +512,7 @@ def _package_rest_routes(data, out, product, add, quoted):
         add("map_rest_wire", quoted(card), direction, int(edge["slots"]))
 
 
-def _package_tone_tables(data, out, table, add, quoted):
-    placed = data.get("tone_generators", ())
-    if not placed or table is None:
-        return
-    package = out / "tone-generator"
+def _stage_law_table(table, package):
     package.mkdir(exist_ok=True)
     lines = []
     for line in table.read_text(encoding="utf-8").splitlines():
@@ -510,6 +535,42 @@ def _package_tone_tables(data, out, table, add, quoted):
         lines.append(line)
     destination = package / table.name
     destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return destination
+
+
+def _package_room_timing(data, source, out, add, quoted):
+    if not (timing := data.get("room_timing")):
+        return
+    from tempfile import TemporaryDirectory
+    import pcb
+    import timing_card
+
+    card = pcb.machine_from_record(timing["circuit"])
+    with TemporaryDirectory(dir=out) as staging:
+        product, _ = timing_card.build(card, staging, installed=True)
+        destination = _stage_law_table(Path(product["table"]), out / "room-timing")
+    add("map_room_timing", quoted(timing["clock"]), quoted(timing["card"]),
+        quoted(timing["room"]), quoted(destination.relative_to(out).as_posix()))
+    if timers := timing.get("desk_timers"):
+        if set(timers) != {"integrity", "breakage"}:
+            raise ValueError("The Blueprint Desk needs both structural timers")
+        for kind in ("integrity", "breakage"):
+            timer = timers[kind]
+            add("map_desk_timing", kind, quoted(timer["card"]), quoted(timing["desk_room"]), timer["seconds"])
+            if product := timer.get("firmware"):
+                target = Path("desk-firmware") / kind
+                shutil.copytree(source / product, out / target, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns("compiler-work", "*.pdb", "*.lib"))
+                board = data["blueprint_machine"]["structural_cards"][kind]
+                add("map_desk_firmware", quoted(board),
+                    quoted((target / "nodus-row-tool-product.receipt").as_posix()))
+
+
+def _package_tone_tables(data, out, table, add, quoted):
+    placed = data.get("tone_generators", ())
+    if not placed or table is None:
+        return
+    destination = _stage_law_table(table, out / "tone-generator")
     for board in placed:
         placement = board["board"]
         owner = placement.rsplit("/", 1)[0]
@@ -1238,6 +1299,7 @@ void main() {""")
                     add("map_compute_phong_network", quoted(route["chip"].removesuffix("_rest")),
                         quoted(interface["ip"]), int(interface["loopback"].rsplit(":", 1)[1]))
         _package_table_modes(data, add, quoted)
+        _package_room_timing(data, manifest.parent, out, add, quoted)
     physics = data["native_physics"]
     if physics["abi"] != "f64-input-output-arrays":
         raise ValueError("Unsupported compiled world physics ABI")
@@ -1440,6 +1502,8 @@ void main() {""")
                 if socket := entry.get("programmer_socket"):
                     add("inventory_programmer_socket",index,socket)
             next_pose += 1
+        for crystal in data.get("timing_crystals", ()):
+            add("timing_crystal", *(quoted(crystal[key]) for key in ("board", "reference", "frequency")))
         if tower := data.get("office_tower"):
             add("office_tower",*tower)
         if office := data.get("office_stock"):
@@ -2266,6 +2330,10 @@ void main() {""")
             for group,(_,labels) in visibility_groups.items():
                 stream.write(" ".join(map(quoted,(group,*sorted(labels))))+"\n")
         np.asarray(visibility_members,dtype="<f8").tofile(out / "blueprint-geometry-group-members.f64")
+        with (out / "blueprint-geometry-rooms.txt").open("w", encoding="utf-8") as stream:
+            for group, room in data.get("geometry_group_rooms", {}).items():
+                if group in visibility_groups:
+                    stream.write(f"{quoted(group)} {quoted(room)}\n")
         with (out / "blueprint-geometry-excluded-labels.txt").open("w", encoding="utf-8") as stream:
             for label in data.get("geometry_excluded_labels", []):
                 stream.write(quoted(label)+"\n")

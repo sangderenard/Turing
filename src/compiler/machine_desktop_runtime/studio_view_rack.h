@@ -6,6 +6,8 @@
 #include <span>
 
 namespace studio {
+struct LightMixValue;
+struct PhongView;
 inline constexpr double emissive_importance_packet = -5.;
 
 class ViewRack {
@@ -62,6 +64,12 @@ public:
     bool adjust_sampled_visibility(int steps);
     void attach_geometry(std::shared_ptr<const std::vector<float>> geometry);
     void attach_emitters(std::span<const Light> lamps);
+    void wire_room_proximity(int clock_table,int clock_contact,std::span<const std::string> rooms);
+    bool room_proximity_received() const;
+    static bool light_intersects_view(const Light& light,const LightMixValue& mix,const PhongView& view,
+                                      double threshold,double near_plane,double far_plane);
+    std::span<const double> live_light_mask(std::span<const Light> sources,
+        std::span<const LightMixValue> settings,const PhongView& view,double near_plane,double far_plane);
     std::filesystem::path table_product(const NodusHeadlessGraph* graph, int module) const;
     struct GeometryGroup {
         std::string identity;

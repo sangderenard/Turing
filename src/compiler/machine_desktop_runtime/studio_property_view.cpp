@@ -712,6 +712,7 @@ struct Renderer {
     ConsoleSurface light_profiles;
     std::optional<uint64_t> light_profile_revision;
     std::optional<uint64_t> preview_mix_revision;
+    std::vector<double> preview_influence_mask;
     std::vector<Light> preview_lights;
     std::vector<std::size_t> preview_emissive_order;
     std::size_t preview_light_limit{};
@@ -754,7 +755,7 @@ struct Renderer {
         std::vector<Mat> views;
         std::vector<std::uint32_t> masks;
     };
-    LiveShadows prepare_live_shadows(bool changed);
+    LiveShadows prepare_live_shadows(bool changed,const PhongView& view);
     void update_live_shadows(const LiveShadows& frame, std::size_t first_view);
     void upload_poses(int seek);
     void upload_poses(std::span<const Mat> poses);
@@ -1451,7 +1452,7 @@ bool Renderer::sync_sun() {
     return true;
 }
 
-Renderer::LiveShadows Renderer::prepare_live_shadows(bool changed) {
+Renderer::LiveShadows Renderer::prepare_live_shadows(bool changed,const PhongView& view) {
     LiveShadows frame;
     frame.seek = scene.map_machine ? scene.map_machine->seek_turn() : 0;
     frame.projector = wall && scene.map_machine && scene.map_machine->blueprint() &&
@@ -1466,16 +1467,31 @@ Renderer::LiveShadows Renderer::prepare_live_shadows(bool changed) {
     const auto revision = map ? map->light_mix_revision() : 0;
     const auto& candidates = scene.lights.size() > limit && !scene.grouped_lights.empty()
         ? scene.grouped_lights : scene.lights;
+    const auto fixed=std::min(candidates.size(),std::size_t(wall ? 2 : 1));
+    std::span<const double> influence;
+    if (map && map->views() && candidates.size()>fixed) {
+        const auto points=std::span(candidates).subspan(fixed);
+        std::vector<LightMixValue> mixes;
+        mixes.reserve(points.size());
+        for (const auto& source:points) mixes.push_back(map->light_mix(source.profile,source.group));
+        influence=map->views()->live_light_mask(points,mixes,view,.055,175.);
+    }
     auto importance = map && candidates.size() > limit ? map->phong_emissive_order() : std::vector<std::size_t>{};
     const bool sun_power_changed=!preview_lights.empty() && !candidates.empty() &&
         preview_lights.front().intensity!=candidates.front().intensity;
     if (preview_mix_revision != revision || preview_light_limit != limit || preview_emissive_order != importance ||
-        sun_power_changed) {
+        sun_power_changed || !std::ranges::equal(preview_influence_mask,influence)) {
         preview_mix_revision = revision;
         preview_light_limit = limit;
         preview_emissive_order = std::move(importance);
         auto selected = candidates;
-        const auto first_point = selected.begin()+(wall ? 2 : 1);
+        preview_influence_mask.assign(influence.begin(),influence.end());
+        if (!influence.empty()) {
+            std::size_t index{};
+            selected.erase(std::remove_if(selected.begin()+fixed,selected.end(),
+                [&](const Light&){return influence[index++]==0.;}),selected.end());
+        }
+        const auto first_point = selected.begin()+fixed;
         for (auto light = first_point; light != selected.end(); ++light)
             light->priority = map ? map->light_mix(light->profile,light->group).priority : 0.;
         std::map<std::string_view,std::size_t> rank;
@@ -1697,6 +1713,8 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
             if (knob.action == "sampled_visibility")
                 position = views->sampled_visibility_enabled() ? 1. : 0.;
         }
+        if (const auto* local=map->dt_video_matrix(); local && knob.action=="dt_output_source")
+            position=double(local->selected(0))/(local->source_positions(0)-1);
         if (const auto* video = map->video_matrix()) {
             if (knob.action == "shell_source") position = double(video->selected(0))/(video->source_positions(0)-1);
             if (knob.action == "projector_source") position = double(video->selected(1))/(video->source_positions(1)-1);
@@ -1809,16 +1827,16 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,frame->width,frame->height,GL_RGB,GL_UNSIGNED_BYTE,frame->pixels.data());
         hdr_revisions[i] = frame->revision;
     }
-    const auto shadows = prepare_live_shadows(changed);
+    const PhongView active_view = plan ? PhongView{plan->eye,plan->direction,plan->fov,plan->aspect,plan->exposure}
+        : PhongView{scene.view_pose().eye,scene.view_pose().heading,scene.fov,double(width)/height,exposure};
+    const auto shadows = prepare_live_shadows(changed,active_view);
     const auto work = [&](const PhongView& view) { draw_frame(width,height,shadows,output,plan,view,camera_blur); };
     frame_phong = dispatch_board && !inputs && filter_view && invoke_phong(work);
     frame_filtered = plan && plan->from_filter;
     scene_occluded = frame_filtered ? plan->scene_occluded : 0;
     frame_has_camera = plan != nullptr;
     if (!frame_phong) {
-        const PhongView view = plan ? PhongView{plan->eye,plan->direction,plan->fov,plan->aspect,plan->exposure}
-            : PhongView{scene.view_pose().eye,scene.view_pose().heading,scene.fov,double(width)/height,exposure};
-        work(view);
+        work(active_view);
     }
     if (!inputs && gpu_profile && scene.map_machine) scene.map_machine->phong_profile(profile_sample);
 }
@@ -5347,12 +5365,37 @@ public:
     }
     ~HouseClockPage() { if (tower_) scene_.map_machine->observe_office_timing(nullptr); }
     void visual() { if (!tower_) analysis(analysis_==Analysis::graph ? Analysis::none : Analysis::graph); }
+    void quartz() { if (!tower_) analysis(analysis_==Analysis::quartz ? Analysis::none : Analysis::quartz); }
+    bool room_key(SDL_Scancode key) {
+        if (tower_) return false;
+        if (key==SDL_SCANCODE_C) {
+            analysis(analysis_==Analysis::rooms ? Analysis::none : Analysis::rooms);
+            return true;
+        }
+        if (analysis_!=Analysis::rooms) return false;
+        auto& map=*scene_.map_machine;
+        const auto rooms=map.room_clocks();
+        if (rooms.empty()) return false;
+        switch (key) {
+        case SDL_SCANCODE_UP: selected_room_=std::max(0,selected_room_-1); break;
+        case SDL_SCANCODE_DOWN: selected_room_=std::min(int(rooms.size())-1,selected_room_+1); break;
+        case SDL_SCANCODE_LEFTBRACKET: map.adjust_room_clock(rooms[selected_room_].room,-1); break;
+        case SDL_SCANCODE_RIGHTBRACKET: map.adjust_room_clock(rooms[selected_room_].room,1); break;
+        case SDL_SCANCODE_MINUS: case SDL_SCANCODE_KP_MINUS: map.adjust_room_gate(-1); break;
+        case SDL_SCANCODE_EQUALS: case SDL_SCANCODE_KP_PLUS: map.adjust_room_gate(1); break;
+        case SDL_SCANCODE_P: map.toggle_room_priority(); break;
+        case SDL_SCANCODE_SPACE: map.toggle_room_scheduling(); break;
+        default: return false;
+        }
+        paint();
+        return true;
+    }
     bool find_slime() {
         if (tower_) return false;
         for (int canvas=0;canvas<int(canvases_.size());++canvas) {
             auto* graph=canvases_[canvas].graph;
             for (int module=0;module<nodus_headless_get_module_count(graph);++module) {
-                if (!scene_.map_machine->is_slime_table(graph,module)) continue;
+                if (!scene_.map_machine->is_dt_table(graph,module)) continue;
                 select(canvas-selected_);
                 module_=module;
                 analysis(Analysis::graph);
@@ -5388,6 +5431,12 @@ public:
     }
     void table(int offset) {
         if (canvases_.empty()) return;
+        if (analysis_==Analysis::quartz) {
+            crystal_scroll_=std::clamp(crystal_scroll_+offset,0,
+                std::max(0,int(scene_.timing_crystals.size())-crystal_rows));
+            paint();
+            return;
+        }
         if (analysis_==Analysis::none && trace_) {
             trace_row_ = std::clamp(trace_row_+offset,0,std::max(0,int(trace_->hops().size())-1));
             paint();
@@ -5412,7 +5461,8 @@ public:
         paint();
     }
     void execution_mode(int mode) {
-        if (canvases_.empty() || tower_ || (analysis_==Analysis::none && (edge_list_ || trace_))) return;
+        if (canvases_.empty() || tower_ || analysis_==Analysis::quartz ||
+            (analysis_==Analysis::none && (edge_list_ || trace_))) return;
         auto* graph=canvases_[selected_].graph;
         constexpr std::array actions{GP_CANVAS_ACTION_MODULE_EXEC_SEQUENTIAL,GP_CANVAS_ACTION_MODULE_EXEC_POOLED,
                                      GP_CANVAS_ACTION_MODULE_EXEC_SLIP,GP_CANVAS_ACTION_MODULE_EXEC_FREE};
@@ -5424,7 +5474,8 @@ public:
         paint();
     }
     void cadence(int step) {
-        if (canvases_.empty() || tower_ || (analysis_==Analysis::none && (edge_list_ || trace_))) return;
+        if (canvases_.empty() || tower_ || analysis_==Analysis::quartz ||
+            (analysis_==Analysis::none && (edge_list_ || trace_))) return;
         if (scene_.map_machine->adjust_table_cadence(canvases_[selected_].graph,module_,step)) paint();
     }
     void edges() {
@@ -5463,6 +5514,7 @@ public:
         x = float((x-left)/scale);
         y = float((y-top)/scale);
         if (event.type==SDL_EVENT_MOUSE_BUTTON_UP && event.button.button==SDL_BUTTON_LEFT && y>=56 && y<=81) {
+            if (x>=690 && x<822) quartz();
             if (x>=832 && x<=1006) visual();
             return;
         }
@@ -5523,7 +5575,7 @@ public:
 private:
     static constexpr int header=87, raster_width=PageSurface::width, raster_height=PageSurface::height-header;
     struct Entry { NodusHeadlessGraph* graph; std::string title; };
-    enum class Analysis { none, graph };
+    enum class Analysis { none, graph, quartz, rooms };
     struct WorkSample {
         Uint64 time{};
         std::uint64_t runs{};
@@ -5545,9 +5597,12 @@ private:
     std::vector<WorkSample> work_;
     std::vector<std::pair<int,SDL_FRect>> graph_hits_;
     bool tower_{}, slime_command_refused_{};
+    int crystal_scroll_{};
+    int selected_room_{};
+    static constexpr int crystal_rows=16;
     bool at_slime() const {
         return !tower_ && analysis_==Analysis::graph && !canvases_.empty() &&
-            scene_.map_machine->is_slime_table(canvases_[selected_].graph,module_);
+            scene_.map_machine->is_dt_table(canvases_[selected_].graph,module_);
     }
     static constexpr int trace_top=114,trace_rows=10,trace_stride=51;
 
@@ -5619,8 +5674,30 @@ private:
             text_at(canvas,18,60,"PgUp/PgDn Canvas    Click a table or use Up/Down    Esc Close",1.f,{164,204,221,255});
             return;
         }
+        box(canvas,690,56,132,24,analysis_==Analysis::quartz ? SDL_Color{39,85,103,255} : SDL_Color{28,56,68,255});
+        text_at(canvas,702,62,"Q  QUARTZ",1.f,{227,241,247,255});
         box(canvas,832,56,174,24,analysis_==Analysis::graph ? SDL_Color{39,85,103,255} : SDL_Color{28,56,68,255});
         text_at(canvas,844,62,analysis_==Analysis::graph ? "V  CLOSE GRAPH" : "V  TIMING GRAPH",1.f,{227,241,247,255});
+    }
+
+    void paint_quartz(SDL_Renderer* canvas) {
+        constexpr SDL_Color ink{227,241,247,255}, quiet{164,204,221,255}, teal{118,238,174,255};
+        graph_hits_.clear();
+        text_at(canvas,24,107,"FITTED QUARTZ CRYSTALS",1.65f,ink);
+        text_at(canvas,24,141,"Boards without a local quartz reference take their timing from the house clock.",1.f,quiet);
+        text_at(canvas,24,179,"BOARD",1.f,quiet);
+        text_at(canvas,744,179,"REFERENCE",1.f,quiet);
+        text_at(canvas,876,179,"FREQUENCY",1.f,quiet);
+        const auto count=int(scene_.timing_crystals.size());
+        for (int i=crystal_scroll_;i<std::min(count,crystal_scroll_+crystal_rows);++i) {
+            const auto y=202.f+29.f*(i-crystal_scroll_);
+            const auto& crystal=scene_.timing_crystals[i];
+            box(canvas,20,y,984,26,{28,56,68,255});
+            text_at(canvas,29,y+7,trim(crystal.board,85),1.f,ink);
+            text_at(canvas,744,y+7,crystal.reference,1.f,teal);
+            text_at(canvas,876,y+7,trim(crystal.frequency,15),1.f,ink);
+        }
+        text_at(canvas,24,689,std::to_string(count)+" fitted   Up / Down or wheel to scroll   Q back",1.f,quiet);
     }
 
     void paint_graph(SDL_Renderer* canvas,NodusHeadlessGraph* graph) {
@@ -5732,7 +5809,7 @@ private:
         }
         if (at_slime()) {
             const auto& map=*scene_.map_machine;
-            text_at(canvas,719,545,"SLIME MANAGED DT",1.25f,quiet);
+            text_at(canvas,719,545,"DT SYSTEM",1.25f,quiet);
             text_at(canvas,719,570,"[ / ]  Window   "+map.slime_readout("dt_window"),1.f,ink);
             text_at(canvas,719,589,"J / K  Step cap "+map.slime_readout("dt_max_step"),1.f,ink);
             text_at(canvas,719,608,"Next "+map.slime_readout("dt_proposed")+"   "+map.slime_readout("dt_substeps")+" substeps",1.f,quiet);
@@ -5741,7 +5818,7 @@ private:
                 "Space   "+map.slime_readout("run"),1.f,slime_command_refused_ ? amber : ink);
         }
         text_at(canvas,24,680,tower_ ? "Click a table or use Up/Down     PgUp/PgDn moves between canvases" :
-                "Click a table or use Up/Down    PgUp/PgDn Canvas    S Slime Core",1.f,quiet);
+                "Click a table or use Up/Down    PgUp/PgDn Canvas    S DT System",1.f,quiet);
     }
 
     void paint_trace(SDL_Renderer* canvas) {
@@ -5806,6 +5883,39 @@ private:
                     collect(child,depth==0 ? desc.label : title+" / "+desc.label,depth+1);
         }
     }
+    void paint_rooms(SDL_Renderer* canvas) {
+        constexpr SDL_Color ink{227,241,247,255}, quiet{164,204,221,255};
+        const auto& map=*scene_.map_machine;
+        const auto rooms=map.room_clocks();
+        text_at(canvas,24,104,"ROOM CLOCKS",1.65f,ink);
+        text_at(canvas,24,137,"ROOM",1.f,quiet);
+        text_at(canvas,380,137,"HOPS",1.f,quiet);
+        text_at(canvas,490,137,"RATE",1.f,quiet);
+        text_at(canvas,620,137,"ELAPSED",1.f,quiet);
+        constexpr int visible=17;
+        const auto first=std::clamp(selected_room_-visible+1,0,std::max(0,int(rooms.size())-visible));
+        for (int index=first;index<int(rooms.size()) && index<first+visible;++index) {
+            const auto& room=rooms[index];
+            const auto y=166.f+26.f*(index-first);
+            if (index==selected_room_) box(canvas,18,y-5,726,24,{39,85,103,255});
+            text_at(canvas,24,y,trim(room.room,39),1.f,ink);
+            text_at(canvas,380,y,room.distance<0 ? "-" : std::to_string(room.distance),1.f,quiet);
+            std::ostringstream reading;
+            reading << std::fixed << std::setprecision(3) << room.effective_rate << "x";
+            text_at(canvas,490,y,reading.str(),1.f,ink);
+            reading.str("");
+            reading << std::fixed << std::setprecision(1) << room.seconds << " s";
+            text_at(canvas,620,y,reading.str(),1.f,quiet);
+        }
+        text_at(canvas,760,160,"P  DISTANCE PRIORITY",1.f,quiet);
+        text_at(canvas,760,186,map.room_priority_enabled()?"ON":"OFF",1.f,ink);
+        text_at(canvas,760,235,"SPACE  SLIME SCHEDULE",1.f,quiet);
+        text_at(canvas,760,261,map.room_scheduling_enabled()?"ROOM CLOCK":"CONTINUOUS",1.f,ink);
+        text_at(canvas,760,310,"- / + CARD GATE",1.f,quiet);
+        text_at(canvas,760,336,"1 / "+std::to_string(map.room_gate_ratio()),1.f,ink);
+        text_at(canvas,24,657,"UP/DOWN SELECT     [ / ] ROOM RATE     C TABLES",1.f,quiet);
+    }
+
     void paint() {
         const auto& item=canvases_[selected_];
         auto* renderer=sheet_.canvas();
@@ -5823,13 +5933,15 @@ private:
             text_at(renderer,18,36,std::string(table.label)+"   "+name+"   1 / "+std::to_string(int64_t(skip)+1),
                     1.f,{227,241,247,255});
         }
-        text_at(renderer,18,60,"PgUp/PgDn Canvas  Up/Down Table  0-4 Mode  -/+ Cadence  R Rows",
+        text_at(renderer,18,60,"PgUp/PgDn Canvas  Up/Down Table  0-4 Mode  -/+ Cadence  R Rows  C Rooms",
                 1.f,{164,204,221,255});
         text_at(renderer,768,22,std::to_string(selected_+1)+"/"+std::to_string(canvases_.size()),1.5f,{227,241,247,255});
         text_at(renderer,898,22,"PREV  NEXT",1.25f,{227,241,247,255});
         if (analysis_!=Analysis::none || trace_ || edge_list_) {
             box(renderer,0,52,1024,668,{18,31,40,255});
             if (analysis_==Analysis::graph) paint_graph(renderer,item.graph);
+            else if (analysis_==Analysis::quartz) paint_quartz(renderer);
+            else if (analysis_==Analysis::rooms) paint_rooms(renderer);
             else paint_trace(renderer);
             analysis_buttons(renderer);
             sheet_.upload();
@@ -10133,7 +10245,8 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
     if (matrix->sources()>VideoMatrix::slime_feed) {
         const auto aim_slime=[&](std::string_view action,int steps) {
             const auto control=std::ranges::find_if(scene.face_controls,[&](const auto& part) {
-                return part.machine=="nodus.studio.slime.panel" && part.action==action;
+                return (part.machine=="nodus.studio.slime.panel" || part.machine=="nodus.studio.dt.panel") &&
+                    part.action==action;
             });
             if (control==scene.face_controls.end()) throw std::runtime_error("Missing Slime Core faceplate control");
             scene.place_for_verification(control->center+control->normal*.43);
@@ -10156,7 +10269,7 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
                 throw std::runtime_error("Cannot reach "+part.label+" on the Slime faceplate");
         }
         const auto has_timing_knobs=std::ranges::any_of(scene.face_controls,[](const auto& part) {
-            return part.machine=="nodus.studio.slime.panel" && part.action=="dt_window";
+            return part.machine=="nodus.studio.dt.panel" && part.action=="dt_window";
         });
         if (has_timing_knobs) {
             for (const auto* action : {"dt_window","dt_max_step"}) {
@@ -10168,7 +10281,7 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             }
             report << "Both physical timing knobs changed and restored their dt board parameters.\n";
             if (std::ranges::any_of(scene.face_controls,[](const auto& part) {
-                return part.machine=="nodus.studio.slime.panel" && part.action=="dt_delay";
+                return part.machine=="nodus.studio.dt.panel" && part.action=="dt_delay";
             })) {
                 const auto start=map.slime_readout("dt_delay");
                 aim_slime("dt_delay",2);
@@ -10181,6 +10294,25 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         aim_slime("initial_x",1);
         aim_slime("reset",0);
         map.verify_slime(report,aim_slime);
+        auto* local=map.dt_video_matrix();
+        const auto mixer_knob=std::ranges::find_if(scene.face_controls,[](const auto& part) {
+            return part.machine=="nodus.studio.video.dt_matrix" && part.action=="dt_output_source";
+        });
+        if (!local || mixer_knob==scene.face_controls.end() || local->source_label(0)!="Slime")
+            throw std::runtime_error("Missing the DT rack's video mixer and default Slime feed");
+        scene.place_for_verification(mixer_knob->center+mixer_knob->normal*.43);
+        const auto mixer_heading=unit(mixer_knob->center-scene.walking().eye());
+        const auto& mixer_walk=scene.walking();
+        scene.look((std::atan2(mixer_heading[2],mixer_heading[0])-mixer_walk.yaw)/mixer_walk.sensitivity,
+                   (mixer_walk.pitch-std::asin(mixer_heading[1]))/mixer_walk.sensitivity);
+        if (scene.aimed_face_control()!=&*mixer_knob || !scene.use_face_control(1))
+            throw std::runtime_error("Cannot turn the DT video mixer's physical selector");
+        for (int tick=0;tick<8 && local->source_label(0)!="Aux";++tick) map.idle(0.);
+        if (local->source_label(0)!="Aux" || !scene.use_face_control(-1))
+            throw std::runtime_error("The DT mixer did not select Aux and return to Slime");
+        for (int tick=0;tick<8 && local->source_label(0)!="Slime";++tick) map.idle(0.);
+        if (local->source_label(0)!="Slime") throw std::runtime_error("The DT mixer did not return to Slime");
+        report << "Turned the DT rack mixer to Aux and back before feeding Slime into the house mixer.\n";
         select(0,VideoMatrix::slime_feed);
         select(1,VideoMatrix::slime_feed);
         std::uint64_t last{};
@@ -10477,6 +10609,14 @@ void verify_light_profiles(Scene& scene, Renderer& renderer, const std::filesyst
     const auto close = [](double a,double b) { return std::abs(a-b) < 1e-9; };
     if (!scene.light_profile_screen || map.light_mix_display().rows.size() < 3)
         throw std::runtime_error("Missing Light's installed profile LCD or source list");
+    std::vector<double> falloff;
+    falloff.reserve(scene.lights.size());
+    for (const auto& light:scene.lights) {
+        const auto value=map.light_mix(light.profile,light.group).falloff;
+        if (!close(value,light.profile.starts_with("led-lens-") ? 6. : 2.))
+            throw std::runtime_error("Light device started with the wrong profile falloff");
+        falloff.push_back(value);
+    }
     run("source_select",1);
     run("source_adjust",2);
     auto display = map.light_mix_display();
@@ -10493,19 +10633,20 @@ void verify_light_profiles(Scene& scene, Renderer& renderer, const std::filesyst
     }
     run("source_group",0);
     run("source_all",0);
-    run("source_falloff",4);
+    run("source_falloff",-4);
     display = map.light_mix_display();
     if (!display.all || !display.grouped || !display.priority)
         throw std::runtime_error("Light profile panel did not retain the group and All controls");
-    for (const auto& light : scene.lights) {
-        if (!close(map.light_mix(light.profile,light.group).falloff,2.4))
+    for (std::size_t index=0;index<scene.lights.size();++index) {
+        const auto& light=scene.lights[index];
+        if (!close(map.light_mix(light.profile,light.group).falloff,falloff[index]-.4))
             throw std::runtime_error("Light's All falloff missed a registered source");
     }
     renderer.draw(480,270,true,0.);
     std::ofstream report(receipt);
     report << "Light LCD on the placed control panel shows " << display.rows.size() << " source groups.\n"
            << "Faceplate Select, Adjust, Priority, Group, All and Falloff reached the Light board across its DB-25.\n"
-           << "Selected-profile adjustment stayed local. All changed each light's falloff from 2.0 to 2.4.\n";
+           << "Selected-profile adjustment stayed local. All lowered each light's existing falloff by 0.4.\n";
 }
 
 void verify_route_trace(Scene& scene,const std::filesystem::path& receipt) {
@@ -10639,8 +10780,15 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
     page.trace();
     page.visual();
 
+    page.quartz();
+    page.quartz();
     const bool slime_timing=page.find_slime();
     if (slime_timing) {
+        if (!scene.map_machine->dt_local_clock() ||
+            std::ranges::none_of(scene.timing_crystals,[](const auto& crystal) {
+                return crystal.board.ends_with("/dt-system.main");
+            }))
+            throw std::runtime_error("The House Clock could not find the DT System's fitted crystal");
         auto& map=*scene.map_machine;
         const auto original_mode=page.selected_execution_mode();
         const auto original_dt=map.slime_readout("dt_window");
@@ -10699,6 +10847,85 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
               "opened through Game Events and displayed live table wall time and retained field bytes.\n";
     report << "Aimed at the vestibule clock. Opened the live house Nodus graph and "
            << page.canvas_count()-1 << " nested canvases. Changed and restored a root table's mode and cadence.\n";
+}
+
+void verify_room_clock_render(Scene& scene,Renderer& renderer,const std::filesystem::path& receipt) {
+    auto& map=*scene.map_machine;
+    std::ofstream report(receipt);
+    map.verify_room_timing(report);
+    const PhongView camera{{0.,0.,0.},{0.,0.,1.},60.,1.,0.};
+    Light sample;
+    sample.color={1.,1.,1.};
+    sample.intensity=.1;
+    sample.position={8.,0.,3.};
+    if (!ViewRack::light_intersects_view(sample,{1.,0.,2.},camera,.001,.055,12.) ||
+        ViewRack::light_intersects_view(sample,{1.,0.,6.},camera,.001,.055,12.))
+        throw std::runtime_error("Light falloff did not change the cone influence test");
+    sample.position={0.,0.,-8.};
+    if (ViewRack::light_intersects_view(sample,{1.,0.,6.},camera,.001,.055,12.))
+        throw std::runtime_error("Light influence behind the camera entered the view");
+    report << "The same light crossed the view-cone threshold as its device falloff changed.\n";
+    auto* views=map.views();
+    auto moving_camera=camera;
+    auto walking_view=scene.view_pose();
+    std::array sources{sample,sample};
+    sources[0].position={0.,0.,3.};
+    const std::array settings{LightMixValue{1.,0.,6.},LightMixValue{1.,0.,6.}};
+    for (int turn=0;turn<16;++turn) {
+        (void)views->live_light_mask(sources,settings,moving_camera,.055,175.);
+        (void)views->update(walking_view,scene.fov,1.,0.,scene.lights.size());
+        map.idle(0.);
+        moving_camera.eye[0]+=.005;
+        walking_view.eye[0]+=.005;
+    }
+    if (!std::ranges::equal(views->live_light_mask(sources,settings,moving_camera,.055,175.),std::array{1.,0.}))
+        throw std::runtime_error("The moving Camera did not receive the Geometry Filter's light mask");
+    report << "Camera and Geometry Filter exchanged the influence mask while the view kept moving.\n";
+
+    constexpr int width=640,height=360,frames=12,groups=2;
+    struct Timing { double frame,render; };
+    std::array<std::vector<Timing>,2> readings;
+    std::array<std::uint64_t,2> steps{};
+    renderer.hold_profile_digits=true;
+    if (map.room_scheduling_enabled()) map.toggle_room_scheduling();
+    if (map.room_priority_enabled()) map.toggle_room_priority();
+    for (int group=0;group<groups;++group) {
+        for (int leg=0;leg<2;++leg) {
+            const int priority=(group+leg)%2;
+            if (map.room_priority_enabled()!=bool(priority)) map.toggle_room_priority();
+            if (map.room_scheduling_enabled()!=bool(priority)) map.toggle_room_scheduling();
+            for (int n=0;n<3;++n) {
+                map.idle(1./120.);
+                renderer.draw(width,height,false,0.,0,true,true,false);
+                glFinish();
+            }
+            const auto started=map.scheduled_toy_steps();
+            for (int n=0;n<frames;++n) {
+                const auto start=SDL_GetTicksNS();
+                map.idle(1./120.);
+                const auto draw=SDL_GetTicksNS();
+                renderer.draw(width,height,false,0.,0,true,true,false);
+                glFinish();
+                const auto end=SDL_GetTicksNS();
+                readings[priority].push_back({double(end-start)*1e-6,double(end-draw)*1e-6});
+            }
+            steps[priority]+=map.scheduled_toy_steps()-started;
+        }
+    }
+    if (map.room_scheduling_enabled()) map.toggle_room_scheduling();
+    if (map.room_priority_enabled()) map.toggle_room_priority();
+    for (int setting=0;setting<2;++setting) {
+        const auto median=[&](auto member) {
+            std::vector<double> values;
+            for (const auto& sample:readings[setting]) values.push_back(sample.*member);
+            std::ranges::sort(values);
+            return (values[values.size()/2]+values[(values.size()-1)/2])*.5;
+        };
+        report << (setting ? "Map-distance scheduling" : "Continuous toy") << ", "
+               << readings[setting].size() << " frames, " << steps[setting] << " Slime windows, "
+               << std::fixed << std::setprecision(2) << median(&Timing::frame) << " ms frame median, "
+               << median(&Timing::render) << " ms draw-to-GPU-completion median.\n";
+    }
 }
 
 void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
@@ -13156,7 +13383,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                         house_clock.reset();
                         capture(true);
-                    } else if (e.key.scancode == SDL_SCANCODE_PAGEUP) house_clock->select(-1);
+                    } else if (house_clock->room_key(e.key.scancode)) {}
+                    else if (e.key.scancode == SDL_SCANCODE_PAGEUP) house_clock->select(-1);
                     else if (e.key.scancode == SDL_SCANCODE_PAGEDOWN) house_clock->select(1);
                     else if (e.key.scancode == SDL_SCANCODE_UP) house_clock->table(-1);
                     else if (e.key.scancode == SDL_SCANCODE_DOWN) house_clock->table(1);
@@ -13169,6 +13397,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                         house_clock->cadence(1);
                     else if (e.key.scancode == SDL_SCANCODE_R) house_clock->rows();
                     else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_V) house_clock->visual();
+                    else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_Q) house_clock->quartz();
                     else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_S) house_clock->find_slime();
                     else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_SPACE) house_clock->slime_command("run",0);
                     else if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_PERIOD) house_clock->slime_command("step",0);
@@ -13501,7 +13730,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (aimed && aimed->machine=="nodus.studio.vcr" && scene.map_machine)
             if (const auto* matrix=scene.map_machine->video_matrix(); matrix && matrix->recorder())
                 title="Marble Studio | Lab VCR · "+aimed->label+" · "+matrix->recorder()->status();
-        if (aimed && aimed->machine=="nodus.studio.slime.panel" && scene.map_machine) {
+        if (aimed && (aimed->machine=="nodus.studio.slime.panel" || aimed->machine=="nodus.studio.dt.panel") &&
+            scene.map_machine) {
             const auto value=scene.map_machine->slime_readout(aimed->action);
             if (!value.empty())
                 title="Marble Studio | Slime Core · "+aimed->label+" · "+value+
@@ -14015,6 +14245,10 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             }
             if (std::getenv("NODUS_VERIFY_HOUSE_CLOCK")) {
                 studio::verify_house_clock(scene,receipt);
+                return 0;
+            }
+            if (std::getenv("NODUS_VERIFY_ROOM_TIMING")) {
+                studio::verify_room_clock_render(scene,renderer,receipt);
                 return 0;
             }
             if (std::getenv("NODUS_VERIFY_GENERATOR")) {

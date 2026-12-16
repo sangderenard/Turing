@@ -206,6 +206,7 @@ void VideoRecorder::finish(bool wait) {
 
 namespace {
 constexpr char video_matrix_tool[] = "nodus.studio.video.matrix";
+constexpr char dt_matrix_tool[] = "nodus.studio.video.dt_matrix";
 constexpr const char* video_inputs[]{"player_video","studio_video","map_video","slime_video"};
 constexpr const char* video_outputs[]{"shell_video","projector_video","tv_video"};
 constexpr const char* video_routes[]{"shell_source","projector_source","tv_source"};
@@ -216,7 +217,7 @@ constexpr NodusHeadlessFifoConfig selector_fifo{sizeof(int64_t),4,0,-1,2,0,0};
 
 struct VideoMatrix::Switch final : FiberTool {
     explicit Switch(VideoMatrix& matrix) : matrix_(matrix) {}
-    const char* id_cstr() const noexcept override { return video_matrix_tool; }
+    const char* id_cstr() const noexcept override { return matrix_.dt_relay_ ? dt_matrix_tool : video_matrix_tool; }
     const char* name_cstr() const noexcept override { return "Video matrix switch"; }
     int32_t row_port_count() const override { return matrix_.sources_+2*matrix_.sink_count_; }
     ToolRowPort row_port(int32_t pin) const override {
@@ -242,7 +243,7 @@ struct VideoMatrix::Switch final : FiberTool {
                     context.succeeded = false;
                     return;
                 }
-                if (feed==slime_feed && frame.sequence<=matrix_.slime_mixer_connected_after_) continue;
+                if (feed==slime_feed && frame.sequence && frame.sequence<=matrix_.slime_mixer_connected_after_) continue;
                 matrix_.inputs_[feed] = frame;
             }
         }
@@ -258,7 +259,8 @@ struct VideoMatrix::Switch final : FiberTool {
             }
             if (sink == VideoMatrix::tv_sink && !matrix_.tv_connected_) continue;
             const auto source = matrix_.selected(sink);
-            const auto frame = source < sources ? matrix_.inputs_.at(source) : VideoFrame{};
+            auto frame = source < sources ? matrix_.inputs_.at(source) : VideoFrame{};
+            if (matrix_.dt_relay_) frame.feed=slime_feed;
             if (frame.sequence == matrix_.delivered_[sink] && source == matrix_.routes_[sink]) continue;
             if (ports.can_publish(ports.host,sink+sources,1) && ports.publish(ports.host,sink+sources,&frame,sizeof(frame))) {
                 matrix_.routes_[sink] = source;
@@ -270,29 +272,33 @@ struct VideoMatrix::Switch final : FiberTool {
 };
 
 VideoMatrix::~VideoMatrix() {
-    if (registered_) tool_registry_global().unregister_tool(video_matrix_tool);
+    if (registered_) tool_registry_global().unregister_tool(dt_relay_ ? dt_matrix_tool : video_matrix_tool);
 }
 
 void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadlessGraph*,max_sources>& buffers,
-                       const std::array<int,max_sources>& holders,const std::array<int,max_sources>& rows,int slots,bool tv) {
+                       const std::array<int,max_sources>& holders,const std::array<int,max_sources>& rows,
+                       int slots,bool tv,bool dt_relay) {
     canvas_ = canvas;
-    sink_count_ = tv ? 3 : 2;
+    dt_relay_ = dt_relay;
+    sink_count_ = dt_relay_ ? 1 : tv ? 3 : 2;
     sources_ = buffers[slime_feed] ? max_sources : buffers[map_console_feed] ? 3 : 2;
     if (std::any_of(buffers.begin(),buffers.begin()+sources_,[](auto* buffer) { return !buffer; }))
         throw std::runtime_error("Missing intermediate video matrix input");
-    registered_ = tool_registry_global().register_tool({video_matrix_tool,"Video matrix switch",ToolCaps::None,{},
+    const auto* tool=dt_relay_ ? dt_matrix_tool : video_matrix_tool;
+    registered_ = tool_registry_global().register_tool({tool,"Video matrix switch",ToolCaps::None,{},
         [this] { return row(new Switch(*this)); }});
     const auto table = module(canvas_,"Video matrix board");
     constexpr auto schema = "nodus.table-class.v1\nclass VideoMatrix\nfield shell_source int64 1\n"
                             "field projector_source int64 1\nfield tv_source int64 1\n";
-    const auto chip = table < 0 ? -1 : nodus_headless_bind_plugin_tool(canvas_,table,video_matrix_tool);
-    if (!registered_ || chip < 0 || !nodus_headless_set_module_class(canvas_,table,schema))
+    const auto chip = table < 0 ? -1 : nodus_headless_bind_plugin_tool(canvas_,table,tool);
+    constexpr auto relay_schema="nodus.table-class.v1\nclass DtVideoMatrix\nfield dt_output_source int64 1\n";
+    if (!registered_ || chip < 0 || !nodus_headless_set_module_class(canvas_,table,dt_relay_ ? relay_schema : schema))
         throw std::runtime_error("Cannot mount the video matrix board");
     for (int sink=0; sink<sink_count_; ++sink) {
         uint64_t count{};
         const char* type{};
         selection_[sink] = static_cast<int64_t*>(nodus_headless_module_object_field(
-            canvas_,table,video_routes[sink],&count,&type));
+            canvas_,table,dt_relay_ ? "dt_output_source" : video_routes[sink],&count,&type));
         if (!selection_[sink] || count != 1 || !type || std::string_view(type) != "int64")
             throw std::runtime_error("Missing video matrix selector");
     }
@@ -339,6 +345,7 @@ bool VideoMatrix::select(int sink,int steps) {
 std::string_view VideoMatrix::source_label(int sink) const {
     const auto index = selected(sink);
     if (index == sources_) return sink == projector_sink ? "Blueprint" : "Off";
+    if (dt_relay_) return index==0 ? "Slime" : "Aux";
     constexpr std::string_view labels[]{"Player","Studio","Map","Slime"};
     return labels[index];
 }
@@ -349,7 +356,7 @@ bool VideoMatrix::publish(VideoFrame frame) {
             nodus_headless_canvas_port_publish(map_console_,"console_frame",&frame,sizeof(frame));
     if (frame.feed == slime_feed) {
         if (!slime_routed() ||
-            !nodus_headless_canvas_port_publish(slime_rack_,"slime_frame",&frame,sizeof(frame)))
+            !nodus_headless_canvas_port_publish(slime_producer_,"slime_frame",&frame,sizeof(frame)))
             return false;
         slime_published_=frame.sequence;
         return true;
@@ -396,10 +403,12 @@ bool VideoMatrix::seat_map_dvi(bool seated) {
     }
     return true;
 }
-void VideoMatrix::attach_slime_dvi(NodusHeadlessGraph* rack, GP_CanvasEdgeDesc source,
-                                    int matrix_holder, int matrix_row) {
-    slime_rack_ = rack;
-    slime_edge_ = {source.a_module,source.a_contact_idx,matrix_holder,port(matrix_row,slime_input_contact_)};
+void VideoMatrix::attach_slime_dvi(NodusHeadlessGraph* graph,GP_CanvasEdgeDesc edge,
+                                    NodusHeadlessGraph* producer,const VideoMatrix& relay) {
+    slime_rack_ = graph;
+    slime_producer_ = producer;
+    slime_relay_ = &relay;
+    slime_edge_ = edge;
     seat_slime_dvi(true);
 }
 
@@ -426,8 +435,8 @@ bool VideoMatrix::seat_slime_dvi(bool seated) {
 
 bool VideoMatrix::needs_feed(int feed) const {
     if (feed==slime_feed) {
+        if (!slime_dvi_seated() || (slime_relay_ && slime_relay_->selected(shell_sink)!=0)) return false;
         if (vcr_connected_ && vcr_->active()) return true;
-        if (!slime_dvi_seated()) return false;
     }
     for (int sink=0;sink<sink_count_;++sink)
         if ((sink!=tv_sink || tv_connected_) && selected(sink)==feed) return true;
@@ -539,9 +548,11 @@ void VideoMatrix::receive() {
 bool VideoMatrix::retains(VideoFrame frame) const {
     const auto same = [frame](VideoFrame current) { return current.sequence == frame.sequence; };
     const bool mixer_pending=(frame.feed!=slime_feed ||
-        (slime_dvi_seated() && frame.sequence>slime_mixer_connected_after_)) &&
+        (slime_dvi_seated() && (!slime_relay_ || slime_relay_->selected(shell_sink)==0) &&
+         frame.sequence>slime_mixer_connected_after_)) &&
         inputs_.at(frame.feed).sequence<=frame.sequence;
-    const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && vcr_seen_<frame.sequence;
+    const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && slime_dvi_seated() &&
+        (!slime_relay_ || slime_relay_->selected(shell_sink)==0) && vcr_seen_<frame.sequence;
     return frame.sequence && (mixer_pending || vcr_pending ||
         same(vcr_frame_) || std::any_of(outputs_.begin(),outputs_.end(),same) ||
         std::find(delivered_.begin(),delivered_.end(),frame.sequence) != delivered_.end());

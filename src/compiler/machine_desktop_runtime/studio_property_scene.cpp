@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 namespace studio {
 Vec operator+(const Vec& a, const Vec& b) { return {a[0]+b[0], a[1]+b[1], a[2]+b[2]}; }
@@ -668,6 +669,11 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             row >> stock.mail >> stock.catalogue;
             if (!row || stock.mail >= inventory_parts.size() || !inventory_parts[stock.mail].output_bin)
                 throw std::runtime_error("Invalid office mail tray");
+        }
+        else if (key == "timing_crystal") {
+            auto& crystal=timing_crystals.emplace_back();
+            if (!(row >> std::quoted(crystal.board) >> std::quoted(crystal.reference) >> std::quoted(crystal.frequency)))
+                throw std::runtime_error("Invalid fitted timing crystal");
         }
         else if (key == "office_tower") {
             if (!(row >> office_tower.emplace())) throw std::runtime_error("Invalid office CPU tower placement");
@@ -1367,6 +1373,12 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
                     map_machine->restore_saved_card_slot(item);
                 }
             }
+            for (const auto& product:map_machine->default_structure_cards(folder)) {
+                const auto item=inventory_parts.size();
+                map_machine->stage_saved_card(product);
+                refresh_programmed_pickup();
+                map_machine->restore_saved_card_slot(item);
+            }
             load_portable_items();
             restore_construction();
             sync_shoring();
@@ -1754,7 +1766,11 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
         const auto* matrix=map_machine->video_matrix();
         return matrix && matrix->recorder() && matrix->recorder()->control(control.action,steps);
     }
-    if (control.machine == "nodus.studio.slime.panel") return map_machine->slime_control(control.action,steps);
+    if (control.machine=="nodus.studio.dt.panel" && !map_machine->dt_local_clock()) return false;
+    if (control.machine=="nodus.studio.slime.panel" || control.machine=="nodus.studio.dt.panel")
+        return map_machine->slime_control(control.action,steps);
+    if (control.machine=="nodus.studio.video.dt_matrix" && map_machine->dt_video_matrix())
+        return map_machine->dt_video_matrix()->select(VideoMatrix::shell_sink,steps);
     if (control.machine == "nodus.studio.video.matrix" && map_machine->video_matrix()) {
         const auto sink = control.action == "shell_source" ? VideoMatrix::shell_sink :
             control.action == "tv_source" ? VideoMatrix::tv_sink : VideoMatrix::projector_sink;
@@ -2115,7 +2131,7 @@ void Scene::refresh_programmed_pickup() {
     if (!offer) return;
     const auto& profile = inventory_parts.at(offer->part);
     InventoryPart part;
-    part.identity = profile.identity + "/job/" + std::to_string(offer->job);
+    part.identity = profile.identity + (offer->factory ? "/factory/"+offer->board : "/job/"+std::to_string(offer->job));
     part.label = offer->label.ends_with(" chip") ? offer->label : offer->label + " chip";
     part.pose = -1;
     part.output_item = true;
@@ -4767,21 +4783,32 @@ bool Scene::step_pond_terrain(double elapsed) {
     }
     double utilization=(head*9810.+overburden)/terrain.strength;
     std::array<double,3> integrity{};
-    if (map_machine->socket_card_outputs(pond_structure_cards[0],
-          std::array{0.,head*9810.,overburden,terrain.strength,1.-terrain.damage},integrity))
-        utilization=integrity[2];
+    const bool analyze=map_machine->take_desk_structure_turn(false);
+    const bool evaluate_breakage=map_machine->take_desk_structure_turn(true);
+    if (!map_machine->socket_card_active(pond_structure_cards[0])) {
+        terrain.ground_utilization.reset();
+        terrain.shell_utilization.reset();
+    } else if (analyze && map_machine->socket_card_outputs(pond_structure_cards[0],
+               std::array{0.,head*9810.,overburden,terrain.strength,1.-terrain.damage},integrity)) {
+        terrain.ground_utilization=integrity[2];
+    }
+    utilization=terrain.ground_utilization.value_or(utilization);
+    if (map_machine->socket_card_active(pond_structure_cards[1])) terrain.structural_elapsed+=soil_dt;
+    else terrain.structural_elapsed=0.;
+    const auto damage_window=evaluate_breakage ? std::exchange(terrain.structural_elapsed,0.) : 0.;
     std::array<double,2> breakage{};
-    if (map_machine->socket_card_outputs(pond_structure_cards[1],
-          std::array{utilization,terrain.damage,soil_dt,6.},breakage))
+    if (damage_window>0. && map_machine->socket_card_outputs(pond_structure_cards[1],
+          std::array{utilization,terrain.damage,damage_window,6.},breakage))
         terrain.damage=std::clamp(breakage[0],terrain.damage,1.);
 
     if (terrain.aquarium && terrain.aquarium->installed && terrain.shell_damage<1.) {
         const auto& aquarium=*terrain.aquarium;
         const auto load=std::max(0.,surface-aquarium.clearance[0][0][1])*9810.;
-        if (map_machine->socket_card_outputs(pond_structure_cards[0],
-              std::array{0.,load,overburden,aquarium.allowable,1.-terrain.shell_damage},integrity) &&
-            map_machine->socket_card_outputs(pond_structure_cards[1],
-              std::array{integrity[2],terrain.shell_damage,soil_dt,8.},breakage)) {
+        if (analyze && map_machine->socket_card_outputs(pond_structure_cards[0],
+              std::array{0.,load,overburden,aquarium.allowable,1.-terrain.shell_damage},integrity))
+            terrain.shell_utilization=integrity[2];
+        if (terrain.shell_utilization && damage_window>0. && map_machine->socket_card_outputs(pond_structure_cards[1],
+              std::array{*terrain.shell_utilization,terrain.shell_damage,damage_window,8.},breakage)) {
             terrain.shell_damage=std::clamp(breakage[0],terrain.shell_damage,1.);
             if (terrain.shell_damage>=1.) {
                 frame.sealed={};
@@ -6267,14 +6294,14 @@ bool Scene::save_inventory_custody() const {
         entry.revision=part.fabrication_key;
         entry.bin=identity_at(part.pickup_bin);
         if (const auto* chip=map_machine->programmed_chip(item)) {
-            entry.kind="chip";
+            entry.kind=chip->factory ? "factory-chip" : "chip";
             entry.board=chip->board;
             entry.profile=inventory_parts.at(chip->part).identity;
             entry.job=chip->job;
             entry.site=chip->site;
             entry.in_programmer=map_machine->programmed_chip_in_socket(chip->site)==item;
-            entry.receipt=custody_relative(drive,chip->receipt).generic_string();
-            if (entry.receipt.empty()) throw std::runtime_error("Saved chip receipt is outside the Fabricator drive");
+            entry.receipt=custody_relative(chip->factory ? folder : drive,chip->receipt).generic_string();
+            if (entry.receipt.empty()) throw std::runtime_error("Saved chip receipt is outside its asset root");
         } else if (!part.paper_document.empty()) {
             entry.kind="paper";
             entry.paper=custody_relative(folder,part.paper_document).generic_string();
@@ -6396,12 +6423,13 @@ bool Scene::restore_inventory_custody() {
                 throw std::runtime_error("Invalid saved paper serial");
             paper_serial=std::max(paper_serial,serial);
             map_machine->register_paper_pickup(index);
-        } else if (entry.kind=="chip") {
+        } else if (entry.kind=="chip" || entry.kind=="factory-chip") {
+            const bool factory=entry.kind=="factory-chip";
             const auto profile=profiles.at(entry.profile);
-            const auto expected=entry.profile+"/job/"+std::to_string(entry.job);
+            const auto expected=entry.profile+(factory ? "/factory/"+entry.board : "/job/"+std::to_string(entry.job));
             if (part.identity!=expected) throw std::runtime_error("Saved firmware identity does not match its programmer");
             map_machine->register_restored_programmed_card({entry.job,entry.site,profile,entry.label,entry.board,
-                custody_asset(drive,entry.receipt)},index,entry.in_programmer);
+                custody_asset(factory ? folder : drive,entry.receipt),factory},index,entry.in_programmer);
             if (std::ranges::find(state.at("installed"),static_cast<int64_t>(index+1))!=state.at("installed").end())
                 map_machine->restore_saved_card_slot(index);
         } else if (entry.kind=="parcel") {

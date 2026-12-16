@@ -12,18 +12,20 @@
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <numbers>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace studio {
 namespace {
 constexpr const char* names[]{"nodus.studio.geometry.bounds", "nodus.studio.geometry.pose",
                              "nodus.studio.geometry.camera", "nodus.studio.geometry.filter",
                              "nodus.studio.geometry.emissive_input", "nodus.studio.geometry.emissive_output"};
-constexpr std::array<int,6> board_ports{2,2,10,11,1,1};
+constexpr std::array<int,6> board_ports{2,2,10,12,1,1};
 constexpr std::size_t emissive_batch = 512;
 constexpr std::array<const char*,6> importance_fields{
     "delta_x","delta_y","delta_z","light_radius","viewer_radius","overlap_margin_m2"};
@@ -132,13 +134,13 @@ public:
     void render(RenderContext&) override {}
     int32_t row_port_count() const override { return board_ports[kind_]; }
     ToolRowPort row_port(int32_t pin) const override {
-        static constexpr const char* ports[][11]{{"bounds","backup"},{"pose","override"},
+        static constexpr const char* ports[][12]{{"bounds","backup"},{"pose","override"},
             {"view","plan","backup","phong","head_pose","groups","shadow_views","shadow_masks","importance","phong_importance"},
             {"bounds","pose","view","plan","override","emissive_result","emissive_view",
-             "group_mask","shadow_views","shadow_masks","importance"},
+             "group_mask","shadow_views","shadow_masks","importance","room_proximity"},
             {"emissive_view"},{"emissive_result"}};
         const bool input = (kind_ == 1 && pin == 1) || (kind_ == 2 && (pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8)) ||
-                           (kind_ == 3 && (pin < 3 || pin == 5 || pin == 7 || pin == 8)) || kind_ == 4;
+                           (kind_ == 3 && (pin < 3 || pin == 5 || pin == 7 || pin == 8 || pin == 11)) || kind_ == 4;
         return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .1f+.8f*pin/board_ports[kind_],
                 ports[kind_][pin], 8};
     }
@@ -184,6 +186,38 @@ constexpr double shadow_packet = -1.;
 constexpr double layout_packet = -2.;
 constexpr double rendered_poses_packet = -3.;
 constexpr double group_packet = -4.;
+constexpr double light_influence_packet = -6.;
+constexpr double view_with_light_packet = -7.;
+constexpr double light_influence_threshold = 1e-5;
+constexpr std::size_t light_view_header = 10;
+
+bool publish_view(const ToolRowPortAccess& ports,int pin,std::span<const double> view,
+                  std::vector<double>& light) {
+    if (light.empty()) return !view.empty() && publish(ports,pin,view);
+    if (view.empty()) {
+        if (!publish(ports,pin,light)) return false;
+    } else {
+        std::vector<double> packet(view.begin(),view.end());
+        packet.insert(packet.end(),light.begin(),light.end());
+        packet.insert(packet.end(),{double(view.size()),view_with_light_packet});
+        if (!publish(ports,pin,packet)) return false;
+    }
+    light.clear();
+    return true;
+}
+
+std::vector<double> split_light_view(std::vector<double>& view) {
+    if (view.back()==light_influence_packet) return std::exchange(view,{});
+    if (view.back()!=view_with_light_packet) return {};
+    if (view.size()<5) throw std::runtime_error("Incomplete camera and light packet");
+    const auto width=view[view.size()-2];
+    if (width<1. || width>double(view.size()-4) || width!=std::floor(width) ||
+        view[view.size()-3]!=light_influence_packet)
+        throw std::runtime_error("Invalid camera and light packet");
+    std::vector<double> light(view.begin()+std::size_t(width),view.end()-2);
+    view.resize(std::size_t(width));
+    return light;
+}
 
 class VisibilityChip {
 public:
@@ -376,9 +410,16 @@ struct ViewRack::Circuit {
     bool filtered_shadow{};
     uint64_t filter_groups{}, view_groups{};
     std::vector<double> shadow_input;
+    std::vector<double> light_key,light_request,light_reply,light_mask;
+    uint64_t light_serial{},light_received{},light_first_current{};
 
     NodusHeadlessGraph* camera{};
     NodusHeadlessGraph* geometry_filter{};
+    BlueprintMachine::Endpoint filter_endpoint;
+    int filter_row{-1};
+    std::vector<double> room_proximity;
+    std::vector<int> group_rooms;
+    std::map<std::string,std::string,std::less<>> authored_rooms;
     int camera_table{};
     int filter_table{};
     std::array<bool,6> registered{};
@@ -522,6 +563,15 @@ struct ViewRack::Circuit {
                 importance_order.clear();
                 for (const auto& item : importance_scores) importance_order.push_back(item.first);
                 std::stable_sort(importance_order.begin(),importance_order.end(),[&](auto a,auto b) {
+                    const auto distance=[&](std::size_t group) {
+                        if (group>=group_rooms.size()) return std::numeric_limits<double>::infinity();
+                        const int room=group_rooms[group];
+                        if (room<0 || std::size_t(room)>=room_proximity.size() || room_proximity[room]<0.)
+                            return std::numeric_limits<double>::infinity();
+                        return room_proximity[room];
+                    };
+                    const auto da=distance(a), db=distance(b);
+                    if (da!=db) return da<db;
                     return importance_scores.at(a) > importance_scores.at(b);
                 });
                 importance_result.reserve(importance_order.size()+2);
@@ -534,6 +584,7 @@ struct ViewRack::Circuit {
 
     void filter(const ToolRowPortAccess& ports) {
         std::vector<double> incoming;
+        receive(ports,11,room_proximity);
         bool geometry = false, movement = false;
         if (receive(ports,0,incoming)) {
             if (incoming.back() == layout_packet) {
@@ -572,17 +623,35 @@ struct ViewRack::Circuit {
         }
         receive(ports,8,shadow_input);
         if (receive(ports,2,incoming)) {
-            if (incoming.size() < 8) throw std::runtime_error("Incomplete Camera view request");
-            const auto revision = incoming.back();
-            view_groups = uint64_t(incoming[incoming.size()-4]);
-            view_high = incoming[incoming.size()-3] != 0.;
-            const int flags = int(incoming[incoming.size()-2]);
-            view_guidance = flags & 1;
-            view_occlusion = flags & 2;
-            incoming.resize(incoming.size()-4);
-            incoming.push_back(revision);
-            view = std::move(incoming);
-            settings = true;
+            const auto light=split_light_view(incoming);
+            if (!light.empty()) {
+                constexpr std::size_t record=9;
+                if (light.size()<light_view_header+2 || (light.size()-light_view_header-2)%record)
+                    throw std::runtime_error("Invalid light influence view");
+                const PhongView camera{{light[0],light[1],light[2]},
+                    {light[3],light[4],light[5]},light[6],light[7],0.};
+                light_reply.clear();
+                for (std::size_t i=light_view_header;i+record<=light.size()-2;i+=record) {
+                    const Light source{{light[i],light[i+1],light[i+2]},
+                        {light[i+3],light[i+4],light[i+5]},{},light[i+6],{}, {}, {},light[i+7]};
+                    light_reply.push_back(ViewRack::light_intersects_view(source,{1.,0.,light[i+8]},
+                        camera,light_influence_threshold,light[8],light[9]));
+                }
+                light_reply.insert(light_reply.end(),light.end()-2,light.end());
+            }
+            if (!incoming.empty()) {
+                if (incoming.size() < 8) throw std::runtime_error("Incomplete Camera view request");
+                const auto revision = incoming.back();
+                view_groups = uint64_t(incoming[incoming.size()-4]);
+                view_high = incoming[incoming.size()-3] != 0.;
+                const int flags = int(incoming[incoming.size()-2]);
+                view_guidance = flags & 1;
+                view_occlusion = flags & 2;
+                incoming.resize(incoming.size()-4);
+                incoming.push_back(revision);
+                view = std::move(incoming);
+                settings = true;
+            }
         }
         if (movement) {
             if (pose.size() < 7 || (pose.size()-7)%4)
@@ -618,11 +687,16 @@ struct ViewRack::Circuit {
         }
         dirty = dirty || geometry || movement || settings;
         if (!sampled_reply.empty()) {
-            if (publish(ports,3,sampled_reply)) sampled_reply.clear();
-            else return;
+            const auto had_light=!light_reply.empty();
+            if (!publish_view(ports,3,sampled_reply,light_reply)) return;
+            sampled_reply.clear();
+            if (had_light) return;
         }
         if (!view_guidance || !dirty || bounds.empty() || allowed_groups.empty() || pose.empty() || view.empty() ||
-            !ports.can_publish(ports.host, 3, 1)) return;
+            !ports.can_publish(ports.host, 3, 1)) {
+            if (!light_reply.empty()) publish_view(ports,3,{},light_reply);
+            return;
+        }
         const bool sampled = view.size() == 7 || view.size() == 13;
         const bool mounted = view.size() == 11 || view.size() == 13;
         const auto instance_values = instances*5;
@@ -630,8 +704,11 @@ struct ViewRack::Circuit {
             (!mounted && !sampled && view.size() != 5) ||
             view[3] < 1 || view[3] > LightBudget::max_sources)
             throw std::runtime_error("Geometry Filter inputs disagree with the installed camera and map");
-        if (pose.back() != view.back() || filter_groups != view_groups) return;
-        if (sampled && (layout.empty() || rendered_poses_revision != std::uint64_t(view.back()))) return;
+        if (pose.back() != view.back() || filter_groups != view_groups ||
+            (sampled && (layout.empty() || rendered_poses_revision != std::uint64_t(view.back())))) {
+            if (!light_reply.empty()) publish_view(ports,3,{},light_reply);
+            return;
+        }
         const auto active_pose = mounted ? std::vector<double>(view.begin()+4,view.begin()+10) : pose;
         const auto instance_bounds = std::span(bounds).first(instance_values);
         auto data = visible_instances(instance_bounds,active_pose,view,geometry_translations);
@@ -651,7 +728,7 @@ struct ViewRack::Circuit {
         auto walk_data = data;
         for (std::size_t i=0; i<instances; ++i)
             if (!allowed_groups[i]) data[i] = 0.;
-        if (!publish(ports,3,data)) return;
+        if (!publish_view(ports,3,data,light_reply)) return;
         // The camera's occlusion result does not remove solids from walking.
         if (mounted) std::fill_n(walk_data.begin(),instances,1.);
         else for (const auto index : hidden) walk_data[index] = 1.;
@@ -685,7 +762,7 @@ struct ViewRack::Circuit {
             throw std::runtime_error("Invalid emissive importance on Camera fiber");
         if (has_phong && !importance_phong.empty() && publish(ports,9,importance_phong)) importance_phong.clear();
         if (!group_source.empty() && publish(ports,5,group_source)) group_source.clear();
-        if (!view_source.empty() && publish(ports,0,view_source)) view_source.clear();
+        if (publish_view(ports,0,view_source,light_request)) view_source.clear();
         if (!shadow_request.empty() && publish(ports,6,shadow_request)) shadow_request.clear();
         std::vector<double> masks;
         if (receive(ports,7,masks) && masks.back() == double(shadow_serial)) {
@@ -716,6 +793,13 @@ struct ViewRack::Circuit {
             } else s.pass += first < 0 ? 1 : count;
         }
         if (!receive(ports, 1, plan_frame)) return;
+        if (auto light=split_light_view(plan_frame); !light.empty()) {
+            if (light.size()<3) throw std::runtime_error("Invalid light influence response");
+            light_received=uint64_t(light[light.size()-2]);
+            light.resize(light.size()-2);
+            light_mask=std::move(light);
+        }
+        if (plan_frame.empty()) return;
         constexpr std::size_t camera_values = 12;
         const auto first_light = instances+camera_values;
         if (plan_frame.size() <= first_light+1 || plan_frame.size() > first_light+LightBudget::max_sources+1 ||
@@ -868,6 +952,11 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     c.house = house;
     c.camera = camera.canvas;
     c.geometry_filter = filter.canvas;
+    c.filter_endpoint = filter;
+    if (std::ifstream source(folder/"blueprint-geometry-rooms.txt"); source) {
+        std::string group,room;
+        while (source >> std::quoted(group) >> std::quoted(room)) c.authored_rooms.emplace(group,room);
+    }
     std::ifstream file(folder/"blueprint-geometry-bounds.f64", std::ios::binary | std::ios::ate);
     const auto bytes = file ? static_cast<std::streamoff>(file.tellg()) : 0;
     if (bytes <= 0 || bytes % (5*sizeof(double)) || bytes > (1u<<27))
@@ -966,6 +1055,7 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     }
     c.camera_table = tables[2];
     c.filter_table = tables[3];
+    c.filter_row = rows[3];
     const auto importance_product = folder/"emissive-importance";
     const auto importance_receipt = importance_product/"nodus-row-tool-product.receipt";
     if (std::filesystem::exists(importance_receipt)) {
@@ -1085,6 +1175,12 @@ void ViewRack::seat_fiber(const std::string& name, bool seated) {
         c.last_rendered_poses.clear();
     }
     if (name == "phong_view" && seated) c.stage_phong_view();
+    if (name == "camera_view" || name == "camera_plan") {
+        c.light_key.clear();
+        c.light_mask.clear();
+        c.light_request.clear();
+        c.light_reply.clear();
+    }
     if (name == "camera_plan" || name == "camera_groups" || name == "geometry_bounds" ||
         name == "geometry_pose" || name == "camera_view" || name == "walk_override") {
         c.last_view.clear();
@@ -1098,6 +1194,79 @@ bool ViewRack::guidance_current() const {
 }
 
 bool ViewRack::has_sampled_visibility() const { return bool(circuit_->visibility_chip); }
+void ViewRack::wire_room_proximity(int clock_table,int clock_contact,std::span<const std::string> rooms) {
+    auto& c=*circuit_;
+    c.group_rooms.assign(c.groups.size(),-1);
+    for (std::size_t index=0;index<c.groups.size();++index) {
+        const auto owner=c.authored_rooms.find(c.groups[index].identity);
+        if (owner==c.authored_rooms.end()) continue;
+        const auto room=std::ranges::find(rooms,owner->second);
+        if (room!=rooms.end()) c.group_rooms[index]=int(room-rooms.begin());
+    }
+    const Fiber policy{"",4,0};
+    const auto input=Port{c.filter_endpoint,c.filter_table,c.filter_row,11}.expose("room_proximity",true,policy);
+    connect(c.house,clock_table,clock_contact,c.filter_endpoint.holder,input,policy);
+}
+
+bool ViewRack::room_proximity_received() const { return !circuit_->room_proximity.empty(); }
+
+std::span<const double> ViewRack::live_light_mask(std::span<const Light> sources,
+        std::span<const LightMixValue> settings,const PhongView& view,double near_plane,double far_plane) {
+    auto& c=*circuit_;
+    if (!c.guidance_enabled || !c.guidance_connected() || sources.empty() || sources.size()!=settings.size())
+        return {};
+    std::vector<double> key{view.eye[0],view.eye[1],view.eye[2],view.direction[0],view.direction[1],
+                            view.direction[2],view.fov,view.aspect,near_plane,far_plane};
+    key.reserve(key.size()+sources.size()*9);
+    for (std::size_t i=0;i<sources.size();++i) {
+        const auto& light=sources[i];
+        const auto& mix=settings[i];
+        key.insert(key.end(),{light.position[0],light.position[1],light.position[2],
+            light.color[0],light.color[1],light.color[2],light.intensity,light.intensity_gain*mix.intensity,mix.falloff});
+    }
+    if (key!=c.light_key) {
+        const auto changed_emitters=c.light_key.size()!=key.size() ||
+            !std::equal(key.begin()+light_view_header,key.end(),c.light_key.begin()+light_view_header);
+        c.light_key=std::move(key);
+        c.light_request=c.light_key;
+        ++c.light_serial;
+        if (changed_emitters) c.light_first_current=c.light_serial;
+        c.light_request.insert(c.light_request.end(),{double(c.light_serial),light_influence_packet});
+    }
+    if (c.light_received<c.light_first_current || c.light_mask.size()!=sources.size()) return {};
+    return c.light_mask;
+}
+
+bool ViewRack::light_intersects_view(const Light& light,const LightMixValue& mix,const PhongView& view,
+                                    double threshold,double near_plane,double far_plane) {
+    const auto strength=light.intensity*light.intensity_gain*mix.intensity*
+        std::max({light.color[0],light.color[1],light.color[2]});
+    if (strength<=0.) return false;
+    if (!(threshold>0. && mix.falloff>=0. && near_plane>=0. && far_plane>near_plane)) return true;
+    if (mix.falloff==0.) return strength>=threshold;
+    const auto emitter_r2=light.intensity/(4.*std::numbers::pi);
+    if (strength/std::pow(std::max(emitter_r2,1e-8),.5*mix.falloff)<threshold) return false;
+    const auto radius_sq=std::pow(strength/threshold,2./mix.falloff)-emitter_r2;
+    if (radius_sq<0.) return false;
+    const auto axis=unit(view.direction);
+    const auto offset=light.position-view.eye;
+    const auto depth=dot(offset,axis);
+    const auto radial=std::sqrt(std::max(0.,dot(offset,offset)-depth*depth));
+    const auto slope=std::tan(view.fov*std::numbers::pi/360.)*std::hypot(1.,view.aspect);
+    if (!(slope>=0. && std::isfinite(slope))) return true;
+    if (depth>=near_plane && depth<=far_plane && radial<=depth*slope) return true;
+    const auto segment=[&](double z0,double r0,double z1,double r1) {
+        const auto dz=z1-z0, dr=r1-r0;
+        const auto length=dz*dz+dr*dr;
+        const auto t=length>0. ? std::clamp(((depth-z0)*dz+(radial-r0)*dr)/length,0.,1.) : 0.;
+        const auto z=depth-z0-t*dz, r=radial-r0-t*dr;
+        return z*z+r*r;
+    };
+    return std::min({segment(near_plane,0.,near_plane,near_plane*slope),
+        segment(near_plane,near_plane*slope,far_plane,far_plane*slope),
+        segment(far_plane,far_plane*slope,far_plane,0.)})<=radius_sq;
+}
+
 void ViewRack::attach_emitters(std::span<const Light> lamps) {
     auto& c = *circuit_;
     if (!c.importance_columns[0]) return;

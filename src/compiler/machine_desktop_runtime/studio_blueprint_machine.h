@@ -50,16 +50,20 @@ public:
     static constexpr int shell_sink = 0, projector_sink = 1, tv_sink = 2;
     ~VideoMatrix();
     void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,max_sources>& buffers,
-              const std::array<int,max_sources>& holders, const std::array<int,max_sources>& rows, int slots, bool tv = false);
+              const std::array<int,max_sources>& holders, const std::array<int,max_sources>& rows,
+              int slots, bool tv = false, bool dt_relay = false);
     bool publish(VideoFrame frame);
     void receive();
     void attach_projector(NodusHeadlessGraph* projector) { projector_ = projector; }
     void attach_map_console(NodusHeadlessGraph* map_console) { map_console_ = map_console; }
     bool map_dvi_seated() const;
     bool seat_map_dvi(bool seated);
-    void attach_slime_dvi(NodusHeadlessGraph* rack, GP_CanvasEdgeDesc source, int matrix_holder, int matrix_row);
+    void attach_slime_dvi(NodusHeadlessGraph* graph, GP_CanvasEdgeDesc edge, NodusHeadlessGraph* producer,
+                          const VideoMatrix& relay);
+    int slime_input_contact() const { return slime_input_contact_; }
+    int output_contact(int sink) const { return output_contacts_.at(sink); }
     bool slime_dvi_seated() const;
-    bool slime_routed() const { return slime_dvi_seated() || vcr_connected_; }
+    bool slime_routed() const { return slime_dvi_seated(); }
     void attach_vcr(NodusHeadlessGraph* rack,GP_CanvasEdgeDesc source,NodusHeadlessGraph* receiver,
                     int holder,int row,std::filesystem::path directory);
     bool seat_vcr_dvi(bool seated);
@@ -70,7 +74,7 @@ public:
     int sources() const { return sources_; }
     int map_input_contact() const { return map_input_contact_; }
     int sink_count() const { return sink_count_; }
-    int source_positions(int sink) const { return sources_+(sink!=shell_sink); }
+    int source_positions(int sink) const { return sources_+(dt_relay_ || sink!=shell_sink); }
     bool needs_feed(int feed) const;
     void attach_tv(NodusHeadlessGraph* rack,int matrix_holder,int matrix_row,
                    NodusHeadlessGraph* receiver,int tv_holder,int tv_row);
@@ -90,6 +94,8 @@ private:
     int sources_{2};
     int slime_input_contact_{-1};
     NodusHeadlessGraph* slime_rack_{};
+    NodusHeadlessGraph* slime_producer_{};
+    const VideoMatrix* slime_relay_{};
     GP_CanvasEdgeDesc slime_edge_{};
     int map_input_contact_{-1};
     NodusHeadlessGraph* tv_rack_{}, *tv_{};
@@ -101,7 +107,7 @@ private:
     std::unique_ptr<VideoRecorder> vcr_;
     VideoFrame vcr_frame_{};
     std::uint64_t vcr_seen_{};
-    bool registered_{};
+    bool registered_{}, dt_relay_{};
     int sink_count_{2};
     std::array<int,3> output_contacts_{};
     std::array<std::int64_t*,3> selection_{};

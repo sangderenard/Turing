@@ -593,6 +593,8 @@ struct Scene {
         std::array<TerrainClock,2> clocks;
         std::optional<Aquarium> aquarium;
         double intake_radius{}, porosity{}, strength{}, spoil{}, damage{}, shell_damage{};
+        double structural_elapsed{};
+        std::optional<double> ground_utilization,shell_utilization;
         bool open{}, pending{true};
         std::size_t index(std::size_t x,std::size_t y,std::size_t z) const;
         Vec cell_center(std::size_t index) const;
@@ -708,6 +710,8 @@ struct Scene {
     bool aimed_office_computer() const;
     bool aimed_office_tower() const;
     std::optional<Vec> office_tower;
+    struct TimingCrystal { std::string board, reference, frequency; };
+    std::vector<TimingCrystal> timing_crystals;
     std::optional<std::size_t> aimed_stock_rack() const;
     std::string order_office_part(std::string_view key, int quantity);
     std::string load_office_parcel(const OfficeStock::Entry& stock);

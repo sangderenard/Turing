@@ -1,8 +1,8 @@
-"""Slime's placement of the interpreted dt chip and its installed law."""
+"""Slime law board. Run the seated native law for one requested RK4 step."""
 
 import numpy as np
 
-from src.compiler.machine_desktop_runtime.dt_board import DtBoard, Targets
+from src.common.dt_system.integrator.integrator import Integrator
 
 
 def dynamics(_time, state):
@@ -13,22 +13,18 @@ def dynamics(_time, state):
                        for i in range(state.shape[1])], dtype=np.float64).T
 
 
-def measure(metrics, previous, current):
-    if not np.isfinite(current).all():
-        raise FloatingPointError("Slime law produced non-finite state")
-    metrics.max_vel = max(float(np.hypot(*previous[2:4]).max()),
-                          float(np.hypot(*current[2:4]).max()))
+_integrator = Integrator(dynamics, algorithm="rk4")
 
 
-_board = DtBoard(dynamics, algorithm="rk4", dx=1.0, measure=measure,
-                 targets=Targets(cfl=1.0, div_max=1.0, mass_max=1.0))
-
-
-def advance(state, controls, reset, window_s, step_limit_s):
+def advance(state, controls, reset, step_s):
     global _control
     columns = np.frombuffer(state, np.float64).reshape(5, -1)
     _control = np.frombuffer(controls, np.float64).reshape(12, columns.shape[1])
     if reset:
-        _board.reset()
-    state, report = _board.advance(columns, window_s, step_limit_s)
-    return state.tobytes(), report.dt_next, report.steps
+        _integrator.world_time = 0.0
+    _, _, advanced = _integrator.step(step_s, columns)
+    if not np.isfinite(advanced).all():
+        raise FloatingPointError("Slime law produced non-finite state")
+    peak_speed = max(float(np.hypot(*columns[2:4]).max()),
+                     float(np.hypot(*advanced[2:4]).max()))
+    return advanced.tobytes(), peak_speed
