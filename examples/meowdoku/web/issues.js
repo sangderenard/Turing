@@ -166,6 +166,7 @@ byId("create-form").onsubmit = async event => {
     diagnostics: byId("attach-details").checked ? { url: sourcePath, ua: navigator.userAgent } : {} };
   const fingerprint = JSON.stringify(content);
   if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) pendingSubmission = { fingerprint, key: crypto.randomUUID().replaceAll("-", "") };
+  const detailAtSubmit = detailGeneration;
   sending = true;
   for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
   byId("create-status").textContent = "Sending…";
@@ -174,7 +175,10 @@ byId("create-form").onsubmit = async event => {
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
     consumeNewFlag();
-    await load(); await show(result.id); status(`Ticket ${result.id} submitted.`);
+    await load();
+    // A later ticket selection may already contain an unsaved note.
+    if (detailGeneration === detailAtSubmit) await show(result.id);
+    status(`Ticket ${result.id} submitted.`);
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; }
   finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
 };
