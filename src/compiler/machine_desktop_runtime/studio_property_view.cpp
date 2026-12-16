@@ -2538,7 +2538,6 @@ CaptureTimings Renderer::hdr(const StudioHdrCapture& request, CapturePath path, 
     if (!report) throw std::runtime_error("Could not write Player Camera HDR receipt");
     if (!still)
         scene.map_machine->phong_profile({-1.,-1.,-1.,timing.total,-1.,-1.});
-    scene.map_machine->idle(1./120.);
     return timing;
 }
 
