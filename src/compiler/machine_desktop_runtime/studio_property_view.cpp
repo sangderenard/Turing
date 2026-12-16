@@ -6086,8 +6086,22 @@ private:
     }
 };
 
+// Fabricator Server replies arrive on a later frame tick, possibly after the page that asked has closed.
+// Wrapping a continuation in a page's guard drops the reply once that page is gone.
+class ReplyGuard {
+public:
+    template<class F> MapMachine::Reply operator()(F handler) const {
+        return [life=std::weak_ptr<const char>(token_),handler=std::move(handler)](const std::string& reply) mutable {
+            if (!life.expired()) handler(reply);
+        };
+    }
+private:
+    std::shared_ptr<const char> token_ = std::make_shared<const char>();
+};
+
 class StockPage {
 public:
+    static constexpr std::string_view pending = "Waiting for the Fabricator Server...";
     StockPage(Scene& scene,std::optional<std::size_t> chassis = {},bool computer = false)
         : scene_(scene),chassis_(chassis),computer_(computer),
           can_restart_(computer && std::getenv("NODUS_PLAY_RESTART_REQUEST")) {
@@ -6146,6 +6160,7 @@ private:
     PageSurface sheet_;
     int selected_{}, quantity_{1};
     std::string feedback_;
+    ReplyGuard guard_;
 
     int start() const { return selected_/visible_*visible_; }
     void select(int index) { selected_ = std::clamp(index,0,static_cast<int>(entries_.size())-1); }
@@ -6153,8 +6168,14 @@ private:
     void apply() {
         try {
             const auto& entry = *entries_[selected_];
-            feedback_ = chassis_ ? scene_.load_office_parcel(entry) : scene_.order_office_part(entry.key,quantity_);
-            if (feedback_.starts_with("OK ")) feedback_.erase(0,3);
+            feedback_ = pending;
+            auto done = guard_([this](const std::string& reply) {
+                feedback_ = reply;
+                if (feedback_.starts_with("OK ")) feedback_.erase(0,3);
+                try { paint(); } catch (const std::exception&) {}
+            });
+            if (chassis_) scene_.load_office_parcel(entry,std::move(done));
+            else scene_.order_office_part(entry.key,quantity_,std::move(done));
         } catch (const std::exception& error) { feedback_ = error.what(); }
     }
 
@@ -6792,7 +6813,13 @@ public:
             show_mapping_ = true;
         } else if (x >= 390 && x < 550) show_mapping_ = true;
         else if (x >= 560 && x < 788 && save()) {
-            try { feedback_ = map_.fabricate_math_notebook(); }
+            try {
+                feedback_ = "Sending the notebook to the Fabricator Server...";
+                map_.fabricate_math_notebook(guard_([this](const std::string& reply) {
+                    feedback_ = reply;
+                    repaint_ = true;
+                }));
+            }
             catch (const std::exception& error) { feedback_ = error.what(); }
         }
     }
@@ -6879,6 +6906,7 @@ private:
     std::string source_, feedback_, status_;
     std::size_t cursor_{}, top_{}, left_{};
     bool selected_{}, modified_{}, repaint_{true}, show_mapping_{};
+    ReplyGuard guard_;
 };
 
 class FabricatorTerminalPage {
@@ -6971,7 +6999,7 @@ public:
                 if (x < 260 && page_ > 0) list(source_,page_-1);
                 else if (x < 468 && page_ < last_page_) list(source_,page_+1);
                 else if (x >= 678 && !selected_.empty()) {
-                    try { log(scene_.print_mesh(source_,selected_)); }
+                    try { scene_.print_mesh(source_,selected_,guard_([this](const std::string& reply) { log(reply); })); }
                     catch (const std::exception& error) { log(error.what()); }
                 }
             }
@@ -7050,36 +7078,55 @@ private:
         entries_.clear();
         selected_.clear();
         preview_.clear();
+        // A newer listing supersedes replies to older ones.
+        const auto listing = ++listing_;
+        const auto request_listing = [this,page,listing] {
+            std::ostringstream order;
+            order << "printer list " << source_ << ' ' << page << ' ' << std::quoted(query_);
+            map_.stock_command(order.str(),guard_([this,listing](const std::string& text) {
+                if (listing != listing_) return;
+                try {
+                    entries_.clear();
+                    std::istringstream reply(text);
+                    std::string line;
+                    if (!(reply >> page_ >> last_page_)) throw std::runtime_error(text);
+                    std::getline(reply,line);
+                    while (std::getline(reply,line)) {
+                        std::istringstream entry(line);
+                        std::string key,label;
+                        if (entry >> std::quoted(key) && std::getline(entry >> std::ws,label)) entries_.emplace_back(key,label);
+                    }
+                    if (entries_.empty()) log("No matching meshes on this source");
+                } catch (const std::exception& error) { log(error.what()); }
+            }));
+        };
         try {
             if (!attached_) {
                 const auto path = scene_.folder.generic_string();
                 std::ostringstream attach;
                 attach << "printer attach " << std::quoted(path);
-                const auto response = map_.stock_command(attach.str());
-                if (!response.starts_with("OK ")) throw std::runtime_error(response);
-                attached_ = true;
-            }
-            std::ostringstream order;
-            order << "printer list " << source_ << ' ' << page << ' ' << std::quoted(query_);
-            std::istringstream reply(map_.stock_command(order.str()));
-            std::string line;
-            if (!(reply >> page_ >> last_page_)) throw std::runtime_error(reply.str());
-            std::getline(reply,line);
-            while (std::getline(reply,line)) {
-                std::istringstream entry(line);
-                std::string key,label;
-                if (entry >> std::quoted(key) && std::getline(entry >> std::ws,label)) entries_.emplace_back(key,label);
-            }
-            if (entries_.empty()) log("No matching meshes on this source");
+                map_.stock_command(attach.str(),guard_([this,listing,request_listing](const std::string& response) {
+                    if (listing != listing_) return;
+                    try {
+                        if (!response.starts_with("OK ")) throw std::runtime_error(response);
+                        attached_ = true;
+                        request_listing();
+                    } catch (const std::exception& error) { log(error.what()); }
+                }));
+            } else request_listing();
         } catch (const std::exception& error) { log(error.what()); }
     }
     void select(std::size_t entry) {
         selected_ = entries_.at(entry).first;
+        preview_.clear();
         std::ostringstream request;
         request << "printer preview " << source_ << ' ' << std::quoted(selected_);
         try {
-            preview_ = map_.stock_command(request.str());
-            if (preview_.size() != 287) { log(preview_); preview_.clear(); }
+            map_.stock_command(request.str(),guard_([this,key=selected_,source=source_](const std::string& reply) {
+                if (key != selected_ || source != source_) return;
+                preview_ = reply;
+                if (preview_.size() != 287) { log(preview_); preview_.clear(); }
+            }));
         } catch (const std::exception& error) { log(error.what()); }
     }
     void has_preview(SDL_Renderer* canvas,SDL_Color ink) const {
@@ -7092,7 +7139,7 @@ private:
         catch (const std::exception& error) { log(error.what()); }
     }
     void run(const std::string& command) {
-        try { log(map_.stock_command(command)); }
+        try { map_.stock_command(command,guard_([this](const std::string& reply) { log(reply); })); }
         catch (const std::exception& error) { log(error.what()); }
     }
     void log(std::string_view text) {
@@ -7106,6 +7153,8 @@ private:
     MapMachine& map_;
     bool keyboard_{}, printer_{}, attached_{}, searching_{}, board_entry_{};
     int page_{},last_page_{};
+    std::uint64_t listing_{};
+    ReplyGuard guard_;
     std::string input_, source_, query_, selected_, preview_, device_, board_;
     std::vector<std::pair<std::string,std::string>> entries_;
     std::vector<std::string> messages_;
@@ -7174,7 +7223,11 @@ public:
         }
         if (map_.has_panel_order() && p[0] >= 218. && p[0] <= 428. && p[1] >= 583. && p[1] <= 626.) {
             try {
-                feedback_ = scene_.prepare_panel_order(book_.machine,offsets_);
+                feedback_ = "Sending the panel order to the Fabricator Server...";
+                scene_.prepare_panel_order(book_.machine,offsets_,guard_([this](const std::string& reply) {
+                    feedback_ = reply;
+                    repaint_ = true;
+                }));
                 modified_ = false;
             } catch (const std::exception& error) {
                 feedback_ = error.what();
@@ -7347,6 +7400,7 @@ private:
     Point2 grab_{};
     std::string feedback_, machine_status_;
     bool modified_{}, repaint_{true}, dragging_{};
+    ReplyGuard guard_;
 };
 
 class CircuitPage {
@@ -7401,7 +7455,13 @@ public:
 
     void submit(bool bench_check = false) {
         if (!save()) return;
-        try { feedback_ = map_.run_circuit_draft(bench_check); }
+        try {
+            feedback_ = bench_check ? "Bench check sent to the Fabricator Server..." : "Circuit sent to the Fabricator Server...";
+            map_.run_circuit_draft(bench_check,guard_([this](const std::string& reply) {
+                feedback_ = reply;
+                repaint_ = true;
+            }));
+        }
         catch (const std::exception& error) { feedback_ = error.what(); }
     }
 
@@ -7681,6 +7741,7 @@ private:
     std::optional<std::size_t> selected_;
     std::optional<StringField> field_;
     bool replace_{},dragging_{},repaint_{true};
+    ReplyGuard guard_;
 };
 
 class ConstructionGhost {
@@ -8594,6 +8655,17 @@ void verify_inventory(Scene& scene, const std::filesystem::path& receipt, bool p
 
 }
 
+// Verification only: post a Fabricator Server request and run ordinary frames until it answers.
+std::string await_stock_for_verification(MapMachine& map, const std::string& request) {
+    return map.await_server_for_verification([&](MapMachine::Reply then) { map.stock_command(request,std::move(then)); });
+}
+
+// Verification only: run ordinary frames until a page's posted request has been answered.
+void await_page_for_verification(MapMachine& map, const StockPage& page) {
+    for (int frame = 0; frame < 120*60 && page.feedback() == StockPage::pending; ++frame) map.idle(1./120.);
+    if (page.feedback() == StockPage::pending) throw std::runtime_error("The Fabricator Server did not answer the stock page");
+}
+
 void verify_notebook(Scene& scene, const std::filesystem::path& receipt) {
     auto* map = scene.map_machine.get();
     if (!map || !map->has_notebook()) return;
@@ -8627,7 +8699,7 @@ void verify_notebook(Scene& scene, const std::filesystem::path& receipt) {
     if (program == scene.face_controls.end()) throw std::runtime_error("The Programmer has no wired PROGRAM button");
     const auto& pose = scene.walking().poses.at(program->pose);
     aim(point(pose,program->center),unit(direction(pose,program->normal))*.63);
-    const auto count = [&] { return std::stoi(map->stock_command("count programmable-blank")); };
+    const auto count = [&] { return std::stoi(await_stock_for_verification(*map,"count programmable-blank")); };
     const auto press = [&] {
         if (scene.aimed_face_control() != &*program || !scene.use_face_control() ||
             !scene.inventory_feedback.starts_with("Blank IC seated."))
@@ -8756,14 +8828,14 @@ void verify_fabricator_terminal(Scene& scene,const std::filesystem::path& receip
     auto& map = *scene.map_machine;
     if (!scene.fabricator_terminal || !map.printer_wifi_associated())
         throw std::runtime_error("The Fabricator terminal did not reach the bench printer through the paired cards");
-    const auto console = map.stock_command("console jobs");
+    const auto console = await_stock_for_verification(map,"console jobs");
     if (console.empty()) throw std::runtime_error("The Fabricator terminal did not read the job spooler");
     std::ostringstream attach;
     attach << "printer attach " << std::quoted(scene.folder.generic_string());
-    if (!map.stock_command(attach.str()).starts_with("OK ")) throw std::runtime_error("The terminal did not attach its mesh library");
-    const auto listing = map.stock_command("printer list machines 0 \"\"");
+    if (!await_stock_for_verification(map,attach.str()).starts_with("OK ")) throw std::runtime_error("The terminal did not attach its mesh library");
+    const auto listing = await_stock_for_verification(map,"printer list machines 0 \"\"");
     if (listing.find('"') == std::string::npos) throw std::runtime_error("The terminal listed no machine meshes");
-    const auto preview = map.stock_command("printer preview machines 0");
+    const auto preview = await_stock_for_verification(map,"printer preview machines 0");
     if (preview.size() != 287 || preview.find('#') == std::string::npos)
         throw std::runtime_error("The terminal did not render a machine mesh thumbnail");
     const auto started = map.print_preset("knob");
@@ -8777,8 +8849,10 @@ void verify_fabricator_terminal(Scene& scene,const std::filesystem::path& receip
         "v 0 0 0\nv .008 0 0\nv .008 0 .008\nv 0 0 .008\n"
         "v 0 .004 0\nv .008 .004 0\nv .008 .004 .008\nv 0 .004 .008\n"
         "f 1 2 3 4\nf 8 7 6 5\nf 2 1 5 6\nf 3 2 6 7\nf 4 3 7 8\nf 1 4 8 5\n";
-    if (map.stock_command("printer list disk 0 check").find("check-block.obj") == std::string::npos ||
-        !scene.print_mesh("disk","check-block.obj").starts_with("Printing"))
+    if (await_stock_for_verification(map,"printer list disk 0 check").find("check-block.obj") == std::string::npos ||
+        !map.await_server_for_verification([&](MapMachine::Reply then) {
+            scene.print_mesh("disk","check-block.obj",std::move(then));
+        }).starts_with("Printing"))
         throw std::runtime_error("The selected mesh did not start on the physical printer");
     for (int i = 0; i < 60; ++i) {
         map.step_sheet_for_verification(10.);
@@ -9593,7 +9667,7 @@ void verify_office_stock(Scene& scene,const std::filesystem::path& receipt) {
         if (it == office.entries.end()) throw std::runtime_error("Missing catalogue entry " + std::string(key));
         return *it;
     };
-    const auto count = [&](const auto& entry) { return std::stoi(map.stock_command("count " + entry.key)); };
+    const auto count = [&](const auto& entry) { return std::stoi(await_stock_for_verification(map,"count " + entry.key)); };
     std::ofstream report(receipt,std::ios::app);
     for (const std::string_view key : {"programmable-blank","developer","resistor-axial"}) {
         const auto& entry = pick_entry(key);
@@ -9616,6 +9690,7 @@ void verify_office_stock(Scene& scene,const std::filesystem::path& receipt) {
         for (auto index = &office.entries.front(); index != &entry; ++index) catalogue.key(SDL_SCANCODE_DOWN);
         catalogue.key(SDL_SCANCODE_RIGHT);
         catalogue.key(SDL_SCANCODE_RETURN);
+        await_page_for_verification(map,catalogue);
         if (catalogue.feedback().find("delivered") == std::string::npos || count(entry) != before)
             throw std::runtime_error("The office order did not arrive in mail custody");
         const auto& mailbox = scene.inventory_parts[office.mail];
@@ -9626,6 +9701,8 @@ void verify_office_stock(Scene& scene,const std::filesystem::path& receipt) {
         if (mailbox.label == "Street mailbox") report << "Parcel pickup is at the street mailbox.\n";
         const auto parcel = scene.inventory_parts.size();
         scene.refresh_office_mail();
+        for (int frame = 0; frame < 120*60 && scene.office_mail_pending; ++frame) map.idle(1./120.);
+        if (scene.office_mail_pending) throw std::runtime_error("The office mail tray did not finish answering");
         if (scene.inventory_parts.size() != parcel+1 || !map.fabrication_output_ready(parcel) ||
             scene.inventory_parts[parcel].label != "2 x " + entry.key)
             throw std::runtime_error("The office mail tray did not release the ordered parcel");
@@ -9643,7 +9720,9 @@ void verify_office_stock(Scene& scene,const std::filesystem::path& receipt) {
         if (scene.aimed_stock_rack() != entry.chassis)
             throw std::runtime_error("Cannot reach stock access on " + chassis.label);
         if (key == "developer") {
-            const auto refusal = scene.load_office_parcel(pick_entry("etchant"));
+            const auto refusal = map.await_server_for_verification([&](MapMachine::Reply then) {
+                scene.load_office_parcel(pick_entry("etchant"),std::move(then));
+            });
             if (refusal.find("load at etcher:developer") == std::string::npos ||
                 !map.inventory_carried_here(parcel) || count(entry) != before)
                 throw std::runtime_error("The etcher took the wrong reservoir charge");
@@ -9654,9 +9733,10 @@ void verify_office_stock(Scene& scene,const std::filesystem::path& receipt) {
             if (other.chassis == entry.chassis) supply.key(SDL_SCANCODE_DOWN);
         }
         supply.key(SDL_SCANCODE_RETURN);
+        await_page_for_verification(map,supply);
         if (map.inventory_carried_here(parcel) || count(entry) != before+2 ||
             supply.feedback().find(entry.location) == std::string::npos ||
-            map.load_stock_parcel(parcel,entry.location,scene.inventory_feedback))
+            map.load_stock_parcel(parcel,entry.location,[](const std::string&) {}))
             throw std::runtime_error("The assigned bin did not consume the carried parcel exactly once");
         report << (computer ? "Office computer" : "Office catalogue") << " and mail transferred two " << entry.key << " through Living Map inventory to "
                << entry.location << " on the placed Fabricator.\n";
@@ -11343,7 +11423,9 @@ void verify_custody_pickups(Scene& scene,const std::filesystem::path& receipt) {
         throw std::runtime_error("Inventory custody verification needs the circuit sketchbook");
     map.save_circuit_draft(scene.circuit_sketchbook->source);
     const auto before=map.fabricator_completed();
-    const auto order=map.run_circuit_draft(false);
+    const auto order=map.await_server_for_verification([&](MapMachine::Reply then) {
+        map.run_circuit_draft(false,std::move(then));
+    });
     if (order.find("queued")==std::string::npos)
         throw std::runtime_error("Could not order a PCB for inventory custody verification: "+order);
     for (int tick=0; tick<800 && map.fabricator_completed()==before; ++tick)

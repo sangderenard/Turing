@@ -121,7 +121,6 @@ private:
 };
 
 class BlueprintMachine {
-    std::deque<int> controls_;
 public:
     struct Endpoint {
         NodusHeadlessGraph* canvas{};
@@ -153,7 +152,6 @@ public:
     bool wall_enabled() const;
     const std::vector<uint8_t>& send_video(std::vector<uint8_t> pixels);
     void control(int command);
-    void feed();   // hand the next queued press to the table, once per frame tick
     void verify(std::ostream& receipt);
     void verify_video_buffer(std::ostream& receipt);
 

@@ -645,17 +645,21 @@ struct BlueprintMachine::Transport::Publisher final : FiberTool {
             uint64_t n{}; const char* storage{};
             return *static_cast<int64_t*>(context.object->field(context.object->host, key, &n, &storage));
         };
-        auto& command = scalar("control");
+        // The control slot is a mailbox of up to eight presses, one per byte, in order; all are taken each run.
+        auto& presses = scalar("control");
         auto& revision = scalar("revision");
-        if (command == 1 || command == 2) scalar("channel") = command-1;
-        if (command == 3 || command == 4) {
-            auto& selected = scalar("reference");
-            const auto count = scalar("cards");
-            if (count) selected = (selected + (command == 4 ? 1 : count-1)) % count;
+        for (auto box = static_cast<uint64_t>(presses); box; box >>= 8) {
+            const auto command = static_cast<int>(box & 0xff);
+            if (command == 1 || command == 2) scalar("channel") = command-1;
+            if (command == 3 || command == 4) {
+                auto& selected = scalar("reference");
+                const auto count = scalar("cards");
+                if (count) selected = (selected + (command == 4 ? 1 : count-1)) % count;
+            }
+            if (command == 5) ++revision;
+            if (command == 6) scalar("wall") = !scalar("wall");
         }
-        if (command == 5) ++revision;
-        if (command == 6) scalar("wall") = !scalar("wall");
-        command = 0;
+        presses = 0;
         const auto& fiber = *context.row_ports;
         if (!fiber.can_publish || !fiber.can_publish(fiber.host, 0, 1)) return;
         if (pending.id) pending.send(fiber, bytes);
@@ -930,16 +934,13 @@ const std::vector<uint8_t>& BlueprintMachine::send_video(std::vector<uint8_t> pi
 }
 
 void BlueprintMachine::control(int command) {
-    // Presses wait in order; the table reads one per tick from its control slot.
-    controls_.push_back(command);
-    feed();
-}
-
-void BlueprintMachine::feed() {
-    if (!controls_.empty() && !field("control")) {
-        field("control") = controls_.front();
-        controls_.pop_front();
-    }
+    // Append the press to the control mailbox; the transmitter takes every press in its next run.
+    auto& box = field("control");
+    for (int shift = 0; shift < 64; shift += 8)
+        if (!((static_cast<uint64_t>(box) >> shift) & 0xff)) {
+            box = static_cast<int64_t>(static_cast<uint64_t>(box) | (static_cast<uint64_t>(command & 0xff) << shift));
+            return;
+        }
 }
 
 void BlueprintMachine::verify(std::ostream& receipt) {

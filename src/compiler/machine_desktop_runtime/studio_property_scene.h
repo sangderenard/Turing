@@ -721,9 +721,12 @@ struct Scene {
     struct TimingCrystal { std::string board, reference, frequency; };
     std::vector<TimingCrystal> timing_crystals;
     std::optional<std::size_t> aimed_stock_rack() const;
-    std::string order_office_part(std::string_view key, int quantity);
-    std::string load_office_parcel(const OfficeStock::Entry& stock);
+    // Fabricator Server requests are asynchronous: `then` runs from a later frame tick with the feedback.
+    void order_office_part(std::string_view key, int quantity, std::function<void(const std::string&)> then);
+    void load_office_parcel(const OfficeStock::Entry& stock, std::function<void(const std::string&)> then);
+    // Posts an "offer" chain that drains the mail tray one reply at a time; office_mail_pending guards it.
     void refresh_office_mail();
+    bool office_mail_pending{};
     bool take_fabricator_output(std::size_t index);
     const InventoryPart::HarnessVariant* active_harness(const InventoryPart& lead) const;
     void refresh_fabricator_pickup();
@@ -731,14 +734,15 @@ struct Scene {
     void refresh_programmed_pickup();
     bool save_inventory_custody() const;
     bool restore_inventory_custody();
-    std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
+    void prepare_panel_order(std::string_view machine, const PanelOffsets& offsets,
+                             std::function<void(const std::string&)> then);
     bool use_inventory_part(bool precise = false);
     bool place_inventory_part();
     bool edit_garden_soil(int layers);
     bool aimed_workbench() const;
     bool aimed_notebook() const;
     int aimed_fabricator_terminal() const;
-    std::string print_mesh(std::string_view source,std::string_view key);
+    void print_mesh(std::string_view source,std::string_view key,std::function<void(const std::string&)> then);
     std::string list_paper_sheets(std::size_t page) const;
     std::string print_paper_sheet(std::size_t number);
     const Door* paper_service_door() const;
@@ -864,6 +868,8 @@ struct Scene {
     std::unique_ptr<MapMachine> map_machine;
 
 private:
+    void post_office_mail_offer();
+    std::string stage_prepared_panel_order(std::string feedback, const PanelOffsets& offsets);
     bool safety{};
     bool resume_walk_board{};
     bool walk_recovery{};

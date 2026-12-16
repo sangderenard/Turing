@@ -2183,8 +2183,18 @@ static void orient_sheet(std::vector<float>& vertices,const std::array<Vec,3>& a
     }
 }
 
-std::string Scene::prepare_panel_order(std::string_view machine, const PanelOffsets& offsets) {
-    auto feedback = map_machine->prepare_panel_order(machine,offsets);
+void Scene::prepare_panel_order(std::string_view machine, const PanelOffsets& offsets,
+                                std::function<void(const std::string&)> then) {
+    // The server answers on a later frame tick; the prepared sheet order is only valid once it has replied.
+    map_machine->prepare_panel_order(machine,offsets,[this,offsets,then=std::move(then)](const std::string& reply) {
+        std::string result;
+        try { result = stage_prepared_panel_order(reply,offsets); }
+        catch (const std::exception& error) { result = error.what(); }
+        if (then) then(result);
+    });
+}
+
+std::string Scene::stage_prepared_panel_order(std::string feedback, const PanelOffsets& offsets) {
     auto orders = map_machine->prepared_sheet_order();
     if (orders.empty()) return feedback;
     std::vector<std::vector<float>> mounted;
@@ -2467,81 +2477,86 @@ bool Scene::use_inventory_part(bool precise) {
     if (part.output_bin && !part.chassis) return false;
     if (precise && (part.chassis || part.cover || part.knob_mount)) return false;
     const auto before=part.portable_bounds?map_machine->inventory_for_reload():MapMachine::InventoryReload{};
-    const int result = map_machine->use_inventory_part(*target);
-    if (!part.chip_board.empty() && (result==1 || result==2) && !map_machine->save_socketed_cards(folder))
-        inventory_feedback="Could not save the fitted machine cards";
-    if (result == 1) {
-        if (part.portable_bounds) {
-            const auto old=portable_state.find(*target);
-            const auto previous=old==portable_state.end()?std::optional<Mat>{}:old->second;
-            const bool had_record=old!=portable_state.end();
-            portable_state[*target]=std::nullopt;
-            if (!save_portable_items()) {
-                map_machine->restore_inventory_for_reload(before);
-                if (had_record) portable_state[*target]=previous;
-                else portable_state.erase(*target);
-                inventory_feedback="Could not save the inventory pickup";
-                return true;
+    const auto index = *target;
+    // The inventory table answers on the house's tick; the feedback follows it.
+    map_machine->use_inventory_part(index,[this,index,before](int result) {
+        const auto& part = inventory_parts[index];
+        const auto target = std::optional<std::size_t>(index);
+        if (!part.chip_board.empty() && (result==1 || result==2) && !map_machine->save_socketed_cards(folder))
+            inventory_feedback="Could not save the fitted machine cards";
+        if (result == 1) {
+            if (part.portable_bounds) {
+                const auto old=portable_state.find(*target);
+                const auto previous=old==portable_state.end()?std::optional<Mat>{}:old->second;
+                const bool had_record=old!=portable_state.end();
+                portable_state[*target]=std::nullopt;
+                if (!save_portable_items()) {
+                    map_machine->restore_inventory_for_reload(before);
+                    if (had_record) portable_state[*target]=previous;
+                    else portable_state.erase(*target);
+                    inventory_feedback="Could not save the inventory pickup";
+                    return;
+                }
+            }
+            sync_inventory_poses();
+            if (part.override_socket) inventory_feedback = part.label + " emptied";
+            else if (part.override_card) inventory_feedback = part.label + " picked up";
+            else if (part.chassis) {
+                inventory_feedback = part.label + " carried";
+            } else if (part.cover) {
+                inventory_feedback = part.booklet ? "Case cover open · Table booklet inside" : "Case cover removed";
+            } else if (!part.chip_board.empty()) {
+                inventory_feedback = "Program card removed";
+            } else if (part.panel_cover) {
+                inventory_feedback = part.label + " removed";
+            } else if (part.knob_mount) {
+                inventory_feedback = part.label + " removed from its shaft";
+            } else if (part.workpiece) {
+                inventory_feedback = part.label + " carried";
+            } else if (part.lead) inventory_feedback = part.label + " disconnected";
+            else inventory_feedback = part.tool ? part.label + " picked up" : "Screw removed";
+        } else if (result == 2) {
+            sync_inventory_poses();
+            if (part.override_socket) {
+                inventory_feedback = part.label + " fitted";
+                return;
+            }
+            inventory_feedback = part.label + (part.lead ? " reconnected" : " installed");
+        }
+        else if (result == -1) inventory_feedback = "Equip the Phillips driver";
+        else if (result == -2) {
+            if (part.cover) inventory_feedback = "Remove the cover screws first";
+            else {
+                const auto owners = map_machine->inventory_owners();
+                std::map<std::string,std::size_t> attached;
+                for (const auto i : part.release) {
+                    if (owners[i]) continue;
+                    const auto& fastener = inventory_parts[i];
+                    auto label = fastener.label;
+                    if (fastener.lead && dot(fastener.normal,part.normal) < -.5) label += " (rear)";
+                    ++attached[label];
+                }
+                inventory_feedback = "Still attached";
+                for (const auto& [label,count] : attached)
+                    inventory_feedback += " · " + std::to_string(count) + " " + label;
             }
         }
-        sync_inventory_poses();
-        if (part.override_socket) inventory_feedback = part.label + " emptied";
-        else if (part.override_card) inventory_feedback = part.label + " picked up";
-        else if (part.chassis) {
-            inventory_feedback = part.label + " carried";
-        } else if (part.cover) {
-            inventory_feedback = part.booklet ? "Case cover open · Table booklet inside" : "Case cover removed";
-        } else if (!part.chip_board.empty()) {
-            inventory_feedback = "Program card removed";
-        } else if (part.panel_cover) {
-            inventory_feedback = part.label + " removed";
-        } else if (part.knob_mount) {
-            inventory_feedback = part.label + " removed from its shaft";
-        } else if (part.workpiece) {
-            inventory_feedback = part.label + " carried";
-        } else if (part.lead) inventory_feedback = part.label + " disconnected";
-        else inventory_feedback = part.tool ? part.label + " picked up" : "Screw removed";
-    } else if (result == 2) {
-        sync_inventory_poses();
-        if (part.override_socket) {
-            inventory_feedback = part.label + " fitted";
-            return true;
-        }
-        inventory_feedback = part.label + (part.lead ? " reconnected" : " installed");
-    }
-    else if (result == -1) inventory_feedback = "Equip the Phillips driver";
-    else if (result == -2) {
-        if (part.cover) inventory_feedback = "Remove the cover screws first";
-        else {
-            const auto owners = map_machine->inventory_owners();
-            std::map<std::string,std::size_t> attached;
-            for (const auto i : part.release) {
-                if (owners[i]) continue;
-                const auto& fastener = inventory_parts[i];
-                auto label = fastener.label;
-                if (fastener.lead && dot(fastener.normal,part.normal) < -.5) label += " (rear)";
-                ++attached[label];
-            }
-            inventory_feedback = "Still attached";
-            for (const auto& [label,count] : attached)
-                inventory_feedback += " · " + std::to_string(count) + " " + label;
-        }
-    }
-    else if (result == -4) inventory_feedback = "Put the cover back before tightening its screws";
-    else if (result == -5) inventory_feedback = "Reassemble the case before moving the machine";
-    else if (result == -6) inventory_feedback = "Return the connected machines to their rack seats first";
-    else if (result == -7) inventory_feedback = "Remove the case cover to service the " + part.label;
-    else if (result == -8) inventory_feedback = part.override_socket ? "Select a compatible simulation card" :
-                                                !part.chip_board.empty() ? "Select firmware for this board" :
-                                                part.knob_mount ? "Select a knob with the matching D-shaped bore" :
-                                                part.cover ? "Select a cover that fits this chassis" :
-                                                part.plate_mount ? "Select a faceplate for this chassis" :
-                                                "Select a PCB of the matching revision";
-    else if (result == -9) inventory_feedback = "Install the faceplate before its PCB";
-    else if (result == -10) inventory_feedback = "Remove the PCB before its faceplate";
-    else if (result == -11) inventory_feedback = "Install the rear plate before reconnecting its lead";
-    else if (result == -12) inventory_feedback = "Install the matching faceplate and front PCB first";
-    else if (result == -13) inventory_feedback = "Remove the printed knob before changing its PCB";
+        else if (result == -4) inventory_feedback = "Put the cover back before tightening its screws";
+        else if (result == -5) inventory_feedback = "Reassemble the case before moving the machine";
+        else if (result == -6) inventory_feedback = "Return the connected machines to their rack seats first";
+        else if (result == -7) inventory_feedback = "Remove the case cover to service the " + part.label;
+        else if (result == -8) inventory_feedback = part.override_socket ? "Select a compatible simulation card" :
+                                                    !part.chip_board.empty() ? "Select firmware for this board" :
+                                                    part.knob_mount ? "Select a knob with the matching D-shaped bore" :
+                                                    part.cover ? "Select a cover that fits this chassis" :
+                                                    part.plate_mount ? "Select a faceplate for this chassis" :
+                                                    "Select a PCB of the matching revision";
+        else if (result == -9) inventory_feedback = "Install the faceplate before its PCB";
+        else if (result == -10) inventory_feedback = "Remove the PCB before its faceplate";
+        else if (result == -11) inventory_feedback = "Install the rear plate before reconnecting its lead";
+        else if (result == -12) inventory_feedback = "Install the matching faceplate and front PCB first";
+        else if (result == -13) inventory_feedback = "Remove the printed knob before changing its PCB";
+    });
     return true;
 }
 
@@ -2624,14 +2639,21 @@ int Scene::aimed_fabricator_terminal() const {
     return 0;
 }
 
-std::string Scene::print_mesh(std::string_view source,std::string_view key) {
-    auto job = map_machine->prepare_print(source,key);
-    auto& tray = inventory_parts.at(job.part);
-    auto& mesh = sheet_meshes.at(tray.pose);
-    stage_mesh(mesh,job.revision,std::move(job.vertices));
-    tray.label = std::move(job.label);
-    tray.fabrication_key = std::move(job.revision);
-    return map_machine->print_preset("custom");
+void Scene::print_mesh(std::string_view source,std::string_view key,std::function<void(const std::string&)> then) {
+    auto shared = std::make_shared<std::function<void(const std::string&)>>(std::move(then));
+    const auto report = [shared](const std::string& text) { if (*shared) (*shared)(text); };
+    map_machine->prepare_print(source,key,[this,report](MapMachine::PreparedPrint job) {
+        std::string result;
+        try {
+            auto& tray = inventory_parts.at(job.part);
+            auto& mesh = sheet_meshes.at(tray.pose);
+            stage_mesh(mesh,job.revision,std::move(job.vertices));
+            tray.label = std::move(job.label);
+            tray.fabrication_key = std::move(job.revision);
+            result = map_machine->print_preset("custom");
+        } catch (const std::exception& error) { result = error.what(); }
+        report(result);
+    },report);
 }
 
 std::string Scene::list_paper_sheets(std::size_t page) const {
@@ -2732,49 +2754,74 @@ std::optional<std::size_t> Scene::aimed_stock_rack() const {
     return chassis;
 }
 
-std::string Scene::order_office_part(std::string_view key, int quantity) {
-    if (!aimed_office_catalogue() && !aimed_office_computer()) return "Aim at the office computer or parts catalogue";
-    return map_machine->stock_command("order " + std::string(key) + ' ' + std::to_string(quantity));
+void Scene::order_office_part(std::string_view key, int quantity, std::function<void(const std::string&)> then) {
+    if (!aimed_office_catalogue() && !aimed_office_computer()) {
+        if (then) then("Aim at the office computer or parts catalogue");
+        return;
+    }
+    map_machine->stock_command("order " + std::string(key) + ' ' + std::to_string(quantity),std::move(then));
 }
 
-std::string Scene::load_office_parcel(const OfficeStock::Entry& stock) {
-    if (aimed_stock_rack() != stock.chassis) return "Aim at the rack's supply machine";
-    const auto item = map_machine->inventory_slots()[map_machine->inventory_selection()-1]-1;
-    std::string feedback;
-    map_machine->load_stock_parcel(item,stock.location,feedback);
-    return feedback.empty() ? "Select a carried catalogue parcel" : feedback;
+void Scene::load_office_parcel(const OfficeStock::Entry& stock, std::function<void(const std::string&)> then) {
+    if (aimed_stock_rack() != stock.chassis) {
+        if (then) then("Aim at the rack's supply machine");
+        return;
+    }
+    const auto selected = map_machine->inventory_selection();
+    const auto slots = map_machine->inventory_slots();
+    const auto item = selected > 0 && std::size_t(selected) <= slots.size() ? std::size_t(slots[selected-1]-1) : ~std::size_t{};
+    auto shared = std::make_shared<std::function<void(const std::string&)>>(std::move(then));
+    const bool posted = map_machine->load_stock_parcel(item,stock.location,[shared](const std::string& feedback) {
+        if (*shared) (*shared)(feedback.empty() ? "Select a carried catalogue parcel" : feedback);
+    });
+    if (!posted && *shared) (*shared)("Select a carried catalogue parcel");
 }
 
 void Scene::refresh_office_mail() {
-    if (!office_stock || !map_machine || !map_machine->has_office_stock()) return;
-    auto& office = *office_stock;
-    for (;;) {
-        const auto offer = map_machine->stock_command("offer " + std::to_string(office.last_delivery));
-        if (offer == "empty") return;
-        std::istringstream row(offer);
-        int number{}, quantity{};
-        std::string identity,key;
-        if (!(row >> number >> std::quoted(identity) >> key >> quantity) || number <= office.last_delivery ||
-            quantity < 1 || !identity.starts_with(inventory_parts[office.mail].identity+"/deliveries/"))
-            throw std::runtime_error("Invalid parcel from the office mail tray");
-        if (std::ranges::find(inventory_parts,identity,&InventoryPart::identity)!=inventory_parts.end()) {
-            office.last_delivery=number;
-            continue;
-        }
-        const auto entry = std::find_if(office.entries.begin(),office.entries.end(),[&](const auto& part) {
-            return part.key == key;
+    if (office_mail_pending || !office_stock || !map_machine || !map_machine->has_office_stock()) return;
+    office_mail_pending = true;
+    post_office_mail_offer();
+}
+
+// One link of the mail chain: ask for the next offer; the reply handler registers it and posts the next link,
+// until the server answers "empty". Errors end the chain and land in inventory_feedback.
+void Scene::post_office_mail_offer() {
+    try {
+        map_machine->stock_command("offer " + std::to_string(office_stock->last_delivery),[this](const std::string& offer) {
+            try {
+                if (!office_stock || offer == "empty") { office_mail_pending = false; return; }
+                auto& office = *office_stock;
+                std::istringstream row(offer);
+                int number{}, quantity{};
+                std::string identity,key;
+                if (!(row >> number >> std::quoted(identity) >> key >> quantity) || number <= office.last_delivery ||
+                    quantity < 1 || !identity.starts_with(inventory_parts[office.mail].identity+"/deliveries/"))
+                    throw std::runtime_error("Invalid parcel from the office mail tray");
+                if (std::ranges::find(inventory_parts,identity,&InventoryPart::identity)==inventory_parts.end()) {
+                    const auto entry = std::find_if(office.entries.begin(),office.entries.end(),[&](const auto& part) {
+                        return part.key == key;
+                    });
+                    if (entry == office.entries.end()) throw std::runtime_error("Office parcel is absent from the catalogue");
+                    InventoryPart parcel;
+                    parcel.identity = identity;
+                    parcel.label = std::to_string(quantity) + " x " + entry->key;
+                    parcel.pose = -1;
+                    parcel.office_parcel = parcel.output_item = true;
+                    parcel.pickup_bin = office.mail;
+                    inventory_parts.reserve(inventory_parts.size()+1);
+                    map_machine->register_office_parcel(inventory_parts.size(),std::move(identity));
+                    inventory_parts.push_back(std::move(parcel));
+                }
+                office.last_delivery = number;
+                post_office_mail_offer();
+            } catch (const std::exception& error) {
+                office_mail_pending = false;
+                inventory_feedback = error.what();
+            }
         });
-        if (entry == office.entries.end()) throw std::runtime_error("Office parcel is absent from the catalogue");
-        InventoryPart parcel;
-        parcel.identity = identity;
-        parcel.label = std::to_string(quantity) + " x " + entry->key;
-        parcel.pose = -1;
-        parcel.office_parcel = parcel.output_item = true;
-        parcel.pickup_bin = office.mail;
-        inventory_parts.reserve(inventory_parts.size()+1);
-        map_machine->register_office_parcel(inventory_parts.size(),std::move(identity));
-        inventory_parts.push_back(std::move(parcel));
-        office.last_delivery = number;
+    } catch (const std::exception& error) {
+        office_mail_pending = false;
+        inventory_feedback = error.what();
     }
 }
 
@@ -2788,11 +2835,13 @@ bool Scene::place_inventory_part() {
     const auto& selected_part = inventory_parts.at(item-1);
     if (!selected_part.chassis && !selected_part.workpiece) return false;
     if (!aimed_workbench()) return false;
-    const int result = map_machine->place_inventory_part();
-    if (result == 1) {
-        sync_inventory_poses();
-        inventory_feedback = selected_part.label + " on the workbench";
-    } else if (result == -3) inventory_feedback = "The workbench already holds a machine";
+    const auto label = selected_part.label;
+    map_machine->place_inventory_part([this,label](int result) {
+        if (result == 1) {
+            sync_inventory_poses();
+            inventory_feedback = label + " on the workbench";
+        } else if (result == -3) inventory_feedback = "The workbench already holds a machine";
+    });
     return true;
 }
 
