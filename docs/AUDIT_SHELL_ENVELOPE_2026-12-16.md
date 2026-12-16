@@ -290,3 +290,41 @@ correct. Phase 3, item 9, removes the forbidden inversion. Phases 4-5 are the lo
   view and geometry are unchanged.
 - Windows `sleep_for(1ms)` resolution under SDL3, which affects `submit_phong`'s latency floor.
 - `phong_exposure_peak.comp` has no references in either repo and may be orphaned.
+
+## Addendum: the timing branch, checked against this audit
+
+Checked 2026-12-16 against the branches the timing agent pushed. The Turing work is
+`codex/studio-property-walk` at `113890bc9`, which has `cc67f4505` (the audit base) as an ancestor.
+
+- **Step sites.** There are still 47 at the tip.
+  - `ViewRack::update` now takes one `nodus_headless_step(root, 1/120)` per changed view
+    (`studio_view_rack.cpp:1408`, unconditional) instead of a loop of up to 24.
+  - The unchanged-view poll now steps root at 1/120 whenever a shadow request, a shadow reply or guidance
+    is outstanding (1355-1357).
+  - Fewer steps per frame, but every moving frame now leaks a fixed 1/120 s. It is still reachable from the
+    Phong worker row, so the re-entrancy in section 1 remains.
+- **The shell grew.** There are about 6,040 more lines across the runtime since the audit base:
+  - `studio_property_view.cpp` +2,221;
+  - `studio_map_machine.cpp` +1,761;
+  - `studio_property_scene.cpp` +1,295;
+  - new `studio_route_trace.cpp/.h` +309.
+- **A third time base.** The room clock row in the shell (`studio_map_machine.cpp` ~3749,
+  `tick_clock`) reads `std::chrono::steady_clock` inside a row and accumulates per-room seconds. The new
+  nodus row `nodus.timing.system_clock` (`module_library/source/tools/timing_system_clock.cpp`, nodus
+  `9bc22d2`) publishes wall seconds into the graph. The compiled `timing_gate` law
+  (`engine_toy/timing_card.py`) takes those seconds as `clock_seconds`.
+  - World time now has three sources: root dt (≥2× wall), host-written `simulation_dt`, and wall-clock
+    room seconds.
+  - `PERFORMANCE_CAUSALITY_AND_SPECULATION.md` says wall time "never appears inside a law". Gating offered
+    turns by wall time may be a legitimate budget decision. Deadlines that drive simulated events would
+    not be. This needs the owner's ruling.
+- **Benchmarks.** The 640×360 numbers (12.74 → 10.47 ms, 8.22 → 8.07 ms) and the 14 → 2 Slime windows came
+  from `machine_shell --verify` with `idle(1/120)` plus draw-path root steps. The agent has withdrawn
+  them as gameplay evidence, and that is correct.
+- **Checkpoint branches.** `nogodsnomasters` `codex/fabricator-rest-machine` and
+  `codex/dec16-audit-checkpoint-house-root`, and `speaktome` `codex/dec16-audit-checkpoint-speaktome`, are
+  47-53 commits behind their default branches.
+  - Diffed against the tips they appear to delete about 22-23k lines.
+  - Diffed from their merge bases, the real changes are small: 62/14 and 180/15 lines.
+  - Merge them; don't reset onto them.
+- **No credential-like strings** in any pushed diff.
