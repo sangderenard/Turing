@@ -17,6 +17,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from src.compiler import studio_phong_shaders
+
 
 def _glsl(source: str) -> str:
     source = re.sub(r"^precision .*;\n", "", source, flags=re.MULTILINE)
@@ -257,6 +259,70 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 retrofit_controls.get(control["id"],-1))
 
 
+def _package_dt_law(circuit, out, *, driver, law, lanes, scalar_outputs, state_width, control_width, program):
+    """Lower the installed board's pin traces to a Nodus table and bind records."""
+    chips = {chip["name"]: chip for board in circuit["boards"] for chip in board["chips"]}
+    fields = {}
+    port_fields = {}
+    for board in circuit["boards"]:
+        for trace in board["traces"]:
+            writer = trace["writer"]
+            source, pin_name = writer.split(".", 1)
+            signal = next(pin["signal"] for pin in chips[source]["pins"] if pin["name"] == pin_name)
+            if signal["element"] != "f64":
+                raise ValueError(f"{writer}: native law trace requires float64 storage")
+            width = 1 if source == law and pin_name in scalar_outputs else lanes
+            fields[writer] = ("float64", width * signal["lanes"] * signal["frame"])
+            for pin in (writer, *trace["readers"]):
+                if pin in port_fields:
+                    raise ValueError(f"{pin}: dt board pin connects to multiple fields")
+                port_fields[pin] = writer
+    fields.update({
+        "state": ("uint8", 8 * lanes * state_width),
+        "controls": ("uint8", 8 * lanes * control_width),
+        "reset": ("int64", 1),
+        "step_s": ("float64", 1),
+        "peak_speed": ("float64", 1),
+    })
+    sources = Path(__file__).with_name("machine_desktop_runtime")
+    name = circuit["name"]
+    table_class = f"{name}.table-class.txt"
+    table = f"{name}.machine-table.txt"
+    (out / table_class).write_text("\n".join([
+        "nodus.table-class.v1", f"class {name}",
+        *(f"field {key} {dtype} {width}" for key, (dtype, width) in fields.items()),
+    ]) + "\n", encoding="utf-8")
+    (out / table).write_text("\n".join([
+        "nodus.machine-table.v1", f"machine {name}", "frame 1",
+        f"class ./{table_class}",
+        f"socket {driver}", f"socket {law}",
+        *(f"bind {law} {port} {port_fields[law + '.' + port]}"
+          for port in (pin["name"] for pin in chips[law]["pins"])),
+        "output state state",
+    ]) + "\n", encoding="utf-8")
+    shutil.copy2(sources / program, out)
+    return table, program
+
+
+def _package_dt_system(out, controls):
+    program = "dt_board.py"
+    table_class = "dt-system.table-class.txt"
+    (out / table_class).write_text(
+        "nodus.table-class.v1\nclass dt-system\n"
+        "field reset int64 1\nfield step_s float64 1\nfield peak_speed float64 1\n"
+        "field window_s float64 1\nfield step_limit_s float64 1\nfield next_dt_s float64 1\n",
+        encoding="utf-8")
+    table = "dt-system.machine-table.txt"
+    defaults = {key: value for key, _, value, *_ in controls}
+    (out / table).write_text(
+        f"nodus.machine-table.v1\nmachine dt-system\nframe 1\nclass ./{table_class}\nsocket timing\n"
+        f"value window_s {defaults['dt_window']:.17g}\n"
+        f"value step_limit_s {defaults['dt_max_step']:.17g}\noutput next_dt next_dt_s\n",
+        encoding="utf-8")
+    shutil.copy2(Path(__file__).with_name("machine_desktop_runtime") / program, out)
+    return table, program
+
+
 def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server="", origin=None):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
@@ -287,11 +353,19 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
         if slime_video:
-            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
+            slime = rack["slime"]
+            core, geometry = (slime[key] for key in ("slime-core", "slime-geometry"))
+            mixer_owner = slime["mixer"].rsplit("/", 1)[0]+"/"
             if (slime_video["format"] != "DVI-D" or slime_video["pixels"] != [640, 360]
-                    or not slime_video["from"].startswith(phong.rsplit("/", 1)[0]+"/")
+                    or not slime_video["from"].startswith(mixer_owner)
                     or not slime_video["to"].startswith(matrix["board"].rsplit("/", 1)[0]+"/")):
-                raise ValueError("Slime DVI must connect Phong to the placed Video Mixer")
+                raise ValueError("Slime DVI must connect the DT rack mixer to the house Video Mixer")
+            local_video = slime.get("video")
+            if (not local_video or local_video["format"] != "DVI-D" or local_video["pixels"] != [640, 360]
+                    or not local_video["from"].startswith(geometry.rsplit("/", 1)[0]+"/")
+                    or not local_video["to"].startswith(mixer_owner)):
+                raise ValueError("Slime Geometry must feed the placed DT rack mixer")
+            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
             if vcr := matrix.get("vcr_video"):
                 if (vcr["format"] != "DVI-D" or vcr["pixels"] != slime_video["pixels"]
                         or not vcr["from"].startswith(phong.rsplit("/", 1)[0]+"/")
@@ -300,14 +374,14 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                 add("map_video_lab_vcr", quoted(vcr["board"]), quoted(plugs[vcr["jacket"]]))
             add("map_video_slime_buffer", quoted(matrix["buffers"]["slime"]["board"]),
                 quoted(plugs[slime_video["jacket"]]))
-            slime = rack["slime"]
-            core, geometry = (slime[key] for key in ("slime-core", "slime-geometry"))
             links = {(link["from"].split("/")[0],link["to"].split("/")[0]):link for link in slime["links"]}
-            for index, pair in enumerate((("slime-core", "slime-geometry"), ("slime-geometry", "phong-renderer"))):
+            for index, pair in ((0,("slime-core", "slime-geometry")), (2,("dt-system", "slime-core")),
+                                (3,("slime-core", "dt-system"))):
                 link = links.get(pair)
                 if not link or link["slots"] < 2 or link["medium"] != "lc-simplex":
-                    raise ValueError("Slime Core must reach Geometry and Phong over the two optical fibers")
-                add("map_slime_fiber", index, quoted(plugs[link["jacket"]]), link["slots"])
+                    raise ValueError(f"Missing placed optical connection {pair[0]} -> {pair[1]}")
+                add("map_slime_fiber", index, quoted(plugs[link["jacket"]]), link["slots"],
+                    link.get("delay_frames", 0))
             law = slime["law"]
             (out/"slime").mkdir(exist_ok=True)
             for key in ("library", "llvm"):
@@ -320,6 +394,18 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                     _package_static_file(origin/"slime"/particles[key], out/"slime"/Path(particles[key]).name)
                 add("map_slime_particles", quoted("slime/"+Path(particles["library"]).name),
                     quoted(particles["entry"]), particles["batch"], *particles["ports"])
+            if circuit := slime.get("circuit"):
+                table, program = _package_dt_law(
+                    circuit, out, driver="controller", law="slime-law",
+                    lanes=particles["batch"] if particles else 25, scalar_outputs={"reset_vx"},
+                    state_width=5, control_width=12, program="slime_dt_chip.py")
+                add("map_slime_dt_board", quoted(table), quoted(program))
+            table, program = _package_dt_system(out, slime["controls"])
+            add("map_dt_system", quoted(slime["dt-system"]), quoted(table), quoted(program),
+                int(slime["local_clock"]))
+            add("map_dt_video", *(quoted(item) for item in
+                (slime["rack"], slime["mixer"], slime["buffers"]["player"], slime["buffers"]["studio"],
+                 plugs[slime["video"]["jacket"]])))
             for key, _label, default, low, high, step in slime["controls"]:
                 add("map_slime_dial", quoted(key), default, low, high, step)
     for placement, machine in rack["boards"].items():
@@ -428,11 +514,7 @@ def _package_rest_routes(data, out, product, add, quoted):
         add("map_rest_wire", quoted(card), direction, int(edge["slots"]))
 
 
-def _package_tone_tables(data, out, table, add, quoted):
-    placed = data.get("tone_generators", ())
-    if not placed or table is None:
-        return
-    package = out / "tone-generator"
+def _stage_law_table(table, package):
     package.mkdir(exist_ok=True)
     lines = []
     for line in table.read_text(encoding="utf-8").splitlines():
@@ -455,6 +537,42 @@ def _package_tone_tables(data, out, table, add, quoted):
         lines.append(line)
     destination = package / table.name
     destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return destination
+
+
+def _package_room_timing(data, source, out, add, quoted):
+    if not (timing := data.get("room_timing")):
+        return
+    from tempfile import TemporaryDirectory
+    import pcb
+    import timing_card
+
+    card = pcb.machine_from_record(timing["circuit"])
+    with TemporaryDirectory(dir=out) as staging:
+        product, _ = timing_card.build(card, staging, installed=True)
+        destination = _stage_law_table(Path(product["table"]), out / "room-timing")
+    add("map_room_timing", quoted(timing["clock"]), quoted(timing["card"]),
+        quoted(timing["room"]), quoted(destination.relative_to(out).as_posix()))
+    if timers := timing.get("desk_timers"):
+        if set(timers) != {"integrity", "breakage"}:
+            raise ValueError("The Blueprint Desk needs both structural timers")
+        for kind in ("integrity", "breakage"):
+            timer = timers[kind]
+            add("map_desk_timing", kind, quoted(timer["card"]), quoted(timing["desk_room"]), timer["seconds"])
+            if product := timer.get("firmware"):
+                target = Path("desk-firmware") / kind
+                shutil.copytree(source / product, out / target, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns("compiler-work", "*.pdb", "*.lib"))
+                board = data["blueprint_machine"]["structural_cards"][kind]
+                add("map_desk_firmware", quoted(board),
+                    quoted((target / "nodus-row-tool-product.receipt").as_posix()))
+
+
+def _package_tone_tables(data, out, table, add, quoted):
+    placed = data.get("tone_generators", ())
+    if not placed or table is None:
+        return
+    destination = _stage_law_table(table, out / "tone-generator")
     for board in placed:
         placement = board["board"]
         owner = placement.rsplit("/", 1)[0]
@@ -488,12 +606,30 @@ def _package_house_electrical(electric, native, out, add, quoted):
     for panel in electric["panels"]:
         add("house_power_panel",panel["id"],quoted(panel["label"]),*panel["position"],
             *panel["half"],*panel["normal"],panel["amps"])
+        if panel.get("service_only"):
+            add("house_power_direct",panel["id"])
+    by_panel = {p["id"]:"utility" for p in electric["panels"] if p.get("service_only")}
+    for feeder in electric.get("feeders",()):
+        if feeder["panel"]:
+            if feeder["panel"] in by_panel:
+                raise ValueError("Panel has more than one supply")
+            by_panel[feeder["panel"]] = feeder["id"]
+        elif not feeder.get("capped") or not feeder.get("termination"):
+            raise ValueError("Unterminated panel feed")
+        cable = feeder.get("cable", {})
+        loop = sum(c["resistance_ohm"] for c in cable.get("conductors", ())
+                   if c["service_role"] in ("line", "neutral"))
+        add("house_power_feeder",quoted(feeder["id"]),quoted(feeder["label"]),
+            quoted(feeder["panel"]),feeder["feed"],loop,
+            quoted(cable.get("gauge","")), quoted(cable.get("insulation","")), cable.get("cable_length_m",0.))
     for device in electric["controls"]:
         add("house_power_control",device["id"],quoted(device["label"]),*device["position"],
             *device["half"],*device["normal"])
     for branch in electric["branches"]:
         add("house_power_branch",quoted(branch["id"]),quoted(branch["label"]),branch["panel"],
-            quoted(branch["room"]),branch["feed"],branch["amps"],branch["meter_w"],quoted(branch["card"]))
+            quoted(branch["room"]),by_panel[branch["panel"]] if by_panel else branch["feed"],branch["amps"],branch["meter_w"],quoted(branch["card"]))
+        if branch.get("gfci"):
+            add("house_power_gfci",quoted(branch["id"]),branch["gfci"])
     for scope, branch in electric["light_branches"].items():
         add("house_power_light",quoted(scope),quoted(branch))
     for transformer in electric.get("transformers", ()):
@@ -598,8 +734,9 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                     raise ValueError(f"Camera head {head['board']} has no pose firmware")
                 numbers = " ".join(str(value) for value in (*head["eye"],*head["direction"]))
                 target.write(f'{json.dumps(head["owner"])} {json.dumps(head["board"])} {numbers}\n')
-    shaders = assets_dir / "shaders"
-    vert = _glsl((shaders / "base_material.webgl.studio.vert.glsl").read_text(encoding="utf-8"))
+    # Marble Studio's material program, built from spectral-analyzer here,
+    # not read from the web export (studio_phong_shaders.py).
+    vert, studio_frag = studio_phong_shaders.studio_sources()
     # Adapt the vertex transport for instancing. The Phong material, emission,
     # optical and shadow evaluations stay in the Studio shader.
     vert = _replace(vert, "void main() {", """layout(location = 8) in mat4 aPlacement;
@@ -643,7 +780,9 @@ void main() {""")
         vert = _replace(vert, "vMatId      = aMatId;", """vMatId      = aMatId;
     if (aPhongSegment >= 0 && (uPhongDigits[aPhongSegment/8] & (1 << (aPhongSegment%8))) != 0)
         vMatId = uPhongLedOn;""")
-    frag = _glsl((shaders / "base_material.webgl.shadow.frag.glsl").read_text(encoding="utf-8"))
+    # Shadow map, transmission and premultiplied glass, as Marble Studio
+    # compiles it; the native blend ONE, ONE_MINUS_SRC_ALPHA is that contract.
+    frag = studio_frag
     # The property sun uses the same directional adaptation as
     # studioPhongDirectionalSource() in studio_phong_lights.js.
     frag = _replace(frag, "void main() {", "uniform int uStudioSunIndex;\nuniform vec3 uStudioSunDirection;\nvoid main() {")
@@ -918,6 +1057,22 @@ void main() {""")
                 library,entry = stage_native_law(out/"curtain-fabric")
                 add("map_curtain_solver",quoted(library.relative_to(out).as_posix()),quoted(entry))
         _package_tone_tables(data, out, tone_table, add, quoted)
+        if hal := data.get("hal_panel"):
+            add("map_hal_panel",quoted(hal["board"]),quoted(hal["seat"]))
+            card=hal["board"].removesuffix(".main")+".net"
+            service,=(item for item in data["rest_routes"] if item["chip"]==card+"_rest")
+            endpoint=service["interface"]
+            add("map_hal_route",quoted(card),int(ipaddress.IPv4Address(endpoint["ip"])),
+                service["game_port"],int(endpoint["loopback"].rsplit(":",1)[1]))
+            add("map_resident_cable",quoted("hal_nn"),quoted(hal["lead"]))
+            for key,button in hal["keys"].items():
+                # The operator touches the outer face, not the middle of the lens.
+                x,y,z=button["at"]
+                add("learning_control",quoted("hal."+key),x,y,z+(.006 if key=="mode" else .005))
+                add("map_hal_led",quoted(key),quoted(button["mode"]))
+        for field,prefix in (("shop_controls","shop."),("source_handles","feed.")):
+            for key,at in data.get(field,{}).items():
+                add("learning_control",quoted(prefix+key),*at)
         if rack := data.get("learning_rack"):
             if learning_table is None:
                 turing = Path(__file__).resolve().parents[2]
@@ -1083,13 +1238,32 @@ void main() {""")
             boards = (blueprint["board"], data["walk_machine"]["board"], view_rack["camera"], view_rack["geometry-filter"])
             desk, walk_box, camera, filter_box = (board.rsplit("/", 1)[0]+"/" for board in boards)
             fiber = {x["jacket"].split("/")[-1]: x for x in data["fiber_backbone"]}
-            for line, tx, rx in (("geometry_bounds",desk,filter_box), ("geometry_pose",walk_box,filter_box),
-                                 ("camera_view",camera,filter_box), ("camera_plan",filter_box,camera),
-                                 ("camera_backup",desk,camera), ("walk_override",filter_box,walk_box)):
+            leads = {part["part"]: part for part in data["inventory_parts"] if part.get("lead")}
+
+            def view_fiber(line, tx, out_pin, rx, in_pin):
                 link = fiber[line]
+                plug = link["jacket"] + ".tx"
+                fifo = link["fifo"]
+                latest = line not in ("geometry_bounds", "geometry_pose")
                 if (link["transport"] != "nodus-fifo" or not link["from"].startswith(tx) or
-                        not link["to"].startswith(rx)):
+                        not link["to"].startswith(rx) or not link["from"].endswith(f".{out_pin}.flange") or
+                        not link["to"].endswith(f".{in_pin}.flange") or
+                        link["jacket"] not in leads[plug]["members"] or
+                        fifo["slots"] < 1 or (latest and fifo["slots"] != 1) or
+                        fifo["keep"] != int(latest)):
                     raise ValueError(f"Incorrect resident rack optical link {line}")
+                add("map_view_fiber", quoted(line), quoted(plug), fifo["slots"], fifo["keep"])
+
+            view_fiber("geometry_bounds", desk, "bounds", filter_box, "bounds")
+            view_fiber("geometry_pose", walk_box, "view_pose", filter_box, "pose")
+            view_fiber("camera_view", camera, "view", filter_box, "view")
+            view_fiber("camera_plan", filter_box, "plan", camera, "plan")
+            view_fiber("camera_backup", desk, "backup", camera, "backup")
+            view_fiber("walk_override", filter_box, "override", walk_box, "geometry_override")
+            view_fiber("camera_groups", camera, "groups", filter_box, "group_mask")
+            view_fiber("shadow_views", camera, "shadow_views", filter_box, "shadow_views")
+            view_fiber("shadow_masks", filter_box, "shadow_masks", camera, "shadow_masks")
+            view_fiber("emissive_importance", filter_box, "importance", camera, "importance")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
@@ -1115,6 +1289,9 @@ void main() {""")
                 if (not link["from"].startswith(camera) or link["transport"] != "nodus-fifo" or
                     not any(link["to"] == board.removesuffix(".main")+".view.flange" for board in rack["boards"])):
                     raise ValueError("The Camera fiber must terminate on the placed Phong renderer")
+                renderer = link["to"].rsplit(".", 2)[0] + "."
+                view_fiber("phong_view", camera, "phong", renderer, "view")
+                view_fiber("phong_importance", camera, "phong_importance", renderer, "importance")
                 add("map_compute_phong_glyphs", *phong_glyphs)
                 images = [(route, endpoint) for route in data.get("rest_routes", ())
                           for endpoint in route["manifest"]["endpoints"]
@@ -1127,6 +1304,7 @@ void main() {""")
                     add("map_compute_phong_network", quoted(route["chip"].removesuffix("_rest")),
                         quoted(interface["ip"]), int(interface["loopback"].rsplit(":", 1)[1]))
         _package_table_modes(data, add, quoted)
+        _package_room_timing(data, manifest.parent, out, add, quoted)
     physics = data["native_physics"]
     if physics["abi"] != "f64-input-output-arrays":
         raise ValueError("Unsupported compiled world physics ABI")
@@ -1308,6 +1486,8 @@ void main() {""")
                 if producer := entry.get("output_producer"):
                     add("inventory_output_producer",index,quoted(producer),quoted(entry.get("output_recipe", "")))
             if entry.get("chassis"):
+                if schedule := entry.get("open_schedule"):
+                    add("inventory_open_schedule",index,quoted(schedule))
                 chassis_poses.append((index,next_pose,entry["members"]))
                 add("inventory_chassis", index, *entry["rest_origin"], *entry["target_half"],
                     *(indexes[part] for part in entry["release"]))
@@ -1327,8 +1507,14 @@ void main() {""")
                 if socket := entry.get("programmer_socket"):
                     add("inventory_programmer_socket",index,socket)
             next_pose += 1
+        for crystal in data.get("timing_crystals", ()):
+            add("timing_crystal", *(quoted(crystal[key]) for key in ("board", "reference", "frequency")))
+        if tower := data.get("office_tower"):
+            add("office_tower",*tower)
         if office := data.get("office_stock"):
             add("office_stock",indexes[office["mail"]],*office["position"])
+            if computer := office.get("computer"):
+                add("office_computer",*computer)
             for entry in office["entries"]:
                 add("stock_entry",indexes[entry["chassis"]],*(quoted(entry[key])
                     for key in ("key","description","typical","bin")))
@@ -1389,6 +1575,8 @@ void main() {""")
         add("rack_binder", quoted(binder["rack"]), owners.get(binder["part"], 0),
             *centre, *right, *up, *normal, *binder["half"][:2])
         add("rack_manual_title",quoted(binder.get("title",binder["rack"])))
+        if picture := binder.get("front_image"):
+            add("rack_front_image",quoted(picture))
         for machine in binder.get("machines", ()):
             add("rack_manual_machine",quoted(machine["identity"]),quoted(machine["label"]))
         for finding in binder.get("inspection", ()):
@@ -1643,7 +1831,7 @@ void main() {""")
             add("map_terrain_geometry", quoted(publishers.pop()))
             for fiber, record in zip(terrain_links, updates, strict=True):
                 if (fiber.get("transport") != "nodus-fifo" or not fiber.get("from") or not fiber.get("to") or
-                    record.get("payload") != "terrain-region-v1" or record.get("bytes") != 192 or
+                    (record.get("payload"),record.get("bytes")) not in {("terrain-region-v1",192),("terrain-region-v2",832)} or
                     type(record.get("slots")) is not int or not 1 <= record["slots"] <= 16 or
                     record.get("keep") != record["slots"] or not record["receiver"]):
                     raise ValueError("Terrain geometry must use a drop-oldest inline snapshot FIFO")
@@ -1677,7 +1865,7 @@ void main() {""")
         region = pond_terrain
         origin, dimensions, spacing = region["origin"], region["dimensions"], region["spacing"]
         if (not all(type(n) is int and n > 0 for n in dimensions) or len(dimensions) != 3 or
-            math.prod(dimensions) > 512 or not .1 <= spacing <= 2.):
+            math.prod(dimensions) > 3072 or not .1 <= spacing <= 2.):
             raise ValueError("Invalid pond excavation lattice")
         floor_pose = owners[region["floor_part"]] = next_pose
         next_pose += 1
@@ -1703,7 +1891,11 @@ void main() {""")
             ("collapse", ("donor_mass","donor_water_l","donor_pore_capacity_l","receiver_mass","gravity_open",
                           "exposed","saturation_limit","motion_limit","packing"),
                          ("moved_mass","moved_water_l","packed_height")),
+            ("port", ("source_l","room_l","head_m","area_m2","dt_s","open_fraction","closed_permeability",
+                      "backing_permeability"),("transfer_l","port_permeability")),
         ):
+            if kind not in region["laws"] and kind=="port":
+                continue
             law = region["laws"][kind]
             library = Path(law["library"]).name
             shutil.copyfile(manifest.parent/"native"/library,out/library)
@@ -1719,15 +1911,78 @@ void main() {""")
                 next_pose += 1
             add("pond_terrain_cell",next_pose-2,next_pose-1)
             add("box",next_pose-2,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+        # One frame per physical three-length bundle, using the same unit box
+        # instances as the terrain. The construction ledger places each set.
+        for item,entry in enumerate(data.get("inventory_parts",())):
+            if entry.get("construction_material")!="raw-pine":
+                continue
+            if entry["construction_quantity"]!=3 or len(entry["members"])!=3:
+                raise ValueError("A tunnel frame needs two posts and one cap")
+            pine=next(p for p in data["placements"] if p[3]==entry["part"])
+            for member in ("left","right","cap"):
+                mesh=list(tile)
+                mesh[2],mesh[3]=pine[2],f"@shoring/{item}/{member}"
+                if len(mesh)>13:
+                    mesh[13]=pine[13]
+                owners[mesh[3]]=next_pose
+                data["placements"].append(mesh)
+                add("box",next_pose,0,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,0)
+                next_pose+=1
+            add("tunnel_lumber",item,next_pose-3,next_pose-2,next_pose-1)
+        for leaf in region.get("quadrants",()):
+            add("pond_quadrant",leaf["key"],leaf["x"],leaf["z"],leaf["size"])
         if layout := data.get("pond_aquarium_layout"):
             add("pond_aquarium", int(layout["installed"]), layout.get("shell_allowable_pa", 80000.),
                 *(value for corner in layout["chamber_clearance_m"] for value in corner),
                 *(value for corner in layout["entrance_clearance_m"] for value in corner),
                 *layout["anchor_m"], *layout["approach_m"], owners.get("pond_aquarium/entry_hatch/leaf", 0))
+            if stack:=layout.get("stack"):
+                roles=("top","bottom","lock","column","plunger")
+                members={**stack["ports"],**stack["motion"]}
+                if layout["installed"] and set(members)!=set(roles):
+                    raise ValueError("Incomplete airlock pose set")
+                for role in ("lock","column","plunger"):
+                    if role in members:
+                        owners[members[role]]=next_pose
+                        next_pose+=1
+                add("aquarium_stack",layout["section"]["radius_m"],layout["section"]["height_m"],
+                    stack["radius"],stack["storeys"]*stack["pitch"],stack["collar"],stack["piston_radius"],
+                    stack["stroke"],stack["aperture"],stack["seal"],stack["grate"],
+                    *(owners[members[tag]] if tag in members else 0 for tag in roles),
+                    *(v for tag in ("raise","lower") for v in stack["controls"].get(tag,(0.,0.,0.))))
     if blueprint and (cards := blueprint.get("structural_cards")):
-        if set(cards) != {"integrity", "breakage"} or not all(cards.values()):
+        if set(cards)-{"planner"} != {"integrity", "breakage"} or not all(cards.values()):
             raise ValueError("Invalid Blueprint Desk structural card sockets")
         add("pond_structure_cards",quoted(cards["integrity"]),quoted(cards["breakage"]))
+        if plans:=blueprint.get("room_plans"):
+            add("desk_planner",quoted(cards["planner"]),*plans["button"])
+            for plan in plans["rooms"]:
+                add("desk_room",plan["key"],quoted(plan["label"]),*plan["colour"],*plan["low"],*plan["high"])
+                for box in plan["boxes"]:
+                    add("desk_projection",box["kind"],*box["center"],*box["half"])
+                for job in plan["jobs"]:
+                    add("desk_job",quoted(job["label"]),quoted(job["material"]),job["count"])
+    if pond_terrain and (press:=data.get("wall_press")):
+        # Keep irrigation's already editable plots on their existing soil controls.
+        for box in walk["collision_boxes"]:
+            part=box["part"]
+            if (box.get("role") not in {"yard-grade","yard-soil"} or part in owners or
+                not part.startswith("site/house-site.") or not part.endswith(("_soil","_turf"))):
+                continue
+            terrain[part]=owners[part]=next_pose
+            add("grade_slab",next_pose,int(box["role"]=="yard-grade"),*box["center_m"],*box["half_extent_m"])
+            next_pose+=1
+        # Spare mesh instances, unrelated to lot area. Only touched columns split.
+        for i in range(384):
+            for layer,name in enumerate(("tile","excavation_tile")):
+                mesh=list(press[name])
+                mesh[3]=f"@grade/{i}/{layer}"
+                owners[mesh[3]]=next_pose
+                data["placements"].append(mesh)
+                add("surface",-.5,.5,-.5,.5,.5,-.5,-.5,.5,.5,next_pose)
+                add("box",next_pose,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
+                next_pose+=1
+            add("grade_piece",next_pose-2,next_pose-1)
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
@@ -1820,6 +2075,22 @@ void main() {""")
         for name in names:
             if manifest.parent != out:
                 shutil.copy2(manifest.parent / name, out / name)
+    # Independent Studio records let the pin voltages change one lens without
+    # changing other instances of its stock material. The shader stays shared.
+    lamp_slots={}
+    for key in data.get("hal_panel",{}).get("keys",{}):
+        for name,table in assets["materials"].items():
+            stride=table["floats_per_record"]
+            records=table["data"]
+            slot=len(records)//stride
+            if lamp_slots.setdefault(key,slot)!=slot:
+                raise ValueError("Inconsistent Studio lamp material slots")
+            src=material_ids["rack_led_blue"]*stride
+            records.extend(records[src:src+stride])
+            if name=="pbr":
+                for i,colour in enumerate(("red","green","blue")):
+                    template=material_ids["rack_led_"+colour]*stride
+                    records[slot*stride+8+i]=records[template+8+i]
     for name, table in assets["materials"].items():
         np.asarray(table["data"], dtype="<f4").tofile(out / f"{name}.f32")
         add("material", name, len(table["data"]))
@@ -1866,6 +2137,10 @@ void main() {""")
                 vertex_count += reservation or len(vertices)
             return shapes[key]
 
+        handles={feed["selector"]+suffix:feed["id"]
+                 for feed in data.get("house_electrical",{}).get("feeders",[])
+                 for suffix in (".grip",".blade_-1",".blade_1")}
+        keys={button["part"]:key for key,button in data.get("hal_panel",{}).get("keys",{}).items()}
         for placed, (offset, count, name, part, axes, translation, *readout) in enumerate(data["placements"]):
             if resident and part == resident and part not in owners:
                 continue
@@ -1889,6 +2164,10 @@ void main() {""")
             add("instance", first, count // 3, material, owners.get(part, 0),
                 int(opaque), *center, *translation,
                 *(value for axis in axes for value in axis), *readout[:2])
+            if part in handles:
+                add("transfer_throw",quoted(handles[part]))
+            if part in keys:
+                add("hal_indicator",quoted(keys[part]),lamp_slots[keys[part]])
             if sheet:
                 positions = coordinates[offset:offset + count].reshape(-1,3) @ np.asarray(sheet["axes"]).T
                 add("sheet_mesh", owners[part], first, sheet["capacity"],
@@ -1960,12 +2239,13 @@ void main() {""")
                     occluders.append([*world_center, *(half[:,None]*frame).ravel()])
         if curtains := data.get("curtain_poses"):
             with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
-                triangles = archive["triangles"]
                 baked = {}
                 for track in curtains["tracks"]:
                     if "pull" not in track:
                         continue  # Older exports already include the static posed panels.
                     key = track["vertices"]
+                    # A rigid track (the studio's accordion divider) carries its own faces.
+                    triangles = archive[f"triangles-{key}" if f"triangles-{key}" in archive.files else "triangles"]
                     if key not in baked:
                         positions = archive[key]
                         points = positions[:,triangles]
@@ -1981,7 +2261,8 @@ void main() {""")
                         shared /= lengths
                         front = np.concatenate((positions+.0004*shared,shared),axis=2)
                         back = np.concatenate((positions-.0004*shared,-shared),axis=2)
-                        frames = np.concatenate((front[:,triangles],back[:,triangles[:,::-1]]),axis=1)
+                        # The shell reads float32 frames, whatever precision the bake carries.
+                        frames = np.concatenate((front[:,triangles],back[:,triangles[:,::-1]]),axis=1).astype("<f4")
                         name = f"curtain-{len(baked)}.f32"
                         frames.tofile(out / name)
                         baked[key] = name,frames.reshape(len(frames),-1,6)
@@ -2000,6 +2281,8 @@ void main() {""")
                     add("instance",first,count,material,0,int(opaque),*positions.mean(axis=0),*at,
                         *(lane for axis in axes for lane in axis),-1,0)
                     add("curtain",quoted(name),track["fps"],opened,closed,initial,*track["pull"]["center_m"])
+                    if dial := track.get("dial"):
+                        add("curtain_dial",quoted(dial),*track["amounts"])
                     if f"config-{key}" in archive:
                         rail = track["rail"]
                         scope = rail.rpartition("/")[0]
@@ -2056,6 +2339,10 @@ void main() {""")
             for group,(_,labels) in visibility_groups.items():
                 stream.write(" ".join(map(quoted,(group,*sorted(labels))))+"\n")
         np.asarray(visibility_members,dtype="<f8").tofile(out / "blueprint-geometry-group-members.f64")
+        with (out / "blueprint-geometry-rooms.txt").open("w", encoding="utf-8") as stream:
+            for group, room in data.get("geometry_group_rooms", {}).items():
+                if group in visibility_groups:
+                    stream.write(f"{quoted(group)} {quoted(room)}\n")
         with (out / "blueprint-geometry-excluded-labels.txt").open("w", encoding="utf-8") as stream:
             for label in data.get("geometry_excluded_labels", []):
                 stream.write(quoted(label)+"\n")

@@ -2,9 +2,12 @@
 
 #include "studio_blueprint_machine.h"
 #include <functional>
+#include <map>
 #include <span>
 
 namespace studio {
+struct LightMixValue;
+struct PhongView;
 inline constexpr double emissive_importance_packet = -5.;
 
 class ViewRack {
@@ -36,12 +39,21 @@ public:
         bool last{};
     };
 
+    struct Fiber {
+        std::string plug;
+        int slots{}, keep{};
+    };
+    using Fibers = std::map<std::string,Fiber>;
+    void seat_fiber(const std::string& name, bool seated);
+    bool connected(const std::string& name) const;
+    bool shadow_filtered() const;
+    bool guidance_current() const;
     ViewRack();
     ~ViewRack();
     void boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, BlueprintMachine::Endpoint desk,
               BlueprintMachine::Endpoint walk, BlueprintMachine::Endpoint camera, BlueprintMachine::Endpoint filter,
               const std::filesystem::path& folder, const std::string& camera_board, const std::string& filter_board,
-              BlueprintMachine::Endpoint phong, int phong_input);
+              BlueprintMachine::Endpoint phong, int phong_table, int scene_row, const Fibers& fibers);
     const Plan& update(const ViewPose& walk, double fov, double aspect, double exposure, std::size_t lights,
                        std::span<const Mat> poses = {}, int width = 0, int height = 0,
                        const StillCamera* still = nullptr);
@@ -52,6 +64,12 @@ public:
     bool adjust_sampled_visibility(int steps);
     void attach_geometry(std::shared_ptr<const std::vector<float>> geometry);
     void attach_emitters(std::span<const Light> lamps);
+    void wire_room_proximity(int clock_table,int clock_contact,std::span<const std::string> rooms);
+    bool room_proximity_received() const;
+    static bool light_intersects_view(const Light& light,const LightMixValue& mix,const PhongView& view,
+                                      double threshold,double near_plane,double far_plane);
+    std::span<const double> live_light_mask(std::span<const Light> sources,
+        std::span<const LightMixValue> settings,const PhongView& view,double near_plane,double far_plane);
     std::filesystem::path table_product(const NodusHeadlessGraph* graph, int module) const;
     struct GeometryGroup {
         std::string identity;
@@ -62,7 +80,15 @@ public:
     void toggle_geometry_group(std::size_t index);
     std::span<const double> geometry_group_mask() const;
     std::uint64_t geometry_group_revision() const;
+    // Never waits and never steps the graph. Posts the request for these views
+    // once and returns at once: the filtered masks when the reply for exactly
+    // these views has arrived (shadow_filtered() is then true), otherwise the
+    // Desk's unfiltered casters, or nothing when that backup is absent
+    // (shadow_filtered() is false). A caller that needs the filtered masks calls
+    // again with the same views after a later frame. standalone_still no longer
+    // waits; it only makes a failed Camera board throw here.
     std::vector<std::uint32_t> shadow_casters(std::span<const Mat> views, bool standalone_still = false);
+    void invalidate_view();
     void translate_geometry(int pose, const Vec& translation);
     void attach_walk(const std::shared_ptr<WalkWorld>& world);
     void enable_guidance(bool enabled);
@@ -74,6 +100,13 @@ public:
     std::optional<Optics> camera_optics() const;
     bool select_camera_head(std::string_view owner);
     bool mounted_camera() const;
+    // Never waits and never steps the graph. The first call posts the shot order
+    // and returns 0 without calling expose: not issued yet. The Camera board
+    // issues the whole schedule on a house tick. The same call (same width,
+    // height, tile and exposure_limit, same light plan) after a later frame
+    // hands every exposure to expose and returns their count, which is never 0;
+    // it keeps doing so until the light plan changes or four newer orders have
+    // displaced it. Several different orders may be outstanding at once.
     std::size_t capture(int width, int height, int tile, const std::function<void(const Exposure&)>& expose,
                         int exposure_limit = 100);
     std::uint64_t revision() const;

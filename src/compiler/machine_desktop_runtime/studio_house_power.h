@@ -22,15 +22,30 @@ public:
         std::string id, label;
         Position center{}, half{}, normal{};
     };
+    enum class Supply : int { utility=-1, off=0, battery=1 };
+    struct Feeder {
+        std::string id, label, panel;
+        Supply source;
+        double loop_ohm{}, amps{}, drop_v{};
+        std::string gauge, insulation;
+        double length_m{};
+    };
     struct Panel {
         std::string label;
         double rating{};
-        bool closed{true}, tripped{};
+        bool closed{true}, tripped{}, service_only{};
     };
+    enum class Protection { none, breaker, outlet };
+    struct Reading { double watts{},amps{},volts{},vars{},ohms{-1.},residual{}; bool trip{}; };
     struct Breaker {
-        std::string id, label, panel, room, card;
-        bool backed{}, closed{true}, tripped{}, card_installed{};
+        std::string id, label, panel, room, card, feeder;
+        bool closed{true}, tripped{}, card_installed{};
         double rating{}, meter_w{}, card_w{}, volts{}, amps{};
+        Protection protection{};
+        bool ground_open{};
+        double leakage_a{}, card_var{}, active_a{}, reactive_a{};
+        double outlet_v() const { return ground_open ? 0. : volts; }
+        bool outlet_open() const { return ground_open && protection==Protection::outlet; }
     };
     struct Transformer {
         std::string id, room, branch, card;
@@ -48,10 +63,24 @@ public:
     const Control* control(std::string_view id) const;
     std::vector<Breaker*> breakers(std::string_view panel);
     void switch_branch(Breaker& branch);
+    void test_ground(Breaker& branch);
+    void reset_ground(Breaker& branch);
+    void set_leakage(Breaker& branch,double amps);
+    void adjust_reactive(Breaker& branch,double delta);
+    Reading measure(const Breaker& branch,bool outlet=false,double offset=0.);
+    Reading detect(double volts,double active,double reactive,double leakage,double offset=0.);
+    const auto& feeders() const { return feeders_; }
+    void select_supply(const std::string& id,Supply source);
+    Supply supply(const std::string& id) const;
+    std::string supply_label(const std::string& id) const;
+    const auto& branches() const { return branches_; }
+    bool transfer_closed() const { return transfer_closed_; }
+    void switch_transfer() { transfer_closed_=!transfer_closed_; apply(); }
     void switch_panel(std::string_view panel);
     void swap_card(Breaker& branch);
     void adjust_card(Breaker& branch, double delta);
     void switch_utility();
+    void export_contract(bool enabled,double rate);
     void cycle_generator();
     void save() const;
     double light_level(std::string_view scope) const;
@@ -109,6 +138,7 @@ private:
     Columns state_;
     std::map<std::string,Panel> panels_;
     std::vector<Control> controls_;
+    std::vector<Feeder> feeders_;
     std::vector<Breaker> branches_;
     std::vector<Transformer> transformers_;
     std::vector<Rack> racks_;
@@ -126,6 +156,6 @@ private:
     double service_rating_{200.};
     double grid_voltage_{120.};
     double authored_pv_amps_{};
-    bool utility_closed_{true};
+    bool utility_closed_{true}, transfer_closed_{true};
 };
 }

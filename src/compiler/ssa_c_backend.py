@@ -141,12 +141,28 @@ class CFunctionArtifact:
             *flags,
             "-o", str(library_path), str(source_path),
         ]
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # The module lane's policy (``CModuleArtifact.compile``), which this
+        # single-function lane did not carry: zig builds its bundled mingw-w64
+        # CRT on demand into a shared cache, and back-to-back invocations
+        # occasionally lose that race ("error: sub-compilation of mingw-w64
+        # libmingw32.lib failed ... failed to check cache").  The house export
+        # compiles some twenty small laws through here one after another, and
+        # that error ended two of four builds on 2026-12-16.  The failure is
+        # in the toolchain's own bookkeeping, not in the source being
+        # compiled, so one retry is honest; a second failure is reported as
+        # real.
+        completed = None
+        for _attempt in range(2):
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if completed.returncode == 0 and library_path.is_file():
+                break
+            if "sub-compilation" not in (completed.stderr or ""):
+                break
         if completed.returncode != 0 or not library_path.is_file():
             raise RuntimeError(
                 f"C compile failed ({completed.returncode}):\n"

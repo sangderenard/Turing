@@ -22,7 +22,7 @@ struct TerrainClock {
 // Inline FIFO record. Each delivery describes the complete region, so an evicted
 // delivery cannot lose an edit. Cells are ordered by x, then z, then y.
 struct TerrainGeometry {
-    static constexpr std::size_t max_cells=512;
+    static constexpr std::size_t max_cells=3072;
     std::uint64_t revision{}, site{};
     std::array<double,3> origin{};
     double spacing{};
@@ -40,6 +40,6 @@ struct TerrainGeometry {
         mask[cell/64]|=std::uint64_t{1}<<(cell%64);
     }
 };
-static_assert(sizeof(TerrainGeometry)==192);
+static_assert(sizeof(TerrainGeometry)==832);
 
 } // namespace studio
