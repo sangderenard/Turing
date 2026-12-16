@@ -2239,12 +2239,13 @@ void main() {""")
                     occluders.append([*world_center, *(half[:,None]*frame).ravel()])
         if curtains := data.get("curtain_poses"):
             with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
-                triangles = archive["triangles"]
                 baked = {}
                 for track in curtains["tracks"]:
                     if "pull" not in track:
                         continue  # Older exports already include the static posed panels.
                     key = track["vertices"]
+                    # A rigid track (the studio's accordion divider) carries its own faces.
+                    triangles = archive[f"triangles-{key}" if f"triangles-{key}" in archive.files else "triangles"]
                     if key not in baked:
                         positions = archive[key]
                         points = positions[:,triangles]
@@ -2279,6 +2280,8 @@ void main() {""")
                     add("instance",first,count,material,0,int(opaque),*positions.mean(axis=0),*at,
                         *(lane for axis in axes for lane in axis),-1,0)
                     add("curtain",quoted(name),track["fps"],opened,closed,initial,*track["pull"]["center_m"])
+                    if dial := track.get("dial"):
+                        add("curtain_dial",quoted(dial),*track["amounts"])
                     if f"config-{key}" in archive:
                         rail = track["rail"]
                         scope = rail.rpartition("/")[0]

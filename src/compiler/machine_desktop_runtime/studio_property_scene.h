@@ -88,6 +88,14 @@ struct Curtain {
     int open_frame{}, close_frame{};
     double fps{}, frame{};
     bool target_open{};
+    // A dial-driven track (the studio divider): its owner names the dimmers
+    // that drive it, `amounts` is each opening frame's baked fold amount, and
+    // `dial_frame` the baked frame nearest the dial's level.
+    std::string dial_owner;
+    std::vector<double> amounts;
+    double level{};
+    std::optional<int> dial_frame;
+    void set_level(double value);
     std::optional<std::size_t> socket;
     std::vector<double> configuration, rails, positions;
     std::vector<std::uint32_t> faces;
@@ -110,7 +118,7 @@ struct Collider {
 
 using PhysicsLaw = void (*)(const double*, double*);
 
-enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn };
+enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial };
 enum class WalkStance { standing, bend, crouch };
 struct WalkCommand {
     WalkOperation operation;

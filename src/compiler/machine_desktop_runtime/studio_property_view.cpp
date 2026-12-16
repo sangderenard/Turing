@@ -2957,6 +2957,7 @@ struct PhongWorkerGraphics {
     Renderer* renderer{};
     GLuint color{}, read_target{};
     GLsync rendered{}, presented{};
+    bool shown{};
     std::array<std::array<LiveSlot,2>,VideoMatrix::max_sources> live_slots{};
     std::array<bool,VideoMatrix::max_sources> live_changes{};
     uint64_t sent_console{}, sent_slime{};
@@ -3094,11 +3095,30 @@ struct PhongWorkerGraphics {
         return true;
     }
 
+    // Publish a live order without waiting; false while the last one is unfinished.
+    bool submit_live(const std::array<double,4>& frame) {
+        failure = {};
+        const bool published = scene->map_machine->submit_phong(adapter,frame,access,finished,false);
+        if (failure) std::rethrow_exception(failure);
+        return published;
+    }
+
+    // Show the newest finished frame, or the last one again; false before any has finished.
+    bool present_latest(int width,int height) {
+        if (!rendered && !shown) return false;
+        present(width,height);
+        return true;
+    }
+
     void present(int width,int height) {
         const Gl gl;
-        if (!rendered) throw std::runtime_error("The Phong worker has no completed presentation");
-        gl.WaitSync(rendered,0,GL_TIMEOUT_IGNORED);
-        gl.DeleteSync(std::exchange(rendered,nullptr));
+        if (!rendered && !shown) throw std::runtime_error("The Phong worker has no completed presentation");
+        if (rendered) {
+            gl.WaitSync(rendered,0,GL_TIMEOUT_IGNORED);
+            gl.DeleteSync(std::exchange(rendered,nullptr));
+        }
+        shown = true;
+        if (presented) gl.DeleteSync(std::exchange(presented,nullptr));
         if (!read_target) gl.GenFramebuffers(1,&read_target);
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read_target);
         gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,color,0);
@@ -9989,11 +10009,16 @@ WalkFrame present_walk_frame(Window& window, Scene& scene, PhongWorkerGraphics& 
                     return {*worker.renderer,true,false};
                 }
             } else {
-                worker.submit({double(width),double(height),changed ? 1. : 0.,exposure});
-                worker.present(width,height);
-                scene.map_machine->phong_profile(worker.renderer->profile_sample);
+                // The order rides the house's next tick; show the newest finished frame meanwhile.
+                worker.submit_live({double(width),double(height),changed ? 1. : 0.,exposure});
+                if (worker.present_latest(width,height)) {
+                    scene.map_machine->phong_profile(worker.renderer->profile_sample);
+                    render_error.clear();
+                    return {*worker.renderer,true,false};
+                }
+                local_renderer().draw(width,height,changed,exposure,0,true,true,false);
                 render_error.clear();
-                return {*worker.renderer,true,false};
+                return {*local,false,false};
             }
         } else {
             local_renderer().draw(width,height,changed,exposure,0,true,true,route == PhongRenderer::board);

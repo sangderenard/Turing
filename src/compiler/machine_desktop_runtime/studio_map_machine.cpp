@@ -2095,8 +2095,8 @@ public:
     bool has_cable(const std::string& plug) const { return service_fibers.contains(plug); }
     bool cable_seated(const std::string& plug) const;
     bool seat_cable(const std::string& plug, bool seated);
-    void submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
-                      const std::atomic<std::uint64_t>& finished);
+    bool submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
+                      const std::atomic<std::uint64_t>& finished, bool wait = true);
     void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
     PhongCircuit* phong() const { return phong_board.get(); }
     LightCircuit* light() const { return light_board.get(); }
@@ -2287,10 +2287,12 @@ void ComputeRack::bind_phong_device(std::string_view adapter) {
     phong_device = *device;
 }
 
-void ComputeRack::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
-                               std::mutex& scene_access, const std::atomic<uint64_t>& finished) {
+bool ComputeRack::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
+                               std::mutex& scene_access, const std::atomic<uint64_t>& finished, bool wait) {
     const auto edge = phong_cable();
     if (edge < 0) throw std::runtime_error("The Phong worker cable is disconnected");
+    // One order in flight: a live frame never queues behind an unfinished one.
+    if (!wait && phong_generation && finished.load(std::memory_order_acquire) != phong_generation) return false;
     bind_phong_device(adapter);
     auto& library = session->library();
     if (!phong_frame_bound) {
@@ -2310,13 +2312,16 @@ void ComputeRack::submit_phong(std::string_view adapter, const std::array<double
         nodus_tensor_destroy(ticket);
         throw std::runtime_error("The Phong cable refused the render order");
     }
+    // Live frames: the order rides the house's own tick into the worker; the
+    // window presents whichever frame finished last. Only offline captures wait.
+    if (!wait) return true;
     const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
     do {
         {
             std::lock_guard lock(scene_access);
             if (!nodus_headless_step(canvas,0.)) throw std::runtime_error("Cannot deliver the Phong order");
         }
-        if (finished.load(std::memory_order_acquire) == phong_generation) return;
+        if (finished.load(std::memory_order_acquire) == phong_generation) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
     throw std::runtime_error("The Phong worker did not complete the render order");
@@ -8369,6 +8374,8 @@ WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& 
         else if (op == static_cast<double>(WalkOperation::look) && std::abs(p[0]) <= 8192. &&
                  std::abs(p[1]) <= 8192.) command.operation = WalkOperation::look;
         else if (op == static_cast<double>(WalkOperation::use)) command.operation = WalkOperation::use;
+        else if (op == static_cast<double>(WalkOperation::dial) && p[0] >= 0. && p[0] == std::floor(p[0]) &&
+                 p[1] >= 0. && p[1] <= 1.) command.operation = WalkOperation::dial;
         else if (op == static_cast<double>(WalkOperation::stop)) command.operation = WalkOperation::stop;
         else if (op == static_cast<double>(WalkOperation::walk) && p[0] > 0. && p[0] <= 1./30. &&
                  std::hypot(p[1],p[2]) <= 1.000001 && p[3] >= 0. && p[3] <= 15. && p[3] == std::floor(p[3]))
@@ -8912,11 +8919,11 @@ void MapMachine::service_phong_images(std::string_view adapter, std::mutex& scen
     if (compute && compute->phong()) compute->service_images(adapter,scene_access,finished);
 }
 
-void MapMachine::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
-                             std::mutex& scene_access, const std::atomic<uint64_t>& finished) {
+bool MapMachine::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
+                             std::mutex& scene_access, const std::atomic<uint64_t>& finished, bool wait) {
     if (!compute) throw std::runtime_error("There is no State Tensor Library in this house");
     if (!phong_render_cable_seated()) throw std::runtime_error("The Phong render fiber is unplugged");
-    compute->submit_phong(adapter,frame,scene_access,finished);
+    return compute->submit_phong(adapter,frame,scene_access,finished,wait);
 }
 
 void MapMachine::store_phong_input(std::uint64_t address, std::span<const std::byte> data) {

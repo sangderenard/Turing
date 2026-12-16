@@ -1339,11 +1339,11 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     if (optics) fov = optics->field(aspect);
     const auto heading = still ? still->direction : walk.heading;
     const auto eye = still ? still->eye : walk.eye;
-    const bool mounted = !still && c.selected_head.has_value();
+    // Until the selected head's pose arrives, the view stays on the walker's eye.
+    const bool mounted = !still && c.selected_head.has_value() && c.head_pose.size() == 7;
     const std::vector<double> pose{eye[0],eye[1],eye[2],heading[0],heading[1],heading[2]};
     std::vector<double> view{fov,aspect,exposure,double(lights)};
     if (mounted) {
-        if (c.head_pose.size() != 7) throw std::runtime_error("Studio Camera has no selected head pose");
         view.insert(view.end(),c.head_pose.begin(),c.head_pose.begin()+6);
     }
     const bool sampled = c.visibility_chip && c.guidance_enabled && !poses.empty() && width>0 && height>0;
@@ -1352,10 +1352,7 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     if (sampled) view.insert(view.end(),{double(width),double(height)});
     if (pose == c.last_pose && view == c.last_view && c.pending_geometry.empty() && !changed_poses &&
         c.last_group_revision == c.group_revision) {
-        if ((!c.shadow_request.empty() || c.shadow_received != c.shadow_serial ||
-             (c.guidance_enabled && c.guidance_connected() && (!guidance_current() || (sampled && !c.plan.sampled)))) &&
-            !nodus_headless_step(c.root,1./120.))
-            throw std::runtime_error("Cannot poll the Camera fiber");
+        // Replies arrive on the house's own ticks; the camera never steps the graph.
         if (!c.error.empty()) throw std::runtime_error(c.error);
         return c.plan;
     }
@@ -1404,8 +1401,7 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     }
     c.revision = c.request;
     ++c.rendered_revision;
-    c.stage_phong_view();
-    if (!nodus_headless_step(c.root,1./120.)) throw std::runtime_error("Cannot submit Camera view");
+    c.stage_phong_view();   // published; the house's next tick carries it
     if (!c.error.empty()) throw std::runtime_error(c.error);
     return c.plan;
 }
@@ -1513,11 +1509,8 @@ bool ViewRack::select_camera_head(std::string_view owner) {
     if (c.selected_head == selected) return adjust_camera("finder",-1);
     c.selected_head = selected;
     c.head_pose.clear();
-    *head->requested = 1;
-    for (int tick = 0; tick < 16 && c.head_pose.empty(); ++tick)
-        if (!nodus_headless_step(c.root,1./120.)) break;
+    *head->requested = 1;   // the head publishes its pose on the house's next tick
     if (!c.error.empty()) throw std::runtime_error(c.error);
-    if (c.head_pose.empty()) throw std::runtime_error("Studio camera head did not deliver a pose");
     c.camera_detent(4) = 1;
     c.last_view.clear();
     return true;

@@ -102,7 +102,22 @@ void Door::update(double dt, std::vector<Mat>& poses) {
 
 int Curtain::sample() const { return static_cast<int>(std::round(frame)); }
 
+void Curtain::set_level(double value) {
+    level = std::clamp(value,0.,1.);
+    int nearest = 0;
+    for (int i = 1; i < static_cast<int>(amounts.size()); ++i)
+        if (std::abs(amounts[i]-level) < std::abs(amounts[nearest]-level)) nearest = i;
+    dial_frame = nearest;
+    target_open = level >= .5;
+}
+
 void Curtain::step(double dt) {
+    if (dial_frame) {
+        // A dial moves along the opening half only; fold a closing frame back onto it.
+        if (frame > open_frame) frame = close_frame-frame;
+        frame += std::clamp(*dial_frame-frame,-fps*dt,fps*dt);
+        return;
+    }
     if (target_open && frame == close_frame) frame = 0.;
     const auto target = target_open ? open_frame : frame < open_frame ? 0 : close_frame;
     frame += std::clamp(target-frame,-fps*dt,fps*dt);
@@ -1113,6 +1128,14 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             mesh.frames.resize(count);
             if (!input.seekg(0).read(reinterpret_cast<char*>(mesh.frames.data()),size))
                 throw std::runtime_error("Cannot read curtain pose product");
+        } else if (key == "curtain_dial" && !state.curtains.empty()) {
+            auto& motion = state.curtains.back();
+            row >> std::quoted(motion.dial_owner);
+            for (double amount; row >> amount;) motion.amounts.push_back(amount);
+            if (motion.dial_owner.empty() || static_cast<int>(motion.amounts.size()) != motion.open_frame+1 ||
+                !std::ranges::all_of(motion.amounts,[](double v) { return v >= 0. && v <= 1.; }))
+                throw std::runtime_error("Invalid divider dial track");
+            motion.set_level(motion.amounts[static_cast<std::size_t>(motion.sample())]);
         } else if (key == "curtain_override" && !state.curtains.empty()) {
             auto& motion = state.curtains.back();
             std::string config,rails,faces;
@@ -1816,6 +1839,16 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
     }
     if (control.machine == "nodus.studio.map_console") {
         if (map_machine->console_panel_input(control.action,steps) && map_machine->player_frozen()) stop();
+        return true;
+    }
+    if (control.machine == "divider") {
+        // Every track the dimmers drive shares one level: a click runs it fully
+        // open or shut, each detent moves it a twenty-second of its travel.
+        const auto& tracks = walking().curtains;
+        const auto first = std::ranges::find(tracks,control.action,&Curtain::dial_owner);
+        if (first == tracks.end()) return false;
+        const double level = steps ? std::clamp(first->level+steps/22.,0.,1.) : first->level < .5 ? 1. : 0.;
+        send({WalkOperation::dial,{static_cast<double>(first-tracks.begin()),level}});
         return true;
     }
     if (control.machine != "map") return false;
@@ -5974,6 +6007,14 @@ int WalkWorld::apply(const WalkCommand& command) {
     }
     case WalkOperation::stop: velocity = {}; break;
     case WalkOperation::place: position = {p[0], p[1], p[2]}; break;
+    case WalkOperation::dial: {
+        const auto index = static_cast<std::size_t>(p[0]);
+        if (index >= curtains.size() || curtains[index].dial_owner.empty()) return 0;
+        const auto owner = curtains[index].dial_owner;
+        for (auto& curtain : curtains)
+            if (curtain.dial_owner == owner) curtain.set_level(p[1]);
+        return 1;
+    }
     case WalkOperation::spawn: spawn = {p[0], p[1], p[2]}; reset(); break;
     case WalkOperation::open_door: {
         auto& door = doors.at(static_cast<std::size_t>(p[0]));
