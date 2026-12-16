@@ -102,7 +102,15 @@ async function open(id, quiet) {
     if (operator() && article.status === "pending") view.append(reviewBox(article));
     if (who.signed_in && !article.revision_of && ["pending", "published"].includes(article.status)) view.append(authorBox(article));
     const thread = el("p", null, "part"); const a = el("a", "Discussion of this article"); a.href = `#thread`;
-    a.onclick = event => { event.preventDefault(); showThread(article, thread); }; thread.append(a); view.append(thread);
+    let opened = false;
+    a.onclick = event => {
+      event.preventDefault();
+      if (opened) return;
+      opened = true;
+      thread.replaceChildren(el("span", "Loading discussion…", "muted"));
+      showThread(article, thread);
+    };
+    thread.append(a); view.append(thread);
   } catch (error) { if (!quiet) status(error.message); view.replaceChildren(el("p", error.message, "muted")); }
   for (const b of document.querySelectorAll(".row")) b.setAttribute("aria-current", String(b.dataset.id === id));
 }
