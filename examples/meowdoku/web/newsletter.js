@@ -132,7 +132,11 @@ function authorBox(article) {
   const key = keyField(), title = el("input"), body = el("textarea");
   title.type = "text"; title.value = article.title; body.value = article.body;
   const send = (path, extra, done) => async () => {
-    try { const answer = await request(`/api/newsletter/${article.id}/${path}`, { key: key.value, ...extra() }); status(done(answer)); await load(); }
+    try {
+      const answer = await request(`/api/newsletter/${article.id}/${path}`, { key: key.value, ...extra() });
+      status(done(answer));
+      if (path !== "verify") await load();
+    }
     catch (error) { status(`Not done: ${error.message}`); }
   };
   const edit = el("button", "Send the new version"), check = el("button", "Check the key"), back = el("button", "Take it back");
