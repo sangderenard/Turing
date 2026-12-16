@@ -358,6 +358,10 @@ struct Scene {
     explicit Scene(const std::filesystem::path& path, bool safety = false,
                    const std::function<void(MapMachine&)>& configure = {}, bool standalone_still = false);
     ~Scene();
+    // A property the house's Blueprint fiber delivers arrives on the house's own frame ticks. The load
+    // completes in receive_property() the frame it has arrived; until it returns true the scene is not
+    // loaded, and only the shell's frame loop (one house tick, then receive_property) may use it.
+    bool receive_property();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
 
@@ -884,6 +888,15 @@ struct Scene {
     std::vector<uint8_t> fiber_slide;
     std::map<std::string, std::size_t> materials;
     std::size_t vertices{};
+    struct PendingLoad {
+        Vec eye, target;
+        double authored_eye{};
+        std::vector<Light> lamps;
+        std::string dll, entry;
+        bool standalone_still{};
+    };
+    std::unique_ptr<PendingLoad> pending_load;
+    void complete_load(PendingLoad& load);
     std::unique_ptr<MapMachine> map_machine;
 
 private:

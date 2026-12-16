@@ -162,6 +162,9 @@ public:
     void reset();
     void idle(double dt);
     void frame(double dt);
+    // True once the Blueprint fiber has delivered the property (always, without a Blueprint machine).
+    // Until then frame() runs the house's tick and nothing else.
+    bool property_received() const;
     void observe(const Vec& position, double height, double dt, bool already_stepped = false);
     void sync_player(const Vec& eye, double eye_height);
     bool update_occupant(std::string_view identity, const Vec& feet, std::string_view room);
@@ -681,6 +684,9 @@ private:
     std::shared_ptr<ComputeRack> compute;
     std::unique_ptr<RestRouteService> rest_route;
     std::shared_ptr<BlueprintMachine> blueprint_machine;
+    bool blueprint_received{};
+    void receive_blueprint();
+    void seed_occupants();
     std::string blueprint_map;
     std::string blueprint_video_board;
     std::string blueprint_video_buffer;
