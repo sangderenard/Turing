@@ -13824,9 +13824,11 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             worker.poll_video(*scene.map_machine->video_matrix());
         }
         const Uint64 now = SDL_GetTicksNS();
-        pending += std::min(double(now-last)*1e-9, .10);
+        // One house tick per presented frame, carrying the frame's own elapsed time.
+        // The shell never runs catch-up sub-steps: how often a table runs is nodus's scheduling, not ours.
+        const double dt = std::clamp(double(now-last)*1e-9, 1e-4, .10);
+        pending = dt;
         last = now;
-        constexpr double dt = 1.0/120;
         const bool* keys = SDL_GetKeyboardState(nullptr);
         const bool reset_button=captured && std::ranges::any_of(pads,[](auto* pad) {
             return pad && SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_NORTH);
@@ -13845,7 +13847,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             dirty=dirty || scene.placement_tool.hit;
         }
         const auto buttons=SDL_GetMouseState(nullptr,nullptr);
-        while (pending >= dt) {
+        if (pending > 0.) {
             dirty = scene.move_doors(dt) || dirty;
             dirty = scene.step_weather(dt) || dirty;
             dirty = scene.step_house_power(dt) || dirty;
@@ -13884,7 +13886,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 scene.walk(dt, forward, strafe, keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT], jump, stance);
                 jump = respawn = false;
             } else if (scene.map_machine && !scene.machine_walking()) scene.map_machine->idle(dt);
-            pending -= dt;
+            pending = 0.;
         }
         if (!running) break;
         int width{}, height{};

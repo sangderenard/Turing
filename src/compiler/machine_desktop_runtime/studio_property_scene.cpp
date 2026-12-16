@@ -1132,6 +1132,8 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             auto& motion = state.curtains.back();
             row >> std::quoted(motion.dial_owner);
             for (double amount; row >> amount;) motion.amounts.push_back(amount);
+            // Reading the open-ended amount list ends on end of line; that is not a short record.
+            if (row.eof()) row.clear();
             if (motion.dial_owner.empty() || static_cast<int>(motion.amounts.size()) != motion.open_frame+1 ||
                 !std::ranges::all_of(motion.amounts,[](double v) { return v >= 0. && v <= 1.; }))
                 throw std::runtime_error("Invalid divider dial track");
