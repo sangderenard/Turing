@@ -84,7 +84,7 @@ Related inversions that touch host state or the nodus ABI mid-tick without stepp
 ## 2. Host-injected step dt
 
 This section is about one thing only: the `dt` argument the shell passes to `nodus_headless_step`. It is
-not local time (the real clock) and not game time (the in-game clock). Neither of those is a simulation dt,
+not local time (each room's own clock) and not game time. Neither of those is a simulation dt,
 and nothing here measures them. The defect is that the shell steps the graph at all. Counting how much dt
 it injects only shows the scale.
 
@@ -313,12 +313,14 @@ Checked 2026-12-16 against the branches the timing agent pushed. The Turing work
   - `studio_map_machine.cpp` +1,761;
   - `studio_property_scene.cpp` +1,295;
   - new `studio_route_trace.cpp/.h` +309.
-- **Clock readings are not a time-base defect.** The `nodus.timing.system_clock` row
-  (`module_library/source/tools/timing_system_clock.cpp`, nodus `9bc22d2`) publishes local time. The room
-  clock (`studio_map_machine.cpp` ~3749, `tick_clock`) and the `timing_gate` law
-  (`engine_toy/timing_card.py`) consume it. Local time and game time are their own quantities, unrelated to
-  simulation dt. An earlier version of this addendum lumped them together; that was wrong and has been
-  withdrawn.
+- **Room clocks are not a time-base defect.** Local time is per room: each room's clock passes at its own
+  rate, so real time is room-dependent. In the room clock (`studio_map_machine.cpp` ~3749, `tick_clock`),
+  `seconds[room] += elapsed * rate(room)`, and `rate()` halves per room of distance from the priority room.
+  The `nodus.timing.system_clock` row (`module_library/source/tools/timing_system_clock.cpp`, nodus
+  `9bc22d2`) only supplies the reference reading those clocks advance from. The `timing_gate` law
+  (`engine_toy/timing_card.py`) consumes a room's seconds. Local time, game time and simulation dt are three
+  separate quantities. An earlier version of this addendum lumped them together and called this a defect;
+  that was wrong and has been withdrawn.
   - The only finding here is the audit's usual one: the room clock is a row implemented in shell C++
     (`studio_map_machine.cpp`), not a row shipped with the graph.
 - **Benchmarks.** The 640×360 numbers (12.74 → 10.47 ms, 8.22 → 8.07 ms) and the 14 → 2 Slime windows came
