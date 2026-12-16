@@ -56,8 +56,9 @@ function visibleRows() {
   return rows;
 }
 
-function renderTable() {
+function renderTable(selected) {
   state.rows = visibleRows();
+  if (selected) state.sel = Math.max(0, state.rows.indexOf(selected));
   state.sel = Math.min(state.sel, Math.max(0, state.rows.length - 1));
   const body = document.querySelector("#table tbody");
   body.replaceChildren();
@@ -162,7 +163,8 @@ async function load() {
 
 $("filter").addEventListener("input", (ev) => { state.filter = ev.target.value; state.sel = 0; renderTable(); });
 document.querySelectorAll("th[data-k]").forEach((th) => th.addEventListener("click", () => {
-  const k = th.dataset.k; state.sortDir = state.sortKey === k ? -state.sortDir : 1; state.sortKey = k; renderTable();
+  const k = th.dataset.k; state.sortDir = state.sortKey === k ? -state.sortDir : 1; state.sortKey = k;
+  renderTable(state.rows[state.sel]);
 }));
 $("agent").addEventListener("click", () => { if (navigator.clipboard) navigator.clipboard.writeText(agentPrompt()); $("agent").textContent = "Copied"; setTimeout(() => ($("agent").textContent = "Copy as agent prompt"), 1500); });
 $("narrate").addEventListener("click", () => {
