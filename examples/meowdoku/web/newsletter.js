@@ -69,7 +69,9 @@ function row(item, list) {
   list.append(b);
 }
 
-async function load() {
+let viewVersion = 0;
+async function load({ reopen = true } = {}) {
+  const version = viewVersion;
   try {
     who = await request("/api/whoami").catch(() => ({ signed_in: false }));
     lists = await request("/api/newsletter");
@@ -82,17 +84,19 @@ async function load() {
     byId("new").hidden = !who.signed_in; byId("signin").hidden = !!who.signed_in;
     status(`${lists.published.length} published article${lists.published.length === 1 ? "" : "s"}` +
       (lists.waiting && lists.waiting.length ? `; ${lists.waiting.length} waiting for review.` : "."));
-    if (selected) await open(selected, true);
+    if (reopen && selected && version === viewVersion) await open(selected, true);
   } catch (error) { status(error.message); }
 }
 
 function keyField() { const k = el("input"); k.type = "password"; k.autocomplete = "off"; k.placeholder = "the key you were given"; return k; }
 
 async function open(id, quiet) {
+  const version = ++viewVersion;
   selected = id;
   const view = byId("view");
   try {
     const { article } = await request(`/api/newsletter/${id}`);
+    if (version !== viewVersion) return;
     history.replaceState(null, "", `?a=${id}`);
     view.replaceChildren(el("h2", article.title), el("p", `${article.author_name} · ${article.status === "published" ? "published " +
       when(article.published_at) : article.status}${article.decided_by ? " · reviewed by " + article.decided_by : ""}`, "muted"));
@@ -111,7 +115,11 @@ async function open(id, quiet) {
       showThread(article, thread);
     };
     thread.append(a); view.append(thread);
-  } catch (error) { if (!quiet) status(error.message); view.replaceChildren(el("p", error.message, "muted")); }
+  } catch (error) {
+    if (version !== viewVersion) return;
+    if (!quiet) status(error.message);
+    view.replaceChildren(el("p", error.message, "muted"));
+  }
   for (const b of document.querySelectorAll(".row")) b.setAttribute("aria-current", String(b.dataset.id === id));
 }
 
@@ -119,7 +127,12 @@ function reviewBox(article) {
   const box = el("div", null, "part"); box.append(el("h3", article.revision_of ? "Review this new version" : "Review this article"));
   const note = el("input"); note.type = "text"; note.placeholder = "a note for the author (optional)";
   const act = decision => async () => {
-    try { await request(`/api/newsletter/${article.id}/decide`, { decision, note: note.value }); status(`${decision === "published" ? "Published" : "Declined"}: ${article.title}`); await load(); }
+    const version = viewVersion;
+    try {
+      await request(`/api/newsletter/${article.id}/decide`, { decision, note: note.value });
+      status(`${decision === "published" ? "Published" : "Declined"}: ${article.title}`);
+      await load({ reopen: version === viewVersion && selected === article.id });
+    }
     catch (error) { status(`Not done: ${error.message}`); }
   };
   const yes = el("button", "Publish"), no = el("button", "Decline"); yes.onclick = act("published"); no.onclick = act("declined");
@@ -132,10 +145,11 @@ function authorBox(article) {
   const key = keyField(), title = el("input"), body = el("textarea");
   title.type = "text"; title.value = article.title; body.value = article.body;
   const send = (path, extra, done) => async () => {
+    const version = viewVersion;
     try {
       const answer = await request(`/api/newsletter/${article.id}/${path}`, { key: key.value, ...extra() });
       status(done(answer));
-      if (path !== "verify") await load();
+      if (path !== "verify") await load({ reopen: version === viewVersion && selected === article.id });
     }
     catch (error) { status(`Not done: ${error.message}`); }
   };
@@ -184,16 +198,33 @@ async function showThread(article, place) {
 }
 
 function writeForm() {
+  ++viewVersion;
   const view = byId("view"), title = el("input"), body = el("textarea"), send = el("button", operator() ? "Publish" : "Submit for review");
   title.type = "text";
   send.onclick = async () => {
+    if (send.disabled) return;
+    send.disabled = true;
+    const version = viewVersion, draft = { title: title.value, body: body.value };
     try {
-      const answer = await request("/api/newsletter", { title: title.value, body: body.value });
+      const answer = await request("/api/newsletter", draft);
+      const result = answer.article.status === "published" ? "Published" : "Submitted for review";
       const key = el("p", null, "key"); key.append(el("strong", "Your key: "), el("code", answer.key));
-      view.replaceChildren(el("h2", answer.article.status === "published" ? "Published" : "Submitted for review"), key,
-        el("p", answer.note, "muted"), el("p", "Copy the key somewhere safe now.", "notice"));
-      selected = answer.article.id; await load();
-    } catch (error) { status(`Not sent: ${error.message}`); }
+      const receipt = [key, el("p", answer.note, "muted"), el("p", "Copy the key somewhere safe now.", "notice")];
+      if (version === viewVersion && title.value === draft.title && body.value === draft.body) {
+        ++viewVersion;
+        view.replaceChildren(el("h2", result), ...receipt);
+        selected = answer.article.id;
+      } else {
+        // A later submission or navigation can replace #view. Keep this key outside it.
+        const panel = el("section", null, "panel"), dismiss = el("button", "Dismiss this key");
+        dismiss.type = "button";
+        dismiss.onclick = () => panel.remove();
+        panel.append(el("h2", `${result}: ${draft.title} (${answer.article.id})`), ...receipt, dismiss);
+        byId("message").after(panel);
+        send.disabled = false;
+      }
+      await load({ reopen: false });
+    } catch (error) { send.disabled = false; status(`Not sent: ${error.message}`); }
   };
   view.replaceChildren(el("h2", "Write an article"), el("p", operator() ? "As an operator, it is published at once." :
     "It is published once an operator accepts it.", "muted"), field("Title", title), field("Article (Markdown)", body), send);
