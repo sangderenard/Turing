@@ -57,6 +57,7 @@ function visibleRows() {
 }
 
 function renderTable() {
+  if (!state.doc) return; // load() applies pending filter and sort choices on success.
   state.rows = visibleRows();
   state.sel = Math.min(state.sel, Math.max(0, state.rows.length - 1));
   const body = document.querySelector("#table tbody");
