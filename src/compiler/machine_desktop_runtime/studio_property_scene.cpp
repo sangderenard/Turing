@@ -3701,6 +3701,11 @@ bool Scene::use_pond_control() {
 bool Scene::step_pond(double dt) {
     if (!pond || !map_machine) return false;
     auto& p=*pond;
+    // The pond runs on the pond room's time: near it, it keeps pace; far away, it barely moves.
+    if (const auto seconds=map_machine->room_seconds("pond")) {
+        dt=p.room_seconds ? std::max(0.,*seconds-*p.room_seconds) : 0.;
+        p.room_seconds=*seconds;
+    }
     const bool terrain_changed=step_pond_terrain(dt);
     p.elapsed+=dt;
     if (p.elapsed<.125) return terrain_changed;

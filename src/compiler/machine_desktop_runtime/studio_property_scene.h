@@ -503,6 +503,7 @@ struct Scene {
         Vec jet_origin{}, shutoff{}, program{};
         std::optional<Vec> clock_contact;
         std::string clock_source;
+        std::optional<double> room_seconds;   // the pond room clock at the last step
         double length{}, initial{}, capacity{}, area{}, angle{};
         double liters{}, flow{}, phase{}, elapsed{}, save_elapsed{};
         double fill_length{}, fill_low{}, fill_high{}, fill_flow{};

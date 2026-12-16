@@ -4212,6 +4212,13 @@ std::vector<MapMachine::RoomClockReading> MapMachine::room_clocks() const {
     return clocks;
 }
 
+std::optional<double> MapMachine::room_seconds(std::string_view room) const {
+    if (!room_timing_ || !room_timing_->graph) return std::nullopt;
+    for (std::size_t index=0;index<places.size();++index)
+        if (places[index].name==room) return room_timing_->seconds[index];
+    return std::nullopt;
+}
+
 bool MapMachine::adjust_room_clock(std::string_view room,int steps) {
     if (!room_timing_) return false;
     const auto index=place(std::string(room));

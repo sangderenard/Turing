@@ -411,6 +411,8 @@ public:
         int distance{-1};
     };
     std::vector<RoomClockReading> room_clocks() const;
+    // A room's own local time, if the house clock runs it; it passes slower the farther the player is.
+    std::optional<double> room_seconds(std::string_view room) const;
     bool adjust_room_clock(std::string_view room,int steps);
     bool toggle_room_priority();
     bool toggle_room_scheduling();
