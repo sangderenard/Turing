@@ -449,13 +449,18 @@ struct Scene {
             std::array<double,4> lawn{};
             Vec low{}, high{};
             std::vector<Member> members;
+            // Where the wall was last released: metres from its baked plane along +axis (the card's distance × sign),
+            // with the heaved soil and the soil face its ground tiles show (zero when they show none).
+            double committed{}, heave{}, frontier{};
         };
         std::array<std::string,6> command;
         std::vector<Target> targets;
         std::vector<int> tiles;
         std::unique_ptr<SDL_Process,decltype(&SDL_DestroyProcess)> process{nullptr,SDL_DestroyProcess};
         const Target* active{};
-        double distance{}, grade{};
+        const Target* heaved{};                        // the wall whose raised ground the shared tiles show
+        double distance{}, heave{}, frontier{};        // the held wall now, as Target::committed counts it
+        double grade{};
         int direction{};
         std::optional<std::array<double,11>> asked;   // the work on the Room edit card, until it answers
         double elapsed{};                              // press time since the card was last asked
@@ -470,8 +475,14 @@ struct Scene {
     bool edit_wall_opening(bool remove, const std::filesystem::path& editions);
     bool queue_property_edit(const WallPress::Target* wall, std::string_view packet,
                              std::string_view status, const std::filesystem::path& editions);
-    bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
-    void preview_wall_press(double distance, const std::vector<Mat>& tiles);
+    bool step_wall_press(double dt, int direction);
+    void preview_wall_press(double distance, double heave=0., double frontier=0.);
+    void pose_wall_press(const WallPress::Target& wall, double distance, double heave, double frontier,
+                         WalkWorld* initial=nullptr);
+    void cancel_wall_press();
+    bool settle_wall_heave();
+    bool save_wall_press() const;
+    void restore_wall_press(WalkWorld& world);
     struct GameIo {
         struct Receiver { int pose{}; Vec at{}; };
         Vec position;

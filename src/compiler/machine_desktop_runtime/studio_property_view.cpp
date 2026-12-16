@@ -11483,7 +11483,7 @@ void commit_wall_edition(const std::filesystem::path& editions,const std::filesy
 constexpr std::array game_state_files{
     "house-power-state.txt","engine-shop.txt","garden-soil.txt","garden-irrigation.txt",
     "basement-soil.txt","pond-state.txt","pond-terrain.txt","portable-items.txt","room-edit-card.txt","inventory-custody.txt",
-    "game-io-receivers.txt","construction-state.txt"
+    "game-io-receivers.txt","construction-state.txt","wall-press.txt"
 };
 
 void flush_game_state(Scene& scene) {
@@ -11941,7 +11941,7 @@ void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const s
             auto eye=(target.low+target.high)*.5;
             eye[2-target.axis]=std::lerp(target.low[2-target.axis],target.high[2-target.axis],fraction);
             eye[1]=std::clamp(scene.wall_press.grade+.65,target.low[1]+.35,target.high[1]-.25);
-            eye[target.axis]=target.plane+side*.9;
+            eye[target.axis]=target.plane+target.committed+side*.9;
             scene.place_for_verification(eye);
             Vec direction{};
             direction[target.axis]=-side;
@@ -11956,7 +11956,7 @@ void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const s
         const auto start=SDL_GetTicks();
         while (!complete()) {
             if (SDL_GetTicks()-start>timeout) throw std::runtime_error("Timed out: "+scene.wall_press.feedback);
-            scene.step_wall_press(.05,direction,editions);
+            scene.step_wall_press(.05,direction);
             scene.map_machine->idle(1./120.);   // the Room edit card answers in the house tick
             SDL_Delay(10);
         }
@@ -11966,19 +11966,22 @@ void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const s
     });
     if (blocked==scene.wall_press.targets.end()) throw std::runtime_error("Cannot aim at a blocked wall");
     for (int frame=0;frame<4;++frame) {   // asked on one frame, answered by the card on the next
-        scene.step_wall_press(.05,1,editions);
+        scene.step_wall_press(.05,1);
         scene.map_machine->idle(1./120.);
     }
-    if (scene.wall_press.active || scene.wall_press.distance || scene.wall_press.feedback!="Wall at its clearance limit")
+    if (scene.wall_press.active || scene.wall_press.distance || blocked->committed ||
+        scene.walking().poses.at(blocked->members.front().pose)[12+blocked->axis]!=0.f ||
+        scene.wall_press.feedback!="Wall at its clearance limit")
         throw std::runtime_error("A wall moved through an obstruction");
-    scene.step_wall_press(.05,0,editions);
+    scene.step_wall_press(.05,0);
     const int direction=mode=="pull"?-1:1;
     const auto wall=std::ranges::find_if(scene.wall_press.targets,[&](const auto& target) {
         return target.low[1]<scene.wall_press.grade-.5 && !target.members.empty() &&
                (direction>0?target.forward:target.inward)>.1 && aim(target);
     });
     if (wall==scene.wall_press.targets.end()) throw std::runtime_error("Cannot aim at a clear below-grade wall");
-    wait([&] { return direction*wall->sign*scene.wall_press.distance>=.02; },direction,20000);
+    const auto rest=wall->committed;   // a press starts from where the wall was last released
+    wait([&] { return direction*wall->sign*(scene.wall_press.distance-rest)>=.02; },direction,20000);
     const auto displacement=scene.wall_press.distance;
     const auto& world=scene.walking();
     const auto raised=std::ranges::any_of(scene.wall_press.tiles,[&](int tile) {
@@ -11997,11 +12000,46 @@ void verify_wall_press(Scene& scene,const std::filesystem::path& receipt,const s
     report.flush();
     if (!report) throw std::runtime_error("Could not write the wall press receipt");
     if (!commit) return;
-    wait([&] { return !scene.wall_press.ready.empty() || !scene.wall_press.active; },0,900000);
-    if (scene.wall_press.ready.empty()) throw std::runtime_error(scene.wall_press.feedback);
-    const auto destination=wall_edition(editions,scene.wall_press.ready);
-    save_for_wall_reload(scene,destination);
-    reload=wall_press_reload(scene,destination,true);
+    // Release: the wall stays where the press left it and is saved, with no build worker and no reload.
+    scene.step_wall_press(.05,0);
+    const auto& press=scene.wall_press;
+    const auto still_raised=[&] {
+        return std::ranges::any_of(press.tiles,[&](int tile) { return scene.walking().poses.at(tile)[13]<512.f; });
+    };
+    if (press.active || press.process || !press.ready.empty() || !reload.path.empty())
+        throw std::runtime_error("Releasing the wall started a rebuild: "+press.feedback);
+    if (wall->committed!=displacement ||
+        std::abs(scene.walking().poses.at(wall->members.front().pose)[12+wall->axis]-displacement)>1e-6 ||
+        (direction>0 && !still_raised()))
+        throw std::runtime_error("The released wall did not stay where the press left it: "+press.feedback);
+    bool saved=false;
+    {
+        std::ifstream file(scene.folder/"wall-press.txt");
+        std::string line,key;
+        double distance{};
+        while (std::getline(file,line)) {
+            std::istringstream row(line);
+            if (row>>std::quoted(key)>>distance && key==wall->key && std::abs(distance-displacement)<1e-12) saved=true;
+        }
+    }
+    if (!saved) throw std::runtime_error("The released wall is missing from wall-press.txt");
+    // Loading reads that file: on a copy of the poses with the wall put back, it gives the same poses.
+    WalkWorld loaded;
+    loaded.poses=scene.walking().poses;
+    for (const auto& member:wall->members) loaded.poses.at(member.pose)=identity;
+    scene.restore_wall_press(loaded);
+    if (wall->committed!=displacement || std::ranges::any_of(wall->members,[&](const auto& member) {
+            return loaded.poses.at(member.pose)!=scene.walking().poses.at(member.pose);
+        }) || std::ranges::any_of(press.tiles,[&](int tile) {
+            return loaded.poses.at(tile)!=scene.walking().poses.at(tile);
+        }))
+        throw std::runtime_error("Loading wall-press.txt did not put the wall back where it was released");
+    if (!aim(*wall) || scene.equipped_edit_tool()!="room")
+        throw std::runtime_error("The released wall can no longer be aimed at with the room tool");
+    report << "Release kept the wall " << displacement << " m from its baked plane, saved it in wall-press.txt, "
+           << "and started no rebuild. Loading that file gives the same wall, and the room tool still aims at it.\n";
+    report.flush();
+    if (!report) throw std::runtime_error("Could not write the wall press receipt");
 }
 
 class PlacementGimbal {
@@ -12763,7 +12801,7 @@ void verify_aquarium_commission(Scene& scene,const std::filesystem::path& receip
     report<<"Room tool accepted the clearances and structural load."<<std::endl;
     const auto start=SDL_GetTicks();
     while (scene.wall_press.process && scene.wall_press.ready.empty() && SDL_GetTicks()-start<900000) {
-        scene.step_wall_press(.01,0,editions);
+        scene.step_wall_press(.01,0);
         SDL_Delay(25);
     }
     if (scene.wall_press.ready.empty()) throw std::runtime_error("Commissioning failed: "+scene.wall_press.feedback);
@@ -13077,7 +13115,7 @@ void verify_wall_construction(Scene& scene,const std::filesystem::path& receipt,
         throw std::runtime_error("The equipped screwdriver did not start an ordinary wall rebuild: "+scene.inventory_feedback);
     const auto deadline=SDL_GetTicks()+900000;
     while (scene.wall_press.process && scene.wall_press.ready.empty() && SDL_GetTicks()<deadline) {
-        scene.step_wall_press(.01,0,editions);
+        scene.step_wall_press(.01,0);
         SDL_Delay(25);
     }
     if (scene.wall_press.ready.empty()) throw std::runtime_error(scene.wall_press.feedback);
@@ -13824,7 +13862,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             }
             dirty=scene.step_excavation(dt) || dirty;
             const int press=edit_tool=="room"?int(bool(buttons&SDL_BUTTON_LMASK))-int(bool(buttons&SDL_BUTTON_RMASK)):0;
-            dirty=scene.step_wall_press(dt,press,editions) || dirty;
+            dirty=scene.step_wall_press(dt,press) || dirty;
             if (!scene.wall_press.ready.empty()) {
                 const auto edition=wall_edition(editions,scene.wall_press.ready);
                 reload=wall_press_reload(scene,edition,quit_after_press);
@@ -14261,13 +14299,6 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
                     if (resume->path.empty()) return 1;
                     studio::verify_installed_aquarium(scene,receipt);
                     return 0;
-                }
-                if (verify_press) {
-                    if (resume->path.empty()) return 1;
-                    std::ofstream report(receipt,std::ios::app);
-                    report << "Release saved the plan, rebuilt the utility graph and reopened the new standalone property "
-                           << "with the equipped room tool still in the same selected slot.\n";
-                    return report?0:1;
                 }
                 if (verify_construction) {
                     if (resume->path.empty()) return 1;

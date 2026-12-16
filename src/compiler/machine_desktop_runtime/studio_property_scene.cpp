@@ -1258,6 +1258,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         if (!erosion_flux) throw std::runtime_error(SDL_GetError());
     }
     restore_garden_soil(state);
+    restore_wall_press(state);   // before the excavations, which bury the walls they removed
     restore_excavations(state);
     restore_pond(state);
     load_pond_terrain(state);
@@ -5034,13 +5035,16 @@ const Scene::WallPress::Target* Scene::aimed_wall_press() const {
     const WallPress::Target* selected=nullptr;
     double reach=2.4;
     for (const auto& wall:wall_press.targets) {
+        auto low=wall.low, high=wall.high;   // the baked box, moved with the released wall
+        low[wall.axis]+=wall.committed;
+        high[wall.axis]+=wall.committed;
         double near=.02, far=reach;
         for (int axis=0;axis<3 && near<far;++axis) {
             if (std::abs(forward[axis])<1e-8) {
-                if (eye[axis]<wall.low[axis] || eye[axis]>wall.high[axis]) far=0.;
+                if (eye[axis]<low[axis] || eye[axis]>high[axis]) far=0.;
                 continue;
             }
-            const auto a=(wall.low[axis]-eye[axis])/forward[axis], b=(wall.high[axis]-eye[axis])/forward[axis];
+            const auto a=(low[axis]-eye[axis])/forward[axis], b=(high[axis]-eye[axis])/forward[axis];
             near=std::max(near,std::min(a,b));
             far=std::min(far,std::max(a,b));
         }
@@ -5052,23 +5056,54 @@ const Scene::WallPress::Target* Scene::aimed_wall_press() const {
     return selected;
 }
 
-void Scene::preview_wall_press(double distance,const std::vector<Mat>& tiles) {
+// Poses one wall at `distance` (counted as Target::committed) with `heave` m³ of soil raised up to `frontier`.
+void Scene::pose_wall_press(const WallPress::Target& wall,double distance,double heave,double frontier,
+                            WalkWorld* initial) {
     auto& job=wall_press;
-    if (!job.active) return;
     const auto install=[&](int pose,const Mat& transform) {
-        if (local_walk) {
-            local_walk->poses.at(pose)=transform;
-            for (auto& box:local_walk->colliders) if (box.pose==pose) box.update(transform);
+        if (auto* world=initial?initial:local_walk.get()) {
+            world->poses.at(pose)=transform;
+            for (auto& box:world->colliders) if (box.pose==pose) box.update(transform);
         } else map_machine->set_inventory_pose(pose,transform);
     };
-    const auto axis=job.active->axis;
+    const auto axis=wall.axis;
+    std::vector<Mat> tiles;
+    if (heave>0. && job.tiles.size()>=48) {
+        auto [left,right,back,front]=wall.lawn;
+        const auto face=wall.plane+wall.sign*frontier;
+        auto& lo=axis==0?left:back;
+        auto& hi=axis==0?right:front;
+        if (wall.sign>0) {
+            lo=std::max(lo,face);
+            hi=std::min(hi,lo+3.);
+        } else {
+            hi=std::min(hi,face);
+            lo=std::max(lo,hi-3.);
+        }
+        if (right>left && front>back) {
+            const auto dx=(right-left)/8., dz=(front-back)/6.;
+            for (int i=0;i<8;++i) for (int j=0;j<6;++j) {
+                const double rise=heave*std::min(i+1,8-i)*std::min(j+1,6-j)/(240.*dx*dz);
+                const auto height=job.grade-.006+rise;
+                const auto depth=std::max(.024,height-(job.grade-.024));
+                auto tile=identity;
+                tile[0]=float(dx);
+                tile[5]=float(depth);
+                tile[10]=float(dz);
+                tile[12]=float(left+(i+.5)*dx);
+                tile[13]=float(height-depth*.5);
+                tile[14]=float(back+(j+.5)*dz);
+                tiles.push_back(tile);
+            }
+        }
+    }
     auto hidden=identity;
     hidden[13]=1024.f;
-    for (const auto& member:job.active->members) {
+    for (const auto& member:wall.members) {
         auto transform=identity;
         if (!member.mode) transform[12+axis]=static_cast<float>(distance);
         else if (member.mode==1) {
-            const auto length=job.active->plane-member.anchor;
+            const auto length=wall.plane-member.anchor;
             if (std::abs(length)>1e-6) {
                 const auto scale=distance/length;
                 transform[axis*5]=static_cast<float>(1.+scale);
@@ -5077,8 +5112,83 @@ void Scene::preview_wall_press(double distance,const std::vector<Mat>& tiles) {
         } else if (!tiles.empty()) transform=hidden;
         install(member.pose,transform);
     }
-    for (std::size_t i=0;i<job.tiles.size();++i) install(job.tiles[i],i<tiles.size()?tiles[i]:hidden);
+    // There is one set of heave tiles. A wall that raises ground takes it, and the wall that had it shows its berm again.
+    if (!tiles.empty() && job.heaved && job.heaved!=&wall)
+        for (const auto& member:job.heaved->members) if (member.mode==2) install(member.pose,identity);
+    if (!tiles.empty() || job.heaved==&wall) {
+        for (std::size_t i=0;i<job.tiles.size();++i) install(job.tiles[i],i<tiles.size()?tiles[i]:hidden);
+        job.heaved=tiles.empty()?nullptr:&wall;
+    }
+}
+
+void Scene::preview_wall_press(double distance,double heave,double frontier) {
+    auto& job=wall_press;
+    if (!job.active) return;
+    pose_wall_press(*job.active,distance,heave,frontier);
     job.distance=distance;
+    job.heave=heave;
+    job.frontier=frontier;
+}
+
+// Only the wall that holds the heave tiles keeps a released heave. True when another wall lost its own.
+bool Scene::settle_wall_heave() {
+    bool dropped=false;
+    for (auto& wall:wall_press.targets) if (&wall!=wall_press.heaved && wall.heave>0.) {
+        wall.heave=wall.frontier=0.;
+        dropped=true;
+    }
+    return dropped;
+}
+
+// Drops a held press: the wall goes back to where it was last released.
+void Scene::cancel_wall_press() {
+    auto& job=wall_press;
+    if (job.active && !job.process) {
+        const auto& wall=*job.active;
+        pose_wall_press(wall,wall.committed,wall.heave,wall.frontier);
+        if (settle_wall_heave()) save_wall_press();
+    }
+    job.active=nullptr;
+    job.asked.reset();
+    job.distance=job.heave=job.frontier=job.elapsed=0.;
+}
+
+bool Scene::save_wall_press() const {
+    const auto path=folder/"wall-press.txt", temporary=folder/"wall-press.txt.tmp";
+    std::ofstream output(temporary);
+    output << "studio-wall-press-v1\n" << std::setprecision(17);
+    for (const auto& wall:wall_press.targets) if (wall.committed!=0.) {
+        output << std::quoted(wall.key) << ' ' << wall.committed;
+        if (wall.heave>0.) output << ' ' << wall.heave << ' ' << wall.frontier;
+        output << '\n';
+    }
+    output.close();
+    if (!output) return false;
+    std::error_code error;
+    std::filesystem::rename(temporary,path,error);
+    return !error;
+}
+
+void Scene::restore_wall_press(WalkWorld& world) {
+    std::ifstream input(folder/"wall-press.txt");
+    if (!input) return;
+    std::string line,key;
+    if (!std::getline(input,line) || line!="studio-wall-press-v1") throw std::runtime_error("Invalid wall press save");
+    while (std::getline(input,line)) {
+        if (line.empty()) continue;
+        std::istringstream row(line);
+        double distance{},heave{},frontier{};
+        if (!(row>>std::quoted(key)>>distance) || !std::isfinite(distance) ||
+            (row>>heave && !(row>>frontier && heave>0. && std::isfinite(heave) && std::isfinite(frontier))))
+            throw std::runtime_error("Invalid saved wall press");
+        const auto wall=std::ranges::find(wall_press.targets,key,&WallPress::Target::key);
+        if (wall==wall_press.targets.end()) continue;   // the house no longer has this wall
+        wall->committed=distance;
+        wall->heave=heave;
+        wall->frontier=frontier;
+        pose_wall_press(*wall,distance,heave,frontier,&world);
+    }
+    settle_wall_heave();
 }
 
 namespace {
@@ -5098,8 +5208,8 @@ std::string Scene::opening_hint() const {
 bool Scene::queue_property_edit(const WallPress::Target* wall,std::string_view packet,
                                 std::string_view status,const std::filesystem::path& editions) {
     auto& job=wall_press;
+    cancel_wall_press();   // a rebuild starts from the released walls
     const auto fail=[&](std::string message) {
-        preview_wall_press(0.,{});
         job.active=nullptr;
         if (job.process) SDL_KillProcess(job.process.get(),true);
         job.process.reset();
@@ -5796,13 +5906,10 @@ bool Scene::edit_wall_opening(bool remove,const std::filesystem::path& editions)
     return true;
 }
 
-bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path& editions) {
+bool Scene::step_wall_press(double dt,int direction) {
     auto& job=wall_press;
     const auto fail=[&](std::string message) {
-        preview_wall_press(0.,{});
-        job.active=nullptr;
-        job.asked.reset();
-        job.elapsed=0.;
+        cancel_wall_press();
         job.response.clear();
         job.feedback=std::move(message);
         inventory_feedback=job.feedback;
@@ -5846,7 +5953,9 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         })) return fail("This room has an open excavation");
         if (!map_machine || !map_machine->room_edit_card_ready())
             return fail("Program and install the Room edit card in the game-system rack");
-        const auto travel=direction>0?target->forward:target->inward;
+        // The limits count from the baked plane, so what is left is the limit less where the wall already sits.
+        const auto pressed=target->committed*target->sign;
+        const auto travel=direction>0?target->forward-pressed:target->inward+pressed;
         const auto clear=map_machine->edit_clearance(travel-1e-7);
         if (clear==MapMachine::Card::pending) {
             job.direction=0;   // asked; the card answers after the house tick
@@ -5854,16 +5963,28 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         }
         if (clear!=MapMachine::Card::answered) return fail("Wall at its clearance limit");
         job.active=target;
+        job.distance=target->committed;
+        job.heave=target->heave;
+        job.frontier=target->frontier;
         job.asked.reset();
         job.elapsed=0.;
         job.feedback="Wall press engaged";
     }
     const auto& wall=*job.active;
     if (direction!=job.direction) {
-        if (std::abs(job.distance)<1e-7) return fail("Wall at its clearance limit");
-        std::ostringstream command;
-        command << "commit " << wall.key << ' ' << std::setprecision(17) << job.distance*wall.sign << '\n';
-        return queue_property_edit(&wall,command.str(),"Saving wall and rebuilding plumbing and wiring",editions);
+        if (std::abs(job.distance-wall.committed)<1e-7) return fail("Wall at its clearance limit");
+        // Released: the wall stays where the press left it, and that is saved with the game.
+        auto& released=job.targets[std::size_t(job.active-job.targets.data())];
+        released.committed=job.distance;
+        released.heave=job.heaved==&released?job.heave:0.;
+        released.frontier=released.heave>0.?job.frontier:0.;
+        settle_wall_heave();
+        job.active=nullptr;
+        job.asked.reset();
+        job.distance=job.heave=job.frontier=job.elapsed=0.;
+        job.feedback=save_wall_press()?"Wall saved":"Could not save the wall position";
+        inventory_feedback=job.feedback;
+        return true;
     }
     const auto& camera=walking().position;
     const auto axis=wall.axis;
@@ -5896,37 +6017,7 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         job.feedback="Wall at its clearance limit";
         return false;
     }
-    std::vector<Mat> tiles;
-    if (heave>0. && job.tiles.size()>=48) {
-        auto [left,right,back,front]=wall.lawn;
-        const auto face=wall.plane+wall.sign*frontier;
-        auto& lo=axis==0?left:back;
-        auto& hi=axis==0?right:front;
-        if (wall.sign>0) {
-            lo=std::max(lo,face);
-            hi=std::min(hi,lo+3.);
-        } else {
-            hi=std::min(hi,face);
-            lo=std::max(lo,hi-3.);
-        }
-        if (right>left && front>back) {
-            const auto dx=(right-left)/8., dz=(front-back)/6.;
-            for (int i=0;i<8;++i) for (int j=0;j<6;++j) {
-                const double rise=heave*std::min(i+1,8-i)*std::min(j+1,6-j)/(240.*dx*dz);
-                const auto height=job.grade-.006+rise;
-                const auto depth=std::max(.024,height-(job.grade-.024));
-                auto tile=identity;
-                tile[0]=float(dx);
-                tile[5]=float(depth);
-                tile[10]=float(dz);
-                tile[12]=float(left+(i+.5)*dx);
-                tile[13]=float(height-depth*.5);
-                tile[14]=float(back+(j+.5)*dz);
-                tiles.push_back(tile);
-            }
-        }
-    }
-    preview_wall_press(distance*wall.sign,tiles);
+    preview_wall_press(distance*wall.sign,heave,frontier);
     job.feedback="Wall press engaged";
     return true;
 }
