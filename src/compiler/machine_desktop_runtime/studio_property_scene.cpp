@@ -2648,16 +2648,14 @@ void Scene::print_mesh(std::string_view source,std::string_view key,std::functio
     auto shared = std::make_shared<std::function<void(const std::string&)>>(std::move(then));
     const auto report = [shared](const std::string& text) { if (*shared) (*shared)(text); };
     map_machine->prepare_print(source,key,[this,report](MapMachine::PreparedPrint job) {
-        std::string result;
         try {
             auto& tray = inventory_parts.at(job.part);
             auto& mesh = sheet_meshes.at(tray.pose);
             stage_mesh(mesh,job.revision,std::move(job.vertices));
             tray.label = std::move(job.label);
             tray.fabrication_key = std::move(job.revision);
-            result = map_machine->print_preset("custom");
-        } catch (const std::exception& error) { result = error.what(); }
-        report(result);
+            map_machine->print_preset("custom",report);
+        } catch (const std::exception& error) { report(error.what()); }
     },report);
 }
 
@@ -2686,18 +2684,19 @@ bool Scene::service_paper_printer() {
     const auto hit = door->cabinet_hit(world.eye(),heading(),world.poses.front());
     if (!hit || *hit > 1.65) return false;
     using Result = MapMachine::PaperResult;
-    const auto reply = map_machine->office_paper_request(-1,true);
-    inventory_feedback = reply == Result::cleared ? "Jammed sheet removed. Close the printer door."
-                                                  : "The office laser did not acknowledge the cleared paper path.";
+    map_machine->office_paper_request(-1,true,[this](Result reply) {
+        inventory_feedback = reply == Result::cleared ? "Jammed sheet removed. Close the printer door."
+                                                      : "The office laser did not acknowledge the cleared paper path.";
+    });
     return true;
 }
 
-std::string Scene::print_paper_sheet(std::size_t number) {
-    if (!number || number > paper_sheets.size()) return "Use sheets to find a printable schematic";
+void Scene::print_paper_sheet(std::size_t number,std::function<void(const std::string&)> then) {
+    if (!number || number > paper_sheets.size()) return then("Use sheets to find a printable schematic");
     const auto& sheet = paper_sheets[number-1];
     const auto tray = std::ranges::find(inventory_parts,paper_output,&InventoryPart::identity);
     if (!map_machine || tray == inventory_parts.end() || !std::filesystem::is_regular_file(sheet.document))
-        return "The office printer or schematic is unavailable";
+        return then("The office printer or schematic is unavailable");
     InventoryPart paper;
     paper.identity = paper_output+"/sheets/"+std::to_string(paper_serial+1);
     paper.label = sheet.label;
@@ -2708,19 +2707,21 @@ std::string Scene::print_paper_sheet(std::size_t number) {
     inventory_parts.reserve(inventory_parts.size()+1);
     using Result = MapMachine::PaperResult;
     const auto* door = paper_service_door();
-    const auto result = map_machine->office_paper_request(static_cast<std::int64_t>(number),
-                                                        door && (door->target > 0. || door->value > 0.));
-    switch (result) {
-        case Result::printed: break;
-        case Result::jammed: return "Paper jam. Open the printer door, then use the exposed paper path.";
-        case Result::open: return "Close the printer door before printing.";
-        case Result::empty: return "The office printer is out of paper.";
-        default: return "The office printer did not answer. Check its Wi-Fi link.";
-    }
-    map_machine->register_paper_pickup(inventory_parts.size());
-    inventory_parts.push_back(std::move(paper));
-    ++paper_serial;
-    return "Printed "+sheet.label+". Pick it up at the office printer.";
+    map_machine->office_paper_request(static_cast<std::int64_t>(number),door && (door->target > 0. || door->value > 0.),
+        [this,paper=std::move(paper),label=sheet.label,then=std::move(then)](Result result) mutable {
+            switch (result) {
+                case Result::printed: break;
+                case Result::jammed: return then("Paper jam. Open the printer door, then use the exposed paper path.");
+                case Result::open: return then("Close the printer door before printing.");
+                case Result::empty: return then("The office printer is out of paper.");
+                default: return then("The office printer did not answer. Check its Wi-Fi link.");
+            }
+            paper.identity = paper_output+"/sheets/"+std::to_string(paper_serial+1);
+            map_machine->register_paper_pickup(inventory_parts.size());
+            inventory_parts.push_back(std::move(paper));
+            ++paper_serial;
+            then("Printed "+label+". Pick it up at the office printer.");
+        });
 }
 
 bool Scene::aimed_panel_sketchbook() const {
@@ -3043,13 +3044,24 @@ void Scene::rotate_placement(int axis,double radians) {
     aim_placement();
 }
 
+bool Scene::retry_card_action() {
+    if (!card_retry) return false;
+    const auto retry=std::exchange(card_retry,{});
+    return retry();
+}
+
 bool Scene::confirm_placement() {
     aim_placement();
     if (!map_machine || !map_machine->room_edit_card_ready()) {
         inventory_feedback="Program and install the Room edit card in the game-system rack";
         return false;
     }
-    if (!placement_tool.item || !map_machine->edit_clearance(placement_tool.margin)) {
+    const auto clear=placement_tool.item?map_machine->edit_clearance(placement_tool.margin):MapMachine::Card::refused;
+    if (clear==MapMachine::Card::pending) {
+        card_retry=[this] { return confirm_placement(); };
+        return false;
+    }
+    if (clear!=MapMachine::Card::answered) {
         inventory_feedback="Aim at a clear support to place the object";
         return false;
     }
@@ -3865,8 +3877,7 @@ bool Scene::open_excavation() {
         return true;
     }
     if (site->open) return false;
-    const auto approval=map_machine?map_machine->edit_soil({}):std::nullopt;
-    if (!approval) {
+    if (!map_machine || !map_machine->excavation_ready()) {
         inventory_feedback="Fabricate and install the Room Edit card with basement soil support";
         return true;
     }
@@ -3906,7 +3917,13 @@ bool Scene::dig_excavation() {
     }
     if (!block || inventory_ray_blocked(world,eye,ray,reach-.02,block->pose)) return false;
     const auto volume=block->size[0]*block->size[1]*block->size[2];
-    const auto result=map_machine->edit_soil({block->mass,0.,1.,target->packing,volume,target->cavity});
+    MapMachine::SoilResult settled{};
+    const auto card=map_machine->edit_soil({block->mass,0.,1.,target->packing,volume,target->cavity},settled);
+    if (card==MapMachine::Card::pending) {
+        card_retry=[this] { return dig_excavation(); };
+        return true;
+    }
+    const auto* result=card==MapMachine::Card::answered?&settled:nullptr;
     if (!result || result->mass!=0. || result->overhead!=0. || result->mound<0. ||
         result->mound>volume*2. || result->cavity<0. || result->cavity>target->cavity) {
         inventory_feedback="The installed Room Edit card could not settle this soil";
@@ -4982,7 +4999,13 @@ bool Scene::step_excavation(double dt) {
                 std::abs(player[2]-below.center[2])<below.size[2]*.5+WalkWorld::radius &&
                 player[1]>below.center[1]-below.size[1]*.5 &&
                 player[1]-walking().height()<above.center[1]+above.size[1]*.5) continue;
-            const auto result=map_machine->edit_soil({below.mass,above.mass,0.,site.packing,0.,site.cavity});
+            MapMachine::SoilResult settled{};
+            const auto card=map_machine->edit_soil({below.mass,above.mass,0.,site.packing,0.,site.cavity},settled);
+            if (card==MapMachine::Card::pending) {
+                site.cadence=.12;   // asked; read the card's answer next frame
+                break;
+            }
+            const auto* result=card==MapMachine::Card::answered?&settled:nullptr;
             if (!result || std::abs(result->mass+result->overhead-below.mass-above.mass)>1e-7 ||
                 result->mass<=0. || result->overhead!=0. ||
                 result->packed_height<=0. || result->packed_height>result->mass) break;
@@ -5664,7 +5687,12 @@ bool Scene::use_construction(const std::filesystem::path& editions) {
         inventory_feedback="The wall sheet has no supported assembly tool";
         return true;
     }
-    if (!map_machine->room_edit_card_ready() || !map_machine->edit_clearance(0.)) {
+    const auto clear=map_machine->room_edit_card_ready()?map_machine->edit_clearance(0.):MapMachine::Card::refused;
+    if (clear==MapMachine::Card::pending) {
+        card_retry=[this,editions] { return use_construction(editions); };
+        return true;
+    }
+    if (clear!=MapMachine::Card::answered) {
         inventory_feedback="Install the fabricated Room Edit card before assembly";
         return true;
     }
@@ -5751,11 +5779,16 @@ bool Scene::edit_wall_opening(bool remove,const std::filesystem::path& editions)
     const auto [stud_width,stud_depth]=opening_studs[opening_settings[2]];
     const auto margin=remove?0.:std::min({center-.52-2.*stud_width,span-center-.52-2.*stud_width,
                                         wall->high[1]-wall->low[1]-2.18-2.*stud_width});
-    const auto reply=map_machine->edit_property({center,0.,0.,0.,0.,span,0.,0.,0.,0.,margin});
-    if (!reply || (*reply)[3]<1.-1e-8 || std::abs((*reply)[0]-center)>1.e-7)
+    MapMachine::EditResult reply{};
+    const auto card=map_machine->edit_property({center,0.,0.,0.,0.,span,0.,0.,0.,0.,margin},reply);
+    if (card==MapMachine::Card::pending) {
+        card_retry=[this,remove,editions] { return edit_wall_opening(remove,editions); };
+        return true;
+    }
+    if (card!=MapMachine::Card::answered || reply[3]<1.-1e-8 || std::abs(reply[0]-center)>1.e-7)
         return reject("The Room edit card found insufficient opening clearance");
     std::ostringstream command;
-    command << "opening " << wall->key << ' ' << std::setprecision(17) << (*reply)[0] << ' '
+    command << "opening " << wall->key << ' ' << std::setprecision(17) << reply[0] << ' '
             << (remove?"remove":opening_styles[opening_settings[0]]) << ' '
             << opening_materials[opening_settings[1]] << ' ' << stud_width << ' ' << stud_depth << '\n';
     if (queue_property_edit(wall,command.str(),"Saving opening and rebuilding the property",editions) && !job.active)
@@ -5768,6 +5801,8 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
     const auto fail=[&](std::string message) {
         preview_wall_press(0.,{});
         job.active=nullptr;
+        job.asked.reset();
+        job.elapsed=0.;
         job.response.clear();
         job.feedback=std::move(message);
         inventory_feedback=job.feedback;
@@ -5812,9 +5847,15 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         if (!map_machine || !map_machine->room_edit_card_ready())
             return fail("Program and install the Room edit card in the game-system rack");
         const auto travel=direction>0?target->forward:target->inward;
-        if (!map_machine->edit_clearance(travel-1e-7))
-            return fail("Wall at its clearance limit");
+        const auto clear=map_machine->edit_clearance(travel-1e-7);
+        if (clear==MapMachine::Card::pending) {
+            job.direction=0;   // asked; the card answers after the house tick
+            return false;
+        }
+        if (clear!=MapMachine::Card::answered) return fail("Wall at its clearance limit");
         job.active=target;
+        job.asked.reset();
+        job.elapsed=0.;
         job.feedback="Wall press engaged";
     }
     const auto& wall=*job.active;
@@ -5833,10 +5874,19 @@ bool Scene::step_wall_press(double dt,int direction,const std::filesystem::path&
         job.feedback="Wall press paused at the player's clearance";
         return false;
     }
-    const auto reply=map_machine->edit_property({job.distance*wall.sign,double(direction),wall.speed,dt,
-        wall.inward,wall.forward,wall.soil_start,wall.cavity,wall.saved_heave,wall.area,0.});
-    if (!reply || (*reply)[3]<1.-1e-8) return fail("The Room edit card did not return wall clearance");
-    const auto [distance,frontier,heave,allowed]=*reply;
+    // The press asks the card where the wall may go, and moves it when the house tick has run the card.
+    job.elapsed+=dt;
+    if (!job.asked) {
+        job.asked=MapMachine::EditWork{job.distance*wall.sign,double(direction),wall.speed,job.elapsed,
+            wall.inward,wall.forward,wall.soil_start,wall.cavity,wall.saved_heave,wall.area,0.};
+        job.elapsed=0.;
+    }
+    MapMachine::EditResult reply{};
+    const auto card=map_machine->edit_property(*job.asked,reply);
+    if (card==MapMachine::Card::pending) return false;
+    job.asked.reset();
+    if (card!=MapMachine::Card::answered || reply[3]<1.-1e-8) return fail("The Room edit card did not return wall clearance");
+    const auto [distance,frontier,heave,allowed]=reply;
     constexpr double tolerance=1e-7;
     if (distance < -wall.inward-tolerance || distance > wall.forward+tolerance ||
         frontier < std::max(wall.soil_start,distance)-tolerance ||

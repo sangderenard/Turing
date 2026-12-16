@@ -457,6 +457,8 @@ struct Scene {
         const Target* active{};
         double distance{}, grade{};
         int direction{};
+        std::optional<std::array<double,11>> asked;   // the work on the Room edit card, until it answers
+        double elapsed{};                              // press time since the card was last asked
         Uint64 requested_at{};
         std::string response, feedback;
         std::filesystem::path ready;
@@ -687,6 +689,10 @@ struct Scene {
     bool target_placement_item();
     void rotate_placement(int axis,double radians);
     bool confirm_placement();
+    // An action that asked the Room edit card and waits for the house tick to run it.
+    std::function<bool()> card_retry;
+    bool card_pending() const { return bool(card_retry); }
+    bool retry_card_action();
     void load_portable_items();
     bool save_portable_items() const;
     struct ShopWork {
@@ -746,7 +752,7 @@ struct Scene {
     int aimed_fabricator_terminal() const;
     void print_mesh(std::string_view source,std::string_view key,std::function<void(const std::string&)> then);
     std::string list_paper_sheets(std::size_t page) const;
-    std::string print_paper_sheet(std::size_t number);
+    void print_paper_sheet(std::size_t number,std::function<void(const std::string&)> then);
     const Door* paper_service_door() const;
     bool service_paper_printer();
     bool aimed_panel_sketchbook() const;

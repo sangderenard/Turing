@@ -11,6 +11,7 @@
 #include <atomic>
 #include <bit>
 #include <iosfwd>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -55,7 +56,7 @@ struct PhongView {
     double fov, aspect, exposure;
 };
 
-enum class PhongRenderer { sdl, board, library };
+enum class PhongRenderer { sdl, library };
 
 struct PhongPanelSettings {
     double exposure_trim{};
@@ -193,13 +194,16 @@ public:
     bool place_portable_item(std::size_t item);
     using EditWork=std::array<double,11>;
     using EditResult=std::array<double,4>;
-    std::optional<EditResult> edit_property(const EditWork& work);
+    // The Room edit card is asked by putting work on its pins. `pending` means the work waits for the house tick
+    // to run the card; the same question asked after that tick reads the answer.
+    enum class Card { pending, refused, answered };
+    Card edit_property(const EditWork& work, EditResult& result);
     struct SoilResult {
         double mass, overhead, packed_height, mound, cavity;
     };
     bool excavation_ready() const { return excavation_card; }
-    std::optional<SoilResult> edit_soil(const std::array<double,6>& work);
-    bool edit_clearance(double margin);
+    Card edit_soil(const std::array<double,6>& work, SoilResult& result);
+    Card edit_clearance(double margin);
     bool route_game_event(void* event,std::size_t size);
     GamePopup request_game_popup(GamePopupOffers offered);
     std::optional<double> pond_card_output(std::string_view board,std::span<const double> work);
@@ -212,7 +216,7 @@ public:
     const TerrainGeometry* terrain_geometry(TerrainReceiver receiver) const;
     const TerrainGeometry* terrain_geometry(TerrainReceiver receiver,const Vec& origin) const;
     void extend_terrain_depth(double bottom);
-    bool room_edit_card_ready() const { return bool(edit_machine); }
+    bool room_edit_card_ready() const { return bool(edit_card); }
     bool save_socketed_cards(const std::filesystem::path& folder) const;
     bool mounted_room_edit_card(std::size_t item) const;
     int collect_fabricator_output(std::size_t index);
@@ -316,7 +320,7 @@ public:
     using Reply = std::function<void(const std::string&)>;
     void fabricate_math_notebook(Reply then);
     bool select_math_notebook();
-    std::string print_preset(std::string_view recipe);
+    void print_preset(std::string_view recipe, Reply then);
     bool printer_wifi_associated();
     struct PreparedPrint { std::size_t part{}; std::string label,revision; std::vector<float> vertices; };
     void prepare_print(std::string_view source,std::string_view key,
@@ -351,7 +355,7 @@ public:
     // Fabricator Server requests post into the server's mailbox slots; each reply runs `then`.
     void stock_command(std::string_view request, Reply then = {});
     enum class PaperResult { offline, printed, jammed, open, empty, cleared, ready };
-    PaperResult office_paper_request(std::int64_t order, bool cover_open);
+    void office_paper_request(std::int64_t order, bool cover_open, std::function<void(PaperResult)> then);
     bool office_paper_jammed() const;
     void register_paper_pickup(std::size_t index);
     void register_office_parcel(std::size_t index, std::string identity);
@@ -369,13 +373,10 @@ public:
     bool programmer_owner(std::string_view owner) const;
     bool program_notebook(std::string& feedback);
     std::string notebook_status() const;
-    bool run_phong(const std::function<void(const PhongView&)>& draw);
-    bool resolve_phong(const std::function<void()>& resolve);
     void phong_profile(const std::array<double,6>& samples);
     PhongRenderer phong_renderer() const;
     PhongRenderer phong_renderer_requested() const;
     std::array<int,30> phong_digits() const;
-    std::uint64_t phong_frames() const;
     PhongPanelSettings phong_panel() const;
     bool phong_control(std::string_view action, int steps);
     std::optional<double> phong_position(std::string_view action) const;
@@ -575,11 +576,15 @@ private:
         int slots{};
         bool separator_pad{};
         bool associated{};
+        using Then = std::function<void(bool,PaperResult)>;
+        struct Flight { std::array<std::int64_t,6> packet{}; std::size_t bytes{}; std::uint64_t token{}; Then then; };
+        std::deque<Flight> flights;   // orders on the air, oldest first
         std::span<std::int64_t> paper_state() const;
     } printer_wifi,paper_wifi;
     void boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,const std::filesystem::path& folder,
                            const char* label);
-    bool printer_wifi_exchange(PrinterWifi& wifi,std::int64_t order,bool cover_open=false,PaperResult* status=nullptr);
+    void post_printer_wifi(PrinterWifi& wifi,std::int64_t order,bool cover_open,PrinterWifi::Then then);
+    void receive_printer_wifi(PrinterWifi& wifi);
     bool printer_wifi_associated(PrinterWifi& wifi);
     bool custom_print_ready{};
     void feed_sheet_motion(double dt);
@@ -794,10 +799,18 @@ private:
     bool boot_game_io();
     void update_event_view();
     std::string edit_clearance_board;
-    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> edit_machine{nullptr,nodus_headless_destroy};
+    SocketedBoard* edit_card{};   // the fitted Room edit card's socket in the house
     bool excavation_ports{}, excavation_card{};
-    bool exchange_edit_work(std::span<const double> work,std::span<double> result);
-    void mount_edit_card(const nodus::machine::MachineTable& socket, const std::filesystem::path& receipt);
+    std::map<std::vector<double>,std::vector<double>> edit_known;   // answered work; empty when refused
+    std::deque<std::vector<double>> edit_queue;
+    bool edit_on_card{}, edit_counted{};
+    std::uint64_t edit_runs{};
+    int edit_waited{};
+    std::span<double> edit_pin(bool input,std::string_view name) const;
+    const std::vector<double>* edit_answer(std::span<const double> work);
+    void feed_edit();
+    void receive_edit();
+    void mount_edit_card(SocketedBoard& board, const std::filesystem::path& receipt);
     void unmount_edit_card();
     void append_inventory_pickup(std::size_t index, std::string revision);
     using Accept = std::function<void(std::function<void(bool)>)>;

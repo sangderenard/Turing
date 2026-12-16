@@ -590,6 +590,14 @@ struct BlueprintMachine::Transport {
     uint64_t video_frames{};
 
     void metadata(std::string_view bytes);
+    // The packet crosses the fiber on the house's own ticks, so every reader
+    // may find it not delivered yet. A transmitter or receiver failure is
+    // reported to whoever reads the packet next.
+    bool complete() const { return revision && received == mesh_bytes && slide_received == slide_bytes; }
+    void check() const {
+        if (!send_error.empty()) throw std::runtime_error(send_error);
+        if (!receive_error.empty()) throw std::runtime_error(receive_error);
+    }
     struct Publisher;
     struct Receiver;
     struct VideoOut;
@@ -661,21 +669,25 @@ struct BlueprintMachine::Transport::Publisher final : FiberTool {
         }
         presses = 0;
         const auto& fiber = *context.row_ports;
-        if (!fiber.can_publish || !fiber.can_publish(fiber.host, 0, 1)) return;
-        if (pending.id) pending.send(fiber, bytes);
-        else if (scalar("published") != revision) {
-            std::ifstream input(data.folder/"blueprint-map.txt", std::ios::binary);
-            if (!input) throw std::runtime_error("Cannot open Blueprint map data");
-            const std::string text{std::istreambuf_iterator<char>(input), {}};
-            if (text.size() > block_bytes) throw std::runtime_error("Blueprint map manifest exceeds one fiber packet");
-            const auto header = "nodus.blueprint.map.v1\n" + std::to_string(revision) + " ";
-            bytes.assign(1, 'M');
-            bytes.insert(bytes.end(), header.begin(), header.end());
-            bytes.insert(bytes.end(), text.begin(), text.end());
-            pending.send(fiber, bytes);
-            scalar("published") = revision;
-        } else if (block(mesh, "geometry.f32", 'G') || block(slide, "blueprint-projection.bmp", 'S'))
-            pending.send(fiber, bytes);
+        // Send for as long as the fiber accepts packets. A refused packet stays pending for the next run.
+        while (fiber.can_publish && fiber.can_publish(fiber.host, 0, 1)) {
+            if (pending.id) pending.send(fiber, bytes);
+            else if (scalar("published") != revision) {
+                std::ifstream input(data.folder/"blueprint-map.txt", std::ios::binary);
+                if (!input) throw std::runtime_error("Cannot open Blueprint map data");
+                const std::string text{std::istreambuf_iterator<char>(input), {}};
+                if (text.size() > block_bytes) throw std::runtime_error("Blueprint map manifest exceeds one fiber packet");
+                const auto header = "nodus.blueprint.map.v1\n" + std::to_string(revision) + " ";
+                bytes.assign(1, 'M');
+                bytes.insert(bytes.end(), header.begin(), header.end());
+                bytes.insert(bytes.end(), text.begin(), text.end());
+                pending.send(fiber, bytes);
+                scalar("published") = revision;
+            } else if (block(mesh, "geometry.f32", 'G') || block(slide, "blueprint-projection.bmp", 'S'))
+                pending.send(fiber, bytes);
+            else return;
+            if (pending.id) return;
+        }
     }
     bool block(std::ifstream& file, const char* asset, uint8_t kind) {
         if (!file.is_open()) {
@@ -709,32 +721,35 @@ struct BlueprintMachine::Transport::Receiver final : FiberTool {
     void execute(ToolStackContext& context) {
         if (!context.row_ports || !data.receive_error.empty()) return;
         const auto& fiber = *context.row_ports;
-        Tensor token;
-        std::size_t n{};
-        if (!fiber.consume(fiber.host, 0, &token.id, sizeof(token.id), &n)) return;
-        NodusTensorDesc desc{};
-        uint8_t kind{};
-        if (n != sizeof(token.id) || nodus_tensor_describe(token.id, &desc) != NODUS_OK ||
-            desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 || desc.shape[0] < 2 || desc.shape[0] > 1+block_bytes ||
-            nodus_tensor_read(token.id, 0, &kind, 1) != 1)
-            throw std::runtime_error("Invalid Blueprint fiber packet");
-        const auto payload = desc.shape[0]-1;
-        if (kind == 'M') {
-            std::string message(payload, '\0');
-            if (nodus_tensor_read(token.id, 1, message.data(), payload) != int64_t(payload))
-                throw std::runtime_error("Incomplete Blueprint map packet");
-            data.metadata(message);
-        } else if (kind == 'G' && data.received <= data.mesh_bytes && payload <= data.mesh_bytes-data.received) {
-            auto* target = reinterpret_cast<uint8_t*>(data.geometry.data()) + data.received;
-            if (nodus_tensor_read(token.id, 1, target, payload) != int64_t(payload))
-                throw std::runtime_error("Incomplete Blueprint mesh block");
-            data.received += payload;
-        } else if (kind == 'S' && data.slide_received <= data.slide_bytes &&
-                   payload <= data.slide_bytes-data.slide_received) {
-            if (nodus_tensor_read(token.id, 1, data.slide.data()+data.slide_received, payload) != int64_t(payload))
-                throw std::runtime_error("Incomplete Blueprint slide block");
-            data.slide_received += payload;
-        } else throw std::runtime_error("Unexpected Blueprint fiber payload");
+        // Take every packet the fiber holds, in order.
+        for (;;) {
+            Tensor token;
+            std::size_t n{};
+            if (!fiber.consume(fiber.host, 0, &token.id, sizeof(token.id), &n)) return;
+            NodusTensorDesc desc{};
+            uint8_t kind{};
+            if (n != sizeof(token.id) || nodus_tensor_describe(token.id, &desc) != NODUS_OK ||
+                desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 || desc.shape[0] < 2 || desc.shape[0] > 1+block_bytes ||
+                nodus_tensor_read(token.id, 0, &kind, 1) != 1)
+                throw std::runtime_error("Invalid Blueprint fiber packet");
+            const auto payload = desc.shape[0]-1;
+            if (kind == 'M') {
+                std::string message(payload, '\0');
+                if (nodus_tensor_read(token.id, 1, message.data(), payload) != int64_t(payload))
+                    throw std::runtime_error("Incomplete Blueprint map packet");
+                data.metadata(message);
+            } else if (kind == 'G' && data.received <= data.mesh_bytes && payload <= data.mesh_bytes-data.received) {
+                auto* target = reinterpret_cast<uint8_t*>(data.geometry.data()) + data.received;
+                if (nodus_tensor_read(token.id, 1, target, payload) != int64_t(payload))
+                    throw std::runtime_error("Incomplete Blueprint mesh block");
+                data.received += payload;
+            } else if (kind == 'S' && data.slide_received <= data.slide_bytes &&
+                       payload <= data.slide_bytes-data.slide_received) {
+                if (nodus_tensor_read(token.id, 1, data.slide.data()+data.slide_received, payload) != int64_t(payload))
+                    throw std::runtime_error("Incomplete Blueprint slide block");
+                data.slide_received += payload;
+            } else throw std::runtime_error("Unexpected Blueprint fiber payload");
+        }
     }
     Transport& data;
 };
@@ -868,23 +883,43 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
     join(house, source.holder, port(source.row), sink.holder, port(sink.row));
     field("cards") = cards_.size();
     field("revision") = 1;
-    const auto complete = [&] {
-        return packet_->revision && packet_->received == packet_->mesh_bytes &&
-               packet_->slide_received == packet_->slide_bytes;
-    };
-    for (int i = 0; i < 2000 && !complete(); ++i) {
-        if (!nodus_headless_step(root_, 1./120.) || !packet_->send_error.empty() || !packet_->receive_error.empty()) break;
-    }
-    if (!packet_->send_error.empty()) throw std::runtime_error(packet_->send_error);
-    if (!packet_->receive_error.empty()) throw std::runtime_error(packet_->receive_error);
-    if (!complete()) throw std::runtime_error("Walk / Collide did not receive the Blueprint map, geometry and slide");
+    // Boot only wires. The map, the geometry and the slide cross the fiber on
+    // the house's ordinary frame ticks; delivered() says when they have all arrived.
 }
 
-const std::vector<BlueprintMachine::Spawn>& BlueprintMachine::spawns() const { return packet_->spawns; }
-const std::string& BlueprintMachine::map_identity() const { return packet_->map; }
-const std::string& BlueprintMachine::collision() const { return packet_->walk; }
-std::vector<float> BlueprintMachine::take_geometry() { return std::move(packet_->geometry); }
-std::vector<uint8_t> BlueprintMachine::take_slide() { return std::move(packet_->slide); }
+bool BlueprintMachine::delivered() const {
+    packet_->check();
+    return packet_->complete();
+}
+
+const std::vector<BlueprintMachine::Spawn>& BlueprintMachine::spawns() const {
+    packet_->check();
+    return packet_->spawns;
+}
+
+const std::string& BlueprintMachine::map_identity() const {
+    packet_->check();
+    return packet_->map;
+}
+
+const std::string& BlueprintMachine::collision() const {
+    packet_->check();
+    return packet_->walk;
+}
+
+// The receiver is still writing into these buffers until the packet is
+// complete, so nothing is handed over before then.
+std::vector<float> BlueprintMachine::take_geometry() {
+    packet_->check();
+    if (!packet_->complete()) return {};
+    return std::move(packet_->geometry);
+}
+
+std::vector<uint8_t> BlueprintMachine::take_slide() {
+    packet_->check();
+    if (!packet_->complete()) return {};
+    return std::move(packet_->slide);
+}
 int BlueprintMachine::channel() const { return static_cast<int>(field("channel")); }
 std::size_t BlueprintMachine::reference() const { return static_cast<std::size_t>(field("reference")); }
 bool BlueprintMachine::wall_enabled() const { return field("wall") != 0; }
