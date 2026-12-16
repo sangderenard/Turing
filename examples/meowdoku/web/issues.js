@@ -195,7 +195,14 @@ byId("refresh").onclick = async () => {
   // A later selection may already have an unsaved note, even for the same ID.
   if (selected && detailGeneration === detailAtRefresh) await show(selected);
 };
-byId("scope").onchange = byId("filter").onchange = () => load();
+byId("scope").onchange = byId("filter").onchange = () => {
+  // A failed first page must not leave another filter's rows or offset available.
+  nextOffset = null;
+  byId("more").hidden = true;
+  byId("list").replaceChildren();
+  status("Loading tickets…");
+  return load();
+};
 byId("more").onclick = () => load(true);
 try {
   const who = await request("/api/whoami");
