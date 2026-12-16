@@ -183,7 +183,12 @@ byId("create-form").onsubmit = async event => {
 byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
 byId("new-ticket").onclick = openForm;
 byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
-byId("refresh").onclick = async () => { await load(); if (selected) await show(selected); };
+byId("refresh").onclick = async () => {
+  const detailAtRefresh = detailGeneration;
+  await load();
+  // A later selection may already have an unsaved note, even for the same ID.
+  if (selected && detailGeneration === detailAtRefresh) await show(selected);
+};
 byId("scope").onchange = byId("filter").onchange = () => load();
 byId("more").onclick = () => load(true);
 try {
