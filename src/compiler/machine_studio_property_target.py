@@ -17,6 +17,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from src.compiler import studio_phong_shaders
+
 
 def _glsl(source: str) -> str:
     source = re.sub(r"^precision .*;\n", "", source, flags=re.MULTILINE)
@@ -732,8 +734,9 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                     raise ValueError(f"Camera head {head['board']} has no pose firmware")
                 numbers = " ".join(str(value) for value in (*head["eye"],*head["direction"]))
                 target.write(f'{json.dumps(head["owner"])} {json.dumps(head["board"])} {numbers}\n')
-    shaders = assets_dir / "shaders"
-    vert = _glsl((shaders / "base_material.webgl.studio.vert.glsl").read_text(encoding="utf-8"))
+    # Marble Studio's material program, built from spectral-analyzer here,
+    # not read from the web export (studio_phong_shaders.py).
+    vert, studio_frag = studio_phong_shaders.studio_sources()
     # Adapt the vertex transport for instancing. The Phong material, emission,
     # optical and shadow evaluations stay in the Studio shader.
     vert = _replace(vert, "void main() {", """layout(location = 8) in mat4 aPlacement;
@@ -777,7 +780,9 @@ void main() {""")
         vert = _replace(vert, "vMatId      = aMatId;", """vMatId      = aMatId;
     if (aPhongSegment >= 0 && (uPhongDigits[aPhongSegment/8] & (1 << (aPhongSegment%8))) != 0)
         vMatId = uPhongLedOn;""")
-    frag = _glsl((shaders / "base_material.webgl.shadow.frag.glsl").read_text(encoding="utf-8"))
+    # Shadow map, transmission and premultiplied glass, as Marble Studio
+    # compiles it; the native blend ONE, ONE_MINUS_SRC_ALPHA is that contract.
+    frag = studio_frag
     # The property sun uses the same directional adaptation as
     # studioPhongDirectionalSource() in studio_phong_lights.js.
     frag = _replace(frag, "void main() {", "uniform int uStudioSunIndex;\nuniform vec3 uStudioSunDirection;\nvoid main() {")
