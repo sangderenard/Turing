@@ -58,6 +58,12 @@ function visibleRows() {
 
 function renderTable(selected) {
   state.rows = visibleRows();
+  const { entries, truncated, hash_deferred } = state.doc;
+  const count = state.filter ? `${state.rows.length} of ${entries.length}` : entries.length;
+  const summary = `${count} ${entries.length === 1 ? "entry" : "entries"}` +
+    (truncated ? " (truncated)" : "") + (hash_deferred ? ", some hashes deferred" : "");
+  const status = $("status");
+  if (status.textContent !== summary) status.textContent = summary;
   if (selected) state.sel = Math.max(0, state.rows.indexOf(selected));
   state.sel = Math.min(state.sel, Math.max(0, state.rows.length - 1));
   const body = document.querySelector("#table tbody");
@@ -92,7 +98,11 @@ function renderDetail() {
   const box = $("detail");
   const e = state.rows[state.sel];
   box.replaceChildren();
-  if (!e) { box.append(el("span", { class: "mut", text: "Nothing selected." })); return; }
+  if (!e) {
+    const text = state.doc.entries.length ? "No matches. Try a different filter." : "This listing is empty.";
+    box.append(el("span", { class: "mut", text }));
+    return;
+  }
   box.append(el("h2", { text: e.name }));
   if (e.sha256) {
     const copy = el("button", { text: "Copy" });
@@ -176,7 +186,6 @@ async function load() {
   try { doc = await fetchListing(url); }
   catch (err) { $("status").textContent = String(err.message || err); $("status").className = "bad"; return; }
   state.doc = doc;
-  $("status").textContent = `${doc.entries.length} entries` + (doc.truncated ? " (truncated)" : "") + (doc.hash_deferred ? ", some hashes deferred" : "");
   document.title = "Browse " + ([doc.root, doc.path].filter(Boolean).join("/") || "/");
   $("heading").textContent = document.title;
   renderCrumbs(doc);
