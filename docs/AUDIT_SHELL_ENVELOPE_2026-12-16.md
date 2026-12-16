@@ -1,5 +1,32 @@
 # Audit: the desktop shell does the graph's work
 
+## ⛔ THE WORST THING CODE CAN DO HERE: DRIVE THE GRAPH AS A SUBROUTINE
+
+**Never call `nodus_headless_step`, `nodus_headless_run_to_quiescence`, or any
+other "advance the graph" call to get an answer back inside your own function.**
+
+That is not scheduling. It runs the entire graph (every table, at every
+depth, with a slice of step time handed to all of it) as a subroutine of one
+caller, and blocks until it finishes, often in a loop "until the reply shows
+up". It advances the world by extra ticks nobody scheduled. It lets a row
+re-enter the graph that is running it. It has been found doing this in the
+camera, the Phong worker, light controls, sheet motion, execution-mode
+changes and more (`Turing/docs/AUDIT_SHELL_ENVELOPE_2026-12-16.md`).
+
+The rule:
+- **Nodus is never driven by its content.** Rows, tables, canvases, racks and
+  boards never step any graph. A canvas row passing the tick it was given to
+  the canvas it holds is the only nesting step, and it is the graph's own.
+- **The shell is a shell.** It puts input on ports, takes output off ports,
+  and presents frames. It does no simulation and never waits on the graph.
+- **Request now, read later.** Publish the request on a port or edge and
+  return. The reply arrives on the graph's own ticks; read it then. Until it
+  arrives, show the last good state.
+- A "loop until the reply arrives" around a step call is a defect to delete on
+  sight, not a pattern to copy. Guard: `NODUS_STEP_GUARD=1` logs in-row steps,
+  `=2` aborts.
+
+
 Date: 2026-12-16. Scope: `src/compiler/machine_desktop_runtime/` (about 33,000 lines) at Turing `cc67f4505`,
 plus the nodus headless interface it embeds (`nodus/include/nodus_headless_abi.h`, nodus `286c6a6`).
 Read-only audit. No code was changed.
@@ -195,96 +222,120 @@ driven by rows.
 
 ## 6. What the universal shell keeps
 
-These pieces are already generic and would stay:
-- **Window and context:** SDL, the GL context and swap (`machine_shell.cpp` `Window`, 1747-1756).
-- **GPU service:**
-  - `Program`, FBO / MSAA / readback (`studio_property_view.cpp` 407-478, 2005-2041, 3431-3447);
-  - executing indirect draw lists (`draw_materials` 1984-2001, `shadow_pass` 1379-1409);
-  - fence-synced video slots and blits (`poll_video` / `present_video` 2939-3022).
-- **Port plumbing:** `nodus_headless_canvas_port_publish` / `_consume`, the `field_of` / `read_setting`
-  helpers (machine_shell 210-288), `VideoMatrix::select` (a good pattern).
-- **One fixed step per frame:** `machine_shell.cpp` `step_bench` 336-357 is the right shape.
-- **Audio paced by graph output ports:** machine_shell 1809-1823.
-- **Generic chrome:** `PageSurface` (view 4563-4603), and the canvas inspector in `HouseClockPage`,
-  minus the parts that write graph config.
+The shell's faculties are the things only a host can do. None of them steps nodus, waits on it, or writes
+its settings or tables outside a port.
 
-The shell is missing three generic pieces:
-1. A raw-input port: SDL events forwarded unchanged.
-2. A "present the frame the graph produced" path that runs without a round trip.
-3. A generic package loader in place of the ~150 hard-coded record keys in the `Scene` constructor.
+- **Window and context:** SDL, the GL context and swap (`machine_shell.cpp` `Window`, 1747-1756).
+- **Input:** SDL events forwarded unchanged onto a raw-input port. Keymaps and popup logic live in the graph.
+- **Present:** show the newest frame on the display port, or keep the last one. No revision handshake.
+- **Audio:** played from graph output ports (machine_shell 1809-1823 already does this).
+- **GPU service:** generic pieces the graph's GPU tables use: `Program`, FBO / MSAA / readback, indirect
+  draw lists, fence-synced video slots (`studio_property_view.cpp` 407-478, 1984-2041, 2939-3022, 3431-3447).
+- **Loader:** a generic package loader in place of the ~150 hard-coded record keys in the `Scene` constructor.
+- **Generic chrome:** `PageSurface` (view 4563-4603) and the canvas inspector, minus the parts that write
+  graph config.
+
+`step_bench` (machine_shell 336-357) was listed here as "the right shape". It is not: it is the shell
+stepping nodus once per frame, which is still the shell driving the runtime.
 
 ## 7. A gap in nodus
 
-The headless interface only offers a blocking step. `nodus_headless_step` always calls
-`gp_canvas_wait_for_thread_manager`. The interactive nodus editor uses the asynchronous `gp_canvas_step`
-underneath, but headless hosts can't reach it. A shell built on the headless interface therefore has no
-way to start a tick and keep presenting. That is part of why everything ended up hand-pumped.
+Nodus has no way for a headless or native host to let nodus run itself. `nodus_headless_step` is a blocking
+observation boundary for tests and Python (`nodus_headless_abi.cpp`). The editor (`tools/frontend_shell.cpp`
+~1440-1480) does let nodus tick on its own thread, but that loop lives in the editor's source, not in nodus's
+library interface. `native_host.h:342` also steps once per frame. So every host either steps nodus itself or
+copies the editor's loop.
 
-Needed: a non-blocking begin-tick call plus a completion poll, or a nodus-owned free-running clock that
-the shell only observes.
+Needed: nodus owns the clock. A host starts a graph and nodus schedules every canvas and table by its own
+settings (exec mode, rate, skip ratio), on its own threads, until the host stops it. The host only reads
+and writes ports.
 
 ## Fix plan
 
-Ordered so each phase is measurable and leaves the house working.
+The model, as the user stated it:
+- **Nodus is never driven by its content, and never by the shell.** Nodus schedules canvases, tables and
+  rows. Nothing it runs steps it, and the shell makes zero step calls.
+- **The video path does not care about root.** Camera → filter → Phong → video matrix → display is a chain
+  of edges between Free tables. Each stage runs when its inputs arrive. The display shows the newest frame.
+- **Time is three separate things, never conflated:**
+  - *Local time:* each room's own clock, passing at the room's rate, so real time is room-dependent
+    (`tick_clock`, `seconds[room]`).
+  - *Game time:* a separate quantity (not yet located in the code).
+  - *Simulation dt:* the step a law integrates with. It belongs to the table's tick under nodus's
+    scheduler. It has nothing to do with either clock, and no host writes it.
+- **The office clock is the timing hub:** timing analysis, configuration of nodus timing settings, and
+  access to the analytical tools. It changes nodus settings through nodus's own interface, never by the
+  shell writing them.
+- **Every timed device offers two controls:** a time-based bypass of its turn (by its room's local time)
+  and nodus ratio skipping.
+- **Everything that calls nodus as if nodus were beneath it gets fixed**, in every shell faculty: stepping,
+  waiting on replies, rewiring, and writing nodus settings or table state from outside a port.
 
-### Phase 0: make the violations visible and stop new ones
-1. **nodus, re-entrancy guard:** `nodus_headless_step` refuses, loudly, when called from a thread-manager
-   worker thread, or while any canvas in the same tree is mid-tick. Section 1 then fails fast instead of
-   silently re-ticking the house.
-2. **Shell, step counter:** count root steps and world seconds advanced per frame, and show them next to
-   FPS. The target is exactly 1 step and world dt = wall dt.
-3. **nodus:** add the non-blocking step described in section 7.
+Each phase is measured with the step census (Phase 0) and leaves the house working.
 
-### Phase 1: one clock
-4. Remove `nodus_headless_step` from `MapMachine::walk` for every op except a single per-frame clock call.
-   Walk, look, use and stop become port publishes, consumed on that one step. Delete the duplicate
-   `idle` step. The world now runs at wall speed.
-5. Fold the side graphs into root as nested canvases on the same clock: `game_io_graph`, `pond_wire`,
-   `pond_clock_wire`, `edit_machine` and the coax RestRoute canvas. Stop stepping `panel_order.graph`
-   separately.
-6. Light boards use the tick's dt, not `simulation_dt`.
+### Phase 0: measure, and catch content stepping nodus
+1. **Step census in nodus:** `nodus_headless_step_census` counts every step, the dt handed to the graph,
+   and steps taken on a thread that runs table rows (content stepping its own runtime).
+   `NODUS_STEP_GUARD=1` logs those in-row steps; `=2` aborts on them.
+2. **Census in the shell:** steps per presented frame, dt injected per frame, in-row steps per frame,
+   printed once a second. The target for all three is zero.
 
-### Phase 2: replace every CLOCK_RPC with ports
-7. For every row of the table in section 3: publish now, read the reply on a later frame. Specific changes:
-   - The renderer consumes the latest published camera plan and caster masks instead of asking for them.
-   - `submit_phong` publishes and returns. The shell presents whichever video slot has a signalled fence.
-     This also restores the double-buffered pipeline that was built but bypassed.
-   - `send_video` becomes a frame port read on the normal step.
-   - `machine_shell decode` replies asynchronously.
-8. Delete the `board` Phong route (`run_phong`, `invoke_phong`) entirely. The `library` route covers it.
+### Phase 1: nodus owns the clock
+3. Add a nodus-owned runner to nodus's library interface: start, stop, and nothing in between. It ticks
+   every canvas by its own settings, the way the editor's tick thread does, but inside nodus.
+4. The shell starts the house graph on that runner and deletes every `nodus_headless_step` and
+   `run_to_quiescence` call. Walk, look, use and stop become raw-input port publishes.
+5. Fold the side graphs (`game_io_graph`, `pond_wire`, `pond_clock_wire`, `edit_machine`, the coax
+   RestRoute canvas, `panel_order.graph`) into the house as nested canvases. Nodus schedules them.
 
-### Phase 3: remove closures; rows stop calling host code
-9. `PhongShaderJob` executes a draw packet (draw lists, light records, shadow views) produced by the
-   graph. It never calls `Renderer::draw` and never reaches `ViewRack::update`. This removes the
-   re-entrancy in section 1.
+### Phase 2: every request loop becomes a port
+6. For every row of the table in section 3: publish and return. Whoever needs the answer reads the newest
+   value on its edge when it next runs. Nobody waits.
+   - `submit_phong` publishes and returns. The display shows whichever video slot has a signalled fence.
+   - `ViewRack::update` disappears: the camera board publishes its view on an edge.
+   - `send_video` and `machine_shell decode` become port reads.
+7. Delete the `board` Phong route (`run_phong`, `invoke_phong`).
+
+### Phase 3: the video path as Free tables; rows stop calling host code
+8. Camera, filter, Phong, video matrix and display are Free tables joined by edges
+   (`initial_execution_modes` gains them).
+9. The Phong table renders what arrives on its input edges: view, draw lists, light records, shadow views.
+   It never calls `Renderer::draw` and never reaches `ViewRack::update`, which removes section 1's
+   re-entrancy. Its GL work runs either in a GL context nodus's OpenGL backend owns, shared with the
+   window's, or as packets the shell's GPU service executes. That choice is open.
 10. Remove `board->draw` / `board->resolve`, the `WalkCollideTool` resident/controller lambdas,
     `AvatarProjector`, the `GameEventTool` sink, the `HdrCircuit` still callbacks, the `BoardRow` lambdas,
     and the `VideoMatrix` / Blueprint rows that write host members. Each becomes a row with its own table
-    state plus an output port.
-11. Topology changes go through hook ports (section 4), requested by rows, not done by the shell.
+    state and output edges.
+11. Topology changes are requested by rows through hook ports (section 4), not done by the shell.
 
-### Phase 4: move the domain into the graph
-12. In order of per-frame cost and existing graph-side support:
-    1. walk controller (the laws and data exist);
-    2. weather / pond / terrain / excavation (the laws exist);
-    3. lighting and shadow policy;
-    4. house power;
-    5. irrigation;
-    6. slime;
-    7. inventory and placement;
-    8. map console;
-    9. machine UI pages, as graph-rendered surfaces.
+### Phase 4: timing through nodus
+12. Remove the host-written `simulation_dt` field; a law's dt comes from its own tick.
+13. Add a skip-count module action to nodus. Exec mode already has one
+    (`GP_CANVAS_ACTION_MODULE_EXEC_SEQUENTIAL/POOLED/SLIP/FREE`). The office clock then changes skip
+    ratio and exec mode through hook-port actions instead of the shell calling
+    `gp_canvas_set_module_exec_skip_count` (`studio_map_machine.cpp:4346`).
+14. Every timed device gets both controls: the room-clock turn bypass (the `timing_gate` law) and the nodus
+    ratio skip. The office clock shows and sets both.
 
-### Phase 5: make the shell generic
-13. Generic package loader. Table-class schemas and machine names leave the shell.
-14. The renderer becomes a generic GPU service. Studio-specific uniforms (`uPhongDigits`, `uMonitor*`,
-    `uRoster*`, `uLabTv*`, `uBlueprint*`) come from a graph-supplied uniform/material table.
-15. Raw input port. Keymaps and popup logic move into the graph.
-16. Move the ~6,400 lines of verification code into a separate harness binary that drives the shell through
-    its ports.
+### Phase 5: move the domain into the graph
+15. In order of per-frame cost and existing graph-side support: walk controller; weather / pond / terrain /
+    excavation; lighting and shadow policy; house power; irrigation; slime; inventory and placement; map
+    console; machine UI pages as graph-rendered surfaces.
 
-Phases 0 and 1 are small and should bring the biggest immediate gains: speed, and no host-injected
-steps. Phase 3, item 9, removes the forbidden inversion. Phases 4-5 are the long migration.
+### Phase 6: make the shell generic
+16. Generic package loader. Table-class schemas and machine names leave the shell.
+17. Studio-specific uniforms (`uPhongDigits`, `uMonitor*`, `uRoster*`, `uLabTv*`, `uBlueprint*`) come from a
+    graph-supplied uniform/material table.
+18. Move the ~6,400 lines of verification code into a separate harness that drives the shell through its ports.
+
+### Open questions for the user
+- **Where the house runs:** on the editor's runtime (`frontend_shell` / `native_host`, per the Nov 23
+  decision in `native_host.h`) or on this shell with a nodus-owned runner added.
+- **Nodus `run_loop`** (`thread_manager.cpp` ~728-734): a scheduled root tick stops and restarts every Free
+  worker when the root table has pending operations. That couples Free tables to root.
+- **The editor's tick thread** ties tick counts to rendered frames by a ratio unless a canvas is set to
+  free-spin. Is that the intended default?
 
 ## Open points needing runtime confirmation
 

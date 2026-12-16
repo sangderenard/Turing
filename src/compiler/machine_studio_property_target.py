@@ -17,6 +17,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from src.compiler import studio_phong_shaders
+
 
 def _glsl(source: str) -> str:
     source = re.sub(r"^precision .*;\n", "", source, flags=re.MULTILINE)
@@ -732,8 +734,9 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                     raise ValueError(f"Camera head {head['board']} has no pose firmware")
                 numbers = " ".join(str(value) for value in (*head["eye"],*head["direction"]))
                 target.write(f'{json.dumps(head["owner"])} {json.dumps(head["board"])} {numbers}\n')
-    shaders = assets_dir / "shaders"
-    vert = _glsl((shaders / "base_material.webgl.studio.vert.glsl").read_text(encoding="utf-8"))
+    # Marble Studio's material program, built from spectral-analyzer here,
+    # not read from the web export (studio_phong_shaders.py).
+    vert, studio_frag = studio_phong_shaders.studio_sources()
     # Adapt the vertex transport for instancing. The Phong material, emission,
     # optical and shadow evaluations stay in the Studio shader.
     vert = _replace(vert, "void main() {", """layout(location = 8) in mat4 aPlacement;
@@ -777,7 +780,9 @@ void main() {""")
         vert = _replace(vert, "vMatId      = aMatId;", """vMatId      = aMatId;
     if (aPhongSegment >= 0 && (uPhongDigits[aPhongSegment/8] & (1 << (aPhongSegment%8))) != 0)
         vMatId = uPhongLedOn;""")
-    frag = _glsl((shaders / "base_material.webgl.shadow.frag.glsl").read_text(encoding="utf-8"))
+    # Shadow map, transmission and premultiplied glass, as Marble Studio
+    # compiles it; the native blend ONE, ONE_MINUS_SRC_ALPHA is that contract.
+    frag = studio_frag
     # The property sun uses the same directional adaptation as
     # studioPhongDirectionalSource() in studio_phong_lights.js.
     frag = _replace(frag, "void main() {", "uniform int uStudioSunIndex;\nuniform vec3 uStudioSunDirection;\nvoid main() {")
@@ -2234,12 +2239,13 @@ void main() {""")
                     occluders.append([*world_center, *(half[:,None]*frame).ravel()])
         if curtains := data.get("curtain_poses"):
             with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
-                triangles = archive["triangles"]
                 baked = {}
                 for track in curtains["tracks"]:
                     if "pull" not in track:
                         continue  # Older exports already include the static posed panels.
                     key = track["vertices"]
+                    # A rigid track (the studio's accordion divider) carries its own faces.
+                    triangles = archive[f"triangles-{key}" if f"triangles-{key}" in archive.files else "triangles"]
                     if key not in baked:
                         positions = archive[key]
                         points = positions[:,triangles]
@@ -2255,7 +2261,8 @@ void main() {""")
                         shared /= lengths
                         front = np.concatenate((positions+.0004*shared,shared),axis=2)
                         back = np.concatenate((positions-.0004*shared,-shared),axis=2)
-                        frames = np.concatenate((front[:,triangles],back[:,triangles[:,::-1]]),axis=1)
+                        # The shell reads float32 frames, whatever precision the bake carries.
+                        frames = np.concatenate((front[:,triangles],back[:,triangles[:,::-1]]),axis=1).astype("<f4")
                         name = f"curtain-{len(baked)}.f32"
                         frames.tofile(out / name)
                         baked[key] = name,frames.reshape(len(frames),-1,6)
@@ -2274,6 +2281,8 @@ void main() {""")
                     add("instance",first,count,material,0,int(opaque),*positions.mean(axis=0),*at,
                         *(lane for axis in axes for lane in axis),-1,0)
                     add("curtain",quoted(name),track["fps"],opened,closed,initial,*track["pull"]["center_m"])
+                    if dial := track.get("dial"):
+                        add("curtain_dial",quoted(dial),*track["amounts"])
                     if f"config-{key}" in archive:
                         rail = track["rail"]
                         scope = rail.rpartition("/")[0]

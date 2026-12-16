@@ -460,13 +460,46 @@ def _record_numeric_annotation_descriptors(graph: Any) -> dict[str, Any]:
     }
 
 
+# The class-table spellings of the reduction in progress, each mapped to the
+# Map IR identity of the one source class declared under it.
+_ACTIVE_CLASS_SPELLINGS: dict[str, str] = {}
+
+
 def _canonical_source_class_identity(class_identity: Any) -> str:
-    """One concordance identity for the primitive classes Python aliases."""
+    """One concordance identity for the primitive classes Python aliases,
+    and for a source class however the reducer spelled it.
+
+    Program: ``EngineCycleSim.apply_penetration`` passes
+    ``self.hole_emitters`` to ``HoleEmitterField.add_from_punctures``.
+    Wrong record: the field read was posted as ``HoleEmitterField`` (the
+    class table's key) and the callee's ``self`` as
+    ``hole_emitters.HoleEmitterField`` (the class's identity); one class,
+    two spellings, and the value class concordance refused.  Rule: a value
+    class is the class's identity.  A class-table spelling that names
+    exactly one Map IR class is that class's ``class_identity``; a spelling
+    shared by classes of several modules is left as written.
+    """
     from ...compiler.concordance_declarations import (
         canonical_python_type_identity,
     )
 
-    return canonical_python_type_identity(class_identity)
+    text = canonical_python_type_identity(class_identity)
+    return _ACTIVE_CLASS_SPELLINGS.get(text, text)
+
+
+def _activate_class_spellings(graph: Any) -> dict[str, str]:
+    by_spelling: dict[str, set[str]] = {}
+    for record in (graph.G.graph.get("map_ir") or {}).get("objects", ()):
+        name, identity = record.get("class_name"), record.get("class_identity")
+        if name is not None and identity is not None and str(name) != str(identity):
+            by_spelling.setdefault(str(name), set()).add(str(identity))
+    previous = dict(_ACTIVE_CLASS_SPELLINGS)
+    _ACTIVE_CLASS_SPELLINGS.clear()
+    _ACTIVE_CLASS_SPELLINGS.update({
+        name: next(iter(identities))
+        for name, identities in by_spelling.items() if len(identities) == 1
+    })
+    return previous
 
 
 def _field_element_class_declaration(book, field_cell, element_name):
@@ -25115,6 +25148,16 @@ def contract_class_declaration_cell(class_identity: str) -> Any:
 def reduce_abstract_tensor_topology(graph: Any) -> Any:
     """Apply existing ProcessGraph names to the three structural AST nodes."""
 
+    previous_spellings = _activate_class_spellings(graph)
+    try:
+        return _reduce_abstract_tensor_topology(graph)
+    finally:
+        _ACTIVE_CLASS_SPELLINGS.clear()
+        _ACTIVE_CLASS_SPELLINGS.update(previous_spellings)
+
+
+def _reduce_abstract_tensor_topology(graph: Any) -> Any:
+
     from ...compiler.shell_telemetry import compile_substage, compile_iter
 
     compile_substage("topology: numeric annotations and lexical owners")
@@ -28692,7 +28735,36 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
             if len(returned_classes) == 1 and always_exits(definition.body)
             else None
         )
-        return None if inferred_class is None else str(inferred_class)
+        if inferred_class is None:
+            return None
+        # Program: ``EngineCycleSim.burst_part`` returns
+        # ``burst.make_burst(...)``, declared ``-> PartBurst`` in module
+        # ``burst``.  Wrong record: the call result was posted as the bare
+        # spelling ``PartBurst`` from the class table's key, while the value
+        # ``make_burst`` returns was posted by its construction as
+        # ``burst.PartBurst``; one class, two spellings, and the call result
+        # identity disagreed.  Rule: a spelling read from source names the
+        # class declared under it in the defining function's own module; the
+        # result is that class's identity (Map IR ``class_identity``).
+        spelling = str(inferred_class)
+        span_row = getattr(definition, "_turing_source_span_row", None)
+        module = (
+            str(span_row[0]) if isinstance(span_row, tuple) and span_row
+            else None
+        )
+        identity = (
+            returned_class_identities.get((module, spelling))
+            if module is not None else None
+        )
+        if identity is None:
+            named = tuple(dict.fromkeys(
+                record["class_identity"]
+                for record in (graph.G.graph.get("map_ir") or {}).get("objects", ())
+                if record.get("class_name") == spelling
+                and record.get("class_identity") is not None
+            ))
+            identity = named[0] if len(named) == 1 else None
+        return str(identity) if identity is not None else spelling
 
     # Lane D, D2.  Program: ``def single(n) -> list[int]: return [n]``;
     # ``t = single(n); t[0]`` (corpus c215).  The call's result was stamped

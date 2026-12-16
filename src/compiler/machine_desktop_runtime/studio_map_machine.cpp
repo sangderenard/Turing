@@ -283,9 +283,30 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
+    // Orders arrive on an edge and every queued order is consumed each run; each
+    // gets a receipt on the outlet edge. The table's `result` holds the last one.
+    struct Order { int64_t ticket{}, actor{}, action{}, target{}; };
+    struct Receipt { int64_t ticket{}, result{}; };
+    int32_t row_port_count() const override { return 2; }
+    ToolRowPort row_port(int32_t pin) const override {
+        return pin ? ToolRowPort{ToolPortKind::Return,1.f,.5f,"inventory_receipt",sizeof(Receipt)}
+                   : ToolRowPort{ToolPortKind::Argument,0.f,.5f,"inventory_order",sizeof(Order)};
+    }
     void execute_stack(ToolStackContext& context) override {
-        if (!context.object) return;
-        const auto& object = *context.object;
+        if (!context.object || !context.row_ports) return;
+        const auto& ports = *context.row_ports;
+        Order order{};
+        std::size_t size{};
+        while (ports.can_publish(ports.host,1,1) && ports.consume(ports.host,0,&order,sizeof(order),&size)) {
+            if (size != sizeof(order)) throw std::runtime_error("Invalid inventory order");
+            context.succeeded = true;
+            const Receipt receipt{order.ticket,apply(*context.object,order.actor,order.action,order.target)};
+            if (!ports.publish(ports.host,1,&receipt,sizeof(receipt)))
+                throw std::runtime_error("Cannot publish the inventory receipt");
+        }
+    }
+private:
+    int64_t apply(const ToolTableObject& object, int64_t actor, int64_t action, int64_t target) {
         auto field = [&](const char* name, std::size_t size) -> std::span<int64_t> {
             uint64_t count{};
             const char* storage{};
@@ -294,13 +315,13 @@ public:
                 throw std::runtime_error(std::string("Invalid inventory field ") + name);
             return {value,size};
         };
-        auto command = field("command",3);
-        const int64_t action = std::exchange(command[1],0);
-        if (!action) return;
-        context.succeeded = true;
         auto result = field("result",1);
         result[0] = 0;
-        const auto actor = command[0], target = command[2];
+        resolve(field,result,actor,action,target);
+        return result[0];
+    }
+    template <class Field>
+    void resolve(Field& field, std::span<int64_t> result, int64_t actor, int64_t action, int64_t target) {
         if (actor < 0 || static_cast<std::size_t>(actor) >= actors_ || target < 0) return;
         auto& selected = field("selected",actors_)[actor];
         auto slots = field("slots",width_*actors_).subspan(actor*width_,width_);
@@ -545,7 +566,6 @@ public:
         if (slot != slots.end()) *slot = target + 1;
         result[0] = 1;
     }
-private:
     std::size_t width_, actors_;
     const std::map<std::size_t,std::vector<std::size_t>> release_;
     const std::map<std::size_t,std::size_t> bench_parent_, cover_of_fastener_;
@@ -568,6 +588,8 @@ public:
     using Order = std::array<double,6>;
     using Receipt = std::array<double,8>;
     using Resident = std::function<Receipt(const Order&)>;
+    struct WalkOrder { int64_t ticket{}; WalkCommand command{}; };
+    struct WalkReceipt { int64_t ticket{}, result{}; };
     WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident, Resident controller)
         : world_(std::move(world)), resident_(std::move(resident)), controller_(std::move(controller)) {}
     const char* id_cstr() const noexcept override { return "nodus.studio.walk_collide"; }
@@ -576,9 +598,11 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin==3) return {ToolPortKind::Argument,0.f,.7f,"AI motion",sizeof(AiMotion)};
+        if (pin==4) return {ToolPortKind::Argument,0.f,.9f,"walk_order",sizeof(WalkOrder)};
+        if (pin==5) return {ToolPortKind::Return,1.f,.9f,"walk_receipt",sizeof(WalkReceipt)};
         constexpr const char* names[]{"resident_order","resident_receipt","avatar_pose"};
         return {pin ? ToolPortKind::Return : ToolPortKind::Argument, pin ? 1.f : 0.f,
                 pin == 2 ? .7f : .3f, names[pin], pin ? sizeof(Receipt) : sizeof(Order)};
@@ -602,9 +626,18 @@ public:
         const auto& object = *context.object;
         uint64_t count{};
         const char* storage{};
-        auto* op = static_cast<int64_t*>(object.field(object.host, "operation", &count, &storage));
-        if (!op) return;
-        if (!*op) {
+        // Every walk order on the edge is applied in order, each answered on the receipt edge.
+        if (const auto* ports = context.row_ports) {
+            WalkOrder order{};
+            std::size_t used{};
+            while (ports->can_publish(ports->host,5,1) && ports->consume(ports->host,4,&order,sizeof(order),&used)) {
+                if (used != sizeof(order)) throw std::runtime_error("Invalid walk order");
+                const WalkReceipt receipt{order.ticket,world->apply(order.command)};
+                if (!ports->publish(ports->host,5,&receipt,sizeof(receipt)))
+                    throw std::runtime_error("Cannot publish the walk receipt");
+            }
+        }
+        {
             AiMotion motion{};
             const auto* ports=context.row_ports;
             std::size_t used{};
@@ -621,15 +654,7 @@ public:
                     ++*sequence;
             }
             context.succeeded=true;
-            return;
         }
-        const auto* parameters = static_cast<const double*>(object.field(object.host, "parameters", &count, &storage));
-        auto* result = static_cast<int64_t*>(object.field(object.host, "result", &count, &storage));
-        if (!parameters || !result) return;
-        WalkCommand command{static_cast<WalkOperation>(*op)};
-        std::copy_n(parameters, command.parameters.size(), command.parameters.begin());
-        *result = world->apply(command);
-        *op = 0;
     }
 private:
     std::weak_ptr<WalkWorld> world_;
@@ -810,12 +835,8 @@ constexpr const char* phong_chips[]{"nodus.studio.phong.scene","nodus.studio.pho
 struct PhongCircuit {
     NodusHeadlessGraph* canvas{};
     int table{-1}, scene_row{-1}, work_row{-1};
-    int64_t camera_revision{};
     std::array<int,10> glyphs{};
     std::array<bool,4> installed{};
-    std::function<void(const PhongView&)> draw;
-    std::function<void()> resolve;
-    std::exception_ptr failure;
     uint64_t work{};
     std::array<GP_CanvasEdgeDesc,2> image_in{};
     uint64_t image{};
@@ -915,19 +936,7 @@ public:
                     std::copy_n(view.begin(),9,circuit_.columns<double>("view",9));
                     circuit_.scalar("camera_revision") = static_cast<int64_t>(view.back());
                 }
-            } else if (chip_ == 1 && circuit_.draw && circuit_.scalar("powered") &&
-                       circuit_.scalar("camera_revision") >= circuit_.camera_revision) {
-                auto work = std::move(circuit_.draw);
-                circuit_.draw = {};
-                const auto* view = circuit_.columns<double>("view",9);
-                work({{view[0],view[1],view[2]},{view[3],view[4],view[5]},view[6],view[7],view[8]});
-                ++circuit_.scalar("frames");
             } else if (chip_ == 2) {
-                if (circuit_.resolve) {
-                    auto resolve = std::move(circuit_.resolve);
-                    circuit_.resolve = {};
-                    resolve();
-                }
                 if (circuit_.work && context.row_ports) {
                     const auto& port = *context.row_ports;
                     if (port.can_publish(port.host,0,1) && port.publish(port.host,0,&circuit_.work,sizeof(circuit_.work)))
@@ -943,7 +952,6 @@ public:
                 }
             } else if (chip_ == 3) circuit_.panel();
         } catch (...) {
-            circuit_.failure = std::current_exception();
             context.succeeded = false;
         }
     }
@@ -1057,7 +1065,7 @@ bool wire_signal_pair(NodusHeadlessGraph* graph,
     if (!nodus_headless_set_scheduler_mode(graph,1)) return false;
     auto& registry=tool_registry_global();
     for (const auto* id:{source_tool,target_tool})
-        if (!registry.register_tool({id,id,ToolCaps::None,{},[id,receive=id==target_tool?sink:SignalSink{}] {
+        if (!registry.find(id) && !registry.register_tool({id,id,ToolCaps::None,{},[id,receive=id==target_tool?sink:SignalSink{}] {
             return ToolRegistry::Factory::result_type(new GameEventTool(id,sizeof(GamePacket),receive),
                                                       [](ITool* t) { delete t; });
         }})) return false;
@@ -1080,22 +1088,13 @@ bool wire_signal_pair(NodusHeadlessGraph* graph,
     return true;
 }
 
-bool exchange_signal(NodusHeadlessGraph* graph,void* payload,std::size_t size,SignalKind kind=SignalKind::contact) {
-    if (size>GamePacket{}.size()-signal_header_bytes) return false;
+// A signal goes onto the pair's input FIFO; the pair runs in the house tick and its reply is drained after.
+bool post_signal(NodusHeadlessGraph* graph,const void* payload,std::size_t size,SignalKind kind=SignalKind::contact) {
+    if (!graph || size>GamePacket{}.size()-signal_header_bytes) return false;
     GamePacket bytes{};
     bytes[0]=static_cast<std::byte>(kind);
     std::memcpy(bytes.data()+signal_header_bytes,payload,size);
-    if (!nodus_headless_canvas_port_publish(graph,"source",&bytes,sizeof(bytes))) return false;
-    for (int tick=0;tick<4;++tick) {
-        std::size_t used{};
-        if (!nodus_headless_step(graph,1./120.)) return false;
-        if (nodus_headless_canvas_port_consume(graph,"target",&bytes,sizeof(bytes),&used) && used==sizeof(bytes)
-            && bytes[0]==static_cast<std::byte>(kind)) {
-            std::memcpy(payload,bytes.data()+signal_header_bytes,size);
-            return true;
-        }
-    }
-    return false;
+    return nodus_headless_canvas_port_publish(graph,"source",&bytes,sizeof(bytes));
 }
 
 void wire_control_input(NodusHeadlessGraph* canvas, int table, int row, int pin,
@@ -1432,19 +1431,27 @@ public:
     std::optional<RestOrder> query(std::string_view card, int64_t ip, int64_t port) {
         const auto found = cards.find(card);
         if (found == cards.end()) return std::nullopt;
-        const RestOrder order{++sequence,ip,port};
-        send(found->second,order);
-        for (int turn=0; turn<24; ++turn) {
-            step();
-            if (const auto answer = receive(found->second)) {
-                if ((*answer)[0] != order[0]) throw std::runtime_error("RestRoute reply correlation mismatch");
-                return answer;
-            }
+        // The order rides the house tick; replies are matched by correlation and the route remembered.
+        while (const auto answer = receive(found->second)) {
+            const auto asked = in_flight.find((*answer)[0]);
+            if (asked == in_flight.end()) continue;
+            known[asked->second] = *answer;
+            in_flight.erase(asked);
         }
-        throw std::runtime_error("The Ethernet route request did not complete");
+        const auto key = std::tuple{std::string(card),ip,port};
+        if (std::ranges::none_of(in_flight,[&](const auto& entry) { return entry.second == key; })) {
+            const RestOrder order{++sequence,ip,port};
+            send(found->second,order);
+            in_flight.emplace(order[0],key);
+        }
+        const auto route = known.find(key);
+        return route == known.end() ? std::nullopt : std::optional<RestOrder>(route->second);
     }
+    std::map<int64_t,std::tuple<std::string,int64_t,int64_t>> in_flight;
+    std::map<std::tuple<std::string,int64_t,int64_t>,RestOrder> known;
 
-    void verify(std::ostream& receipt) {
+    // `frame` is the house's own tick for one frame; the replies arrive on it.
+    void verify(std::ostream& receipt, const std::function<void()>& frame) {
         std::vector<std::pair<const Card*,RestOrder>> expected;
         std::size_t route{};
         for (const auto& [_,card] : cards) {
@@ -1454,7 +1461,7 @@ public:
             expected.push_back({&card,{id,dest.local,dest.actions}});
         }
         for (int turn=0; turn<24 && !expected.empty(); ++turn) {
-            step();
+            frame();
             std::erase_if(expected,[&](const auto& item) {
                 const auto answer = receive(*item.first);
                 if (answer && *answer != item.second) throw std::runtime_error("Wrong RestRoute reply on Ethernet card");
@@ -1500,9 +1507,6 @@ private:
             return std::nullopt;
         if (bytes != sizeof(answer)) throw std::runtime_error("Invalid Ethernet route reply size");
         return answer;
-    }
-    void step() {
-        if (!nodus_headless_step(canvas,1./120.)) throw std::runtime_error("Cannot step the coax RestRoute canvas");
     }
 };
 
@@ -2087,7 +2091,8 @@ class ComputeRack {
 public:
     void record(const std::string& key, std::istream& row);
     void boot(NodusHeadlessGraph* parent, const std::filesystem::path& folder, BlueprintMachine::Endpoint& endpoint);
-    void verify(NodusHeadlessGraph* root, std::ostream& receipt);
+    // `frame` runs the house's own tick for one frame of dt seconds; the checks read the replies after it.
+    void verify(const std::function<void(double)>& frame, std::ostream& receipt);
     MapMachine::PhongJobFactory phong_worker;
     std::function<std::unique_ptr<StudioStillJob>()> still_source;
     int phong_cable() const;
@@ -2095,8 +2100,8 @@ public:
     bool has_cable(const std::string& plug) const { return service_fibers.contains(plug); }
     bool cable_seated(const std::string& plug) const;
     bool seat_cable(const std::string& plug, bool seated);
-    void submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
-                      const std::atomic<std::uint64_t>& finished);
+    bool submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
+                      const std::atomic<std::uint64_t>& finished, bool wait = true);
     void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
     PhongCircuit* phong() const { return phong_board.get(); }
     LightCircuit* light() const { return light_board.get(); }
@@ -2111,6 +2116,8 @@ public:
         if (!session->register_fabric_spring(products,id,"cpu",address,4000))
             throw std::runtime_error("Cannot register the curtain's fabric firmware");
     }
+    std::optional<HdrOutput> hdr_latest;
+    std::uint64_t generation() const { return phong_generation; }
     HdrOutput hdr_frame(NodusHeadlessGraph* root, const std::vector<float>& samples,
                         int width, int height, double ev, std::optional<float> peak);
     bool queue_image(std::uint64_t image, bool ethernet);
@@ -2287,10 +2294,12 @@ void ComputeRack::bind_phong_device(std::string_view adapter) {
     phong_device = *device;
 }
 
-void ComputeRack::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
-                               std::mutex& scene_access, const std::atomic<uint64_t>& finished) {
+bool ComputeRack::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
+                               std::mutex& scene_access, const std::atomic<uint64_t>& finished, bool wait) {
     const auto edge = phong_cable();
     if (edge < 0) throw std::runtime_error("The Phong worker cable is disconnected");
+    // One order in flight: a live frame never queues behind an unfinished one.
+    if (!wait && phong_generation && finished.load(std::memory_order_acquire) != phong_generation) return false;
     bind_phong_device(adapter);
     auto& library = session->library();
     if (!phong_frame_bound) {
@@ -2310,16 +2319,9 @@ void ComputeRack::submit_phong(std::string_view adapter, const std::array<double
         nodus_tensor_destroy(ticket);
         throw std::runtime_error("The Phong cable refused the render order");
     }
-    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
-    do {
-        {
-            std::lock_guard lock(scene_access);
-            if (!nodus_headless_step(canvas,0.)) throw std::runtime_error("Cannot deliver the Phong order");
-        }
-        if (finished.load(std::memory_order_acquire) == phong_generation) return;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } while (std::chrono::steady_clock::now() < deadline);
-    throw std::runtime_error("The Phong worker did not complete the render order");
+    // Live frames: the order rides the house's own tick into the worker; the
+    // window presents whichever frame finished last. Only offline captures wait.
+    return true;
 }
 
 bool ComputeRack::queue_image(std::uint64_t image, bool ethernet) {
@@ -2341,10 +2343,12 @@ void ComputeRack::service_images(std::string_view adapter, std::mutex& scene_acc
     if (!lock) return;
     bind_phong_device(adapter);
     auto& board = *phong_board;
-    board.image_turn = true;
-    const bool stepped = nodus_headless_step(canvas,0.);
+    // Ask for an image turn; the board takes it in the house tick and the next call sends it on.
+    if (!board.image) {
+        board.image_turn = true;
+        return;
+    }
     board.image_turn = false;
-    if (!stepped || !board.image) return;
     {
         auto state = session->library().borrow_cpu(MapMachine::phong_card,MapMachine::phong_image,true);
         if (!state || state.bytes() != sizeof(board.image)) return;
@@ -2361,7 +2365,6 @@ void ComputeRack::service_images(std::string_view adapter, std::mutex& scene_acc
     board.image = 0;
     --board.queued_images;
     phong_generation = phong_image_generation = generation;
-    nodus_headless_step(canvas,0.);
 }
 
 void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& folder, BlueprintMachine::Endpoint& endpoint) {
@@ -2812,24 +2815,19 @@ HdrOutput ComputeRack::hdr_frame(NodusHeadlessGraph* root, const std::vector<flo
     }
     hdr.scalar("camera_ev") = ev;
     hdr.scalar("peak") = peak.value_or(-1.f);
+    // The board answers in a house tick; the tone map uses its latest answer, as an eye adapts.
     hdr.full_output = true;
-    const auto before = hdr.frames[0].revision;
-    const auto after = hdr.frames[1].revision;
-    for (int tick = 0; tick < 16; ++tick) {
-        const bool stepped = nodus_headless_step(root,1./120.);
-        if (hdr.failure) std::rethrow_exception(hdr.failure);
-        if (!stepped) break;
-        if (hdr.result && hdr.frames[0].revision > before && hdr.frames[1].revision > after) {
-            hdr.full_output = false;
-            return std::move(*std::exchange(hdr.result,std::nullopt));
-        }
+    if (hdr.failure) std::rethrow_exception(hdr.failure);
+    if (hdr.result) {
+        hdr_latest = *std::exchange(hdr.result,std::nullopt);
+        hdr.full_output = false;
     }
-    hdr.full_output = false;
-    hdr.result.reset();
-    throw std::runtime_error("HDR did not publish both monitor frames");
+    if (hdr_latest) return *hdr_latest;
+    const double measured = std::max<double>(peak.value_or(1.f),1e-6);
+    return {measured,std::exp2(ev)/std::max(measured,1.)};
 }
 
-void ComputeRack::verify(NodusHeadlessGraph* root, std::ostream& receipt) {
+void ComputeRack::verify(const std::function<void(double)>& frame, std::ostream& receipt) {
     receipt << "Laboratory compute rack " << placement << ", placed boards " << boards.size()
             << (order_ports ? ", optical tensor FIFOs " : ", direct tensor FIFO cables ")
             << links.size()+bool(phong_work) << '\n';
@@ -2843,11 +2841,7 @@ void ComputeRack::verify(NodusHeadlessGraph* root, std::ostream& receipt) {
         lanes[1] = 1.;
         if (!nodus_headless_canvas_port_publish(canvas,"light_automation",lanes.data(),sizeof(lanes)))
             throw std::runtime_error("Light Controls automation input refused a valid channel");
-        for (int tick=0; tick<12; ++tick) {
-            panel.simulation_dt = 1./120.;
-            if (!nodus_headless_step(root,1./120.)) throw std::runtime_error("Cannot step Light Controls automation");
-        }
-        for (int tick=0; tick<3; ++tick) nodus_headless_step(root,1./120.);
+        for (int tick=0; tick<15; ++tick) frame(1./120.);
         if (position[slot] <= initial || position[slot] >= 1. ||
             std::abs(light_board->settings()[slot]-panel.value(slot)) > 1e-9)
             throw std::runtime_error("The compiled motor did not send its slewed position over Light's DB-25");
@@ -2957,7 +2951,7 @@ void ComputeRack::verify(NodusHeadlessGraph* root, std::ostream& receipt) {
     const uint64_t jobs = (spring ? 1+gpu_targets.size() : 0) + (ray_bvh ? 1 : 0);
     Library::CycleCounts counts;
     for (int i = 0; i < 2400; ++i) {
-        if (!nodus_headless_step(root, 1. / 60.)) throw std::runtime_error("Cannot step the compute rack canvas");
+        frame(1. / 60.);
         counts = session->library().cycle_counts();
         if (counts.completed == jobs) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -3784,7 +3778,7 @@ struct MapMachine::RoomTiming {
         if (module<0 || !nodus_headless_set_module_class(canvas,module,design.class_text.c_str()))
             throw std::runtime_error("Cannot mount the timing card's compiled table");
         const auto field=[&](const std::string& name) {
-            unsigned long long count{};
+            std::uint64_t count{};
             const char* storage{};
             auto* value=nodus_headless_module_object_field(canvas,module,name.c_str(),&count,&storage);
             if (!value || count!=1 || !storage || std::string_view(storage)!="float64")
@@ -4067,7 +4061,7 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
     };
     const auto column=[](NodusHeadlessGraph* graph,int module,const std::string& name,
                          const char* type,std::size_t width) {
-        unsigned long long count{};
+        std::uint64_t count{};
         const char* storage{};
         auto* value=nodus_headless_module_object_field(graph,module,name.c_str(),&count,&storage);
         if (!value || count!=width || !storage || std::string_view(storage)!=type)
@@ -4194,6 +4188,13 @@ std::vector<MapMachine::RoomClockReading> MapMachine::room_clocks() const {
         clocks.push_back({places[index].name,timing.seconds[index],timing.rates[index],timing.rate(index),
                           int(timing.distances[index])});
     return clocks;
+}
+
+std::optional<double> MapMachine::room_seconds(std::string_view room) const {
+    if (!room_timing_ || !room_timing_->graph) return std::nullopt;
+    for (std::size_t index=0;index<places.size();++index)
+        if (places[index].name==room) return room_timing_->seconds[index];
+    return std::nullopt;
 }
 
 bool MapMachine::adjust_room_clock(std::string_view room,int steps) {
@@ -4358,8 +4359,7 @@ bool MapMachine::slime_control(std::string_view action,int steps) {
     } else if (!slime_->dials[pin].installed) return false;
     const SlimeCommand order{0.,pin,steps ? steps : 1};
     const bool dt=action=="dt_window" || action=="dt_max_step" || action=="run" || action=="step";
-    return nodus_headless_canvas_port_publish(slime_->rack,dt ? "dt_command" : "slime_command",&order,sizeof(order)) &&
-           nodus_headless_step(root.get(),0.);
+    return nodus_headless_canvas_port_publish(slime_->rack,dt ? "dt_command" : "slime_command",&order,sizeof(order)) != 0;
 }
 
 std::optional<double> MapMachine::slime_position(std::string_view action) const {
@@ -4930,12 +4930,10 @@ MapMachine::MapMachine() = default;
 MapMachine::~MapMachine() {
     unplug_pond_clock();
     if (pond_wire) {
-        pond_wire.reset();
         tool_registry_global().unregister_tool(float_contact);
         tool_registry_global().unregister_tool(fill_coil);
     }
     if (game_io_graph) {
-        game_io_graph.reset();
         tool_registry_global().unregister_tool(controller_input);
         tool_registry_global().unregister_tool(event_dispatch);
     }
@@ -5049,11 +5047,11 @@ std::string MapMachine::math_notebook_mapping() const {
     return std::filesystem::is_regular_file(mapping) ? read_file(mapping) : std::string{};
 }
 
-std::string MapMachine::fabricate_math_notebook() {
-    if (math_notebook_mapping().empty()) return "Lower this notebook before ordering its card";
+void MapMachine::fabricate_math_notebook(Reply then) {
+    if (math_notebook_mapping().empty()) return then("Lower this notebook before ordering its card");
     if (read_file(programmer.jobs/(std::to_string(programmer.math_job)+".source.py")) != notebook_source())
-        return "Lower the edited notebook before ordering its card";
-    return stock_command("math fabricate " + std::to_string(programmer.math_job));
+        return then("Lower the edited notebook before ordering its card");
+    stock_command("math fabricate " + std::to_string(programmer.math_job),std::move(then));
 }
 
 void MapMachine::cycle_notebook(int direction) {
@@ -5149,19 +5147,12 @@ std::string MapMachine::PanelOrder::text(const char* name) const {
     return {bytes.begin(),std::find(bytes.begin(),bytes.end(),0)};
 }
 
-std::string MapMachine::prepare_panel_order(std::string_view machine, const PanelOffsets& offsets) {
+void MapMachine::prepare_panel_order(std::string_view machine, const PanelOffsets& offsets, Reply then) {
     if (!has_panel_order()) throw std::runtime_error("The Fabricator Server is unavailable");
-    auto request = panel_order.field("request");
-    if (machine.empty() || machine.size() >= request.size())
+    if (machine.empty() || machine.size() >= panel_order.field("request").size())
         throw std::runtime_error("This machine identity does not fit the Fabricator order card");
     save_panel_draft(machine,offsets);
-    std::fill(request.begin(),request.end(),0);
-    std::copy(machine.begin(),machine.end(),request.begin());
-    if (!nodus_headless_step(root.get(),0.) || request.front()) {
-        std::fill(request.begin(),request.end(),0);
-        throw std::runtime_error("The Fabricator Server did not read the panel order");
-    }
-    return panel_order.text("reply");
+    post_server("request",std::string(machine),std::move(then));
 }
 
 static std::filesystem::path circuit_draft_file() {
@@ -5179,28 +5170,51 @@ void MapMachine::save_circuit_draft(std::string_view source) const {
     write_notebook_file(path,source);
 }
 
-std::string MapMachine::run_circuit_draft(bool bench_check) {
+void MapMachine::run_circuit_draft(bool bench_check, Reply then) {
     if (!has_circuit_editor()) throw std::runtime_error("The Fabricator's circuit input is unavailable");
-    *panel_order.circuit_request = bench_check ? 2 : 1;
-    if (!nodus_headless_step(root.get(),0.) || *panel_order.circuit_request) {
-        *panel_order.circuit_request = 0;
-        throw std::runtime_error("The placed Fabricator Server did not read the circuit");
-    }
-    return panel_order.text("reply");
+    post_server("request",bench_check ? "circuit:check" : "circuit:submit",std::move(then));
 }
 
-std::string MapMachine::stock_command(std::string_view request) {
+void MapMachine::stock_command(std::string_view request, Reply then) {
     if (!has_office_stock()) throw std::runtime_error("The placed Fabricator has no stock input");
-    auto input = panel_order.field("stock_request");
-    if (request.empty() || request.size() >= input.size())
+    if (request.empty() || request.size() >= panel_order.field("stock_request").size())
         throw std::runtime_error("The request does not fit the Fabricator stock input");
-    std::fill(input.begin(),input.end(),0);
-    std::copy(request.begin(),request.end(),input.begin());
-    if (!nodus_headless_step(panel_order.graph,0.) || input.front()) {
-        std::fill(input.begin(),input.end(),0);
-        throw std::runtime_error("The Fabricator Server did not read the stock input");
+    post_server("stock_request",std::string(request),std::move(then));
+}
+
+// The Server's request slots are mailboxes: every pending order is a "ticket\tbody" line, the server row
+// handles all of them in its run and answers each on its reply slot. Nothing waits and nothing steps.
+void MapMachine::post_server(const char* slot, std::string body, Reply then) {
+    auto box = panel_order.field(slot);
+    const auto used = static_cast<std::size_t>(std::find(box.begin(),box.end(),0)-box.begin());
+    const auto line = std::to_string(++server_ticket) + '\t' + body + '\n';
+    if (used + line.size() >= box.size()) {
+        if (then) then("The Fabricator Server is busy");
+        return;
     }
-    return panel_order.text("stock_reply");
+    std::copy(line.begin(),line.end(),box.begin()+static_cast<std::ptrdiff_t>(used));
+    server_replies.emplace(server_ticket,std::move(then));
+}
+
+void MapMachine::receive_server() {
+    if (!panel_order.graph || server_replies.empty()) return;
+    for (const char* slot : {"reply","stock_reply"}) {
+        auto box = panel_order.field(slot);
+        std::istringstream lines(panel_order.text(slot));
+        std::fill(box.begin(),box.end(),0);
+        for (std::string line; std::getline(lines,line);) {
+            const auto tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            const auto reply = server_replies.find(std::strtoll(line.c_str(),nullptr,10));
+            if (reply == server_replies.end()) continue;
+            auto then = std::move(reply->second);
+            server_replies.erase(reply);
+            std::string text;
+            for (std::size_t i = tab+1; i < line.size(); ++i)
+                text += line[i] == '\\' && i+1 < line.size() ? (line[++i] == 'n' ? '\n' : line[i]) : line[i];
+            if (then) then(text);
+        }
+    }
 }
 
 static bool fabrication_hash(const std::string& key) {
@@ -5383,12 +5397,19 @@ int MapMachine::fabricator_completed() const {
     return panel_order.completed ? *panel_order.completed : 0;
 }
 
+std::string MapMachine::await_server_for_verification(const std::function<void(Reply)>& post) {
+    auto reply = std::make_shared<std::optional<std::string>>();
+    post([reply](const std::string& text) { *reply = text; });
+    for (int frame = 0; !*reply && frame < 2400; ++frame) idle(1./120.);
+    if (!*reply) throw std::runtime_error("The Fabricator Server did not answer within 20 game seconds");
+    return **reply;
+}
+
+// Verification advances the Fabricator's job clock by dt: the period is its input for the house's next frame tick.
 void MapMachine::step_fabricator_for_verification(double dt) {
     if (!panel_order.period) throw std::runtime_error("The placed Fabricator has no job clock");
-    *panel_order.period = dt;
-    const bool stepped = nodus_headless_step(panel_order.graph,dt);
-    *panel_order.period = 0.;
-    if (!stepped) throw std::runtime_error("Cannot step the placed Fabricator Server");
+    fabricator_advance = dt;
+    frame(1./120.);
 }
 
 bool MapMachine::programmer_owner(std::string_view owner) const {
@@ -5440,27 +5461,36 @@ bool MapMachine::program_notebook(std::string& feedback) {
         const auto& book = programmer.notebooks.at(programmer.selected);
         request << book.request_fields << ",\n \"source_path\": " << std::quoted(path_for_json(snapshot))
                 << ",\n \"extraction_contract\": " << std::quoted(path_for_json(contract)) << "\n}\n";
-        if (book.math) {
-            write_notebook_file(snapshot,source);
-            feedback = stock_command("math prepare " + std::to_string(id));
-            if (!feedback.starts_with("OK ")) return false;
-        }
-        feedback = stock_command("programmer reserve " + std::to_string(id));
-        if (!feedback.starts_with("OK ")) return false;
-        programmer.target_job = id;
-        programmer.target_notebook = programmer.selected;
-        programmer.target_site = target_site;
-        if (!book.math) {
-            write_notebook_file(snapshot,source);
-            write_notebook_file(contract,read_file(book.extraction_contract));
-            write_notebook_file(prefix.string()+".request.json",request.str());
-        }
-        programmer.job = id;
+        if (book.math) write_notebook_file(snapshot,source);
+        programmer.target_job = id;   // claimed until the server answers
         programmer.target_error.clear();
-        if (book.math) programmer.math_job = 0;
-        programmer.admitted = false;
-        programmer.result.reset();
-        feedback = "Blank IC seated. Submitted " + book.label + " to the Chip Programmer";
+        const auto notebook = programmer.selected;
+        stock_command("programmer submit " + std::to_string(id) + (book.math ? " 1" : " 0"),
+            [this,id,notebook,target_site,snapshot,contract,source,prefix,request=request.str()](const std::string& reply) {
+                std::lock_guard lock(programmer.mutex);
+                const auto& book = programmer.notebooks.at(notebook);
+                if (!reply.starts_with("OK ")) {
+                    programmer.target_job = 0;
+                    programmer.target_error = reply;
+                    return;
+                }
+                try {
+                    programmer.target_notebook = notebook;
+                    programmer.target_site = target_site;
+                    if (!book.math) {
+                        write_notebook_file(snapshot,source);
+                        write_notebook_file(contract,read_file(book.extraction_contract));
+                        write_notebook_file(prefix.string()+".request.json",request);
+                    }
+                    programmer.job = id;
+                    if (book.math) programmer.math_job = 0;
+                    programmer.admitted = false;
+                    programmer.result.reset();
+                } catch (const std::exception& error) {
+                    programmer.target_error = error.what();
+                }
+            });
+        feedback = "Seating a blank IC for " + book.label;
         return true;
     } catch (const std::exception& error) {
         feedback = error.what();
@@ -5485,18 +5515,30 @@ void MapMachine::settle_programmer_target(bool retry) {
             finished = ProgrammedPickup{programmer.target_job,programmer.target_site,
                 programmer.sockets.at(programmer.target_site).part,book.label,book.board,receipt};
         }
-        const auto response = stock_command(std::string(adopted ? "programmer adopted " : "programmer refused ") +
-                                            std::to_string(programmer.target_job));
-        if (!response.starts_with("OK ")) throw std::runtime_error(response);
-        if (finished) programmer.completed = std::move(finished);
-        programmer.target_job = 0;
-        programmer.target_site = 0;
-        programmer.target_error.clear();
-        if (adopted && programmer.notebooks.at(programmer.target_notebook).math) {
-            const auto mapping = stock_command("math map " + std::to_string(programmer.job));
-            if (mapping.starts_with("OK ")) programmer.math_job = programmer.job;
-            else programmer.target_error = mapping;
-        }
+        if (programmer.settling) return;
+        programmer.settling = true;
+        const bool math = programmer.notebooks.at(programmer.target_notebook).math;
+        stock_command("programmer settle " + std::to_string(programmer.target_job) +
+                      (adopted ? " adopted " : " refused ") + (math ? "1" : "0"),
+            [this,adopted,math,finished](const std::string& reply) {
+                std::lock_guard lock(programmer.mutex);
+                programmer.settling = false;
+                const auto split = reply.find('\x1f');
+                const auto response = reply.substr(0,split);
+                if (!response.starts_with("OK ")) {
+                    programmer.target_error = "Chip Programmer stock: " + response;
+                    return;
+                }
+                if (finished) programmer.completed = finished;
+                programmer.target_job = 0;
+                programmer.target_site = 0;
+                programmer.target_error.clear();
+                if (adopted && math) {
+                    const auto mapping = split == std::string::npos ? std::string{} : reply.substr(split+1);
+                    if (mapping.starts_with("OK ")) programmer.math_job = programmer.job;
+                    else programmer.target_error = mapping;
+                }
+            });
     } catch (const std::exception& error) {
         programmer.target_error = std::string("Chip Programmer stock: ") + error.what();
     }
@@ -5627,8 +5669,22 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
     inventory_table = add_table(canvas,inventory_board);
     if (!inventory_registered || inventory_table < 0 ||
         !nodus_headless_set_module_class(canvas,inventory_table,class_text.c_str()) ||
-        nodus_headless_bind_plugin_tool(canvas,inventory_table,inventory_tool.c_str()) < 0)
+        (inventory_row = nodus_headless_bind_plugin_tool(canvas,inventory_table,inventory_tool.c_str())) < 0)
         throw std::runtime_error("Cannot boot the placed inventory board");
+    {
+        const auto order = nodus_headless_declare_canvas_port(canvas,"inventory_order",1,1);
+        const auto receipt = nodus_headless_declare_canvas_port(canvas,"inventory_receipt",0,1);
+        const auto boundary = nodus_headless_canvas_root_module(canvas);
+        const GP_CanvasEdgeDesc in{boundary,order,inventory_table,board_port(inventory_row,0)};
+        const GP_CanvasEdgeDesc out{inventory_table,board_port(inventory_row,1),boundary,receipt};
+        const NodusHeadlessFifoConfig order_fifo{int32_t(sizeof(InventoryTool::Order)),64,0,-1,2,0,0};
+        const NodusHeadlessFifoConfig receipt_fifo{int32_t(sizeof(InventoryTool::Receipt)),64,0,-1,2,0,0};
+        const auto a = order < 0 ? -1 : nodus_headless_add_edge(canvas,&in,0);
+        const auto b = receipt < 0 ? -1 : nodus_headless_add_edge(canvas,&out,0);
+        if (a < 0 || b < 0 || !nodus_headless_configure_edge_fifo(canvas,a,&order_fifo) ||
+            !nodus_headless_configure_edge_fifo(canvas,b,&receipt_fifo))
+            throw std::runtime_error("Cannot wire the inventory board's order and receipt edges");
+    }
     auto kind = inventory_field("tool",items);
     auto requires_tool = inventory_field("requires_tool",items);
     auto installed = inventory_field("installed",items);
@@ -5844,24 +5900,36 @@ std::span<int64_t> MapMachine::inventory_field(const char* name, std::size_t siz
     return {data,size};
 }
 
-int MapMachine::inventory_request(int action, int64_t target) {
+int MapMachine::inventory_request(int action, int64_t target, std::function<void(int)> then) {
     if (inventory_table < 0) return 0;
     const auto actor = occupant_slot(player);
     if (actor < 0) return 0;
-    auto command = inventory_field("command",3);
-    command[0] = actor;
-    command[2] = target;
-    command[1] = action;
-    if (!nodus_headless_step(root.get(),0.) || command[1]) {
-        command[1] = 0;
-        return 0;
-    }
-    return static_cast<int>(inventory_field("result",1)[0]);
+    const InventoryTool::Order order{++inventory_ticket,actor,action,target};
+    if (!nodus_headless_canvas_port_publish(canvas,"inventory_order",&order,sizeof(order))) return 0;
+    if (then) inventory_replies.emplace(order.ticket,std::move(then));
+    return 1;   // sent; the receipt runs `then` once the board has consumed it
 }
 
-int MapMachine::use_inventory_part(std::size_t index) {
-    const auto result = inventory_request(1,static_cast<int64_t>(index));
-    if (result != 1 && result != 2) return result;
+void MapMachine::receive_inventory() {
+    InventoryTool::Receipt receipt{};
+    std::size_t size{};
+    while (inventory_table >= 0 &&
+           nodus_headless_canvas_port_consume(canvas,"inventory_receipt",&receipt,sizeof(receipt),&size)) {
+        if (size != sizeof(receipt)) throw std::runtime_error("Invalid inventory receipt");
+        const auto reply = inventory_replies.find(receipt.ticket);
+        if (reply == inventory_replies.end()) continue;
+        auto then = std::move(reply->second);
+        inventory_replies.erase(reply);
+        then(static_cast<int>(receipt.result));
+    }
+}
+
+int MapMachine::use_inventory_part(std::size_t index, std::function<void(int)> then) {
+    return inventory_request(1,static_cast<int64_t>(index),[this,index,then=std::move(then)](int result) {
+    if (result != 1 && result != 2) {
+        if (then) then(result);
+        return;
+    }
     const auto cable = compute_cable_parts.find(index);
     if (cable != compute_cable_parts.end() && !compute->seat_cable(cable->second,result == 2))
         throw std::runtime_error("The compute cable could not update its Nodus FIFO: "+cable->second);
@@ -5879,11 +5947,12 @@ int MapMachine::use_inventory_part(std::size_t index) {
         throw std::runtime_error("Cannot change the Slime DVI FIFO");
     if (map_dvi_part_ == index && (!video_matrix_ || !video_matrix_->seat_map_dvi(result == 2)))
         throw std::runtime_error("Cannot change the Map Console DVI FIFO");
-    return result;
+    if (then) then(result);
+    });
 }
 
-int MapMachine::place_inventory_part() {
-    return inventory_request(3,0);
+int MapMachine::place_inventory_part(std::function<void(int)> then) {
+    return inventory_request(3,0,std::move(then));
 }
 
 bool MapMachine::place_portable_item(std::size_t item) {
@@ -5899,87 +5968,105 @@ constexpr std::array edit_outputs{"distance","frontier","heave","allowed","soil_
 }
 
 void MapMachine::unmount_edit_card() {
-    if (!edit_machine) return;
-    edit_machine.reset();
-    excavation_ports=excavation_card=false;
-    auto& registry=tool_registry_global();
-    registry.unregister_tool("nodus.machine.edit-clearance.feed.write");
-    registry.unregister_tool("nodus.machine.edit-clearance.feed.read");
+    if (edit_card) {
+        std::string error;
+        nodus::machine::bind_machine_socket(edit_card->graph,edit_card->table,edit_card->design,{},&error);
+    }
+    edit_card=nullptr;
+    edit_known.clear();
+    edit_queue.clear();
+    edit_on_card=excavation_ports=excavation_card=false;
 }
 
-void MapMachine::mount_edit_card(const nodus::machine::MachineTable& socket,const std::filesystem::path& receipt) {
+// The Room edit card is a chip in its own socket on the game-system rack, in the house like every other card.
+void MapMachine::mount_edit_card(SocketedBoard& board,const std::filesystem::path& receipt) {
     unmount_edit_card();
     if (receipt.empty()) return;
     std::string error;
-    auto design=socket;
-    design.stages.front().socketed=false;
-    design.stages.front().receipt=receipt.string();
-    edit_machine.reset(nodus_headless_create());
-    if (!edit_machine || !nodus::machine::register_machine_rows(design,&error))
-        throw std::runtime_error("Cannot register the fabricated Room edit card: "+error);
-    const auto module=nodus::machine::add_machine_table(edit_machine.get(),design,edit_clearance_board,{},&error);
-    if (module<0) throw std::runtime_error("Cannot mount the fabricated Room edit card: "+error);
-    const NodusHeadlessFifoConfig fifo{8,2,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
-    excavation_ports=nodus::machine::machine_contact(design,"soil_response")>=0;
-    for (const auto name:std::span(edit_inputs).first(excavation_ports?edit_inputs.size():EditWork{}.size()))
-        if (!nodus_headless_declare_input_port_ex(edit_machine.get(),name,module,
-                nodus::machine::machine_contact(design,name),&fifo))
-            throw std::runtime_error("Cannot wire Room edit input "+std::string(name));
-    for (const auto name:std::span(edit_outputs).first(excavation_ports?edit_outputs.size():EditResult{}.size()))
-        if (!nodus_headless_declare_output_port_ex(edit_machine.get(),name,module,
-                nodus::machine::machine_contact(design,name),&fifo,1))
-            throw std::runtime_error("Cannot wire Room edit output "+std::string(name));
-    if (excavation_ports) {
-        const std::array<double,edit_inputs.size()> work{};
-        std::array<double,edit_outputs.size()> result{};
-        excavation_card=exchange_edit_work(work,result) && result.back()==1.;
-    }
+    if (!nodus::machine::bind_machine_socket(board.graph,board.table,board.design,receipt.string(),&error))
+        throw std::runtime_error("Cannot fit the fabricated Room edit card: "+error);
+    edit_card=&board;
+    excavation_ports=!edit_pin(false,"soil_response").empty();
+    if (excavation_ports) edit_answer(std::array<double,edit_inputs.size()>{});   // does the chip answer soil work?
 }
 
-bool MapMachine::exchange_edit_work(std::span<const double> work,std::span<double> result) {
-    if (!edit_machine) return false;
-    std::array<uint64_t,edit_inputs.size()> storage{};
-    auto handles=std::span(storage).first(work.size());
-    for (std::size_t i=0;i<work.size();++i) handles[i]=tensor(NODUS_DTYPE_F64,std::array{work[i]});
-    bool accepted=true;
-    for (std::size_t i=0;i<handles.size();++i)
-        accepted=nodus_headless_push_token(edit_machine.get(),edit_inputs[i],&handles[i],sizeof(handles[i])) && accepted;
-    const auto stepped=accepted && nodus_headless_step(edit_machine.get(),0.);
-    for (auto handle:handles) nodus_tensor_destroy(handle);
-    if (!stepped) return false;
+std::span<double> MapMachine::edit_pin(bool input,std::string_view name) const {
+    if (!edit_card) return {};
+    const auto& sockets=input?edit_card->design.inputs:edit_card->design.outputs;
+    const auto found=std::ranges::find(sockets,name,&std::pair<std::string,std::string>::first);
+    return found==sockets.end()?std::span<double>{}:edit_card->field(found->second.c_str());
+}
+
+// The card's answer to exactly this work, or null while the work waits for the house tick to run the card.
+const std::vector<double>* MapMachine::edit_answer(std::span<const double> work) {
+    if (!edit_card) return nullptr;
+    std::vector<double> key(excavation_ports?edit_inputs.size():EditWork{}.size());
+    std::ranges::copy(work.first(std::min(work.size(),key.size())),key.begin());
+    if (const auto known=edit_known.find(key); known!=edit_known.end()) return &known->second;
+    if (std::ranges::find(edit_queue,key)==edit_queue.end()) edit_queue.push_back(std::move(key));
+    return nullptr;
+}
+
+void MapMachine::feed_edit() {
+    if (!edit_card || edit_on_card || edit_queue.empty()) return;
+    const auto& work=edit_queue.front();
+    for (std::size_t i=0;i<work.size();++i) {
+        const auto pin=edit_pin(true,edit_inputs[i]);
+        if (pin.empty()) {
+            edit_known[work]={};
+            edit_queue.pop_front();
+            return;
+        }
+        pin[0]=work[i];
+    }
+    double seconds{};
+    edit_runs=0;
+    edit_counted=nodus_headless_get_module_timing(edit_card->graph,edit_card->table,&edit_runs,&seconds)!=0;
+    edit_on_card=true;
+    edit_waited=0;
+}
+
+void MapMachine::receive_edit() {
+    if (!edit_card || !edit_on_card) return;
+    std::uint64_t runs{};
+    double seconds{};
+    if (edit_counted && nodus_headless_get_module_timing(edit_card->graph,edit_card->table,&runs,&seconds) &&
+        runs==edit_runs && ++edit_waited<600) return;   // the card has not had its turn yet
+    std::vector<double> result(excavation_ports?edit_outputs.size():EditResult{}.size());
     for (std::size_t i=0;i<result.size();++i) {
-        uint64_t handle{};
-        std::size_t bytes{};
-        if (!nodus_headless_pull_token(edit_machine.get(),edit_outputs[i],&handle,sizeof(handle),&bytes) ||
-            bytes!=sizeof(handle)) return false;
-        const auto read=nodus_tensor_read(handle,0,&result[i],sizeof(double));
-        nodus_tensor_destroy(handle);
-        if (read!=sizeof(double) || !std::isfinite(result[i])) return false;
+        const auto pin=edit_pin(false,edit_outputs[i]);
+        if (pin.empty() || !std::isfinite(pin[0]) || (edit_counted && runs==edit_runs)) {
+            result.clear();
+            break;
+        }
+        result[i]=pin[0];
     }
-    return true;
+    const auto work=std::move(edit_queue.front());
+    edit_queue.pop_front();
+    edit_on_card=false;
+    if (excavation_ports && std::ranges::all_of(work,[](double value) { return value==0.; }))
+        excavation_card=!result.empty() && result.back()==1.;
+    if (edit_known.size()>=64) edit_known.clear();
+    edit_known[work]=std::move(result);
 }
 
-std::optional<MapMachine::EditResult> MapMachine::edit_property(const EditWork& work) {
-    EditResult result{};
-    if (!excavation_ports) {
-        if (!exchange_edit_work(work,result)) return {};
-        return result;
-    }
-    std::array<double,edit_inputs.size()> request{};
-    std::ranges::copy(work,request.begin());
-    std::array<double,edit_outputs.size()> response{};
-    if (!exchange_edit_work(request,response)) return {};
-    std::ranges::copy(std::span(response).first(result.size()),result.begin());
-    return result;
+MapMachine::Card MapMachine::edit_property(const EditWork& work,EditResult& result) {
+    const auto* answer=edit_answer(work);
+    if (!answer) return edit_card?Card::pending:Card::refused;
+    if (answer->size()<result.size()) return Card::refused;
+    std::ranges::copy(std::span(*answer).first(result.size()),result.begin());
+    return Card::answered;
 }
 
-std::optional<MapMachine::SoilResult> MapMachine::edit_soil(const std::array<double,6>& work) {
-    if (!excavation_card) return {};
+MapMachine::Card MapMachine::edit_soil(const std::array<double,6>& work,SoilResult& result) {
+    if (!edit_card || !excavation_ports) return Card::refused;
     std::array<double,edit_inputs.size()> request{};
     std::ranges::copy(work,request.begin()+EditWork{}.size());
-    std::array<double,edit_outputs.size()> result{};
-    if (!exchange_edit_work(request,result) || result.back()!=1.) return {};
-    return SoilResult{result[4],result[5],result[6],result[7],result[8]};
+    const auto* answer=edit_answer(request);
+    if (!answer) return Card::pending;
+    if (answer->size()!=edit_outputs.size() || answer->back()!=1.) return Card::refused;
+    result={(*answer)[4],(*answer)[5],(*answer)[6],(*answer)[7],(*answer)[8]};
+    return Card::answered;
 }
 
 bool MapMachine::mounted_room_edit_card(std::size_t item) const {
@@ -6106,30 +6193,31 @@ void MapMachine::restore_saved_card_slot(std::size_t item) {
     refresh_socketed_boards(0.);
 }
 
-bool MapMachine::edit_clearance(double margin) {
+MapMachine::Card MapMachine::edit_clearance(double margin) {
     EditWork work{};
     work.back()=margin;
-    const auto result=edit_property(work);
-    return result && (*result)[3]>=1.-1e-8;
+    EditResult result{};
+    const auto card=edit_property(work,result);
+    return card==Card::answered && result[3]<1.-1e-8?Card::refused:card;
 }
 
 int MapMachine::collect_fabricator_output(std::size_t index) {
-    if (programmed_chip(index)) return collect_inventory_pickup(index,[] { return true; });
+    if (programmed_chip(index)) return collect_inventory_pickup(index,[](auto done) { done(true); });
     if (const auto print = print_pickups.find(index); print != print_pickups.end()) {
-        return collect_inventory_pickup(index,[&] {
-            if (prints_in_tray(print->second) <= 0) return false;
-            const auto& output = print_outputs.at(print->second);
+        return collect_inventory_pickup(index,[this,part=print->second](auto done) {
+            if (prints_in_tray(part) <= 0) return done(false);
+            const auto& output = print_outputs.at(part);
             const auto picked = output.card->count("picked",output.job)+1.;
             auto field = output.card->field<uint8_t>("picked","uint8");
             std::memcpy(field.data()+output.job*sizeof(picked),&picked,sizeof(picked));
-            return true;
+            done(true);
         });
     }
     if (const auto parcel = office_parcels.find(index); parcel != office_parcels.end()) {
-        return collect_inventory_pickup(index,[&] {
+        return collect_inventory_pickup(index,[this,identity=parcel->second](auto done) {
             std::ostringstream command;
-            command << "take " << std::quoted(parcel->second);
-            return stock_command(command.str()).starts_with("OK ");
+            command << "take " << std::quoted(identity);
+            stock_command(command.str(),[done](const std::string& reply) { done(reply.starts_with("OK ")); });
         });
     }
     const auto live = live_pickups.find(index);
@@ -6137,51 +6225,59 @@ int MapMachine::collect_fabricator_output(std::size_t index) {
     const auto revision = panel_order.field("pickup_revision");
     const auto& key = inventory_revisions->at(index);
     if (key.size() >= revision.size()) throw std::runtime_error("Fabricator pickup revision does not fit its card");
-    return collect_inventory_pickup(index,[&] {
+    // The server row takes the workpiece in its next run and reports it on `taken`; the take slot holds one.
+    return collect_inventory_pickup(index,[this,revision,key,take=live->second](auto done) {
+        if (*panel_order.take) return done(false);
         std::fill(revision.begin(),revision.end(),0);
         std::copy(key.begin(),key.end(),revision.begin());
-        *panel_order.take = live->second;
-        const bool stepped = nodus_headless_step(panel_order.graph,0.);
-        *panel_order.take = 0;
-        return stepped && *panel_order.taken == live->second;
+        *panel_order.take = take;
+        live_take = {take,std::move(done)};
     });
 }
 
-int MapMachine::collect_inventory_pickup(std::size_t index, const std::function<bool()>& accept) {
-    if (!fabrication_output_ready(index)) return 0;
-    const auto before = inventory_slots();
-    const std::vector<int64_t> slots(before.begin(),before.end());
-    if (inventory_request(4,static_cast<int64_t>(index)) != 1) return 0;
-    const auto restore = [&] {
-        inventory_field("held_by",inventory_items)[index] = 0;
-        auto held = inventory_field("slots",inventory_width*inventory_actors);
-        const auto actor = static_cast<std::size_t>(occupant_slot(player));
-        std::copy(slots.begin(),slots.end(),held.subspan(actor*inventory_width,inventory_width).begin());
-    };
-    try {
-        if (accept()) {
-            inventory_field("output_released",inventory_items)[index] = 0;
-            ++inventory_output_revision;
-            return 1;
-        }
-    } catch (...) { restore(); throw; }
-    restore();
-    return 0;
+void MapMachine::receive_live_take() {
+    if (!live_take.done || *panel_order.take) return;   // still in the slot: not yet run
+    auto done = std::move(live_take.done);
+    const auto take = live_take.take;
+    live_take = {};
+    done(*panel_order.taken == take);
 }
 
-bool MapMachine::load_stock_parcel(std::size_t index, std::string_view location, std::string& feedback) {
+int MapMachine::collect_inventory_pickup(std::size_t index, Accept accept) {
+    if (!fabrication_output_ready(index)) return 0;
+    const auto before = inventory_slots();
+    std::vector<int64_t> slots(before.begin(),before.end());
+    return inventory_request(4,static_cast<int64_t>(index),[this,index,slots=std::move(slots),accept=std::move(accept)](int result) {
+        if (result != 1) return;
+        accept([this,index,slots](bool accepted) {
+            if (accepted) {
+                inventory_field("held_by",inventory_items)[index] = 0;
+                inventory_field("output_released",inventory_items)[index] = 0;
+                ++inventory_output_revision;
+                return;
+            }
+            inventory_field("held_by",inventory_items)[index] = 0;
+            auto held = inventory_field("slots",inventory_width*inventory_actors);
+            const auto actor = static_cast<std::size_t>(occupant_slot(player));
+            std::copy(slots.begin(),slots.end(),held.subspan(actor*inventory_width,inventory_width).begin());
+        });
+    });
+}
+
+bool MapMachine::load_stock_parcel(std::size_t index, std::string_view location, Reply then) {
     const auto parcel = office_parcels.find(index);
     const auto selected = inventory_selection();
     if (parcel == office_parcels.end() || !selected || inventory_slots()[selected-1] != index+1 ||
         !inventory_carried_here(index)) return false;
     std::ostringstream command;
     command << "load " << std::quoted(parcel->second) << ' ' << std::quoted(std::string(location));
-    feedback = stock_command(command.str());
-    if (!feedback.starts_with("OK ")) return false;
-    if (inventory_request(6,static_cast<int64_t>(index)) != 1)
-        throw std::runtime_error("Stock received the parcel, but inventory could not retire it");
-    ++inventory_output_revision;
-    feedback.erase(0,3);
+    stock_command(command.str(),[this,index,then=std::move(then)](const std::string& reply) {
+        if (!reply.starts_with("OK ")) return then(reply);
+        inventory_request(6,static_cast<int64_t>(index),[this,then,text=reply.substr(3)](int retired) {
+            if (retired == 1) ++inventory_output_revision;
+            then(retired == 1 ? text : "Stock received the parcel, but inventory could not retire it");
+        });
+    });
     return true;
 }
 
@@ -6399,8 +6495,24 @@ bool MapMachine::learning_ready() const {
     return true;
 }
 
-bool MapMachine::learning_batch(bool first) {
-    const auto response=stock_command(first?"dataset load":"dataset next");
+void MapMachine::request_learning_batch(bool first) {
+    if (nn.batching) return;
+    nn.batching=true;
+    stock_command(first?"dataset load":"dataset next",[this,first](const std::string& response) {
+        nn.batching=false;
+        try {
+            if (learning_batch(response)) {
+                if (first) { nn.loaded=nn.request=true; nn.status="Dataset loaded from drive. Learning off"; }
+            } else if (!first && nn.status=="Dataset complete") request_learning_batch(true);
+            else nn.loaded=nn.enabled=false;
+        } catch (const std::exception& e) {
+            nn.status=e.what();
+            nn.loaded=nn.enabled=false;
+        }
+    });
+}
+
+bool MapMachine::learning_batch(const std::string& response) {
     std::istringstream data(response);
     std::string status;
     data>>status;
@@ -6444,11 +6556,8 @@ std::string MapMachine::learning_control(std::string_view action) {
     if (nn.pending) return "Waiting for the current batch";
     if (action=="load") {
         nn.loaded=nn.enabled=nn.request=false;
-        try { nn.loaded=learning_batch(true); }
-        catch (const std::exception& e) { return nn.status=e.what(); }
-        if (!nn.loaded) return nn.status;
-        nn.request=true;
-        return nn.status="Dataset loaded from drive. Learning off";
+        request_learning_batch(true);
+        return nn.status="Loading the dataset from the drive";
     }
     if (!learning_ready()) return "Seat FORWARD, BACKWARD, LOSS and OPTIMIZER";
     if (!nn.loaded) return "Press LOAD on DATASET";
@@ -6509,13 +6618,7 @@ void MapMachine::receive_learning(LearningRack& nn) {
     if (!nn.training) { ++nn.inferences; return; }
     ++nn.updates;
     if (!nn.enabled) return;
-    try {
-        if (!learning_batch(false) && (nn.status!="Dataset complete" || !learning_batch(true)))
-            nn.loaded=nn.enabled=false;
-    } catch (const std::exception& e) {
-        nn.status=e.what();
-        nn.loaded=nn.enabled=false;
-    }
+    request_learning_batch(false);
 }
 
 void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
@@ -6691,7 +6794,7 @@ void MapMachine::refresh_socketed_boards(double dt) {
             if (active && (!product || product->board != identity)) throw std::runtime_error("Wrong chip fitted to " + identity);
             std::string error;
             if (identity==edit_clearance_board)
-                mount_edit_card(board.design,product ? product->receipt : std::filesystem::path{});
+                mount_edit_card(board,product ? product->receipt : std::filesystem::path{});
             else {
                 const auto receipt=product ? product->receipt.string() : std::string{};
                 if (!nodus::machine::bind_machine_socket(board.graph,board.table,board.design,receipt,&error))
@@ -6748,12 +6851,9 @@ bool MapMachine::socket_card_outputs(std::string_view identity,std::span<const d
         if (field.empty()) return false;
         field[0]=work[i];
     }
-    const auto previous=board.evaluations;
+    // The inputs are on the card; it runs in the house tick. The outputs read here are what it last produced.
     board.work_requested=!board.work_gate.empty();
-    if (!nodus_headless_step(root.get(),0.) || (!board.work_gate.empty() && board.evaluations==previous)) {
-        board.work_requested=false;
-        return false;
-    }
+    if (!board.work_gate.empty() && !board.evaluations) return false;
     for (std::size_t i=0;i<outputs.size();++i) {
         const auto field=board.field(board.design.outputs[i].second.c_str());
         if (field.empty() || !std::isfinite(field[0])) return false;
@@ -6768,11 +6868,10 @@ std::string MapMachine::next_pond_clock_source(const std::string& current) const
 }
 
 void MapMachine::unplug_pond_clock() {
-    if (!pond_clock_wire) return;
-    pond_clock_wire.reset();
+    // The wires stay nested in the house; unplugging only stops listening to one.
+    pond_clock_wire = nullptr;
     pond_clock_source.clear();
-    tool_registry_global().unregister_tool(music_clock_out);
-    tool_registry_global().unregister_tool(pond_clock_in);
+    pond_clock_delivered.reset();
 }
 
 std::optional<double> MapMachine::pond_clock_hz(const std::string& source) {
@@ -6781,20 +6880,21 @@ std::optional<double> MapMachine::pond_clock_hz(const std::string& source) {
     const auto frequency=tone_frequency(source);
     if (!frequency || !std::isfinite(*frequency) || *frequency<=0.) return {};
     if (!pond_clock_wire) {
-        pond_clock_wire.reset(nodus_headless_create());
-        if (!pond_clock_wire || !wire_signal_pair(pond_clock_wire.get(),music_clock_out,pond_clock_in,
-                                                tones.at(source).board+"/clock_out",pond_clock_terminal)) {
-            unplug_pond_clock();
-            return {};
+        auto& wire=pond_clock_wires[source];
+        if (!wire) {
+            wire=add_canvas(house_canvas ? house_canvas : root.get(),"Pond clock wire "+source,empty_canvas);
+            if (!wire || !wire_signal_pair(wire,music_clock_out,pond_clock_in,
+                                           tones.at(source).board+"/clock_out",pond_clock_terminal)) {
+                wire=nullptr;
+                return {};
+            }
         }
+        pond_clock_wire=wire;
         pond_clock_source=source;
     }
-    auto delivered=*frequency;
-    if (!exchange_signal(pond_clock_wire.get(),&delivered,sizeof(delivered),SignalKind::clock)) {
-        unplug_pond_clock();
-        return {};
-    }
-    return delivered;
+    const auto sent=*frequency;
+    post_signal(pond_clock_wire,&sent,sizeof(sent),SignalKind::clock);
+    return pond_clock_delivered;   // what the wire last delivered
 }
 
 bool MapMachine::dimmer_control(std::string_view owner,std::string_view pin,int steps) {
@@ -6815,11 +6915,11 @@ bool MapMachine::dimmer_control(std::string_view owner,std::string_view pin,int 
         auto& mode = board.field("mode")[channel-1];
         mode = steps ? std::clamp(mode+steps,0.,2.) : std::fmod(mode+1.,3.);
     } else if (control == "breaker_reset" && !steps) {
+        // A pulse: the pack reads it on the house's next tick, then it is cleared.
         auto& reset = board.field("reset")[channel-1];
         reset = 1.;
-        const auto stepped = nodus_headless_step(root.get(),0.);
-        reset = 0.;
-        return stepped != 0;
+        pulses.push_back(&reset);
+        return true;
     } else return false;
     return true;
 }
@@ -6838,12 +6938,8 @@ bool MapMachine::tone_control(const std::string& owner, const std::string& pin, 
     if (target == tone->second.controls.end()) return false;
     const auto& control = target->second;
     if (!steps && !control.positions) return false;
-    int mode{};
-    if (!nodus_headless_get_module_exec_mode(tone->second.graph,tone->second.table,&mode)) return false;
-    if (mode == 3 && (!tone->second.request_mode(0) || !nodus_headless_step(root.get(),0.))) {
-        tone->second.request_mode(mode);
-        return false;
-    }
+    // The control writes its own column; the generator's table reads it on its
+    // own ticks, Free-running or not. Nothing is stepped to make it take effect.
     auto* value = tone->second.scalar(control.field);
     if (value && !steps) {
         *value = std::fmod(*value + 1., double(control.positions));
@@ -6852,7 +6948,7 @@ bool MapMachine::tone_control(const std::string& owner, const std::string& pin, 
             control.field == "frequency" ? tone->second.rate * .5 : std::numeric_limits<double>::max();
         *value = std::clamp(*value + control.increment * steps, 0., maximum);
     }
-    return (mode != 3 || tone->second.request_mode(mode)) && value;
+    return value != nullptr;
 }
 
 bool MapMachine::tone_powered(const std::string& owner) const {
@@ -6979,7 +7075,8 @@ bool MapMachine::set_rack_table_mode(const std::string& rack, const std::string&
         owner = graph;
         module = candidate;
     });
-    return owner && !duplicate && request_execution_mode(owner,module,mode) && nodus_headless_step(root.get(),0.);
+    // The mode change is a canvas action nodus applies at its own next step boundary.
+    return owner && !duplicate && request_execution_mode(owner,module,mode);
 }
 
 bool MapMachine::set_rack_policy(const std::string& rack, int mode) {
@@ -7339,52 +7436,67 @@ void MapMachine::boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,c
     }
 }
 
-bool MapMachine::printer_wifi_exchange(PrinterWifi& wifi,std::int64_t order,bool cover_open,PaperResult* status) {
+// An order goes out on the Wi-Fi command edge; the radio and laser cards run in the house tick and the
+// reply is taken off the reply edge after it. Replies come back in the order the orders went out.
+void MapMachine::post_printer_wifi(PrinterWifi& wifi,std::int64_t order,bool cover_open,PrinterWifi::Then then) {
     using namespace nodus::gpu;
-    const auto edge = [&](const auto& link) { return gp_canvas_find_edge(nodus_headless_canvas_context(wifi.graph),&link); };
     const bool laser = !wifi.laser_links.empty();
-    std::array<std::int64_t,6> packet{order,wifi.paper_remaining};
+    PrinterWifi::Flight flight{};
+    flight.packet = {order,wifi.paper_remaining};
     if (wifi.separator_pad) {
         const auto state = wifi.paper_state();
-        std::copy(state.begin(),state.end(),packet.begin()+1);
-        packet[4] = cover_open;
+        std::copy(state.begin(),state.end(),flight.packet.begin()+1);
+        flight.packet[4] = cover_open;
     }
-    const auto bytes = sizeof(order)*(wifi.separator_pad ? packet.size() : laser ? 2 : 1);
-    const uint64_t shape[] = {bytes};
-    const auto token = nodus_tensor_create(laser ? NODUS_DTYPE_U8 : NODUS_DTYPE_I64,
-                                           laser ? 1 : 0,laser ? shape : nullptr);
+    flight.bytes = sizeof(order)*(wifi.separator_pad ? flight.packet.size() : laser ? 2 : 1);
+    const uint64_t shape[] = {flight.bytes};
+    flight.token = nodus_tensor_create(laser ? NODUS_DTYPE_U8 : NODUS_DTYPE_I64,laser ? 1 : 0,laser ? shape : nullptr);
+    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(wifi.graph),&wifi.command);
     NodusHeadlessPublishResult sent{};
-    bool success = false;
-    if (token && nodus_tensor_write(token,0,packet.data(),bytes) == int64_t(bytes) &&
-        nodus_headless_publish_edge_token(wifi.graph,edge(wifi.command),&token,sizeof(token),&sent) && sent.accepted) {
-        for (int i = 0; i < (laser ? 6 : 4); ++i) {
-            if (!nodus_headless_step(wifi.graph,0.)) break;
-            std::uint64_t reply{};
-            std::size_t size{};
-            if (!nodus_headless_consume_edge_token(wifi.graph,edge(wifi.reply),&reply,sizeof(reply),&size)) continue;
-            std::array<std::int64_t,6> received{};
-            success = size == sizeof(reply) && nodus_tensor_read(reply,0,received.data(),bytes) == int64_t(bytes) &&
-                      received[0] == order;
-            if (reply && reply != token) nodus_tensor_destroy(reply);
-            if (success && wifi.separator_pad) {
-                success = received[1] >= 0 && received[1] <= packet[1] &&
-                    received[2] >= packet[2] && received[2]-packet[2] <= 1 &&
-                    (received[3] == 0 || received[3] == 1) && received[4] == packet[4] &&
-                    received[5] >= int(PaperResult::printed) && received[5] <= int(PaperResult::ready);
-                if (success) {
-                    std::copy_n(received.begin()+1,3,wifi.paper_state().begin());
-                    if (status) *status = static_cast<PaperResult>(received[5]);
-                }
-            } else if (success && laser) {
-                success = received[1] == wifi.paper_remaining-(order>0);
-                if (success) wifi.paper_remaining = received[1];
-                if (success && status) *status = order > 0 ? PaperResult::printed : PaperResult::ready;
-            }
-            break;
-        }
+    if (!flight.token || nodus_tensor_write(flight.token,0,flight.packet.data(),flight.bytes) != int64_t(flight.bytes) ||
+        !nodus_headless_publish_edge_token(wifi.graph,edge,&flight.token,sizeof(flight.token),&sent) || !sent.accepted) {
+        if (flight.token) nodus_tensor_destroy(flight.token);
+        if (then) then(false,PaperResult::offline);
+        return;
     }
-    if (token) nodus_tensor_destroy(token);
-    return success;
+    flight.then = std::move(then);
+    wifi.flights.push_back(std::move(flight));
+}
+
+void MapMachine::receive_printer_wifi(PrinterWifi& wifi) {
+    using namespace nodus::gpu;
+    if (!wifi.graph || wifi.flights.empty()) return;
+    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(wifi.graph),&wifi.reply);
+    const bool laser = !wifi.laser_links.empty();
+    std::uint64_t reply{};
+    std::size_t size{};
+    while (!wifi.flights.empty() && edge >= 0 &&
+           nodus_headless_consume_edge_token(wifi.graph,edge,&reply,sizeof(reply),&size)) {
+        auto flight = std::move(wifi.flights.front());
+        wifi.flights.pop_front();
+        const auto& packet = flight.packet;
+        std::array<std::int64_t,6> received{};
+        bool success = size == sizeof(reply) &&
+            nodus_tensor_read(reply,0,received.data(),flight.bytes) == int64_t(flight.bytes) && received[0] == packet[0];
+        if (reply && reply != flight.token) nodus_tensor_destroy(reply);
+        nodus_tensor_destroy(flight.token);
+        auto status = PaperResult::offline;
+        if (success && wifi.separator_pad) {
+            success = received[1] >= 0 && received[1] <= packet[1] &&
+                received[2] >= packet[2] && received[2]-packet[2] <= 1 &&
+                (received[3] == 0 || received[3] == 1) && received[4] == packet[4] &&
+                received[5] >= int(PaperResult::printed) && received[5] <= int(PaperResult::ready);
+            if (success) {
+                std::copy_n(received.begin()+1,3,wifi.paper_state().begin());
+                status = static_cast<PaperResult>(received[5]);
+            }
+        } else if (success && laser) {
+            success = received[1] == packet[1]-(packet[0]>0);
+            if (success) wifi.paper_remaining = received[1];
+            if (success) status = packet[0] > 0 ? PaperResult::printed : PaperResult::ready;
+        }
+        if (flight.then) flight.then(success,status);
+    }
 }
 
 bool MapMachine::printer_wifi_associated() {
@@ -7427,19 +7539,20 @@ bool MapMachine::printer_wifi_associated(PrinterWifi& wifi) {
             compute_wire(wifi.graph,link.a_module,link.a_contact_idx,link.b_module,link.b_contact_idx,wifi.slots);
         for (const auto& link : wifi.laser_links)
             compute_wire(wifi.graph,link.a_module,link.a_contact_idx,link.b_module,link.b_contact_idx,wifi.slots);
-        wifi.associated = printer_wifi_exchange(wifi,0);
+        post_printer_wifi(wifi,0,false,[&wifi](bool answered,PaperResult) { wifi.associated = answered; });
     }
     return wifi.associated;
 }
 
-MapMachine::PaperResult MapMachine::office_paper_request(std::int64_t order,bool cover_open) {
-    if (paper_wifi.laser_links.empty() || !printer_wifi_associated(paper_wifi)) return PaperResult::offline;
+void MapMachine::office_paper_request(std::int64_t order,bool cover_open,std::function<void(PaperResult)> then) {
+    if (paper_wifi.laser_links.empty() || !printer_wifi_associated(paper_wifi)) return then(PaperResult::offline);
     if (!paper_wifi.separator_pad) {
-        if (order < 0) return PaperResult::ready;
-        if (!paper_wifi.paper_remaining) return PaperResult::empty;
+        if (order < 0) return then(PaperResult::ready);
+        if (!paper_wifi.paper_remaining) return then(PaperResult::empty);
     }
-    auto result = PaperResult::offline;
-    return printer_wifi_exchange(paper_wifi,order,cover_open,&result) ? result : PaperResult::offline;
+    post_printer_wifi(paper_wifi,order,cover_open,[then=std::move(then)](bool answered,PaperResult result) {
+        then(answered ? result : PaperResult::offline);
+    });
 }
 
 bool MapMachine::office_paper_jammed() const {
@@ -7450,25 +7563,32 @@ void MapMachine::register_paper_pickup(std::size_t index) {
     append_inventory_pickup(index,{});
 }
 
-std::string MapMachine::print_preset(std::string_view recipe) {
+void MapMachine::print_preset(std::string_view recipe,Reply then) {
     const auto found = std::ranges::find_if(sheet_motion,[](const auto& entry) { return entry.second.filament != 0; });
-    if (found == sheet_motion.end()) return "The bench printer is unavailable";
+    if (found == sheet_motion.end()) return then("The bench printer is unavailable");
     const auto& [board,card] = *found;
     const auto job = std::ranges::find_if(card.jobs,[&](const auto& slot) { return slot.name == recipe; });
-    if (job == card.jobs.end()) return "Unknown printer job";
-    if (recipe == "custom" && !custom_print_ready) return "Load a mesh from the Fabricator terminal";
-    if (card.field<int32_t>("phase","int32")[0]) return "A print is already running";
-    if (!printer_wifi_associated() || !printer_wifi_exchange(printer_wifi,1+(job-card.jobs.begin())))
-        return "The bench printer is offline";
-    const auto owner = std::string_view(board).substr(0,board.rfind('/'));
-    std::string feedback;
-    for (std::size_t count = 0; card.selected() != std::size_t(job-card.jobs.begin()) && count < card.jobs.size(); ++count)
-        sheet_control(owner,"select",feedback);
-    sheet_control(owner,"start",feedback);
-    return feedback;
+    if (job == card.jobs.end()) return then("Unknown printer job");
+    if (recipe == "custom" && !custom_print_ready) return then("Load a mesh from the Fabricator terminal");
+    if (card.field<int32_t>("phase","int32")[0]) return then("A print is already running");
+    if (!printer_wifi_associated()) return then("The bench printer is offline");
+    const auto index = std::size_t(job-card.jobs.begin());
+    post_printer_wifi(printer_wifi,1+std::int64_t(index),false,
+        [this,board=board,index,then=std::move(then)](bool answered,PaperResult) {
+            if (!answered) return then("The bench printer is offline");
+            const auto& card = sheet_motion.at(board);
+            if (card.jobs.size() > 1 && card.selected() != index) {
+                card.field<int32_t>("recipe","int32")[0] = int32_t(index);   // the job the printer acknowledged
+                card.load_job(index);
+            }
+            std::string feedback;
+            sheet_control(std::string_view(board).substr(0,board.rfind('/')),"start",feedback);
+            then(feedback);
+        });
 }
 
-MapMachine::PreparedPrint MapMachine::prepare_print(std::string_view source,std::string_view key) {
+void MapMachine::prepare_print(std::string_view source,std::string_view key,
+                               std::function<void(PreparedPrint)> done, Reply failed) {
     if (!printer_wifi_associated()) throw std::runtime_error("The bench printer is offline");
     const auto output = std::ranges::find_if(print_outputs,[](const auto& entry) {
         const auto& lane = entry.second;
@@ -7482,7 +7602,8 @@ MapMachine::PreparedPrint MapMachine::prepare_print(std::string_view source,std:
     if (card.field<int32_t>("phase","int32")[0]) throw std::runtime_error("The printer is working");
     std::ostringstream command;
     command << "printer prepare " << std::quoted(source) << ' ' << std::quoted(key);
-    const auto response = stock_command(command.str());
+    stock_command(command.str(),[this,part,slot,&card,done=std::move(done),failed=std::move(failed)](const std::string& response) {
+    try {
     if (!response.starts_with("OK ")) throw std::runtime_error(response);
     PreparedPrint print;
     print.part = part;
@@ -7511,7 +7632,9 @@ MapMachine::PreparedPrint MapMachine::prepare_print(std::string_view source,std:
     if (card.selected() == slot) card.load_job(slot);
     (*inventory_revisions)[part] = print.revision;
     custom_print_ready = true;
-    return print;
+    done(std::move(print));
+    } catch (const std::exception& error) { failed(error.what()); }
+    });
 }
 
 void MapMachine::feed_sheet_motion(double dt) {
@@ -7546,13 +7669,18 @@ bool MapMachine::sheet_control(std::string_view owner, std::string_view pin, std
     }
     feed_sheet_motion(0.);
     auto& button = card->field<uint8_t>(std::string(pin).c_str(),"uint8")[0];
-    button = 1;
-    if (!nodus_headless_step(root.get(),0.) || button) {
-        button = 0;
-        throw std::runtime_error("The placed sheet motion chip did not read its control");
+    if (button) {
+        feedback = "Waiting for the motion card";
+        return true;
     }
-    publish_sheet_motion();
+    // Pressed: the chip reads the button on the house's next tick. The feedback
+    // below reports the chip's latest answer, which that tick replaces.
+    button = 1;
     const int result = card->field<int32_t>("result","int32")[0];
+    if (!result) {
+        feedback = "Sent to the motion card";
+        return true;
+    }
     switch (result) {
         case 1: feedback = card->filament ? "Printing " + card->jobs[card->selected()].label :
             card->source.empty() ? "Cutting sheet" : "Folding cut blank"; break;
@@ -7588,10 +7716,10 @@ std::optional<MapMachine::SheetStatus> MapMachine::sheet_status(std::string_view
                        card->field<uint8_t>("hold","uint8")[0] != 0,source,stage,job.label,job.name};
 }
 
+// Verification advances the sheet motion cards by dt: their elapsed time is their input for the house's next frame tick.
 void MapMachine::step_sheet_for_verification(double dt) {
-    feed_sheet_motion(dt);
-    if (!nodus_headless_step(root.get(),0.)) throw std::runtime_error("Cannot clock the placed sheet motion cards");
-    publish_sheet_motion();
+    sheet_advance = dt;
+    frame(1./120.);
 }
 
 void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
@@ -7794,19 +7922,35 @@ void MapMachine::boot(const std::filesystem::path& folder) {
                 view_rack->wire_room_proximity(room_timing_->clock_owner,board_port(room_timing_->clock_row,2),names);
             }
         }
-        if (blueprint_machine->map_identity() != blueprint_map)
-            throw std::runtime_error("Blueprint fiber is serving a different map from the Walk / Collide topology");
-        occupant_spawns.clear();
-        for (const auto& actor : blueprint_machine->spawns()) {
-            occupant_spawns.push_back({actor.identity, actor.room, actor.eye, actor.local});
-            if (actor.local) spawn = actor.room;
-        }
+        // Boot only wires. The map, geometry and slide cross the Blueprint fiber on the
+        // house's own frame ticks; frame() accepts them the frame they have arrived.
     }
     if (!resident_rack.resident_board.empty()) boot_resident_rack(house,walk_endpoint.holder,walk_endpoint.row,folder);
     if (!hal.board.empty()) boot_hal(house);
     if (video_matrix_ && video_matrix_->sources() > VideoMatrix::map_console_feed)
         BlueprintMachine::wire_map_console(house,walk_endpoint,compute_endpoint,matrix_endpoint,*video_matrix_);
     reset();
+    if (!blueprint_machine) seed_occupants();
+}
+
+bool MapMachine::property_received() const { return !blueprint_machine || blueprint_received; }
+
+// The frame the Blueprint fiber has delivered the property: its map, spawn points and occupants.
+void MapMachine::receive_blueprint() {
+    if (property_received() || !blueprint_machine->delivered()) return;
+    if (blueprint_machine->map_identity() != blueprint_map)
+        throw std::runtime_error("Blueprint fiber is serving a different map from the Walk / Collide topology");
+    occupant_spawns.clear();
+    for (const auto& actor : blueprint_machine->spawns()) {
+        occupant_spawns.push_back({actor.identity, actor.room, actor.eye, actor.local});
+        if (actor.local) spawn = actor.room;
+    }
+    blueprint_received = true;
+    reset();
+    seed_occupants();
+}
+
+void MapMachine::seed_occupants() {
     if (occupant_capacity) {
         if (identity_bytes < 2 || occupant_spawns.size() > occupant_capacity || monitor_floors < 1 ||
             panel_tool != "nodus.studio.map_console")
@@ -7827,7 +7971,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         *field("occupant_selected") = local;
         *field("monitor_floor") = -1;
         *field("monitor_floors") = monitor_floors;
-        panel_registered = registry.register_tool({panel_tool, "Map console controls", ToolCaps::None, {}, [local] {
+        panel_registered = tool_registry_global().register_tool({panel_tool, "Map console controls", ToolCaps::None, {}, [local] {
             return std::unique_ptr<ITool, std::function<void(ITool*)>>(
                 new MapConsoleTool(local), [](ITool* firmware) { delete firmware; });
         }});
@@ -8369,6 +8513,8 @@ WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& 
         else if (op == static_cast<double>(WalkOperation::look) && std::abs(p[0]) <= 8192. &&
                  std::abs(p[1]) <= 8192.) command.operation = WalkOperation::look;
         else if (op == static_cast<double>(WalkOperation::use)) command.operation = WalkOperation::use;
+        else if (op == static_cast<double>(WalkOperation::dial) && p[0] >= 0. && p[0] == std::floor(p[0]) &&
+                 p[1] >= 0. && p[1] <= 1.) command.operation = WalkOperation::dial;
         else if (op == static_cast<double>(WalkOperation::stop)) command.operation = WalkOperation::stop;
         else if (op == static_cast<double>(WalkOperation::walk) && p[0] > 0. && p[0] <= 1./30. &&
                  std::hypot(p[1],p[2]) <= 1.000001 && p[3] >= 0. && p[3] <= 15. && p[3] == std::floor(p[3]))
@@ -8619,6 +8765,20 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     const auto walk_row=nodus_headless_bind_plugin_tool(canvas,walk_table,walk_tool.c_str());
     if (walk_row<0)
         throw std::runtime_error("Cannot install the placed Walk / Collide board");
+    {
+        const auto order = nodus_headless_declare_canvas_port(canvas,"walk_order",1,1);
+        const auto receipt = nodus_headless_declare_canvas_port(canvas,"walk_receipt",0,1);
+        const auto boundary = nodus_headless_canvas_root_module(canvas);
+        const GP_CanvasEdgeDesc in{boundary,order,walk_table,board_port(walk_row,4)};
+        const GP_CanvasEdgeDesc out{walk_table,board_port(walk_row,5),boundary,receipt};
+        const NodusHeadlessFifoConfig order_fifo{int32_t(sizeof(WalkCollideTool::WalkOrder)),256,0,-1,2,0,0};
+        const NodusHeadlessFifoConfig receipt_fifo{int32_t(sizeof(WalkCollideTool::WalkReceipt)),256,0,-1,2,0,0};
+        const auto a = order < 0 ? -1 : nodus_headless_add_edge(canvas,&in,0);
+        const auto b = receipt < 0 ? -1 : nodus_headless_add_edge(canvas,&out,0);
+        if (a < 0 || b < 0 || !nodus_headless_configure_edge_fifo(canvas,a,&order_fifo) ||
+            !nodus_headless_configure_edge_fifo(canvas,b,&receipt_fifo))
+            throw std::runtime_error("Cannot wire the Walk / Collide order and receipt edges");
+    }
     if (resident_installed()) wire_resident_walk(walk_row);
     if (!walk_ai_board.empty()) {
         if (has_ai_receivers() && !resident_installed())
@@ -8682,20 +8842,34 @@ bool MapMachine::submit_ai_walk(const WalkCommand& command) {
         args[2]/=length;
         args[3]=std::clamp(std::floor(args[3]),0.,15.);
     }
-    const auto before=*ai_walk_sequence;
     if (!nodus_headless_canvas_port_publish(canvas,ai_motion_port,&motion,sizeof(motion))) return false;
-    for (int tick=0;tick<4 && before==*ai_walk_sequence;++tick)
-        if (!nodus_headless_step(root.get(),1./120.)) return false;
-    if (before==*ai_walk_sequence) return false;
     if (!resident) update_event_view();
-    if (!resident && motion.operation==WalkOperation::walk)
-        observe(walk_world->position,walk_world->height(),args[0],true);
     return true;
 }
 
+void MapMachine::receive_signals() {
+    GamePacket bytes{};
+    std::size_t used{};
+    while (game_io_graph && nodus_headless_canvas_port_consume(game_io_graph,"target",&bytes,sizeof(bytes),&used))
+        if (used==sizeof(bytes) && bytes[0]==static_cast<std::byte>(SignalKind::popup)) {
+            GamePopupOffers chosen{};
+            std::memcpy(&chosen,bytes.data()+signal_header_bytes,sizeof(chosen));
+            if (chosen<static_cast<GamePopupOffers>(GamePopup::none)) popup_choice=static_cast<GamePopup>(chosen);
+        }
+    while (pond_clock_wire && nodus_headless_canvas_port_consume(pond_clock_wire,"target",&bytes,sizeof(bytes),&used))
+        if (used==sizeof(bytes) && bytes[0]==static_cast<std::byte>(SignalKind::clock)) {
+            double hz{};
+            std::memcpy(&hz,bytes.data()+signal_header_bytes,sizeof(hz));
+            pond_clock_delivered=hz;
+        }
+    while (pond_wire && nodus_headless_canvas_port_consume(pond_wire,"target",&bytes,sizeof(bytes),&used))
+        if (used==sizeof(bytes)) std::memcpy(&pond_contact,bytes.data()+signal_header_bytes,sizeof(pond_contact));
+}
+
 bool MapMachine::boot_game_io() {
-    game_io_graph.reset(nodus_headless_create());
-    return game_io_graph && wire_signal_pair(game_io_graph.get(),controller_input,event_dispatch,
+    // Nested in the house, so the house tick runs it.
+    game_io_graph = add_canvas(house_canvas ? house_canvas : root.get(),"Game events",empty_canvas);
+    return game_io_graph && wire_signal_pair(game_io_graph,controller_input,event_dispatch,
                                             game_io_part,"Game events",[this](GamePacket& packet) {
         auto* payload=packet.data()+signal_header_bytes;
         switch (static_cast<SignalKind>(packet[0])) {
@@ -8719,48 +8893,61 @@ bool MapMachine::boot_game_io() {
 
 bool MapMachine::route_game_event(void* event,std::size_t size) {
     if (game_io_part.empty()) return true;
-    return (game_io_graph || boot_game_io()) &&
-        exchange_signal(game_io_graph.get(),event,size,SignalKind::controller);
+    return (game_io_graph || boot_game_io()) && post_signal(game_io_graph,event,size,SignalKind::controller);
 }
 
 GamePopup MapMachine::request_game_popup(GamePopupOffers offered) {
     if (!offered || game_io_part.empty()) return preferred_popup(offered);
-    if (!(game_io_graph || boot_game_io()) ||
-        !exchange_signal(game_io_graph.get(),&offered,sizeof(offered),SignalKind::popup) ||
-        offered>=static_cast<GamePopupOffers>(GamePopup::none))
+    if (!(game_io_graph || boot_game_io()) || !post_signal(game_io_graph,&offered,sizeof(offered),SignalKind::popup))
         return GamePopup::none;
-    return static_cast<GamePopup>(offered);
+    return popup_choice.value_or(preferred_popup(offered));
 }
 
 void MapMachine::update_event_view() {
     if (game_io_part.empty() || !walk_world) return;
     ViewPose current{walk_world->eye(),walk_world->heading()};
     if (event_view==current) return;
-    if (!(game_io_graph || boot_game_io()) ||
-        !exchange_signal(game_io_graph.get(),&current,sizeof(current),SignalKind::pose)) event_view.reset();
+    if (!(game_io_graph || boot_game_io()) || !post_signal(game_io_graph,&current,sizeof(current),SignalKind::pose))
+        event_view.reset();
 }
 
 bool MapMachine::pond_fill_contact(bool closed) {
     if (pond_float_endpoints[0].empty() || pond_float_endpoints[1].empty()) return false;
     if (!pond_wire) {
-        pond_wire.reset(nodus_headless_create());
-        if (!pond_wire || !wire_signal_pair(pond_wire.get(),float_contact,fill_coil,
+        pond_wire = add_canvas(house_canvas ? house_canvas : root.get(),"Pond float wire",empty_canvas);
+        if (!pond_wire || !wire_signal_pair(pond_wire,float_contact,fill_coil,
                                             pond_float_endpoints[0],pond_float_endpoints[1]))
             return false;
     }
-    int64_t contact=closed;
-    return exchange_signal(pond_wire.get(),&contact,sizeof(contact)) && contact==1;
+    const int64_t contact=closed;
+    post_signal(pond_wire,&contact,sizeof(contact));
+    return pond_contact==1;   // the coil follows the contact the wire last delivered
 }
 
-std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiver) {
+bool MapMachine::post_walk(const WalkCommand& command, std::function<void(int)> then) {
+    const WalkCollideTool::WalkOrder order{++walk_ticket,command};
+    if (!nodus_headless_canvas_port_publish(canvas,"walk_order",&order,sizeof(order))) return false;
+    if (then) walk_replies.emplace(order.ticket,std::move(then));
+    return true;
+}
+
+void MapMachine::receive_walk() {
+    WalkCollideTool::WalkReceipt receipt{};
+    std::size_t used{};
+    while (nodus_headless_canvas_port_consume(canvas,"walk_receipt",&receipt,sizeof(receipt),&used)) {
+        if (used != sizeof(receipt)) throw std::runtime_error("Invalid walk receipt");
+        const auto reply = walk_replies.find(receipt.ticket);
+        if (reply == walk_replies.end()) continue;
+        auto then = std::move(reply->second);
+        walk_replies.erase(reply);
+        then(static_cast<int>(receipt.result));
+    }
+}
+
+// Commands go onto the Walk / Collide edge and are answered after the frame tick that applies them.
+// `doors` is the frame: it is posted last and the house gets its one tick for this frame.
+std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiver,std::function<void(int)> then) {
     if (!walk_world) return std::nullopt;
-    uint64_t count{};
-    const char* storage{};
-    auto* op = static_cast<int64_t*>(nodus_headless_module_object_field(canvas, walk_table, "operation", &count, &storage));
-    auto* parameters = static_cast<double*>(
-        nodus_headless_module_object_field(canvas, walk_table, "parameters", &count, &storage));
-    auto* result = static_cast<int64_t*>(nodus_headless_module_object_field(canvas, walk_table, "result", &count, &storage));
-    if (!op || !parameters || !result) throw std::runtime_error("Invalid Walk / Collide table object");
     auto action=command;
     if (!hal.board.empty() && route_receiver && (action.operation==WalkOperation::walk ||
         action.operation==WalkOperation::look || action.operation==WalkOperation::use)) {
@@ -8779,49 +8966,27 @@ std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiv
             p[2]/=length;
         }
         if (!resident_submit(action)) return action.operation==WalkOperation::use?-1:0;
-        const auto sequence=resident_rack.sequence;
-        for (int tick=0;tick<4;++tick) {
-            if (!nodus_headless_step(root.get(),1./120.)) break;
-            while (auto receipt=resident_receipt())
-                if ((*receipt)[0]==sequence) return static_cast<int>((*receipt)[1]);
-        }
-        return action.operation==WalkOperation::use?-1:0;
+        return 0;
     }
-    std::copy(action.parameters.begin(),action.parameters.end(),parameters);
-    *op=static_cast<int64_t>(action.operation);
-    const bool timed = command.operation == WalkOperation::walk || command.operation == WalkOperation::doors;
-    const double dt = timed ? command.parameters[0] : 1. / 120.;
-    refresh_socketed_boards(command.operation == WalkOperation::doors ? dt : 0.);
-    if (command.operation == WalkOperation::doors) {
-        feed_learning();
-        feed_slime(dt);
-        feed_curtain_cards(dt);
-        feed_tones(dt);
-        feed_sheet_motion(dt);
-        if (panel_order.period) *panel_order.period = dt;
-        if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
-        if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
+    if (command.operation != WalkOperation::doors) {
+        const auto operation = action.operation;
+        const auto dt = action.parameters[0];
+        if (!post_walk(action,[this,operation,dt,then=std::move(then)](int result) {
+                ++walk_count;
+                if (view_rack && (operation == WalkOperation::place || operation == WalkOperation::spawn ||
+                                  operation == WalkOperation::reset)) view_rack->invalidate_view();
+                update_event_view();
+                if (operation == WalkOperation::walk) observe(walk_world->position,walk_world->height(),dt,true);
+                if (then) then(result);
+            })) return std::nullopt;
+        return 0;
     }
-    nodus_headless_step(root.get(), dt);
-    refresh_socketed_boards(0.);
-    if (command.operation == WalkOperation::doors) {
-        receive_learning();
-        receive_curtain_cards();
-        if (panel_order.period) *panel_order.period = 0.;
-        publish_sheet_motion();
-        settle_programmer_target();
-    }
-    if (*op) {
-        *op = 0;
-        return std::nullopt;
-    }
-    ++walk_count;
-    if (view_rack && (action.operation == WalkOperation::place || action.operation == WalkOperation::spawn ||
-                      action.operation == WalkOperation::reset)) view_rack->invalidate_view();
-    if (command.operation!=WalkOperation::doors) update_event_view();
-    if (command.operation == WalkOperation::walk)
-        observe(walk_world->position, walk_world->height(), dt, true);
-    return static_cast<int>(*result);
+    const double dt = command.parameters[0];
+    std::optional<int> moved;
+    if (!post_walk(action,[&moved](int result) { moved = result; })) return std::nullopt;
+    frame(dt);
+    if (then && moved) then(*moved);
+    return moved;
 }
 
 std::shared_ptr<WalkWorld> MapMachine::release_walk() {
@@ -8848,8 +9013,8 @@ void MapMachine::verify_compute(std::ostream& receipt) {
         receipt << "Placed programmer " << programmer.board << " owns LINK " << programmer.port
                 << " with its Turing compile host attached.\n";
     }
-    if (compute) compute->verify(root.get(), receipt);
-    if (rest_route) rest_route->verify(receipt);
+    if (compute) compute->verify([this](double dt) { frame(dt); }, receipt);
+    if (rest_route) rest_route->verify(receipt, [this] { frame(1./120.); });
     if (compute && compute->light()) {
         if (!light_control("link",0)) throw std::runtime_error("Light could not send its RJ45 route order");
         const auto* light = compute->light();
@@ -8858,24 +9023,6 @@ void MapMachine::verify_compute(std::ostream& receipt) {
         receipt << "Light " << compute->light_ip << " RestRoute through " << compute->light_ethernet
                 << " replies " << (*light->reply)[1] << ", offered actions " << (*light->reply)[2] << '\n';
     }
-}
-
-bool MapMachine::run_phong(const std::function<void(const PhongView&)>& draw) {
-    auto* board = compute ? compute->phong() : nullptr;
-    if (!board || !view_rack || !view_rack->connected("phong_view") || !board->scalar("powered")) return false;
-    if (board->draw) throw std::runtime_error("Phong raster chip already has a frame");
-    board->camera_revision = static_cast<int64_t>(view_rack->revision());
-    board->draw = draw;
-    for (int tick = 0; tick < 24 && board->draw && !board->failure; ++tick) {
-        auto* graph = board->scalar("camera_revision") < board->camera_revision ? root.get() : board->canvas;
-        if (!nodus_headless_step(graph,1./120.)) break;
-    }
-    if (board->failure) std::rethrow_exception(std::exchange(board->failure,{}));
-    if (board->draw) {
-        board->draw = {};
-        throw std::runtime_error("The placed Phong raster chip did not draw the Camera frame");
-    }
-    return true;
 }
 
 void MapMachine::install_phong_worker(PhongJobFactory factory) {
@@ -8912,31 +9059,30 @@ void MapMachine::service_phong_images(std::string_view adapter, std::mutex& scen
     if (compute && compute->phong()) compute->service_images(adapter,scene_access,finished);
 }
 
-void MapMachine::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
-                             std::mutex& scene_access, const std::atomic<uint64_t>& finished) {
+bool MapMachine::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
+                             std::mutex& scene_access, const std::atomic<uint64_t>& finished, bool wait) {
     if (!compute) throw std::runtime_error("There is no State Tensor Library in this house");
     if (!phong_render_cable_seated()) throw std::runtime_error("The Phong render fiber is unplugged");
-    compute->submit_phong(adapter,frame,scene_access,finished);
+    if (!compute->submit_phong(adapter,frame,scene_access,finished,wait)) return false;
+    if (!wait) return true;
+    // An offline capture runs ordinary house frames until the worker reports the order done.
+    const auto target = compute->generation();
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
+    while (finished.load(std::memory_order_acquire) < target) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("The Phong worker did not complete the render order");
+        {
+            std::lock_guard lock(scene_access);
+            this->frame(0.);
+        }
+        std::this_thread::yield();
+    }
+    return true;
 }
 
 void MapMachine::store_phong_input(std::uint64_t address, std::span<const std::byte> data) {
     if (!compute) throw std::runtime_error("There is no State Tensor Library in this house");
     compute->store_phong_input(address,data);
-}
-
-bool MapMachine::resolve_phong(const std::function<void()>& resolve) {
-    auto* board = compute ? compute->phong() : nullptr;
-    if (!board || !board->scalar("powered")) return false;
-    if (board->resolve) throw std::runtime_error("Phong exposure chip already has work");
-    board->resolve = resolve;
-    for (int tick = 0; tick < 24 && board->resolve && !board->failure; ++tick)
-        if (!nodus_headless_step(board->canvas,1./120.)) break;
-    if (board->failure) std::rethrow_exception(std::exchange(board->failure,{}));
-    if (board->resolve) {
-        board->resolve = {};
-        throw std::runtime_error("The placed Phong exposure chip did not resolve its sensor");
-    }
-    return true;
 }
 
 void MapMachine::phong_profile(const std::array<double,6>& samples) {
@@ -8956,11 +9102,6 @@ std::array<int,30> MapMachine::phong_digits() const {
     return digits;
 }
 
-std::uint64_t MapMachine::phong_frames() const {
-    const auto* board = compute ? compute->phong() : nullptr;
-    return board ? board->scalar("frames") : 0;
-}
-
 PhongPanelSettings MapMachine::phong_panel() const {
     const auto* board = compute ? compute->phong() : nullptr;
     if (!board) return {};
@@ -8971,7 +9112,8 @@ PhongPanelSettings MapMachine::phong_panel() const {
 PhongRenderer MapMachine::phong_renderer_requested() const {
     const auto* board = compute ? compute->phong() : nullptr;
     if (!board || !board->scalar("powered")) return PhongRenderer::sdl;
-    return static_cast<PhongRenderer>(std::clamp<int64_t>(board->scalar("renderer"),0,2));
+    // Any other stored position, including the removed middle detent, is the Library.
+    return board->scalar("renderer") > 0 ? PhongRenderer::library : PhongRenderer::sdl;
 }
 
 PhongRenderer MapMachine::phong_renderer() const {
@@ -8990,7 +9132,8 @@ bool MapMachine::phong_control(std::string_view action, int steps) {
     }
     if (action == "aa" || action == "renderer") {
         auto& setting = board->scalar(action == "aa" ? "aa" : "renderer");
-        const int detents = action == "aa" ? 4 : 3;
+        const int detents = action == "aa" ? 4 : 2;
+        setting = std::clamp<int64_t>(setting,0,detents-1);
         setting = steps ? std::clamp<int64_t>(setting+steps,0,detents-1) : (setting+1)%detents;
         return true;
     }
@@ -9009,7 +9152,7 @@ std::optional<double> MapMachine::phong_position(std::string_view action) const 
     if (action == "coverage") return settings.full_shadows ? 1. : 0.;
     if (action == "aa" || action == "renderer") {
         const auto* board = compute ? compute->phong() : nullptr;
-        if (board) return action == "aa" ? board->scalar("aa")/3. : board->scalar("renderer")/2.;
+        if (board) return action == "aa" ? board->scalar("aa")/3. : board->scalar("renderer") > 0 ? 1. : 0.;
     }
     return std::nullopt;
 }
@@ -9065,20 +9208,38 @@ std::optional<double> MapMachine::hdr_position(std::string_view action) const {
     return std::nullopt;
 }
 
-void MapMachine::idle(double dt) {
+void MapMachine::idle(double dt) { frame(dt); }
+
+// The house's one tick for this frame. Inputs were posted on edges; replies are drained after it.
+void MapMachine::frame(double dt) {
+    if (!property_received()) {
+        // The property is still crossing the Blueprint fiber. The house runs its tick; nothing reads it yet.
+        if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
+        receive_blueprint();
+        return;
+    }
     feed_learning();
     feed_slime(dt);
     refresh_socketed_boards(dt);
+    feed_curtain_cards(dt);
     feed_tones(dt);
-    feed_sheet_motion(dt);
-    if (panel_order.period) *panel_order.period = dt;
+    feed_sheet_motion(std::exchange(sheet_advance,std::nullopt).value_or(dt));
+    feed_edit();
+    if (panel_order.period) *panel_order.period = std::exchange(fabricator_advance,std::nullopt).value_or(dt);
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
-    if ((compute || blueprint_machine || terrain_canvas || !tones.empty() || !socketed_boards.empty() ||
-         !sheet_motion.empty() || programmer.acquired || panel_order.period) &&
-        !nodus_headless_step(root.get(), dt))
-        throw std::runtime_error("Cannot step the house canvas");
+    if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
+    for (auto* pulse : std::exchange(pulses,{})) *pulse = 0.;
+    receive_walk();
+    receive_inventory();
+    receive_server();
+    receive_live_take();
+    receive_signals();
+    receive_printer_wifi(printer_wifi);
+    receive_printer_wifi(paper_wifi);
     receive_learning();
+    receive_curtain_cards();
+    receive_edit();
     refresh_socketed_boards(0.);
     if (panel_order.period) *panel_order.period = 0.;
     publish_sheet_motion();
@@ -9099,24 +9260,15 @@ bool MapMachine::light_control(std::string_view action, int steps) {
     }
     if (action == "rate") {
         const auto rate = std::clamp(light_rate()+.15*(steps ? steps : 1),.05,4.);
-        return nodus_headless_canvas_port_publish(light->canvas,"light_rate",&rate,sizeof(rate)) &&
-            nodus_headless_step(root.get(),1./120.) && light_rate() == rate;
+        return nodus_headless_canvas_port_publish(light->canvas,"light_rate",&rate,sizeof(rate)) != 0;
     }
     const uint8_t pressed = 1;
     if (action == "hold") {
-        const auto* held = light->columns<int64_t>("hold");
-        const auto before = *held;
-        return nodus_headless_canvas_port_publish(light->canvas,"light_hold",&pressed,sizeof(pressed)) &&
-            nodus_headless_step(root.get(),1./120.) && *held != before;
+        return nodus_headless_canvas_port_publish(light->canvas,"light_hold",&pressed,sizeof(pressed)) != 0;
     }
     if (action != "link") return false;
-    const auto before = light->route_sequence;
-    if (!nodus_headless_canvas_port_publish(light->canvas,"light_link",&pressed,sizeof(pressed))) return false;
-    for (int tick = 0; tick < 24; ++tick) {
-        if (!nodus_headless_step(root.get(),1./120.)) break;
-        if (light->route_sequence != before && light->reply) return true;
-    }
-    throw std::runtime_error("Light's RestRoute order timed out");
+    // The RestRoute reply arrives on the house's own ticks.
+    return nodus_headless_canvas_port_publish(light->canvas,"light_link",&pressed,sizeof(pressed)) != 0;
 }
 
 bool MapMachine::light_panel_control(std::string_view action, int steps) {
@@ -9136,13 +9288,9 @@ bool MapMachine::light_panel_control(std::string_view action, int steps) {
     const auto value = std::clamp(panel->value(i)+knob.step*(steps ? steps : 1),knob.low,knob.high);
     const auto position = (value-knob.low)/(knob.high-knob.low);
     if (position == panel->positions()[i]) return true;
-    if (!nodus_headless_canvas_port_publish(panel->canvas,("light_panel_" + knob.name).c_str(),&position,sizeof(position)))
-        return false;
-    for (int tick = 0; tick < 12; ++tick) {
-        if (!nodus_headless_step(root.get(),1./120.)) break;
-        if (panel->positions()[i] == position && std::abs(light->settings()[i]-value) < 1e-9) return true;
-    }
-    throw std::runtime_error("Light's DB-25 control did not reach the chamber board");
+    // The servo carries the position to the chamber board on the house's own ticks.
+    return nodus_headless_canvas_port_publish(panel->canvas,("light_panel_" + knob.name).c_str(),&position,
+                                              sizeof(position)) != 0;
 }
 
 void MapMachine::set_light_catalog(std::span<const Light> sources) {
@@ -9347,23 +9495,20 @@ MapDisplaySettings MapMachine::display_settings() const {
 
 bool MapMachine::console_action(MapConsoleAction action, int value) {
     if (!occupant_capacity) return false;
+    // One command slot, read by the map chip on the house's next tick. A second
+    // turn of the same control before then adds to it; a different one waits.
     auto& command = *field("panel_command");
-    *field("panel_value") = value;
+    if (command && command != static_cast<int64_t>(action)) return false;
+    *field("panel_value") = command ? *field("panel_value")+value : value;
     command = static_cast<int64_t>(action);
-    if (!nodus_headless_step(root.get(), 1. / 120.) || command) {
-        command = 0;
-        return false;
-    }
-    return *field("panel_result") != 0;
+    return true;
 }
 
 bool MapMachine::console_panel_input(const std::string& pin, int steps) {
     if (!panel_registered || std::find(map_console_pins.begin(),map_console_pins.end(),pin) == map_console_pins.end())
         return false;
-    *field("panel_result") = 0;
     const int64_t value = steps;
-    return nodus_headless_canvas_port_publish(canvas,pin.c_str(),&value,sizeof(value)) &&
-        nodus_headless_step(root.get(),1./120.) && *field("panel_result") != 0;
+    return nodus_headless_canvas_port_publish(canvas,pin.c_str(),&value,sizeof(value)) != 0;
 }
 
 const std::string& MapMachine::room() const {
@@ -9431,17 +9576,13 @@ std::optional<MapMachine::WalkCrossing> MapMachine::walk_crossing(
 }
 
 void MapMachine::traverse(const Vec& position, double height, double dt, bool already_stepped) {
+    if (*field("step_pending")) return;   // the previous crossing has not run yet
     const auto crossing = walk_crossing(*field("at"),position,height);
-    if (!crossing) {
-        if (!already_stepped) idle(dt);
-        return;
-    }
+    if (!crossing) return;
     *field("target") = crossing->target;
     *field("relationship") = crossing->index;
     *field("outgoing") = crossing->outgoing;
     *field("expected_revision") = *field("revision");
     *field("step_pending") = 1;
-    if (!nodus_headless_step(root.get(), dt) || *field("step_pending"))
-        throw std::runtime_error("The placed map chip did not run its compiled transition");
 }
 } // namespace studio

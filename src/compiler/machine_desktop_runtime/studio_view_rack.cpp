@@ -7,7 +7,6 @@
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -17,7 +16,6 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
 namespace studio {
@@ -476,14 +474,19 @@ struct ViewRack::Circuit {
     std::optional<std::size_t> selected_head;
     std::vector<double> head_pose;
     bool head_registered{};
+    // A shot order. capture() posts it and returns; the camera row writes the
+    // whole exposure schedule on a house tick; a later capture() reads it.
     struct Shot {
         int width, height, tile;
         int group_size;
         int x{}, y{};
         std::size_t pass{};
-        std::optional<Exposure> issued;
+        std::vector<unsigned> passes;   // the light plan the schedule was issued for
+        std::vector<Exposure> issued;
+        bool scheduled{};
     };
-    std::optional<Shot> shot;
+    static constexpr std::size_t shot_orders = 4;   // orders kept; the oldest gives way
+    std::vector<Shot> shots;
 
     bool group_enabled(std::size_t index) const {
         return group_overrides[index] < 0 ? group_defaults[index] : group_overrides[index] != 0;
@@ -621,7 +624,7 @@ struct ViewRack::Circuit {
             allowed_groups = std::move(incoming);
             dirty = true;
         }
-        receive(ports,8,shadow_input);
+        while (receive(ports,8,shadow_input)) {}   // drain: the newest shadow request is the one answered
         if (receive(ports,2,incoming)) {
             const auto light=split_light_view(incoming);
             if (!light.empty()) {
@@ -764,33 +767,41 @@ struct ViewRack::Circuit {
         if (!group_source.empty() && publish(ports,5,group_source)) group_source.clear();
         if (publish_view(ports,0,view_source,light_request)) view_source.clear();
         if (!shadow_request.empty() && publish(ports,6,shadow_request)) shadow_request.clear();
+        // Drain the reply fiber: answers to superseded requests never hold back the current one.
         std::vector<double> masks;
-        if (receive(ports,7,masks) && masks.back() == double(shadow_serial)) {
+        while (receive(ports,7,masks)) {
+            if (masks.back() != double(shadow_serial)) continue;
             masks.pop_back();
             shadow_frame = std::move(masks);
             shadow_received = shadow_serial;
         }
         if (receive(ports, 2, backup) && backup.size() != instances*5)
             throw std::runtime_error("Blueprint backup geometry differs from the loaded scene");
-        if (shot && !shot->issued && shot->y < shot->height) {
-            auto& s = *shot;
-            auto& exposure = s.issued.emplace();
-            const int first = s.pass ? int(s.pass-1) : -1;
-            const int remaining = int(plan.linear_passes.size())-first;
-            const int count = first < 0 ? 0 : std::min(s.group_size,remaining);
-            exposure = {s.x, s.y, std::min(s.tile,s.width-s.x), std::min(s.tile,s.height-s.y),
-                first < 0 ? -1 : int(plan.linear_passes[first]),count,first >= 0 && count == remaining};
-            camera_field("tile_x") = s.x;
-            camera_field("tile_y") = s.y;
-            camera_field("light") = exposure.light;
-            if (exposure.last) {
-                s.pass = 0;
-                s.x += exposure.width;
-                if (s.x == s.width) {
-                    s.x = 0;
-                    s.y += exposure.height;
-                }
-            } else s.pass += first < 0 ? 1 : count;
+        // Every posted shot order gets its whole exposure schedule on this tick.
+        // The order is not a queue that releases one tile per tick.
+        for (auto& s : shots) {
+            if (s.scheduled || plan.linear_passes.empty()) continue;
+            while (s.y < s.height) {
+                const int first = s.pass ? int(s.pass-1) : -1;
+                const int remaining = int(plan.linear_passes.size())-first;
+                const int count = first < 0 ? 0 : std::min(s.group_size,remaining);
+                const Exposure exposure{s.x, s.y, std::min(s.tile,s.width-s.x), std::min(s.tile,s.height-s.y),
+                    first < 0 ? -1 : int(plan.linear_passes[first]),count,first >= 0 && count == remaining};
+                s.issued.push_back(exposure);
+                if (exposure.last) {
+                    s.pass = 0;
+                    s.x += exposure.width;
+                    if (s.x == s.width) {
+                        s.x = 0;
+                        s.y += exposure.height;
+                    }
+                } else s.pass += first < 0 ? 1 : count;
+            }
+            camera_field("tile_x") = s.issued.back().x;
+            camera_field("tile_y") = s.issued.back().y;
+            camera_field("light") = s.issued.back().light;
+            s.passes = plan.linear_passes;
+            s.scheduled = true;
         }
         if (!receive(ports, 1, plan_frame)) return;
         if (auto light=split_light_view(plan_frame); !light.empty()) {
@@ -1339,11 +1350,11 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     if (optics) fov = optics->field(aspect);
     const auto heading = still ? still->direction : walk.heading;
     const auto eye = still ? still->eye : walk.eye;
-    const bool mounted = !still && c.selected_head.has_value();
+    // Until the selected head's pose arrives, the view stays on the walker's eye.
+    const bool mounted = !still && c.selected_head.has_value() && c.head_pose.size() == 7;
     const std::vector<double> pose{eye[0],eye[1],eye[2],heading[0],heading[1],heading[2]};
     std::vector<double> view{fov,aspect,exposure,double(lights)};
     if (mounted) {
-        if (c.head_pose.size() != 7) throw std::runtime_error("Studio Camera has no selected head pose");
         view.insert(view.end(),c.head_pose.begin(),c.head_pose.begin()+6);
     }
     const bool sampled = c.visibility_chip && c.guidance_enabled && !poses.empty() && width>0 && height>0;
@@ -1352,10 +1363,7 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     if (sampled) view.insert(view.end(),{double(width),double(height)});
     if (pose == c.last_pose && view == c.last_view && c.pending_geometry.empty() && !changed_poses &&
         c.last_group_revision == c.group_revision) {
-        if ((!c.shadow_request.empty() || c.shadow_received != c.shadow_serial ||
-             (c.guidance_enabled && c.guidance_connected() && (!guidance_current() || (sampled && !c.plan.sampled)))) &&
-            !nodus_headless_step(c.root,1./120.))
-            throw std::runtime_error("Cannot poll the Camera fiber");
+        // Replies arrive on the house's own ticks; the camera never steps the graph.
         if (!c.error.empty()) throw std::runtime_error(c.error);
         return c.plan;
     }
@@ -1404,8 +1412,7 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     }
     c.revision = c.request;
     ++c.rendered_revision;
-    c.stage_phong_view();
-    if (!nodus_headless_step(c.root,1./120.)) throw std::runtime_error("Cannot submit Camera view");
+    c.stage_phong_view();   // published; the house's next tick carries it
     if (!c.error.empty()) throw std::runtime_error(c.error);
     return c.plan;
 }
@@ -1444,15 +1451,14 @@ std::vector<std::uint32_t> ViewRack::shadow_casters(std::span<const Mat> views, 
             c.shadow_request = c.shadow_key;
             c.shadow_request.insert(c.shadow_request.end(),{double(c.shadow_groups),double(++c.shadow_serial),shadow_packet});
         }
-        // Only an explicit offline still may wait for the exact light matrices.
-        if (standalone_still) {
-            const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
-            while (c.shadow_received != c.shadow_serial && std::chrono::steady_clock::now() < deadline) {
-                if (!nodus_headless_step(c.root,1./120.)) break;
-                if (!c.error.empty()) throw std::runtime_error(c.error);
-                if (c.shadow_received != c.shadow_serial) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-        }
+        // Request now, read later. The request above is posted once per set of
+        // views; the camera row sends it and keeps the reply on the house's own
+        // ticks. Nobody waits here, an offline still included: until the reply
+        // for exactly these views has arrived the Desk fallback below is
+        // returned and shadow_filtered() stays false, so a caller that needs the
+        // exact masks calls again after a later frame. A still is told why its
+        // reply will never come.
+        if (standalone_still && !c.error.empty()) throw std::runtime_error(c.error);
         if (c.shadow_received == c.shadow_serial) {
             if (c.shadow_frame.size() != words) throw std::runtime_error("Invalid shadow mask length");
             c.filtered_shadow = true;
@@ -1513,11 +1519,8 @@ bool ViewRack::select_camera_head(std::string_view owner) {
     if (c.selected_head == selected) return adjust_camera("finder",-1);
     c.selected_head = selected;
     c.head_pose.clear();
-    *head->requested = 1;
-    for (int tick = 0; tick < 16 && c.head_pose.empty(); ++tick)
-        if (!nodus_headless_step(c.root,1./120.)) break;
+    *head->requested = 1;   // the head publishes its pose on the house's next tick
     if (!c.error.empty()) throw std::runtime_error(c.error);
-    if (c.head_pose.empty()) throw std::runtime_error("Studio camera head did not deliver a pose");
     c.camera_detent(4) = 1;
     c.last_view.clear();
     return true;
@@ -1548,26 +1551,36 @@ void ViewRack::scene_occlusion_for_verification(bool enabled) {
 std::size_t ViewRack::capture(int width, int height, int tile, const std::function<void(const Exposure&)>& expose,
                              int exposure_limit) {
     auto& c = *circuit_;
-    if (c.shot || !c.revision || c.plan.linear_passes.empty() || width < 1 || height < 1 || tile < 1 ||
-        exposure_limit < 1)
+    if (!c.revision || c.plan.linear_passes.empty() || width < 1 || height < 1 || tile < 1 || exposure_limit < 1) {
+        c.shots.clear();
         throw std::runtime_error("Player Camera cannot start this exposure");
-    const int group_size = (int(c.plan.linear_passes.size())+exposure_limit-1)/exposure_limit;
-    c.shot.emplace(Circuit::Shot{width,height,tile,group_size});
-    std::size_t count = 0;
-    try {
-        while (c.shot->y < height || c.shot->issued) {
-            if (!c.shot->issued && (!nodus_headless_step(c.root, 1./120.) || !c.shot->issued))
-                throw std::runtime_error(c.error.empty() ? "Player Camera exposure stalled" : c.error);
-            expose(*c.shot->issued);
-            ++count;
-            c.shot->issued.reset();
-        }
-    } catch (...) {
-        c.shot.reset();
-        throw;
     }
-    c.shot.reset();
-    return count;
+    if (!c.error.empty()) {
+        c.shots.clear();
+        throw std::runtime_error(c.error);
+    }
+    const int group_size = (int(c.plan.linear_passes.size())+exposure_limit-1)/exposure_limit;
+    const auto order = std::find_if(c.shots.begin(),c.shots.end(),[&](const Circuit::Shot& s) {
+        return s.width == width && s.height == height && s.tile == tile && s.group_size == group_size;
+    });
+    // Request now, read later. Post the order and return 0, "not issued yet".
+    // The camera row schedules it on the house's own tick; the same call on a
+    // later frame reads the schedule. The camera never steps the graph.
+    if (order == c.shots.end()) {
+        if (c.shots.size() == Circuit::shot_orders) c.shots.erase(c.shots.begin());
+        c.shots.push_back(Circuit::Shot{width,height,tile,group_size});
+        return 0;
+    }
+    if (!order->scheduled) return 0;
+    if (order->passes != c.plan.linear_passes) {
+        // Issued for a light plan that has since changed. Order it again.
+        *order = Circuit::Shot{width,height,tile,group_size};
+        return 0;
+    }
+    // The issued schedule stays the board's latest output: the same order reads it again.
+    const auto schedule = order->issued;
+    for (const auto& exposure : schedule) expose(exposure);
+    return schedule.size();
 }
 
 std::uint64_t ViewRack::revision() const { return circuit_->revision; }
