@@ -3804,7 +3804,7 @@ void verify_cabinet_access(Scene& scene, const std::filesystem::path& folder) {
                (walk.pitch-std::asin(forward[1]))/walk.sensitivity);
     if (scene.aimed_face_control() || scene.use_face_control())
         throw std::runtime_error("The closed scientific cabinet did not block interaction");
-    if (scene.use() != &*door) throw std::runtime_error("Use did not open the scientific cabinet");
+    if (scene.use_and_wait() != &*door) throw std::runtime_error("Use did not open the scientific cabinet");
     for (int frame = 0; frame < 140; ++frame) scene.move_doors(1./120.);
     if (door->value != door->open || scene.aimed_face_control() != &*control)
         throw std::runtime_error("The scientific cabinet did not expose its control after opening");
@@ -3846,7 +3846,7 @@ void verify_cabinet_access(Scene& scene, const std::filesystem::path& folder) {
     const auto look = normal*-1.;
     scene.look((std::atan2(look[2],look[0])-walk.yaw)/walk.sensitivity,
                (walk.pitch-std::asin(look[1]))/walk.sensitivity);
-    if (scene.use() != &*door) throw std::runtime_error("Use did not close the scientific cabinet");
+    if (scene.use_and_wait() != &*door) throw std::runtime_error("Use did not close the scientific cabinet");
     for (int frame = 0; frame < 140; ++frame) scene.move_doors(1./120.);
     if (door->value != 0.) throw std::runtime_error("The scientific cabinet did not close");
     std::ofstream report(folder/"cabinet-access.txt");
@@ -3876,7 +3876,7 @@ void verify_office_studio_door(Scene& scene, Renderer& renderer, const std::file
     };
     arrive(.62,std::numbers::pi);
     advance(80,true);
-    if (walk.position[0] <= wall || scene.use() != &*door)
+    if (walk.position[0] <= wall || scene.use_and_wait() != &*door)
         throw std::runtime_error("The closed Studio door failed to block the office approach or respond to Use");
     advance(120,false);
     arrive(.62,std::numbers::pi);
@@ -3897,7 +3897,7 @@ void verify_office_studio_door(Scene& scene, Renderer& renderer, const std::file
     scene.place_for_verification(curtain.pull - Vec{0.,0.,1.});
     scene.look((std::numbers::pi/2-walk.yaw)/walk.sensitivity,walk.pitch/walk.sensitivity);
     for (const bool target : {false,true}) {
-        scene.use();
+        scene.use_and_wait();
         if (curtain.target_open != target) throw std::runtime_error("Use did not move the curtain pull");
         advance(120,false);
         if (cloth.sample == curtain.open_frame || cloth.sample == 0 || cloth.sample == curtain.close_frame)
@@ -3938,7 +3938,7 @@ void verify_office_studio_door(Scene& scene, Renderer& renderer, const std::file
         throw std::runtime_error("The installed Nodus card did not publish a cloth mesh");
     const auto before = curtain.positions;
     aim(curtain.pull);
-    scene.use();
+    scene.use_and_wait();
     advance(90,false);
     if (curtain.target_open || curtain.positions == before || !cloth.revision.starts_with("live-"))
         throw std::runtime_error("The live fabric did not follow the curtain pull");
@@ -4128,7 +4128,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
     advance(120);
     const Vec stopped = scene.walking().position;
     if (map && map_revision() != 0) throw std::runtime_error("MapState advanced through the closed entrance");
-    const Door* door = scene.use();
+    const Door* door = scene.use_and_wait();
     if (!door || door->name != "house_entry" || dot(stopped-spawn, forward) >= .6)
         throw std::runtime_error("Closed house entrance failed to block the walking camera");
     for (int i = 0; i < 150; ++i) scene.move_doors(dt);
@@ -4160,7 +4160,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
     const double frame_ms = double(SDL_GetTicksNS()-frame_start)/12e6;
 
     scene.reset();
-    if (scene.use() != door) throw std::runtime_error("Could not close the Studio entrance again");
+    if (scene.use_and_wait() != door) throw std::runtime_error("Could not close the Studio entrance again");
     for (int i = 0; i < 150; ++i) scene.move_doors(dt);
     advance(120);
     if (door->value != 0 || std::abs(dot(scene.walking().position-stopped, forward)) > 1e-4)
@@ -4764,7 +4764,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
         // checks that depend on the normal Walk / Collide outputs.
         scene.reset();
         if (door->target != 0.) {
-            if (scene.use() != door) throw std::runtime_error("Cannot reset the entrance for SDL recovery");
+            if (scene.use_and_wait() != door) throw std::runtime_error("Cannot reset the entrance for SDL recovery");
             for (int i = 0; i < 150; ++i) scene.move_doors(dt);
         }
         scene.map_machine->suspend_walk_for_verification();
@@ -4773,7 +4773,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
         advance(120);
         if (std::abs(dot(scene.walking().position-stopped, forward)) > 1e-4 || map_revision() != 0)
             throw std::runtime_error("SDL fallback did not preserve the closed door collision");
-        if (scene.use() != door) throw std::runtime_error("SDL fallback could not use the entrance");
+        if (scene.use_and_wait() != door) throw std::runtime_error("SDL fallback could not use the entrance");
         for (int i = 0; i < 150; ++i) scene.move_doors(dt);
         advance(135);
         if (dot(scene.walking().position-stopped,forward) < 1.75 || map_revision() != 0)
@@ -8932,14 +8932,14 @@ void verify_office_paper_printer(Window& window,Scene& scene,const std::filesyst
         };
         const auto distance = door->normal*.58+Vec{0.,.22,0.};
         aim(door->threshold,distance);
-        if (scene.service_paper_printer() || scene.use() != door)
+        if (scene.service_paper_printer() || scene.use_and_wait() != door)
             throw std::runtime_error("The normal use action did not open the printer service door");
         for (int step=0; step<30; ++step) scene.move_doors(.05);
         if (!scene.service_paper_printer() || printer.office_paper_jammed() ||
             !scene.print_paper_sheet(std::size_t(order)).starts_with("Close the printer door"))
             throw std::runtime_error("The open paper path did not clear the jam and inhibit printing");
         aim(point(world.poses.at(door->pose),door->threshold),direction(world.poses.at(door->pose),door->normal)*.58);
-        if (scene.use() != door) throw std::runtime_error("Could not close the printer service door");
+        if (scene.use_and_wait() != door) throw std::runtime_error("Could not close the printer service door");
         for (int step=0; step<30; ++step) scene.move_doors(.05);
         if (!scene.print_paper_sheet(std::size_t(order)).starts_with("Printed "))
             throw std::runtime_error("Printing did not resume after the door latched");
@@ -12764,7 +12764,7 @@ void verify_installed_aquarium(Scene& scene,const std::filesystem::path& receipt
     if (advance<-.06 || advance>1.25 || position[1]>aquarium.anchor[1]+WalkWorld::eye_height+.42)
         throw std::runtime_error("The stairs did not reach the closed pressure hatch");
     scene.resume_after_wall_press(position,unit(hatch->threshold+Vec{0,1.1,0}-position));
-    if (scene.use()!=&*hatch) throw std::runtime_error("The player could not open the physical porthole hatch");
+    if (scene.use_and_wait()!=&*hatch) throw std::runtime_error("The player could not open the physical porthole hatch");
     for (int frame=0;frame<120;++frame) scene.move_doors(1./120.);
     scene.resume_after_wall_press(position,forward);
     for (int frame=0;frame<170;++frame) {

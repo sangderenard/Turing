@@ -139,7 +139,7 @@ public:
     void record(const std::string& key, std::istream& row);
     void boot(const std::filesystem::path& folder);
     bool boot_walk(std::shared_ptr<WalkWorld> state, int avatar_pose = 0);
-    std::optional<int> walk(const WalkCommand& command,bool route_receiver=true);
+    std::optional<int> walk(const WalkCommand& command,bool route_receiver=true,std::function<void(int)> then={});
     bool has_ai_walk() const { return !walk_ai_board.empty(); }
     bool has_ai_receivers() const { return !walk_ai_receiver_board.empty(); }
     void set_ai_receivers_swapped(bool swapped) { ai_receivers_swapped=swapped; }
@@ -160,6 +160,7 @@ public:
     void suspend_walk_for_verification();
     void reset();
     void idle(double dt);
+    void frame(double dt);
     void observe(const Vec& position, double height, double dt, bool already_stepped = false);
     void sync_player(const Vec& eye, double eye_height);
     bool update_occupant(std::string_view identity, const Vec& feet, std::string_view room);
@@ -809,5 +810,9 @@ private:
     std::map<int64_t,std::function<void(int)>> inventory_replies;
     int inventory_request(int action, int64_t target, std::function<void(int)> then = {});
     void receive_inventory();
+    int64_t walk_ticket{};
+    std::map<int64_t,std::function<void(int)>> walk_replies;
+    bool post_walk(const WalkCommand& command, std::function<void(int)> then);
+    void receive_walk();
 };
 } // namespace studio

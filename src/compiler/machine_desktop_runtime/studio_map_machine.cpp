@@ -588,6 +588,8 @@ public:
     using Order = std::array<double,6>;
     using Receipt = std::array<double,8>;
     using Resident = std::function<Receipt(const Order&)>;
+    struct WalkOrder { int64_t ticket{}; WalkCommand command{}; };
+    struct WalkReceipt { int64_t ticket{}, result{}; };
     WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident, Resident controller)
         : world_(std::move(world)), resident_(std::move(resident)), controller_(std::move(controller)) {}
     const char* id_cstr() const noexcept override { return "nodus.studio.walk_collide"; }
@@ -596,9 +598,11 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin==3) return {ToolPortKind::Argument,0.f,.7f,"AI motion",sizeof(AiMotion)};
+        if (pin==4) return {ToolPortKind::Argument,0.f,.9f,"walk_order",sizeof(WalkOrder)};
+        if (pin==5) return {ToolPortKind::Return,1.f,.9f,"walk_receipt",sizeof(WalkReceipt)};
         constexpr const char* names[]{"resident_order","resident_receipt","avatar_pose"};
         return {pin ? ToolPortKind::Return : ToolPortKind::Argument, pin ? 1.f : 0.f,
                 pin == 2 ? .7f : .3f, names[pin], pin ? sizeof(Receipt) : sizeof(Order)};
@@ -622,9 +626,18 @@ public:
         const auto& object = *context.object;
         uint64_t count{};
         const char* storage{};
-        auto* op = static_cast<int64_t*>(object.field(object.host, "operation", &count, &storage));
-        if (!op) return;
-        if (!*op) {
+        // Every walk order on the edge is applied in order, each answered on the receipt edge.
+        if (const auto* ports = context.row_ports) {
+            WalkOrder order{};
+            std::size_t used{};
+            while (ports->can_publish(ports->host,5,1) && ports->consume(ports->host,4,&order,sizeof(order),&used)) {
+                if (used != sizeof(order)) throw std::runtime_error("Invalid walk order");
+                const WalkReceipt receipt{order.ticket,world->apply(order.command)};
+                if (!ports->publish(ports->host,5,&receipt,sizeof(receipt)))
+                    throw std::runtime_error("Cannot publish the walk receipt");
+            }
+        }
+        {
             AiMotion motion{};
             const auto* ports=context.row_ports;
             std::size_t used{};
@@ -641,15 +654,7 @@ public:
                     ++*sequence;
             }
             context.succeeded=true;
-            return;
         }
-        const auto* parameters = static_cast<const double*>(object.field(object.host, "parameters", &count, &storage));
-        auto* result = static_cast<int64_t*>(object.field(object.host, "result", &count, &storage));
-        if (!parameters || !result) return;
-        WalkCommand command{static_cast<WalkOperation>(*op)};
-        std::copy_n(parameters, command.parameters.size(), command.parameters.begin());
-        *result = world->apply(command);
-        *op = 0;
     }
 private:
     std::weak_ptr<WalkWorld> world_;
@@ -1443,17 +1448,24 @@ public:
     std::optional<RestOrder> query(std::string_view card, int64_t ip, int64_t port) {
         const auto found = cards.find(card);
         if (found == cards.end()) return std::nullopt;
-        const RestOrder order{++sequence,ip,port};
-        send(found->second,order);
-        for (int turn=0; turn<24; ++turn) {
-            step();
-            if (const auto answer = receive(found->second)) {
-                if ((*answer)[0] != order[0]) throw std::runtime_error("RestRoute reply correlation mismatch");
-                return answer;
-            }
+        // The order rides the house tick; replies are matched by correlation and the route remembered.
+        while (const auto answer = receive(found->second)) {
+            const auto asked = in_flight.find((*answer)[0]);
+            if (asked == in_flight.end()) continue;
+            known[asked->second] = *answer;
+            in_flight.erase(asked);
         }
-        throw std::runtime_error("The Ethernet route request did not complete");
+        const auto key = std::tuple{std::string(card),ip,port};
+        if (std::ranges::none_of(in_flight,[&](const auto& entry) { return entry.second == key; })) {
+            const RestOrder order{++sequence,ip,port};
+            send(found->second,order);
+            in_flight.emplace(order[0],key);
+        }
+        const auto route = known.find(key);
+        return route == known.end() ? std::nullopt : std::optional<RestOrder>(route->second);
     }
+    std::map<int64_t,std::tuple<std::string,int64_t,int64_t>> in_flight;
+    std::map<std::tuple<std::string,int64_t,int64_t>,RestOrder> known;
 
     void verify(std::ostream& receipt) {
         std::vector<std::pair<const Card*,RestOrder>> expected;
@@ -2122,6 +2134,8 @@ public:
         if (!session->register_fabric_spring(products,id,"cpu",address,4000))
             throw std::runtime_error("Cannot register the curtain's fabric firmware");
     }
+    std::optional<HdrOutput> hdr_latest;
+    std::uint64_t generation() const { return phong_generation; }
     HdrOutput hdr_frame(NodusHeadlessGraph* root, const std::vector<float>& samples,
                         int width, int height, double ev, std::optional<float> peak);
     bool queue_image(std::uint64_t image, bool ethernet);
@@ -2325,17 +2339,7 @@ bool ComputeRack::submit_phong(std::string_view adapter, const std::array<double
     }
     // Live frames: the order rides the house's own tick into the worker; the
     // window presents whichever frame finished last. Only offline captures wait.
-    if (!wait) return true;
-    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
-    do {
-        {
-            std::lock_guard lock(scene_access);
-            if (!nodus_headless_step(canvas,0.)) throw std::runtime_error("Cannot deliver the Phong order");
-        }
-        if (finished.load(std::memory_order_acquire) == phong_generation) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } while (std::chrono::steady_clock::now() < deadline);
-    throw std::runtime_error("The Phong worker did not complete the render order");
+    return true;
 }
 
 bool ComputeRack::queue_image(std::uint64_t image, bool ethernet) {
@@ -2357,10 +2361,12 @@ void ComputeRack::service_images(std::string_view adapter, std::mutex& scene_acc
     if (!lock) return;
     bind_phong_device(adapter);
     auto& board = *phong_board;
-    board.image_turn = true;
-    const bool stepped = nodus_headless_step(canvas,0.);
+    // Ask for an image turn; the board takes it in the house tick and the next call sends it on.
+    if (!board.image) {
+        board.image_turn = true;
+        return;
+    }
     board.image_turn = false;
-    if (!stepped || !board.image) return;
     {
         auto state = session->library().borrow_cpu(MapMachine::phong_card,MapMachine::phong_image,true);
         if (!state || state.bytes() != sizeof(board.image)) return;
@@ -2377,7 +2383,6 @@ void ComputeRack::service_images(std::string_view adapter, std::mutex& scene_acc
     board.image = 0;
     --board.queued_images;
     phong_generation = phong_image_generation = generation;
-    nodus_headless_step(canvas,0.);
 }
 
 void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& folder, BlueprintMachine::Endpoint& endpoint) {
@@ -2828,21 +2833,16 @@ HdrOutput ComputeRack::hdr_frame(NodusHeadlessGraph* root, const std::vector<flo
     }
     hdr.scalar("camera_ev") = ev;
     hdr.scalar("peak") = peak.value_or(-1.f);
+    // The board answers in a house tick; the tone map uses its latest answer, as an eye adapts.
     hdr.full_output = true;
-    const auto before = hdr.frames[0].revision;
-    const auto after = hdr.frames[1].revision;
-    for (int tick = 0; tick < 16; ++tick) {
-        const bool stepped = nodus_headless_step(root,1./120.);
-        if (hdr.failure) std::rethrow_exception(hdr.failure);
-        if (!stepped) break;
-        if (hdr.result && hdr.frames[0].revision > before && hdr.frames[1].revision > after) {
-            hdr.full_output = false;
-            return std::move(*std::exchange(hdr.result,std::nullopt));
-        }
+    if (hdr.failure) std::rethrow_exception(hdr.failure);
+    if (hdr.result) {
+        hdr_latest = *std::exchange(hdr.result,std::nullopt);
+        hdr.full_output = false;
     }
-    hdr.full_output = false;
-    hdr.result.reset();
-    throw std::runtime_error("HDR did not publish both monitor frames");
+    if (hdr_latest) return *hdr_latest;
+    const double measured = std::max<double>(peak.value_or(1.f),1e-6);
+    return {measured,std::exp2(ev)/std::max(measured,1.)};
 }
 
 void ComputeRack::verify(NodusHeadlessGraph* root, std::ostream& receipt) {
@@ -6848,12 +6848,9 @@ bool MapMachine::socket_card_outputs(std::string_view identity,std::span<const d
         if (field.empty()) return false;
         field[0]=work[i];
     }
-    const auto previous=board.evaluations;
+    // The inputs are on the card; it runs in the house tick. The outputs read here are what it last produced.
     board.work_requested=!board.work_gate.empty();
-    if (!nodus_headless_step(root.get(),0.) || (!board.work_gate.empty() && board.evaluations==previous)) {
-        board.work_requested=false;
-        return false;
-    }
+    if (!board.work_gate.empty() && !board.evaluations) return false;
     for (std::size_t i=0;i<outputs.size();++i) {
         const auto field=board.field(board.design.outputs[i].second.c_str());
         if (field.empty() || !std::isfinite(field[0])) return false;
@@ -8727,6 +8724,20 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     const auto walk_row=nodus_headless_bind_plugin_tool(canvas,walk_table,walk_tool.c_str());
     if (walk_row<0)
         throw std::runtime_error("Cannot install the placed Walk / Collide board");
+    {
+        const auto order = nodus_headless_declare_canvas_port(canvas,"walk_order",1,1);
+        const auto receipt = nodus_headless_declare_canvas_port(canvas,"walk_receipt",0,1);
+        const auto boundary = nodus_headless_canvas_root_module(canvas);
+        const GP_CanvasEdgeDesc in{boundary,order,walk_table,board_port(walk_row,4)};
+        const GP_CanvasEdgeDesc out{walk_table,board_port(walk_row,5),boundary,receipt};
+        const NodusHeadlessFifoConfig order_fifo{int32_t(sizeof(WalkCollideTool::WalkOrder)),256,0,-1,2,0,0};
+        const NodusHeadlessFifoConfig receipt_fifo{int32_t(sizeof(WalkCollideTool::WalkReceipt)),256,0,-1,2,0,0};
+        const auto a = order < 0 ? -1 : nodus_headless_add_edge(canvas,&in,0);
+        const auto b = receipt < 0 ? -1 : nodus_headless_add_edge(canvas,&out,0);
+        if (a < 0 || b < 0 || !nodus_headless_configure_edge_fifo(canvas,a,&order_fifo) ||
+            !nodus_headless_configure_edge_fifo(canvas,b,&receipt_fifo))
+            throw std::runtime_error("Cannot wire the Walk / Collide order and receipt edges");
+    }
     if (resident_installed()) wire_resident_walk(walk_row);
     if (!walk_ai_board.empty()) {
         if (has_ai_receivers() && !resident_installed())
@@ -8790,14 +8801,8 @@ bool MapMachine::submit_ai_walk(const WalkCommand& command) {
         args[2]/=length;
         args[3]=std::clamp(std::floor(args[3]),0.,15.);
     }
-    const auto before=*ai_walk_sequence;
     if (!nodus_headless_canvas_port_publish(canvas,ai_motion_port,&motion,sizeof(motion))) return false;
-    for (int tick=0;tick<4 && before==*ai_walk_sequence;++tick)
-        if (!nodus_headless_step(root.get(),1./120.)) return false;
-    if (before==*ai_walk_sequence) return false;
     if (!resident) update_event_view();
-    if (!resident && motion.operation==WalkOperation::walk)
-        observe(walk_world->position,walk_world->height(),args[0],true);
     return true;
 }
 
@@ -8878,15 +8883,30 @@ bool MapMachine::pond_fill_contact(bool closed) {
     return pond_contact==1;   // the coil follows the contact the wire last delivered
 }
 
-std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiver) {
+bool MapMachine::post_walk(const WalkCommand& command, std::function<void(int)> then) {
+    const WalkCollideTool::WalkOrder order{++walk_ticket,command};
+    if (!nodus_headless_canvas_port_publish(canvas,"walk_order",&order,sizeof(order))) return false;
+    if (then) walk_replies.emplace(order.ticket,std::move(then));
+    return true;
+}
+
+void MapMachine::receive_walk() {
+    WalkCollideTool::WalkReceipt receipt{};
+    std::size_t used{};
+    while (nodus_headless_canvas_port_consume(canvas,"walk_receipt",&receipt,sizeof(receipt),&used)) {
+        if (used != sizeof(receipt)) throw std::runtime_error("Invalid walk receipt");
+        const auto reply = walk_replies.find(receipt.ticket);
+        if (reply == walk_replies.end()) continue;
+        auto then = std::move(reply->second);
+        walk_replies.erase(reply);
+        then(static_cast<int>(receipt.result));
+    }
+}
+
+// Commands go onto the Walk / Collide edge and are answered after the frame tick that applies them.
+// `doors` is the frame: it is posted last and the house gets its one tick for this frame.
+std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiver,std::function<void(int)> then) {
     if (!walk_world) return std::nullopt;
-    uint64_t count{};
-    const char* storage{};
-    auto* op = static_cast<int64_t*>(nodus_headless_module_object_field(canvas, walk_table, "operation", &count, &storage));
-    auto* parameters = static_cast<double*>(
-        nodus_headless_module_object_field(canvas, walk_table, "parameters", &count, &storage));
-    auto* result = static_cast<int64_t*>(nodus_headless_module_object_field(canvas, walk_table, "result", &count, &storage));
-    if (!op || !parameters || !result) throw std::runtime_error("Invalid Walk / Collide table object");
     auto action=command;
     if (!hal.board.empty() && route_receiver && (action.operation==WalkOperation::walk ||
         action.operation==WalkOperation::look || action.operation==WalkOperation::use)) {
@@ -8905,54 +8925,27 @@ std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiv
             p[2]/=length;
         }
         if (!resident_submit(action)) return action.operation==WalkOperation::use?-1:0;
-        const auto sequence=resident_rack.sequence;
-        for (int tick=0;tick<4;++tick) {
-            if (!nodus_headless_step(root.get(),1./120.)) break;
-            while (auto receipt=resident_receipt())
-                if ((*receipt)[0]==sequence) return static_cast<int>((*receipt)[1]);
-        }
-        return action.operation==WalkOperation::use?-1:0;
+        return 0;
     }
-    std::copy(action.parameters.begin(),action.parameters.end(),parameters);
-    *op=static_cast<int64_t>(action.operation);
-    const bool timed = command.operation == WalkOperation::walk || command.operation == WalkOperation::doors;
-    const double dt = timed ? command.parameters[0] : 1. / 120.;
-    refresh_socketed_boards(command.operation == WalkOperation::doors ? dt : 0.);
-    if (command.operation == WalkOperation::doors) {
-        feed_learning();
-        feed_slime(dt);
-        feed_curtain_cards(dt);
-        feed_tones(dt);
-        feed_sheet_motion(dt);
-        if (panel_order.period) *panel_order.period = dt;
-        if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
-        if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
+    if (command.operation != WalkOperation::doors) {
+        const auto operation = action.operation;
+        const auto dt = action.parameters[0];
+        if (!post_walk(action,[this,operation,dt,then=std::move(then)](int result) {
+                ++walk_count;
+                if (view_rack && (operation == WalkOperation::place || operation == WalkOperation::spawn ||
+                                  operation == WalkOperation::reset)) view_rack->invalidate_view();
+                update_event_view();
+                if (operation == WalkOperation::walk) observe(walk_world->position,walk_world->height(),dt,true);
+                if (then) then(result);
+            })) return std::nullopt;
+        return 0;
     }
-    nodus_headless_step(root.get(), dt);
-    for (auto* pulse : std::exchange(pulses,{})) *pulse = 0.;
-    receive_inventory();
-    receive_server();
-    receive_live_take();
-    receive_signals();
-    refresh_socketed_boards(0.);
-    if (command.operation == WalkOperation::doors) {
-        receive_learning();
-        receive_curtain_cards();
-        if (panel_order.period) *panel_order.period = 0.;
-        publish_sheet_motion();
-        settle_programmer_target();
-    }
-    if (*op) {
-        *op = 0;
-        return std::nullopt;
-    }
-    ++walk_count;
-    if (view_rack && (action.operation == WalkOperation::place || action.operation == WalkOperation::spawn ||
-                      action.operation == WalkOperation::reset)) view_rack->invalidate_view();
-    if (command.operation!=WalkOperation::doors) update_event_view();
-    if (command.operation == WalkOperation::walk)
-        observe(walk_world->position, walk_world->height(), dt, true);
-    return static_cast<int>(*result);
+    const double dt = command.parameters[0];
+    std::optional<int> moved;
+    if (!post_walk(action,[&moved](int result) { moved = result; })) return std::nullopt;
+    frame(dt);
+    if (then && moved) then(*moved);
+    return moved;
 }
 
 std::shared_ptr<WalkWorld> MapMachine::release_walk() {
@@ -9047,7 +9040,21 @@ bool MapMachine::submit_phong(std::string_view adapter, const std::array<double,
                              std::mutex& scene_access, const std::atomic<uint64_t>& finished, bool wait) {
     if (!compute) throw std::runtime_error("There is no State Tensor Library in this house");
     if (!phong_render_cable_seated()) throw std::runtime_error("The Phong render fiber is unplugged");
-    return compute->submit_phong(adapter,frame,scene_access,finished,wait);
+    if (!compute->submit_phong(adapter,frame,scene_access,finished,wait)) return false;
+    if (!wait) return true;
+    // An offline capture runs ordinary house frames until the worker reports the order done.
+    const auto target = compute->generation();
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
+    while (finished.load(std::memory_order_acquire) < target) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("The Phong worker did not complete the render order");
+        {
+            std::lock_guard lock(scene_access);
+            this->frame(0.);
+        }
+        std::this_thread::yield();
+    }
+    return true;
 }
 
 void MapMachine::store_phong_input(std::uint64_t address, std::span<const std::byte> data) {
@@ -9196,25 +9203,28 @@ std::optional<double> MapMachine::hdr_position(std::string_view action) const {
     return std::nullopt;
 }
 
-void MapMachine::idle(double dt) {
+void MapMachine::idle(double dt) { frame(dt); }
+
+// The house's one tick for this frame. Inputs were posted on edges; replies are drained after it.
+void MapMachine::frame(double dt) {
     feed_learning();
     feed_slime(dt);
     refresh_socketed_boards(dt);
+    feed_curtain_cards(dt);
     feed_tones(dt);
     feed_sheet_motion(dt);
     if (panel_order.period) *panel_order.period = dt;
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
-    if ((compute || blueprint_machine || terrain_canvas || !tones.empty() || !socketed_boards.empty() ||
-         !sheet_motion.empty() || programmer.acquired || panel_order.period) &&
-        !nodus_headless_step(root.get(), dt))
-        throw std::runtime_error("Cannot step the house canvas");
+    if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
     for (auto* pulse : std::exchange(pulses,{})) *pulse = 0.;
+    receive_walk();
     receive_inventory();
     receive_server();
     receive_live_take();
     receive_signals();
     receive_learning();
+    receive_curtain_cards();
     refresh_socketed_boards(0.);
     if (panel_order.period) *panel_order.period = 0.;
     publish_sheet_motion();
@@ -9551,17 +9561,13 @@ std::optional<MapMachine::WalkCrossing> MapMachine::walk_crossing(
 }
 
 void MapMachine::traverse(const Vec& position, double height, double dt, bool already_stepped) {
+    if (*field("step_pending")) return;   // the previous crossing has not run yet
     const auto crossing = walk_crossing(*field("at"),position,height);
-    if (!crossing) {
-        if (!already_stepped) idle(dt);
-        return;
-    }
+    if (!crossing) return;
     *field("target") = crossing->target;
     *field("relationship") = crossing->index;
     *field("outgoing") = crossing->outgoing;
     *field("expected_revision") = *field("revision");
     *field("step_pending") = 1;
-    if (!nodus_headless_step(root.get(), dt) || *field("step_pending"))
-        throw std::runtime_error("The placed map chip did not run its compiled transition");
 }
 } // namespace studio

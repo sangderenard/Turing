@@ -1591,11 +1591,11 @@ std::optional<MapConsoleAction> MapMonitor::aimed_action(const Vec& eye, const V
     return std::nullopt;
 }
 
-int Scene::send(WalkCommand command,bool route_receiver) {
+int Scene::send(WalkCommand command,bool route_receiver,std::function<void(int)> then) {
     if (!local_walk) {
         const auto previous = walking().position;
         try {
-            if (const auto result = map_machine->walk(command,route_receiver)) {
+            if (const auto result = map_machine->walk(command,route_receiver,then)) {
                 const auto& walk = walking();
                 if (std::all_of(walk.position.begin(),walk.position.end(),[](double value) { return std::isfinite(value); }) &&
                     std::isfinite(walk.yaw) && std::isfinite(walk.pitch)) {
@@ -1618,6 +1618,7 @@ int Scene::send(WalkCommand command,bool route_receiver) {
         walk_recovery = true;
     }
     const int result = local_walk->apply(command);
+    if (then) then(result);
     if (map_machine && !walk_recovery && command.operation == WalkOperation::walk)
         map_machine->observe(local_walk->position, local_walk->height(), command.parameters[0]);
     return result;
@@ -1650,9 +1651,13 @@ void Scene::look(double x, double y) {
 
 Vec Scene::heading() const { return walking().heading(); }
 
-const Door* Scene::use() {
-    const int index = send({WalkOperation::use});
-    return index < 0 ? nullptr : &walking().doors.at(static_cast<std::size_t>(index));
+void Scene::use() { send({WalkOperation::use}); }
+
+const Door* Scene::use_and_wait() {
+    std::optional<int> index;
+    send({WalkOperation::use},true,[&index](int result) { index = result; });
+    if (!index) move_doors(1./120.);
+    return !index || *index < 0 ? nullptr : &walking().doors.at(static_cast<std::size_t>(*index));
 }
 
 bool Scene::move_doors(double dt) {

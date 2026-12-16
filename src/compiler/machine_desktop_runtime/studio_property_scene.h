@@ -364,7 +364,8 @@ struct Scene {
     void reset();
     void look(double x, double y);
     Vec heading() const;
-    const Door* use();
+    void use();                     // posted; the door, if any, is used in the next frame tick
+    const Door* use_and_wait();     // verification: post, run one frame, return the used door
     bool move_doors(double dt);
     void walk(double dt, double forward, double strafe, bool sprint, bool jump,
               WalkStance stance = WalkStance::standing);
@@ -880,7 +881,7 @@ private:
     bool dispatch_control(const FaceControl& control, int steps);
     void sync_inventory_poses();
     std::uint64_t inventory_output_revision{};
-    int send(WalkCommand command,bool route_receiver=true);
+    int send(WalkCommand command,bool route_receiver=true,std::function<void(int)> then={});
     std::shared_ptr<WalkWorld> local_walk = std::make_shared<WalkWorld>();
 };
 } // namespace studio
