@@ -1180,9 +1180,22 @@ def _normalize_chained_comparisons(
     is a fresh module-unique name.  Order, the single evaluation, the
     short-circuit (``b`` never runs after a false first comparison), the
     raise point and any guarding ``and`` are all Python's.  The walrus
-    hoister leaves a ``NamedExpr`` inside ``and`` where it is.  A chain in
-    a comprehension or a class body keeps the refusal: there a walrus binds
-    in another scope or is not allowed.
+    hoister leaves a ``NamedExpr`` inside ``and`` where it is.
+
+    Program: ``all(0 <= callee_output_index(slot) < len(callee_outputs)
+    for slot in declared_slots)`` (``ssa_llvm_backend.py`` 5075, and the
+    filtered dict comprehension at 5449; corpus c979).  Wrong record: every
+    chain with a bound middle inside a comprehension was refused, so a
+    program whose closure reaches the LLVM backend stopped at source
+    normalisation.  Rule: Python allows the same walrus in a comprehension's
+    element and conditions, and binds its target in the scope that encloses
+    the comprehension (PEP 572).  The name is fresh and module-unique and
+    both of its occurrences sit in the one conjunction, so the chain is
+    spelled exactly as it is outside a comprehension.  Python forbids that
+    walrus in two places, and those keep the refusal: a comprehension's
+    iterable expression (with every lambda and comprehension nested in it),
+    and a comprehension whose enclosing scope is a class body.  A chain directly in a class body keeps it too: there the
+    walrus would add an attribute to the class.
     """
 
     receipts: list[dict[str, Any]] = []
@@ -1202,11 +1215,17 @@ def _normalize_chained_comparisons(
     comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
     class Rewriter(ast.NodeTransformer):
-        # Enclosing scope kinds, innermost last: a walrus may bind only when
-        # the innermost one is a function, a lambda or the module.
+        # Enclosing scope kinds, innermost last, and how many comprehension
+        # iterable expressions enclose the node being visited.  A walrus may
+        # bind in a function, a lambda or the module, and in a
+        # comprehension's element or condition when the scope enclosing the
+        # comprehensions is one of those.  Python carries the iterable
+        # restriction into every scope nested in the iterable (a lambda, an
+        # inner comprehension), so the count is not reset per scope.
         def __init__(self):
             super().__init__()
             self.scopes: list[type] = [ast.Module]
+            self.iterables = 0
 
         def _scoped(self, node):
             self.scopes.append(type(node))
@@ -1220,23 +1239,48 @@ def _normalize_chained_comparisons(
         visit_ListComp = visit_SetComp = _scoped  # noqa: N815
         visit_DictComp = visit_GeneratorExp = _scoped  # noqa: N815
 
+        def visit_comprehension(self, node):  # noqa: N802
+            node.target = self.visit(node.target)
+            self.iterables += 1
+            try:
+                node.iter = self.visit(node.iter)
+            finally:
+                self.iterables -= 1
+            node.ifs = [self.visit(condition) for condition in node.ifs]
+            return node
+
+        def _walrus_refusal(self) -> str | None:
+            """Why Python would not take a walrus here, or None."""
+
+            if self.scopes[-1] is ast.ClassDef:
+                return "a class body, where binding it once would add a class attribute"
+            if self.iterables:
+                return ("a comprehension iterable expression, where Python "
+                        "allows no binding")
+            if self.scopes[-1] not in comprehensions:
+                return None
+            enclosing = next(
+                scope for scope in reversed(self.scopes)
+                if scope not in comprehensions)
+            if enclosing is ast.ClassDef:
+                return ("a comprehension in a class body, where Python "
+                        "allows no binding")
+            return None
+
         def visit_Compare(self, node):  # noqa: N802
             node = self.generic_visit(node)
             if len(node.ops) <= 1:
                 return node
             middles = node.comparators[:-1]
             bound = [not _reevaluable_operand(middle, rebound) for middle in middles]
-            if any(bound) and (
-                self.scopes[-1] is ast.ClassDef
-                or self.scopes[-1] in comprehensions
-            ):
+            refusal = self._walrus_refusal() if any(bound) else None
+            if refusal is not None:
                 impure = middles[bound.index(True)]
                 raise ValueError(
                     "chained comparison at line "
                     f"{getattr(node, 'lineno', '?')} has a middle operand "
-                    f"with effects ({ast.unparse(impure)!r}) inside a "
-                    "comprehension or class body, where binding it once "
-                    "would bind in another scope"
+                    f"with effects ({ast.unparse(impure)!r}) inside "
+                    f"{refusal}"
                 )
             operands = [node.left, *node.comparators]
             # Operand i+1 is middle i. A bound middle is spelled as the

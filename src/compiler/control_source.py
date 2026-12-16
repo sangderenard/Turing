@@ -4695,7 +4695,19 @@ def overlay_scheduled_control(
                 positions[region] for region in controlled_sets[item]
             ),
         ):
-            child_regions = controlled_sets[child]
+            # Program: ``for step in range(n): for k in range(6 if step < n -
+            # settle else 16): ...`` (corpus c981; engine_toy drape_cable).
+            # Wrong record: the conditional sits in the inner loop's ``iter``
+            # slot, so the inner loop's nested root is ``(conditional, loop)``
+            # and holds the conditional's region 0 beside the loop's own
+            # region 1.  The outer loop embedded that root over region 1 only
+            # and kept its own marker for region 0: one region with two
+            # sequential owners.  Rule: as in the authored-arm insertion
+            # above, a region the embedded control holds is that control's, so
+            # its marker leaves the parent's flat body.
+            child_root = nested_root(child, visiting | {index})
+            child_regions = controlled_sets[child] | frozenset(
+                _markers_within(child_root))
             scope_paths = _marker_scope_paths(root, child_regions)
             distinct_scopes = sorted(set(scope_paths.values()))
             if len(distinct_scopes) > 1:
@@ -4722,11 +4734,7 @@ def overlay_scheduled_control(
                     region_indices=child_regions,
                     scopes=by_scope,
                 )
-            root, consumed = embed(
-                root,
-                nested_root(child, visiting | {index}),
-                controlled_sets[child],
-            )
+            root, consumed = embed(root, child_root, child_regions)
             if not consumed:
                 raise ValueError(
                     "nested control regions are absent from parent body: "

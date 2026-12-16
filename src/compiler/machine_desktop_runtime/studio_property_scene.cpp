@@ -1208,9 +1208,31 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         }
         map_machine->set_light_catalog(sources);
         map_machine->boot(folder);
+        if (map_machine->blueprint() &&
+            (!projection || projection->width < 1 || projection->height < 1 || projection->controls.size() < 4))
+            throw std::runtime_error("Incomplete Blueprint projector panel");
+    }
+    // The load completes the frame the property has arrived: here, from the file, or on the frame the
+    // house's own tick delivers it over the Blueprint fiber (receive_property, from the shell's frame loop).
+    pending_load = std::make_unique<PendingLoad>(PendingLoad{eye, target, authored_eye, std::move(lamps), dll, entry,
+                                                             standalone_still});
+    receive_property();
+}
+
+bool Scene::receive_property() {
+    if (!pending_load) return true;
+    if (map_machine && !map_machine->property_received()) return false;
+    const auto load = std::move(pending_load);
+    complete_load(*load);
+    return true;
+}
+
+void Scene::complete_load(PendingLoad& load) {
+    auto& state = *local_walk;
+    auto& [eye, target, authored_eye, lamps, dll, entry, standalone_still] = load;
+    std::string line;
+    if (map_machine) {
         if (auto* blueprint = map_machine->blueprint()) {
-            if (!projection || projection->width < 1 || projection->height < 1 || projection->controls.size() < 4)
-                throw std::runtime_error("Incomplete Blueprint projector panel");
             fiber_geometry = std::make_shared<const std::vector<float>>(blueprint->take_geometry());
             map_machine->attach_hal_geometry(fiber_geometry);
             fiber_slide = blueprint->take_slide();
