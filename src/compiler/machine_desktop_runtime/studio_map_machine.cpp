@@ -1450,7 +1450,8 @@ public:
     std::map<int64_t,std::tuple<std::string,int64_t,int64_t>> in_flight;
     std::map<std::tuple<std::string,int64_t,int64_t>,RestOrder> known;
 
-    void verify(std::ostream& receipt) {
+    // `frame` is the house's own tick for one frame; the replies arrive on it.
+    void verify(std::ostream& receipt, const std::function<void()>& frame) {
         std::vector<std::pair<const Card*,RestOrder>> expected;
         std::size_t route{};
         for (const auto& [_,card] : cards) {
@@ -1460,7 +1461,7 @@ public:
             expected.push_back({&card,{id,dest.local,dest.actions}});
         }
         for (int turn=0; turn<24 && !expected.empty(); ++turn) {
-            step();
+            frame();
             std::erase_if(expected,[&](const auto& item) {
                 const auto answer = receive(*item.first);
                 if (answer && *answer != item.second) throw std::runtime_error("Wrong RestRoute reply on Ethernet card");
@@ -1506,9 +1507,6 @@ private:
             return std::nullopt;
         if (bytes != sizeof(answer)) throw std::runtime_error("Invalid Ethernet route reply size");
         return answer;
-    }
-    void step() {
-        if (!nodus_headless_step(canvas,1./120.)) throw std::runtime_error("Cannot step the coax RestRoute canvas");
     }
 };
 
@@ -2093,7 +2091,8 @@ class ComputeRack {
 public:
     void record(const std::string& key, std::istream& row);
     void boot(NodusHeadlessGraph* parent, const std::filesystem::path& folder, BlueprintMachine::Endpoint& endpoint);
-    void verify(NodusHeadlessGraph* root, std::ostream& receipt);
+    // `frame` runs the house's own tick for one frame of dt seconds; the checks read the replies after it.
+    void verify(const std::function<void(double)>& frame, std::ostream& receipt);
     MapMachine::PhongJobFactory phong_worker;
     std::function<std::unique_ptr<StudioStillJob>()> still_source;
     int phong_cable() const;
@@ -2828,7 +2827,7 @@ HdrOutput ComputeRack::hdr_frame(NodusHeadlessGraph* root, const std::vector<flo
     return {measured,std::exp2(ev)/std::max(measured,1.)};
 }
 
-void ComputeRack::verify(NodusHeadlessGraph* root, std::ostream& receipt) {
+void ComputeRack::verify(const std::function<void(double)>& frame, std::ostream& receipt) {
     receipt << "Laboratory compute rack " << placement << ", placed boards " << boards.size()
             << (order_ports ? ", optical tensor FIFOs " : ", direct tensor FIFO cables ")
             << links.size()+bool(phong_work) << '\n';
@@ -2842,11 +2841,7 @@ void ComputeRack::verify(NodusHeadlessGraph* root, std::ostream& receipt) {
         lanes[1] = 1.;
         if (!nodus_headless_canvas_port_publish(canvas,"light_automation",lanes.data(),sizeof(lanes)))
             throw std::runtime_error("Light Controls automation input refused a valid channel");
-        for (int tick=0; tick<12; ++tick) {
-            panel.simulation_dt = 1./120.;
-            if (!nodus_headless_step(root,1./120.)) throw std::runtime_error("Cannot step Light Controls automation");
-        }
-        for (int tick=0; tick<3; ++tick) nodus_headless_step(root,1./120.);
+        for (int tick=0; tick<15; ++tick) frame(1./120.);
         if (position[slot] <= initial || position[slot] >= 1. ||
             std::abs(light_board->settings()[slot]-panel.value(slot)) > 1e-9)
             throw std::runtime_error("The compiled motor did not send its slewed position over Light's DB-25");
@@ -2956,7 +2951,7 @@ void ComputeRack::verify(NodusHeadlessGraph* root, std::ostream& receipt) {
     const uint64_t jobs = (spring ? 1+gpu_targets.size() : 0) + (ray_bvh ? 1 : 0);
     Library::CycleCounts counts;
     for (int i = 0; i < 2400; ++i) {
-        if (!nodus_headless_step(root, 1. / 60.)) throw std::runtime_error("Cannot step the compute rack canvas");
+        frame(1. / 60.);
         counts = session->library().cycle_counts();
         if (counts.completed == jobs) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -5410,12 +5405,11 @@ std::string MapMachine::await_server_for_verification(const std::function<void(R
     return **reply;
 }
 
+// Verification advances the Fabricator's job clock by dt: the period is its input for the house's next frame tick.
 void MapMachine::step_fabricator_for_verification(double dt) {
     if (!panel_order.period) throw std::runtime_error("The placed Fabricator has no job clock");
-    *panel_order.period = dt;
-    const bool stepped = nodus_headless_step(panel_order.graph,dt);
-    *panel_order.period = 0.;
-    if (!stepped) throw std::runtime_error("Cannot step the placed Fabricator Server");
+    fabricator_advance = dt;
+    frame(1./120.);
 }
 
 bool MapMachine::programmer_owner(std::string_view owner) const {
@@ -7722,10 +7716,10 @@ std::optional<MapMachine::SheetStatus> MapMachine::sheet_status(std::string_view
                        card->field<uint8_t>("hold","uint8")[0] != 0,source,stage,job.label,job.name};
 }
 
+// Verification advances the sheet motion cards by dt: their elapsed time is their input for the house's next frame tick.
 void MapMachine::step_sheet_for_verification(double dt) {
-    feed_sheet_motion(dt);
-    if (!nodus_headless_step(root.get(),0.)) throw std::runtime_error("Cannot clock the placed sheet motion cards");
-    publish_sheet_motion();
+    sheet_advance = dt;
+    frame(1./120.);
 }
 
 void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
@@ -7928,23 +7922,35 @@ void MapMachine::boot(const std::filesystem::path& folder) {
                 view_rack->wire_room_proximity(room_timing_->clock_owner,board_port(room_timing_->clock_row,2),names);
             }
         }
-        // Loading: the house clock runs until the Blueprint fiber has delivered the property to Walk / Collide.
-        for (int tick = 0; !blueprint_machine->delivered(); ++tick)
-            if (tick >= 4000 || !nodus_headless_step(root.get(), 1./120.))
-                throw std::runtime_error("Walk / Collide did not receive the Blueprint map, geometry and slide");
-        if (blueprint_machine->map_identity() != blueprint_map)
-            throw std::runtime_error("Blueprint fiber is serving a different map from the Walk / Collide topology");
-        occupant_spawns.clear();
-        for (const auto& actor : blueprint_machine->spawns()) {
-            occupant_spawns.push_back({actor.identity, actor.room, actor.eye, actor.local});
-            if (actor.local) spawn = actor.room;
-        }
+        // Boot only wires. The map, geometry and slide cross the Blueprint fiber on the
+        // house's own frame ticks; frame() accepts them the frame they have arrived.
     }
     if (!resident_rack.resident_board.empty()) boot_resident_rack(house,walk_endpoint.holder,walk_endpoint.row,folder);
     if (!hal.board.empty()) boot_hal(house);
     if (video_matrix_ && video_matrix_->sources() > VideoMatrix::map_console_feed)
         BlueprintMachine::wire_map_console(house,walk_endpoint,compute_endpoint,matrix_endpoint,*video_matrix_);
     reset();
+    if (!blueprint_machine) seed_occupants();
+}
+
+bool MapMachine::property_received() const { return !blueprint_machine || blueprint_received; }
+
+// The frame the Blueprint fiber has delivered the property: its map, spawn points and occupants.
+void MapMachine::receive_blueprint() {
+    if (property_received() || !blueprint_machine->delivered()) return;
+    if (blueprint_machine->map_identity() != blueprint_map)
+        throw std::runtime_error("Blueprint fiber is serving a different map from the Walk / Collide topology");
+    occupant_spawns.clear();
+    for (const auto& actor : blueprint_machine->spawns()) {
+        occupant_spawns.push_back({actor.identity, actor.room, actor.eye, actor.local});
+        if (actor.local) spawn = actor.room;
+    }
+    blueprint_received = true;
+    reset();
+    seed_occupants();
+}
+
+void MapMachine::seed_occupants() {
     if (occupant_capacity) {
         if (identity_bytes < 2 || occupant_spawns.size() > occupant_capacity || monitor_floors < 1 ||
             panel_tool != "nodus.studio.map_console")
@@ -7965,7 +7971,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         *field("occupant_selected") = local;
         *field("monitor_floor") = -1;
         *field("monitor_floors") = monitor_floors;
-        panel_registered = registry.register_tool({panel_tool, "Map console controls", ToolCaps::None, {}, [local] {
+        panel_registered = tool_registry_global().register_tool({panel_tool, "Map console controls", ToolCaps::None, {}, [local] {
             return std::unique_ptr<ITool, std::function<void(ITool*)>>(
                 new MapConsoleTool(local), [](ITool* firmware) { delete firmware; });
         }});
@@ -9007,8 +9013,8 @@ void MapMachine::verify_compute(std::ostream& receipt) {
         receipt << "Placed programmer " << programmer.board << " owns LINK " << programmer.port
                 << " with its Turing compile host attached.\n";
     }
-    if (compute) compute->verify(root.get(), receipt);
-    if (rest_route) rest_route->verify(receipt);
+    if (compute) compute->verify([this](double dt) { frame(dt); }, receipt);
+    if (rest_route) rest_route->verify(receipt, [this] { frame(1./120.); });
     if (compute && compute->light()) {
         if (!light_control("link",0)) throw std::runtime_error("Light could not send its RJ45 route order");
         const auto* light = compute->light();
@@ -9206,14 +9212,20 @@ void MapMachine::idle(double dt) { frame(dt); }
 
 // The house's one tick for this frame. Inputs were posted on edges; replies are drained after it.
 void MapMachine::frame(double dt) {
+    if (!property_received()) {
+        // The property is still crossing the Blueprint fiber. The house runs its tick; nothing reads it yet.
+        if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
+        receive_blueprint();
+        return;
+    }
     feed_learning();
     feed_slime(dt);
     refresh_socketed_boards(dt);
     feed_curtain_cards(dt);
     feed_tones(dt);
-    feed_sheet_motion(dt);
+    feed_sheet_motion(std::exchange(sheet_advance,std::nullopt).value_or(dt));
     feed_edit();
-    if (panel_order.period) *panel_order.period = dt;
+    if (panel_order.period) *panel_order.period = std::exchange(fabricator_advance,std::nullopt).value_or(dt);
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
     if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");

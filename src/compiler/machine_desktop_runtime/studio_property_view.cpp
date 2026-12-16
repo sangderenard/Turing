@@ -4722,7 +4722,7 @@ int verify(Window& window, Scene& scene, Renderer& renderer, const std::filesyst
             << scene.monitor->levels.size() << ", Player marker follows active navigation pose\n";
     if (scene.map_machine) scene.map_machine->verify_compute(out);
     out << resident_report.str();
-    if (map && map->blueprint()) map->blueprint()->verify(out);
+    if (map && map->blueprint()) map->blueprint()->verify(out, [&] { map->idle(1./120.); });
     if (verified_wall) out << "Ceiling projector, DVI-D 1920x1080 frames, Map and Reference, wall control and depth occlusion verified\n";
     if (verified_light_panel)
         out << "Shared faceplate regions: Blueprint Desk Light reference; local Rate, Hold and Link reached the Light board; "
@@ -14270,6 +14270,16 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
         },!hdr.still_input.empty());
         resident = &scene;
         window.emplace(!receipt.empty() || !hdr.output.empty());
+        // The property crosses the house's Blueprint fiber on the house's own frame ticks. The shell
+        // presents a frame, runs the house's one tick for it, and finishes loading the frame it arrives.
+        for (std::size_t frame = 0; !scene.receive_property(); ++frame) {
+            for (SDL_Event e; SDL_PollEvent(&e);) if (e.type == SDL_EVENT_QUIT) return 0;
+            glClearColor(0.f,0.f,0.f,1.f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            SDL_GL_SwapWindow(window->window);
+            if (frame >= 4000) throw std::runtime_error("Walk / Collide did not receive the Blueprint map, geometry and slide");
+            scene.map_machine->idle(1./120.);
+        }
         if (scene.map_machine && scene.map_machine->phong_worker_connected()) worker.attach(*window,scene);
         const auto* verify_press=receipt.empty()?nullptr:std::getenv("NODUS_VERIFY_WALL_PRESS");
         const bool commissioning=!receipt.empty() && std::getenv("NODUS_VERIFY_COMMISSION_AQUARIUM");
