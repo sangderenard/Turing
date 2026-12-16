@@ -1,4 +1,5 @@
 #pragma once
+#include <numbers>
 
 #include "studio_terrain.h"
 
@@ -87,6 +88,14 @@ struct Curtain {
     int open_frame{}, close_frame{};
     double fps{}, frame{};
     bool target_open{};
+    // A dial-driven track (the studio divider): its owner names the dimmers
+    // that drive it, `amounts` is each opening frame's baked fold amount, and
+    // `dial_frame` the baked frame nearest the dial's level.
+    std::string dial_owner;
+    std::vector<double> amounts;
+    double level{};
+    std::optional<int> dial_frame;
+    void set_level(double value);
     std::optional<std::size_t> socket;
     std::vector<double> configuration, rails, positions;
     std::vector<std::uint32_t> faces;
@@ -109,7 +118,7 @@ struct Collider {
 
 using PhysicsLaw = void (*)(const double*, double*);
 
-enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn };
+enum class WalkOperation : std::int64_t { reset = 1, look, use, doors, walk, stop, place, open_door, spawn, dial };
 enum class WalkStance { standing, bend, crouch };
 struct WalkCommand {
     WalkOperation operation;
@@ -226,7 +235,7 @@ struct RackBinder {
     struct Finding { std::string owner, part, issue; };
     struct Machine { std::string identity, label; };
     std::string rack;
-    std::string title;
+    std::string title, front_image;
     int pose{};
     Vec center, right, up, normal;
     Point2 half;
@@ -283,6 +292,7 @@ struct InventoryPart {
     std::vector<HarnessVariant> harness_variants;
     bool chassis{}, cover{}, rear_board{}, plate_mount{};
     std::optional<CaseBooklet> booklet;
+    std::string open_schedule;
     bool output_bin{}, output_item{}, workpiece{};
     bool office_parcel{};
     bool print_template{};
@@ -307,6 +317,7 @@ using PanelOffsets = std::map<std::string,Point2>;
 struct OfficeStock {
     struct Entry { std::size_t chassis{}; std::string key,description,typical,location; };
     Vec catalogue;
+    std::optional<Vec> computer;
     std::size_t mail{};
     std::vector<Entry> entries;
     int last_delivery{};
@@ -347,13 +358,18 @@ struct Scene {
     explicit Scene(const std::filesystem::path& path, bool safety = false,
                    const std::function<void(MapMachine&)>& configure = {}, bool standalone_still = false);
     ~Scene();
+    // A property the house's Blueprint fiber delivers arrives on the house's own frame ticks. The load
+    // completes in receive_property() the frame it has arrived; until it returns true the scene is not
+    // loaded, and only the shell's frame loop (one house tick, then receive_property) may use it.
+    bool receive_property();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
 
     void reset();
     void look(double x, double y);
     Vec heading() const;
-    const Door* use();
+    void use();                     // posted; the door, if any, is used in the next frame tick
+    const Door* use_and_wait();     // verification: post, run one frame, return the used door
     bool move_doors(double dt);
     void walk(double dt, double forward, double strafe, bool sprint, bool jump,
               WalkStance stance = WalkStance::standing);
@@ -437,14 +453,21 @@ struct Scene {
             std::array<double,4> lawn{};
             Vec low{}, high{};
             std::vector<Member> members;
+            // Where the wall was last released: metres from its baked plane along +axis (the card's distance × sign),
+            // with the heaved soil and the soil face its ground tiles show (zero when they show none).
+            double committed{}, heave{}, frontier{};
         };
         std::array<std::string,6> command;
         std::vector<Target> targets;
         std::vector<int> tiles;
         std::unique_ptr<SDL_Process,decltype(&SDL_DestroyProcess)> process{nullptr,SDL_DestroyProcess};
         const Target* active{};
-        double distance{}, grade{};
+        const Target* heaved{};                        // the wall whose raised ground the shared tiles show
+        double distance{}, heave{}, frontier{};        // the held wall now, as Target::committed counts it
+        double grade{};
         int direction{};
+        std::optional<std::array<double,11>> asked;   // the work on the Room edit card, until it answers
+        double elapsed{};                              // press time since the card was last asked
         Uint64 requested_at{};
         std::string response, feedback;
         std::filesystem::path ready;
@@ -456,8 +479,14 @@ struct Scene {
     bool edit_wall_opening(bool remove, const std::filesystem::path& editions);
     bool queue_property_edit(const WallPress::Target* wall, std::string_view packet,
                              std::string_view status, const std::filesystem::path& editions);
-    bool step_wall_press(double dt, int direction, const std::filesystem::path& editions);
-    void preview_wall_press(double distance, const std::vector<Mat>& tiles);
+    bool step_wall_press(double dt, int direction);
+    void preview_wall_press(double distance, double heave=0., double frontier=0.);
+    void pose_wall_press(const WallPress::Target& wall, double distance, double heave, double frontier,
+                         WalkWorld* initial=nullptr);
+    void cancel_wall_press();
+    bool settle_wall_heave();
+    bool save_wall_press() const;
+    void restore_wall_press(WalkWorld& world);
     struct GameIo {
         struct Receiver { int pose{}; Vec at{}; };
         Vec position;
@@ -491,6 +520,7 @@ struct Scene {
         Vec jet_origin{}, shutoff{}, program{};
         std::optional<Vec> clock_contact;
         std::string clock_source;
+        std::optional<double> room_seconds;   // the pond room clock at the last step
         double length{}, initial{}, capacity{}, area{}, angle{};
         double liters{}, flow{}, phase{}, elapsed{}, save_elapsed{};
         double fill_length{}, fill_low{}, fill_high{}, fill_flow{};
@@ -504,9 +534,15 @@ struct Scene {
     void restore_pond_settings();
     void restore_pond(WalkWorld& world);
     struct PondTerrain {
+        using Address=std::array<int,3>;
+        static constexpr std::size_t absent=std::size_t(-1);
+        static constexpr std::array<Address,6> directions{{
+            {0,-1,0},{-1,0,0},{1,0,0},{0,0,-1},{0,0,1},{0,1,0}}};
         struct Cell {
             int soil_pose{}, water_pose{};
             double mass{1.}, height{1.}, pore{}, standing{};
+            Address at{};
+            std::size_t region{};
         };
         struct Law {
             std::string library, entry;
@@ -521,11 +557,62 @@ struct Scene {
             std::array<std::array<Vec,2>,2> clearance{};
             Vec anchor{}, approach{};
             int hatch_pose{};
+            struct Stack {
+                double radius{},height{},tank{},depth{},collar{},piston{},stroke{},aperture{},seal{},grate{};
+                std::array<int,5> poses{};
+                std::array<Vec,2> controls{};
+                double lock_l{},tank_l{},extension{},target{};
+                double area() const { return std::numbers::pi*tank*tank; }
+                double displacement() const { return std::numbers::pi*piston*piston*extension; }
+                double capacity() const { return 1000.*area()*depth; }
+            };
+            std::optional<Stack> stack;
             bool intersects(const Vec& center,double half) const;
         };
+        struct Quadrant { std::string key; std::size_t x{},z{},size{}; };
+        std::vector<Quadrant> quadrants;
+        struct Slab { int pose{}; bool grass{}; Vec center{},half{}; };
+        std::vector<Slab> slabs;
+        std::vector<std::array<int,2>> pieces;
+        std::map<std::pair<int,int>,int> cuts;
+        struct Shore {
+            std::size_t item{};
+            std::array<int,3> poses{};
+            Address foot{}; // first bearing cell underneath the posts
+            int span{-1}; // X or Z, -1 while uninstalled
+            Address other() const { auto at=foot; ++at[span]; return at; }
+        };
+        std::vector<Shore> shores;
+        bool bearing(const Shore& frame) const;
+        bool supported(const Address& at) const;
+        std::array<Mat,3> timber_poses(const Shore& frame) const;
         TerrainGeometry geometry;
         std::vector<Cell> cells;
-        std::array<Law,2> laws;
+        // Region zero is the original survey. Further regions are aligned to its
+        // quadtree leaves and stack vertically in bands of the survey's depth.
+        struct Region {
+            Address base{};
+            std::size_t first{};
+            TerrainGeometry packet{};
+            bool dirty{true};
+        };
+        std::vector<Region> regions;
+        std::map<Address,std::size_t> leaves;
+        std::size_t publish_cursor{},water_cursor{},soil_cursor{};
+        std::set<std::size_t> frontier,displayed;
+        std::vector<std::array<int,2>> free_poses;
+        Vec last_focus{};
+        bool clipped{},grade_clipped{};
+        Vec grade_focus{};
+        Address leaf_base(Address at) const;
+        std::size_t find(Address at) const;
+        std::size_t ensure(Address at);
+        std::size_t neighbor(std::size_t i,int face) const;
+        void expose(std::size_t i);
+        void initialize_survey();
+        void mark(std::size_t i);
+        bool sealed(std::size_t i) const;
+        std::array<Law,3> laws;
         int floor_pose{}, spill_steps{};
         Vec center{};
         std::optional<Vec> spill_control;
@@ -533,21 +620,52 @@ struct Scene {
         std::array<TerrainClock,2> clocks;
         std::optional<Aquarium> aquarium;
         double intake_radius{}, porosity{}, strength{}, spoil{}, damage{}, shell_damage{};
+        double structural_elapsed{};
+        std::optional<double> ground_utilization,shell_utilization;
         bool open{}, pending{true};
         std::size_t index(std::size_t x,std::size_t y,std::size_t z) const;
         Vec cell_center(std::size_t index) const;
     };
     std::optional<PondTerrain> pond_terrain;
     std::array<std::string,2> pond_structure_cards;
+    struct RoomProposal {
+        struct Piece { std::string kind; Vec center{},half{}; };
+        struct Job { std::string label,material; int quantity{}; std::string stock; };
+        std::string key,label;
+        Vec colour{},low{},high{},offset{};
+        std::vector<Piece> pieces;
+        std::vector<Job> jobs;
+        bool published{};
+    };
+    std::vector<RoomProposal> proposals;
+    std::string planner_board;
+    Vec planner_key{};
+    bool aimed_planner() const;
+    bool proposal_status(const RoomProposal&,std::array<double,4>&);
+    bool plan_room(RoomProposal&,int x,int z,bool toggle);
+    bool room_stock(RoomProposal&,bool give_back);
+    bool stock_ghost();
+    std::vector<std::size_t> proposal_soil(const RoomProposal&) const;
     bool dig_pond_terrain();
+    bool dig_grade();
+    void refresh_terrain(WalkWorld* initial=nullptr);
+    bool publish_regions();
+    bool layout_grade(WalkWorld* initial=nullptr,bool validate=false);
     bool build_pond_aquarium(const std::filesystem::path& editions);
     std::map<std::string,Vec> learning_controls;
+    struct Indicator { std::string key; int slot{}; };
+    std::map<size_t,Indicator> hal_indicators;
+    std::map<size_t,std::string> transfer_throws;
+    bool shop_projecting{},shop_reverse{},shop_clamp{},shop_glue{},shop_baked{};
+    std::string shop_status() const;
     std::string_view aimed_learning() const;
     bool use_learning();
     bool use_pond_timing();
     void load_pond_terrain(WalkWorld& world);
     bool save_pond_terrain() const;
     bool step_pond_terrain(double elapsed);
+    bool step_airlock(double dt);
+    void update_airlock(WalkWorld* initial=nullptr);
     void update_pond_cell(std::size_t index,WalkWorld* initial=nullptr);
     struct Excavation {
         struct Cell {
@@ -586,6 +704,10 @@ struct Scene {
     bool target_placement_item();
     void rotate_placement(int axis,double radians);
     bool confirm_placement();
+    // An action that asked the Room edit card and waits for the house tick to run it.
+    std::function<bool()> card_retry;
+    bool card_pending() const { return bool(card_retry); }
+    bool retry_card_action();
     void load_portable_items();
     bool save_portable_items() const;
     struct ShopWork {
@@ -616,10 +738,18 @@ struct Scene {
     std::optional<std::size_t> aimed_inventory_part() const;
     bool aimed_fabricator_output() const;
     bool aimed_office_catalogue() const;
+    bool aimed_office_computer() const;
+    bool aimed_office_tower() const;
+    std::optional<Vec> office_tower;
+    struct TimingCrystal { std::string board, reference, frequency; };
+    std::vector<TimingCrystal> timing_crystals;
     std::optional<std::size_t> aimed_stock_rack() const;
-    std::string order_office_part(std::string_view key, int quantity);
-    std::string load_office_parcel(const OfficeStock::Entry& stock);
+    // Fabricator Server requests are asynchronous: `then` runs from a later frame tick with the feedback.
+    void order_office_part(std::string_view key, int quantity, std::function<void(const std::string&)> then);
+    void load_office_parcel(const OfficeStock::Entry& stock, std::function<void(const std::string&)> then);
+    // Posts an "offer" chain that drains the mail tray one reply at a time; office_mail_pending guards it.
     void refresh_office_mail();
+    bool office_mail_pending{};
     bool take_fabricator_output(std::size_t index);
     const InventoryPart::HarnessVariant* active_harness(const InventoryPart& lead) const;
     void refresh_fabricator_pickup();
@@ -627,16 +757,17 @@ struct Scene {
     void refresh_programmed_pickup();
     bool save_inventory_custody() const;
     bool restore_inventory_custody();
-    std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
+    void prepare_panel_order(std::string_view machine, const PanelOffsets& offsets,
+                             std::function<void(const std::string&)> then);
     bool use_inventory_part(bool precise = false);
     bool place_inventory_part();
     bool edit_garden_soil(int layers);
     bool aimed_workbench() const;
     bool aimed_notebook() const;
     int aimed_fabricator_terminal() const;
-    std::string print_mesh(std::string_view source,std::string_view key);
+    void print_mesh(std::string_view source,std::string_view key,std::function<void(const std::string&)> then);
     std::string list_paper_sheets(std::size_t page) const;
-    std::string print_paper_sheet(std::size_t number);
+    void print_paper_sheet(std::size_t number,std::function<void(const std::string&)> then);
     const Door* paper_service_door() const;
     bool service_paper_printer();
     bool aimed_panel_sketchbook() const;
@@ -693,7 +824,7 @@ struct Scene {
         std::size_t recipe{};
         Vec origin{};
         double yaw{};
-        bool clamped{}, glued{};
+        bool clamped{}, glued{}, reverse_skins{};
         std::string adhesive;
         double clamp_pressure_pa{}, cure_seconds{};
         std::size_t tool{};
@@ -705,6 +836,8 @@ struct Scene {
     std::optional<ConstructionSite> construction_preview(std::size_t recipe) const;
     bool use_construction(const std::filesystem::path& editions);
     bool cancel_construction();
+    bool use_shoring();
+    void sync_shoring();
     bool save_construction(const std::filesystem::path& destination,bool assembled=false) const;
     void restore_construction();
     std::string paper_output;
@@ -747,15 +880,28 @@ struct Scene {
     std::array<std::optional<MonitorSurface>,2> hdr_monitors;
     int hdr_monitor_material{-1};
     std::optional<WallProjection> wall_projection;
+    std::optional<MonitorSurface> lab_tv;
+    int lab_tv_material{-1};
     std::optional<MonitorSurface> light_profile_screen;
     int light_profile_material{-1};
     std::shared_ptr<const std::vector<float>> fiber_geometry;
     std::vector<uint8_t> fiber_slide;
     std::map<std::string, std::size_t> materials;
     std::size_t vertices{};
+    struct PendingLoad {
+        Vec eye, target;
+        double authored_eye{};
+        std::vector<Light> lamps;
+        std::string dll, entry;
+        bool standalone_still{};
+    };
+    std::unique_ptr<PendingLoad> pending_load;
+    void complete_load(PendingLoad& load);
     std::unique_ptr<MapMachine> map_machine;
 
 private:
+    void post_office_mail_offer();
+    std::string stage_prepared_panel_order(std::string feedback, const PanelOffsets& offsets);
     bool safety{};
     bool resume_walk_board{};
     bool walk_recovery{};
@@ -766,7 +912,7 @@ private:
     bool dispatch_control(const FaceControl& control, int steps);
     void sync_inventory_poses();
     std::uint64_t inventory_output_revision{};
-    int send(WalkCommand command,bool route_receiver=true);
+    int send(WalkCommand command,bool route_receiver=true,std::function<void(int)> then={});
     std::shared_ptr<WalkWorld> local_walk = std::make_shared<WalkWorld>();
 };
 } // namespace studio

@@ -8780,12 +8780,14 @@ def _build_shell_hierarchy_plan(
                             # Only literal floats are float: the literal's
                             # own default width is all the source says.
                             declared_float = "float64"
-                        if declared_float is not None:
-                            dtype = (
-                                "float64"
-                                if operation in {"float", "double"}
-                                else declared_float
-                            )
+                        if operation in {"float", "double"}:
+                            # The cast's own source, whatever the operand
+                            # holds: ``(a > b).float()`` over a bool mask is
+                            # float64 as ``x.float()`` over a float is (see
+                            # the cast rule in ``_tensor_descriptor``).
+                            dtype = "float64"
+                        elif declared_float is not None:
+                            dtype = declared_float
                         elif "int64" in numeric_dtypes:
                             dtype = "int64"
                         elif "int" in numeric_dtypes:
@@ -33081,6 +33083,24 @@ def _tensor_descriptor_rule(
                     result = dict(inherited)
                     if cast_dtype:
                         result["dtype"] = cast_dtype
+                    elif operation in {"float", "double"}:
+                        # Program: ``def root(a, b): return (a > b).float()
+                        # * a`` with rank-2 float64 tensors (engine_toy
+                        # ``drape_relax``: ``inside = ((q > lo).float() * (q <
+                        # hi).float()).min(dim=2)``).  Wrong record: a cast
+                        # that takes no dtype argument kept its operand's
+                        # descriptor whole, so the mask's ``float`` was typed
+                        # ``bool`` and so was all that was computed from it;
+                        # region expansion then found the cast's SSA result
+                        # float64, re-recorded it and withdrew every shape
+                        # derived from it, and the values born meanwhile
+                        # posted no span (refused: "elementwise span input has
+                        # no matching physical span result").  Rule: the
+                        # operation names its element type -- an explicit
+                        # ``float``/``double`` cast is float64 by its own
+                        # source, the rule the region value records already
+                        # apply.
+                        result["dtype"] = "float64"
                     return result
         if operation in {"indexedstore", "index_set", "setitem"}:
             base = next((
@@ -36456,7 +36476,47 @@ def _fold_callsite_structural_values(
             return unresolved
         try:
             if name in {"bool", "int", "float"}:
-                return {"bool": bool, "int": int, "float": float}[name](*values)
+                # Program: ``def root(a): return a.float()`` with ``a`` a
+                # rank-1 float64 AbstractTensor (engine_toy ``drape_relax``
+                # masks, ``(q > lo).float()``).  Wrong record: ``name`` is the
+                # call's spelling, and for a method that is its attribute, so
+                # the tensor method ``float`` was evaluated as the builtin
+                # ``float()`` with no argument: the call node became the
+                # literal 0.0, its receiver edge was cut and the function
+                # lowered to ``Const 0.0; Ret`` with no refusal.  Rule: this
+                # call is the Python builtin only where its
+                # SOURCE_PYTHON_IDENTITY cell says so (the reducer posts that
+                # cell from the resolved callee, never from the spelling); the
+                # cell is then a cause of the folded literal.  A call with no
+                # such cell, or one naming another callable, is not folded
+                # here.
+                from .concordance_declarations import SOURCE_PYTHON_IDENTITY
+
+                identity_row = (data.get("attributes") or {}).get(
+                    "source_python_identity_row"
+                )
+                identity_cell = (
+                    fold_book.latest_ref(
+                        SOURCE_PYTHON_IDENTITY, tuple(identity_row),
+                    )
+                    if isinstance(identity_row, (tuple, list)) else None
+                )
+                identity = (
+                    fold_book.page(SOURCE_PYTHON_IDENTITY).cell(
+                        identity_cell.row, identity_cell.column,
+                    ) if identity_cell is not None else None
+                )
+                if not (
+                    isinstance(identity, tuple) and identity
+                    and identity[0] == "builtins." + name
+                ):
+                    return unresolved
+                folded = {"bool": bool, "int": int, "float": float}[name](*values)
+                concordant_literal_sources[int(node_id)] = tuple(dict.fromkeys((
+                    *concordant_literal_sources.get(int(node_id), ()),
+                    identity_cell,
+                )))
+                return folded
             if name in {"tuple", "list", "set"}:
                 if (data.get("attributes") or {}).get(
                     "materialization_kind"

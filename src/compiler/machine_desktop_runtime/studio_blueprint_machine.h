@@ -1,10 +1,12 @@
 #pragma once
 
+#include <deque>
 #include "studio_property_scene.h"
 #include "nodus_headless_abi.h"
 
 #include <cstdint>
-#include <iosfwd>
+#include <fstream>
+#include <span>
 
 namespace studio {
 struct VideoFrame {
@@ -12,22 +14,72 @@ struct VideoFrame {
     std::uint32_t texture{}, width{}, height{}, feed{};
 };
 
+class VideoRecorder {
+public:
+    static constexpr int frame_rate = 25;
+    explicit VideoRecorder(std::filesystem::path directory);
+    ~VideoRecorder();
+    bool control(std::string_view action,int steps);
+    bool active() const { return raw_.is_open(); }
+    bool encoding() const { return encoder_ != nullptr; }
+    bool due() const { return active() && elapsed_*frame_rate+1.e-8>=frames_; }
+    void advance(double dt) { if (active()) elapsed_+=dt; }
+    void append(VideoFrame frame,std::span<const std::byte> rgba);
+    void poll();
+    const std::filesystem::path& output() const { return output_; }
+    std::size_t frames() const { return frames_; }
+    double codec_position() const { return mjpeg_ ? 1. : 0.; }
+    std::string status() const;
+
+private:
+    bool start();
+    bool stop();
+    void finish(bool wait);
+    std::filesystem::path directory_, take_, output_;
+    std::ofstream raw_;
+    SDL_Process* encoder_{};
+    std::string state_;
+    double elapsed_{};
+    std::size_t frames_{};
+    unsigned width_{}, height_{};
+    bool mjpeg_{};
+};
+
 class VideoMatrix {
 public:
-    static constexpr int map_console_feed = 2;
+    static constexpr int map_console_feed = 2, slime_feed = 3, max_sources = 4;
+    static constexpr int shell_sink = 0, projector_sink = 1, tv_sink = 2;
     ~VideoMatrix();
-    void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,3>& buffers,
-              const std::array<int,3>& holders, const std::array<int,3>& rows, int slots);
+    void boot(NodusHeadlessGraph* canvas, const std::array<NodusHeadlessGraph*,max_sources>& buffers,
+              const std::array<int,max_sources>& holders, const std::array<int,max_sources>& rows,
+              int slots, bool tv = false, bool dt_relay = false);
     bool publish(VideoFrame frame);
     void receive();
     void attach_projector(NodusHeadlessGraph* projector) { projector_ = projector; }
     void attach_map_console(NodusHeadlessGraph* map_console) { map_console_ = map_console; }
     bool map_dvi_seated() const;
     bool seat_map_dvi(bool seated);
+    void attach_slime_dvi(NodusHeadlessGraph* graph, GP_CanvasEdgeDesc edge, NodusHeadlessGraph* producer,
+                          const VideoMatrix& relay);
+    int slime_input_contact() const { return slime_input_contact_; }
+    int output_contact(int sink) const { return output_contacts_.at(sink); }
+    bool slime_dvi_seated() const;
+    bool slime_routed() const { return slime_dvi_seated(); }
+    void attach_vcr(NodusHeadlessGraph* rack,GP_CanvasEdgeDesc source,NodusHeadlessGraph* receiver,
+                    int holder,int row,std::filesystem::path directory);
+    bool seat_vcr_dvi(bool seated);
+    VideoRecorder* recorder() const { return vcr_.get(); }
+    VideoFrame take_vcr_frame();
+    bool seat_slime_dvi(bool seated);
     int selected(int sink) const { return int(*selection_.at(sink)); }
     int sources() const { return sources_; }
     int map_input_contact() const { return map_input_contact_; }
-    int source_positions(int sink) const { return sources_+sink; }
+    int sink_count() const { return sink_count_; }
+    int source_positions(int sink) const { return sources_+(dt_relay_ || sink!=shell_sink); }
+    bool needs_feed(int feed) const;
+    void attach_tv(NodusHeadlessGraph* rack,int matrix_holder,int matrix_row,
+                   NodusHeadlessGraph* receiver,int tv_holder,int tv_row);
+    bool seat_tv_dvi(bool seated);
     bool select(int sink,int steps);
     std::string_view source_label(int sink) const;
     const VideoFrame& output(int sink) const { return outputs_.at(sink); }
@@ -41,13 +93,30 @@ private:
     NodusHeadlessGraph* map_link_{};
     GP_CanvasEdgeDesc map_edge_{};
     int sources_{2};
+    int slime_input_contact_{-1};
+    NodusHeadlessGraph* slime_rack_{};
+    NodusHeadlessGraph* slime_producer_{};
+    const VideoMatrix* slime_relay_{};
+    GP_CanvasEdgeDesc slime_edge_{};
     int map_input_contact_{-1};
-    bool registered_{};
-    std::array<std::int64_t*,2> selection_{};
-    std::array<VideoFrame,3> inputs_{};
-    std::array<VideoFrame,2> outputs_{};
-    std::array<std::uint64_t,2> delivered_{};
-    std::array<int,2> routes_{-1,-1};
+    NodusHeadlessGraph* tv_rack_{}, *tv_{};
+    GP_CanvasEdgeDesc tv_edge_{};
+    bool tv_connected_{};
+    NodusHeadlessGraph* vcr_rack_{}, *vcr_receiver_{};
+    GP_CanvasEdgeDesc vcr_edge_{};
+    bool vcr_connected_{};
+    std::unique_ptr<VideoRecorder> vcr_;
+    VideoFrame vcr_frame_{};
+    std::uint64_t vcr_seen_{};
+    bool registered_{}, dt_relay_{};
+    int sink_count_{2};
+    std::array<int,3> output_contacts_{};
+    std::array<std::int64_t*,3> selection_{};
+    std::array<VideoFrame,max_sources> inputs_{};
+    std::array<VideoFrame,3> outputs_{};
+    std::array<std::uint64_t,3> delivered_{};
+    std::array<int,3> routes_{-1,-1,-1};
+    std::uint64_t slime_published_{}, slime_mixer_connected_after_{};
     friend class BlueprintMachine;
 };
 
@@ -70,6 +139,15 @@ public:
                                     Endpoint projector,VideoMatrix& router);
     static void wire_map_console(NodusHeadlessGraph* house,Endpoint map,Endpoint compute,Endpoint matrix,
                                  VideoMatrix& router);
+    // boot() wires the circuits and returns. It does not step the graph, so the
+    // map packet has not arrived when it returns: the map, the geometry and the
+    // slide cross the fiber on the house's own frame ticks.
+    // delivered() is true once all three have fully arrived. Until then
+    // spawns(), map_identity() and collision() hold whatever the last map
+    // packet delivered (empty before the first), and take_geometry() and
+    // take_slide() return empty. Each of these six throws the transmitter's or
+    // receiver's error once one is set; boot() used to throw it.
+    bool delivered() const;
     const std::vector<Spawn>& spawns() const;
     const std::string& map_identity() const;
     const std::string& collision() const;
@@ -83,7 +161,8 @@ public:
     bool wall_enabled() const;
     const std::vector<uint8_t>& send_video(std::vector<uint8_t> pixels);
     void control(int command);
-    void verify(std::ostream& receipt);
+    // `frame` is the house's own tick for one frame; the new map revision crosses the fiber on it.
+    void verify(std::ostream& receipt, const std::function<void()>& frame);
     void verify_video_buffer(std::ostream& receipt);
 
 private:

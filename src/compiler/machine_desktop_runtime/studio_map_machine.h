@@ -2,6 +2,8 @@
 
 #include "studio_property_scene.h"
 #include "studio_terrain.h"
+#include "studio_slime.h"
+#include "studio_view_rack.h"
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
 
@@ -9,6 +11,7 @@
 #include <atomic>
 #include <bit>
 #include <iosfwd>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -24,12 +27,11 @@ class ComputeRack;
 class RestRouteService;
 class BlueprintMachine;
 class VideoMatrix;
-class ViewRack;
 
 // The Game Events board resolves simultaneously reachable panels in this order.
 enum class GamePopup : std::uint8_t {
     memory, irrigation, power, booklet, clock, geometry, output,
-    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, none
+    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, office_profile, none
 };
 using GamePopupOffers = std::uint32_t;
 constexpr GamePopupOffers popup_offer(GamePopup popup) {
@@ -54,7 +56,7 @@ struct PhongView {
     double fov, aspect, exposure;
 };
 
-enum class PhongRenderer { sdl, board, library };
+enum class PhongRenderer { sdl, library };
 
 struct PhongPanelSettings {
     double exposure_trim{};
@@ -130,15 +132,15 @@ public:
     bool queue_phong_image(std::uint64_t image);
     bool spool_phong_image(std::string_view address, int port, std::string_view path, std::uint64_t image);
     void service_phong_images(std::string_view adapter, std::mutex& scene_access, const std::atomic<std::uint64_t>& finished);
-    void submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
-                      const std::atomic<std::uint64_t>& finished);
+    bool submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
+                      const std::atomic<std::uint64_t>& finished, bool wait = true);
     void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
     MapMachine();
     ~MapMachine();
     void record(const std::string& key, std::istream& row);
     void boot(const std::filesystem::path& folder);
     bool boot_walk(std::shared_ptr<WalkWorld> state, int avatar_pose = 0);
-    std::optional<int> walk(const WalkCommand& command,bool route_receiver=true);
+    std::optional<int> walk(const WalkCommand& command,bool route_receiver=true,std::function<void(int)> then={});
     bool has_ai_walk() const { return !walk_ai_board.empty(); }
     bool has_ai_receivers() const { return !walk_ai_receiver_board.empty(); }
     void set_ai_receivers_swapped(bool swapped) { ai_receivers_swapped=swapped; }
@@ -159,6 +161,10 @@ public:
     void suspend_walk_for_verification();
     void reset();
     void idle(double dt);
+    void frame(double dt);
+    // True once the Blueprint fiber has delivered the property (always, without a Blueprint machine).
+    // Until then frame() runs the house's tick and nothing else.
+    bool property_received() const;
     void observe(const Vec& position, double height, double dt, bool already_stepped = false);
     void sync_player(const Vec& eye, double eye_height);
     bool update_occupant(std::string_view identity, const Vec& feet, std::string_view room);
@@ -169,10 +175,13 @@ public:
     bool tone_powered(const std::string& owner) const;
     void set_house_power(HousePower* power) { house_power_ = power; }
     void sample_house_power();
+    void observe_office_timing(NodusHeadlessGraph* graph);
+    std::optional<std::size_t> table_field_bytes(NodusHeadlessGraph* graph, int module) const;
     bool tone_panel_connected(const std::string& owner) const;
     std::optional<double> tone_frequency(const std::string& owner) const;
     std::vector<std::pair<std::string, int>> rack_table_modes(const std::string& rack) const;
     bool set_rack_table_mode(const std::string& rack, const std::string& table, int mode);
+    bool set_rack_policy(const std::string& rack, int mode);
     std::vector<std::pair<std::string,int>> machine_table_modes(std::string_view owner) const;
     bool set_machine_table_mode(std::string_view owner, std::string_view table, int mode);
     NodusHeadlessGraph* house_graph() const { return root.get(); }
@@ -183,18 +192,21 @@ public:
     void boot_inventory(std::span<const InventoryPart> parts);
     bool select_inventory_slot(int number);
     bool equip_inventory_item(std::size_t index);
-    int use_inventory_part(std::size_t index);
-    int place_inventory_part();
+    int use_inventory_part(std::size_t index, std::function<void(int)> then = {});
+    int place_inventory_part(std::function<void(int)> then = {});
     bool place_portable_item(std::size_t item);
     using EditWork=std::array<double,11>;
     using EditResult=std::array<double,4>;
-    std::optional<EditResult> edit_property(const EditWork& work);
+    // The Room edit card is asked by putting work on its pins. `pending` means the work waits for the house tick
+    // to run the card; the same question asked after that tick reads the answer.
+    enum class Card { pending, refused, answered };
+    Card edit_property(const EditWork& work, EditResult& result);
     struct SoilResult {
         double mass, overhead, packed_height, mound, cavity;
     };
     bool excavation_ready() const { return excavation_card; }
-    std::optional<SoilResult> edit_soil(const std::array<double,6>& work);
-    bool edit_clearance(double margin);
+    Card edit_soil(const std::array<double,6>& work, SoilResult& result);
+    Card edit_clearance(double margin);
     bool route_game_event(void* event,std::size_t size);
     GamePopup request_game_popup(GamePopupOffers offered);
     std::optional<double> pond_card_output(std::string_view board,std::span<const double> work);
@@ -205,7 +217,9 @@ public:
     bool pond_fill_contact(bool closed);
     bool publish_terrain_geometry(const TerrainGeometry& geometry);
     const TerrainGeometry* terrain_geometry(TerrainReceiver receiver) const;
-    bool room_edit_card_ready() const { return bool(edit_machine); }
+    const TerrainGeometry* terrain_geometry(TerrainReceiver receiver,const Vec& origin) const;
+    void extend_terrain_depth(double bottom);
+    bool room_edit_card_ready() const { return bool(edit_card); }
     bool save_socketed_cards(const std::filesystem::path& folder) const;
     bool mounted_room_edit_card(std::size_t item) const;
     int collect_fabricator_output(std::size_t index);
@@ -221,11 +235,13 @@ public:
         std::size_t part;
         std::string label, board;
         std::filesystem::path receipt;
+        bool factory{};
     };
     const std::optional<ProgrammedPickup>& next_programmed_pickup() const;
     void register_programmed_pickup(std::size_t index);
     std::optional<std::size_t> programmed_chip_in_socket(int site) const;
     std::vector<ProgrammedPickup> saved_socketed_cards(const std::filesystem::path& folder) const;
+    std::vector<ProgrammedPickup> default_structure_cards(const std::filesystem::path& folder) const;
     void stage_saved_card(const ProgrammedPickup& product);
     void register_restored_programmed_card(const ProgrammedPickup& product,std::size_t index,bool in_programmer);
     void register_restored_workpiece(std::size_t index,std::string revision);
@@ -304,12 +320,14 @@ public:
     std::string_view notebook_board() const;
     bool math_notebook() const;
     std::string math_notebook_mapping() const;
-    std::string fabricate_math_notebook();
+    using Reply = std::function<void(const std::string&)>;
+    void fabricate_math_notebook(Reply then);
     bool select_math_notebook();
-    std::string print_preset(std::string_view recipe);
+    void print_preset(std::string_view recipe, Reply then);
     bool printer_wifi_associated();
     struct PreparedPrint { std::size_t part{}; std::string label,revision; std::vector<float> vertices; };
-    PreparedPrint prepare_print(std::string_view source,std::string_view key);
+    void prepare_print(std::string_view source,std::string_view key,
+                       std::function<void(PreparedPrint)> done, Reply failed);
     void cycle_notebook(int direction);
     std::string notebook_source() const;
     void save_notebook(std::string_view source) const;
@@ -320,33 +338,48 @@ public:
     bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
     bool has_office_stock() const { return panel_order.stock; }
     bool learning_ready() const;
+    struct HalSource {
+        uint64_t sequence{}, resource{};
+        std::array<double,6> values{};
+        uint32_t width{},height{};
+        int channel{};
+    };
+    struct HalLampPins { int key{}; std::array<double,3> values{}; };
+    struct HalPacket { uint64_t revision{}; int count{}; std::array<HalSource,5> frames{}; };
+    bool hal_input(int channel, HalSource frame);
+    bool hal_tensor(std::string_view source, uint64_t handle, std::string_view path={});
+    std::string hal_status() const;
+    bool hal_active(std::string_view key) const;
+    std::array<double,3> hal_rgb(std::string_view key) const;
+    void attach_hal_geometry(std::shared_ptr<const std::vector<float>> data) { hal.geometry=std::move(data); ++hal.geometry_id; hal.latest[2]={}; }
+    void verify_hal(std::ostream& report);
     std::string learning_control(std::string_view action);
     const auto& learning_state() const { return nn; }
-    std::string stock_command(std::string_view request);
+    // Fabricator Server requests post into the server's mailbox slots; each reply runs `then`.
+    void stock_command(std::string_view request, Reply then = {});
     enum class PaperResult { offline, printed, jammed, open, empty, cleared, ready };
-    PaperResult office_paper_request(std::int64_t order, bool cover_open);
+    void office_paper_request(std::int64_t order, bool cover_open, std::function<void(PaperResult)> then);
     bool office_paper_jammed() const;
     void register_paper_pickup(std::size_t index);
     void register_office_parcel(std::size_t index, std::string identity);
-    bool load_stock_parcel(std::size_t index, std::string_view location, std::string& feedback);
-    std::string prepare_panel_order(std::string_view machine, const PanelOffsets& offsets);
+    bool load_stock_parcel(std::size_t index, std::string_view location, Reply then);
+    // Verification only: post, then run ordinary game frames until the reply arrives.
+    std::string await_server_for_verification(const std::function<void(Reply)>& post);
+    void prepare_panel_order(std::string_view machine, const PanelOffsets& offsets, Reply then = {});
     bool has_circuit_editor() const { return panel_order.circuit_request != nullptr; }
     std::string circuit_draft(std::string_view seed) const;
     void save_circuit_draft(std::string_view source) const;
-    std::string run_circuit_draft(bool bench_check);
+    void run_circuit_draft(bool bench_check, Reply then = {});
     std::string fabricator_status() const;
     int fabricator_completed() const;
     void step_fabricator_for_verification(double dt);
     bool programmer_owner(std::string_view owner) const;
     bool program_notebook(std::string& feedback);
     std::string notebook_status() const;
-    bool run_phong(const std::function<void(const PhongView&)>& draw);
-    bool resolve_phong(const std::function<void()>& resolve);
     void phong_profile(const std::array<double,6>& samples);
     PhongRenderer phong_renderer() const;
     PhongRenderer phong_renderer_requested() const;
     std::array<int,30> phong_digits() const;
-    std::uint64_t phong_frames() const;
     PhongPanelSettings phong_panel() const;
     bool phong_control(std::string_view action, int steps);
     std::optional<double> phong_position(std::string_view action) const;
@@ -370,6 +403,34 @@ public:
     double light_rate() const;
     std::optional<double> light_position(std::string_view action) const;
     BlueprintMachine* blueprint() const { return blueprint_machine.get(); }
+    bool slime_control(std::string_view action, int steps);
+    bool is_dt_table(const NodusHeadlessGraph* graph, int module) const;
+    bool dt_local_clock() const;
+    VideoMatrix* dt_video_matrix() { return dt_video_matrix_.get(); }
+    const VideoMatrix* dt_video_matrix() const { return dt_video_matrix_.get(); }
+    bool adjust_table_cadence(NodusHeadlessGraph* graph,int module,int steps);
+    struct RoomClockReading {
+        std::string room;
+        double seconds{}, rate{}, effective_rate{};
+        int distance{-1};
+    };
+    std::vector<RoomClockReading> room_clocks() const;
+    // A room's own local time, if the house clock runs it; it passes slower the farther the player is.
+    std::optional<double> room_seconds(std::string_view room) const;
+    bool adjust_room_clock(std::string_view room,int steps);
+    bool toggle_room_priority();
+    bool toggle_room_scheduling();
+    bool room_priority_enabled() const;
+    bool room_scheduling_enabled() const;
+    int room_gate_ratio() const;
+    bool adjust_room_gate(int steps);
+    std::uint64_t scheduled_toy_steps() const;
+    bool take_desk_structure_turn(bool breakage);
+    void verify_room_timing(std::ostream& report);
+    std::optional<double> slime_position(std::string_view action) const;
+    const SlimeGeometry* slime_geometry() const;
+    std::string slime_readout(std::string_view action) const;
+    void verify_slime(std::ostream& receipt, const std::function<void(std::string_view,int)>& use_control);
     VideoMatrix* video_matrix() const { return video_matrix_.get(); }
     ViewRack* views() const { return view_rack.get(); }
 
@@ -426,14 +487,37 @@ private:
         std::array<double,6> weights{};
         std::array<double,2> bias{};
         std::array<double,4> prediction{};
-        bool loaded{}, enabled{}, request{}, training{};
+        bool loaded{}, enabled{}, request{}, training{}, batching{};
         unsigned pending{}, inferences{}, updates{};
         std::string status;
     } nn;
+    struct Hal {
+        std::string board, chip, nic;
+        int64_t address{}, port{}, local{};
+        std::optional<size_t> socket;
+        std::shared_ptr<const std::vector<float>> geometry;
+        std::map<std::string,std::string,std::less<>> led;
+        std::array<std::array<double,3>,7> pins{{
+            {0.,0.,1.},{120.,1.,.5},{1.,0.,0.},{40.,1.,.5},{0.,0.,1.},{40.,1.,.5},{0.,1.,0.}
+        }};
+        std::vector<int> order;
+        std::array<HalSource,5> latest{};
+        HalPacket received{};
+        uint64_t geometry_id{}, serial{}, revision{1}, submitted{}, replies{}, motions{};
+        bool enabled{}, connected{true}, powered{}, dirty{};
+        LearningRack policy;
+    } hal;
+    void mount_learning(LearningRack& machine,NodusHeadlessGraph* house,const std::filesystem::path& folder);
+    void feed_learning(LearningRack& machine);
+    void receive_learning(LearningRack& machine);
+    void boot_hal(NodusHeadlessGraph* house);
+    void feed_hal();
+    void receive_hal();
     void boot_learning(NodusHeadlessGraph* house,const std::filesystem::path& folder);
     void feed_learning();
     void receive_learning();
-    bool learning_batch(bool first);
+    bool learning_batch(const std::string& response);
+    void request_learning_batch(bool first);
     void boot_tones(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void feed_tones(double dt);
     std::map<std::string, ToneGenerator> tones;
@@ -442,17 +526,23 @@ private:
     struct SocketedBoard {
         std::string product;
         nodus::machine::MachineTable design;
+        std::string factory_firmware;
         NodusHeadlessGraph* graph{};
         int table{-1};
         std::optional<std::size_t> seat, chassis, active_chip;
+        std::string work_gate;
+        bool work_requested{};
+        std::uint64_t evaluations{};
         CardPowerMetrics power;
         std::span<double> field(const char* name) const;
     };
     std::map<std::string,SocketedBoard,std::less<>> socketed_boards;
     HousePower* house_power_{};
     std::map<NodusHeadlessGraph*,bool> power_timing_;
+    NodusHeadlessGraph* office_timing_graph_{};
     double power_sample_time_{};
-    void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder);
+    void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder,
+                              const BlueprintMachine::Endpoint& desk,std::string_view desk_owner);
     void refresh_socketed_boards(double dt);
 
     struct SheetMotion {
@@ -489,11 +579,15 @@ private:
         int slots{};
         bool separator_pad{};
         bool associated{};
+        using Then = std::function<void(bool,PaperResult)>;
+        struct Flight { std::array<std::int64_t,6> packet{}; std::size_t bytes{}; std::uint64_t token{}; Then then; };
+        std::deque<Flight> flights;   // orders on the air, oldest first
         std::span<std::int64_t> paper_state() const;
     } printer_wifi,paper_wifi;
     void boot_printer_wifi(PrinterWifi& wifi,NodusHeadlessGraph* house,const std::filesystem::path& folder,
                            const char* label);
-    bool printer_wifi_exchange(PrinterWifi& wifi,std::int64_t order,bool cover_open=false,PaperResult* status=nullptr);
+    void post_printer_wifi(PrinterWifi& wifi,std::int64_t order,bool cover_open,PrinterWifi::Then then);
+    void receive_printer_wifi(PrinterWifi& wifi);
     bool printer_wifi_associated(PrinterWifi& wifi);
     bool custom_print_ready{};
     void feed_sheet_motion(double dt);
@@ -532,10 +626,15 @@ private:
         std::string target_error;
         mutable std::mutex mutex;
         bool admitted{};
+        bool settling{};   // a settle order is posted and unanswered
         bool acquired{};
     } programmer;
     void boot_programmer(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void settle_programmer_target(bool retry = false);
+    int64_t server_ticket{};
+    std::map<int64_t,Reply> server_replies;
+    void post_server(const char* slot, std::string body, Reply then);
+    void receive_server();
 
     struct PanelOrder {
         std::string board, schema, descriptor, manifest;
@@ -585,17 +684,42 @@ private:
     std::shared_ptr<ComputeRack> compute;
     std::unique_ptr<RestRouteService> rest_route;
     std::shared_ptr<BlueprintMachine> blueprint_machine;
+    bool blueprint_received{};
+    // Verification-only advances, taken as inputs by the house's next frame tick.
+    std::optional<double> sheet_advance, fabricator_advance;
+    void receive_blueprint();
+    void seed_occupants();
     std::string blueprint_map;
     std::string blueprint_video_board;
     std::string blueprint_video_buffer;
     int blueprint_video_slots{};
     std::unique_ptr<VideoMatrix> video_matrix_;
     std::string video_matrix_board_;
-    std::array<std::string,3> video_feed_boards_;
+    std::array<std::string,4> video_feed_boards_;
     int video_feed_slots_{};
     std::string map_dvi_plug_;
     std::optional<std::size_t> map_dvi_part_;
+    std::string dt_rack_identity_, dt_mixer_board_;
+    std::array<std::string,2> dt_video_buffers_;
+    std::unique_ptr<VideoMatrix> dt_video_matrix_;
+    std::string slime_dvi_plug_;
+    std::optional<std::size_t> slime_dvi_part_;
+    std::string lab_tv_board_, lab_tv_plug_, lab_vcr_board_, lab_vcr_plug_;
+    std::optional<std::size_t> lab_tv_part_, lab_vcr_part_;
+    struct Slime;
+    std::shared_ptr<Slime> slime_;
+    struct RoomTiming;
+    std::unique_ptr<RoomTiming> room_timing_;
+    void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
+                          const std::filesystem::path& folder);
+    void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);
+    void boot_slime(NodusHeadlessGraph* house, const BlueprintMachine::Endpoint& compute_rack,
+                    const BlueprintMachine::Endpoint& matrix,
+                    const std::filesystem::path& folder);
+    void feed_slime(double dt);
     std::string camera_board, filter_board;
+    ViewRack::Fibers view_fibers;
+    std::map<std::size_t,std::string> view_plugs;
     std::unique_ptr<ViewRack> view_rack;
     std::shared_ptr<WalkWorld> walk_world;
     struct CurtainCard {
@@ -637,6 +761,7 @@ private:
     bool ai_walk_registered{}, ai_receiver_registered{}, ai_receivers_swapped{};
     std::optional<std::array<double,8>> ai_resident_receipt;
     std::uint64_t walk_count{};
+    std::vector<double*> pulses;   // one-tick control pulses, cleared after the frame tick
     std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};
     NodusHeadlessGraph* canvas{};
     int table{-1};
@@ -660,30 +785,57 @@ private:
         std::string receiver;
         int slots{};
         std::optional<TerrainGeometry> latest;
+        std::map<Vec,TerrainGeometry> regions;
     };
     std::string terrain_geometry_board;
     std::array<TerrainFiber,std::size_t(TerrainReceiver::count)> terrain_fibers;
     std::vector<const char*> terrain_tools;
     NodusHeadlessGraph* terrain_canvas{};
     void boot_terrain_fibers(NodusHeadlessGraph* house);
-    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_wire{nullptr,nodus_headless_destroy};
+    NodusHeadlessGraph* pond_wire{};   // nested in the house
+    int64_t pond_contact{};
     std::string pond_clock_terminal{"Pond valve sequencer"}, pond_clock_source;
-    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> pond_clock_wire{nullptr,nodus_headless_destroy};
+    NodusHeadlessGraph* pond_clock_wire{};   // nested in the house, one per tone source
+    std::map<std::string,NodusHeadlessGraph*> pond_clock_wires;
+    std::optional<double> pond_clock_delivered;
     void unplug_pond_clock();
     std::string game_io_part;
     std::optional<ViewPose> event_view;
-    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> game_io_graph{nullptr,nodus_headless_destroy};
+    NodusHeadlessGraph* game_io_graph{};   // nested in the house
+    std::optional<GamePopup> popup_choice;
+    void receive_signals();
     bool boot_game_io();
     void update_event_view();
     std::string edit_clearance_board;
-    std::unique_ptr<NodusHeadlessGraph,decltype(&nodus_headless_destroy)> edit_machine{nullptr,nodus_headless_destroy};
+    SocketedBoard* edit_card{};   // the fitted Room edit card's socket in the house
     bool excavation_ports{}, excavation_card{};
-    bool exchange_edit_work(std::span<const double> work,std::span<double> result);
-    void mount_edit_card(const nodus::machine::MachineTable& socket, const std::filesystem::path& receipt);
+    std::map<std::vector<double>,std::vector<double>> edit_known;   // answered work; empty when refused
+    std::deque<std::vector<double>> edit_queue;
+    bool edit_on_card{}, edit_counted{};
+    std::uint64_t edit_runs{};
+    int edit_waited{};
+    std::span<double> edit_pin(bool input,std::string_view name) const;
+    const std::vector<double>* edit_answer(std::span<const double> work);
+    void feed_edit();
+    void receive_edit();
+    void mount_edit_card(SocketedBoard& board, const std::filesystem::path& receipt);
     void unmount_edit_card();
     void append_inventory_pickup(std::size_t index, std::string revision);
-    int collect_inventory_pickup(std::size_t index, const std::function<bool()>& accept);
+    using Accept = std::function<void(std::function<void(bool)>)>;
+    int collect_inventory_pickup(std::size_t index, Accept accept);
+    struct { int64_t take{}; std::function<void(bool)> done; } live_take;
+    void receive_live_take();
     std::map<std::size_t,std::string> office_parcels;
-    int inventory_request(int action, int64_t target);
+    // Inventory orders go down an edge; the board consumes all of them each run
+    // and each receipt runs its order's continuation.
+    int inventory_row{-1};
+    int64_t inventory_ticket{};
+    std::map<int64_t,std::function<void(int)>> inventory_replies;
+    int inventory_request(int action, int64_t target, std::function<void(int)> then = {});
+    void receive_inventory();
+    int64_t walk_ticket{};
+    std::map<int64_t,std::function<void(int)>> walk_replies;
+    bool post_walk(const WalkCommand& command, std::function<void(int)> then);
+    void receive_walk();
 };
 } // namespace studio

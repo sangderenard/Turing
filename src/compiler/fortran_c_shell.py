@@ -34251,6 +34251,19 @@ def _class_surface_ssa_program(
                        else getattr(block, 'source_node_id', None))
             if node_id is None:
                 node_id = getattr(block, 'source_loop_node_id', None)
+            # Program: ``for step in range(n): for k in range(6 if step < n -
+            # settle else 16): ...`` (corpus c981; engine_toy drape_cable).
+            # Wrong record: the inner loop block was placed at its ``For``'s
+            # ``enter`` point, which precedes the iterable's own activity, so
+            # the sort moved the loop ahead of the conditional that computes
+            # its bound and the loop read value 9 before its if-merge defined
+            # it (refused: "Cast reads a value defined at if_merge").  Rule: a
+            # ``for`` loop block is the iteration, which begins at the
+            # ``For``'s ``select`` point, after its iterable; that is the same
+            # port a conditional block is placed by.
+            if (isinstance(block, LoopBlock) and node_id is not None and int(node_id) in graph_obj
+                    and field_activity.kind(int(node_id)) == 'For'):
+                return activity_position(node_id, 'select')
             return activity_position(node_id, 'enter' if isinstance(block, (LoopBlock, WhileBlock)) else 'exit')
         def order_field_effects(block):
             if isinstance(block, SequenceBlock):

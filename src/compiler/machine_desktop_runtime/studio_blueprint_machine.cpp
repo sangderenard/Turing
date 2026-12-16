@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -79,27 +80,153 @@ struct FiberTool : ITool {
 };
 } // namespace
 
+VideoRecorder::VideoRecorder(std::filesystem::path directory) : directory_(std::move(directory)) {}
+
+VideoRecorder::~VideoRecorder() {
+    if (active()) stop();
+    finish(true);
+}
+
+std::string VideoRecorder::status() const {
+    const auto format=mjpeg_ ? "MJPEG" : "APNG";
+    if (active()) return std::string(format)+" · Recording "+std::to_string(frames_)+" frames";
+    if (encoding()) return std::string(format)+" · Encoding "+std::to_string(frames_)+" frames";
+    if (!state_.empty()) return std::string(format)+" · "+state_;
+    return format;
+}
+
+bool VideoRecorder::control(std::string_view action,int steps) {
+    poll();
+    if (action=="codec") {
+        if (!active() && !encoding() && (steps==0 || steps%2!=0)) {
+            mjpeg_=!mjpeg_;
+            state_.clear();
+        }
+        return true;
+    }
+    if (steps) return false;
+    if (action=="record") return start();
+    if (action=="stop") return stop();
+    return false;
+}
+
+bool VideoRecorder::start() {
+    if (active() || encoding()) return true;
+    std::error_code error;
+    auto now=SDL_GetTicksNS();
+    std::filesystem::create_directories(directory_,error);
+    if (!error) {
+        do {
+            take_=directory_/("take-"+std::to_string(now++));
+        } while (!std::filesystem::create_directory(take_,error) && !error);
+    }
+    if (!error) raw_.open(take_/"frames.rgba",std::ios::binary);
+    if (!raw_.is_open()) {
+        state_="Cannot open the recording directory";
+        raw_.clear();
+        return true;
+    }
+    output_.clear();
+    state_.clear();
+    frames_=0;
+    elapsed_=0.;
+    width_=height_=0;
+    return true;
+}
+
+void VideoRecorder::append(VideoFrame frame,std::span<const std::byte> rgba) {
+    if (!active()) return;
+    if (!frames_) {
+        width_=frame.width;
+        height_=frame.height;
+    }
+    if (frame.width!=width_ || frame.height!=height_ || rgba.size()!=std::size_t(width_)*height_*4) {
+        stop();
+        return;
+    }
+    raw_.write(reinterpret_cast<const char*>(rgba.data()),std::streamsize(rgba.size()));
+    if (!raw_) {
+        raw_.close();
+        state_="Recording write failed. The frames are in "+take_.filename().string();
+        return;
+    }
+    ++frames_;
+}
+
+bool VideoRecorder::stop() {
+    if (!active()) return true;
+    raw_.close();
+    if (!raw_ || !frames_) {
+        state_=frames_ ? "Recording write failed" : "No DVI frames received";
+        if (!frames_) {
+            std::error_code error;
+            std::filesystem::remove(take_/"frames.rgba",error);
+            std::filesystem::remove(take_,error);
+        }
+        return true;
+    }
+    const auto size=std::to_string(width_)+"x"+std::to_string(height_);
+    const auto rate=std::to_string(frame_rate);
+    const auto input=(take_/"frames.rgba").u8string();
+    const auto temporary=(take_/"encoding.part").u8string();
+    const auto* ffmpeg=std::getenv("NODUS_VIDEO_ENCODER");
+    // DVI is opaque. Encoding APNG as RGB avoids alpha-blended frame deltas.
+    const std::array argv{ffmpeg && *ffmpeg ? ffmpeg : "ffmpeg", "-nostdin", "-loglevel", "error",
+        "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", size.c_str(), "-framerate", rate.c_str(),
+        "-i", reinterpret_cast<const char*>(input.c_str()), "-an", "-threads", "1", "-c:v", mjpeg_ ? "mjpeg" : "apng",
+        "-pix_fmt", mjpeg_ ? "yuvj444p" : "rgb24",
+        mjpeg_ ? "-q:v" : "-plays", mjpeg_ ? "3" : "0", "-f", mjpeg_ ? "avi" : "apng",
+        reinterpret_cast<const char*>(temporary.c_str()), static_cast<const char*>(nullptr)};
+    encoder_=SDL_CreateProcess(argv.data(),false);
+    if (!encoder_) state_="Cannot start FFmpeg. The frames are in "+take_.filename().string();
+    return true;
+}
+
+void VideoRecorder::poll() {
+    finish(false);
+}
+
+void VideoRecorder::finish(bool wait) {
+    int code{};
+    if (!encoder_ || !SDL_WaitProcess(encoder_,wait,&code)) return;
+    SDL_DestroyProcess(std::exchange(encoder_,nullptr));
+    std::error_code error;
+    if (!code) {
+        const auto destination=take_/(mjpeg_ ? "recording.avi" : "recording.png");
+        std::filesystem::rename(take_/"encoding.part",destination,error);
+        if (!error) {
+            output_=destination;
+            std::filesystem::remove(take_/"frames.rgba",error);
+            state_="Saved "+take_.filename().string()+"/"+destination.filename().string();
+            return;
+        }
+    }
+    state_="Encoding failed. The frames are in "+take_.filename().string();
+}
+
 namespace {
 constexpr char video_matrix_tool[] = "nodus.studio.video.matrix";
-constexpr const char* video_inputs[]{"player_video","studio_video","map_video"};
-constexpr const char* video_outputs[]{"shell_video","projector_video"};
-constexpr const char* video_routes[]{"shell_source","projector_source"};
-constexpr const char* video_controls[]{"shell_selector","projector_selector"};
+constexpr char dt_matrix_tool[] = "nodus.studio.video.dt_matrix";
+constexpr const char* video_inputs[]{"player_video","studio_video","map_video","slime_video"};
+constexpr const char* video_outputs[]{"shell_video","projector_video","tv_video"};
+constexpr const char* video_routes[]{"shell_source","projector_source","tv_source"};
+constexpr const char* video_controls[]{"shell_selector","projector_selector","tv_selector"};
 constexpr NodusHeadlessFifoConfig video_fifo{sizeof(VideoFrame),2,0,-1,2,0,0};
 constexpr NodusHeadlessFifoConfig selector_fifo{sizeof(int64_t),4,0,-1,2,0,0};
 }
 
 struct VideoMatrix::Switch final : FiberTool {
     explicit Switch(VideoMatrix& matrix) : matrix_(matrix) {}
-    const char* id_cstr() const noexcept override { return video_matrix_tool; }
+    const char* id_cstr() const noexcept override { return matrix_.dt_relay_ ? dt_matrix_tool : video_matrix_tool; }
     const char* name_cstr() const noexcept override { return "Video matrix switch"; }
-    int32_t row_port_count() const override { return matrix_.sources_+4; }
+    int32_t row_port_count() const override { return matrix_.sources_+2*matrix_.sink_count_; }
     ToolRowPort row_port(int32_t pin) const override {
         const int sources = matrix_.sources_;
-        const bool selector = pin >= sources+2;
+        const auto output_end = sources+matrix_.sink_count_;
+        const bool selector = pin >= output_end;
         const bool in = pin < sources || selector;
         return {in ? ToolPortKind::Argument : ToolPortKind::Return,in ? 0.f : 1.f,
-                .15f+.13f*pin, selector ? video_controls[pin-sources-2] :
+                .1f+.8f*pin/(row_port_count()-1), selector ? video_controls[pin-output_end] :
                     in ? video_inputs[pin] : video_outputs[pin-sources],
                 static_cast<uint32_t>(selector ? sizeof(int64_t) : sizeof(VideoFrame))};
     }
@@ -116,21 +243,24 @@ struct VideoMatrix::Switch final : FiberTool {
                     context.succeeded = false;
                     return;
                 }
+                if (feed==slime_feed && frame.sequence && frame.sequence<=matrix_.slime_mixer_connected_after_) continue;
                 matrix_.inputs_[feed] = frame;
             }
         }
-        for (int sink=0; sink<2; ++sink) {
+        for (int sink=0; sink<matrix_.sink_count_; ++sink) {
             size_t size{};
             int64_t steps{};
-            const auto selector = sources+2+sink;
+            const auto selector = sources+matrix_.sink_count_+sink;
             while (ports.consume(ports.host,selector,&steps,sizeof(steps),&size)) {
                 if (size != sizeof(steps)) { context.succeeded = false; return; }
                 auto& state = *matrix_.selection_[sink];
                 const auto positions = matrix_.source_positions(sink);
                 state = (state+steps%positions+positions)%positions;
             }
+            if (sink == VideoMatrix::tv_sink && !matrix_.tv_connected_) continue;
             const auto source = matrix_.selected(sink);
-            const auto frame = source < sources ? matrix_.inputs_.at(source) : VideoFrame{};
+            auto frame = source < sources ? matrix_.inputs_.at(source) : VideoFrame{};
+            if (matrix_.dt_relay_) frame.feed=slime_feed;
             if (frame.sequence == matrix_.delivered_[sink] && source == matrix_.routes_[sink]) continue;
             if (ports.can_publish(ports.host,sink+sources,1) && ports.publish(ports.host,sink+sources,&frame,sizeof(frame))) {
                 matrix_.routes_[sink] = source;
@@ -142,35 +272,43 @@ struct VideoMatrix::Switch final : FiberTool {
 };
 
 VideoMatrix::~VideoMatrix() {
-    if (registered_) tool_registry_global().unregister_tool(video_matrix_tool);
+    if (registered_) tool_registry_global().unregister_tool(dt_relay_ ? dt_matrix_tool : video_matrix_tool);
 }
 
-void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadlessGraph*,3>& buffers,
-                       const std::array<int,3>& holders,const std::array<int,3>& rows,int slots) {
+void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadlessGraph*,max_sources>& buffers,
+                       const std::array<int,max_sources>& holders,const std::array<int,max_sources>& rows,
+                       int slots,bool tv,bool dt_relay) {
     canvas_ = canvas;
-    sources_ = buffers[map_console_feed] ? 3 : 2;
-    registered_ = tool_registry_global().register_tool({video_matrix_tool,"Video matrix switch",ToolCaps::None,{},
+    dt_relay_ = dt_relay;
+    sink_count_ = dt_relay_ ? 1 : tv ? 3 : 2;
+    sources_ = buffers[slime_feed] ? max_sources : buffers[map_console_feed] ? 3 : 2;
+    if (std::any_of(buffers.begin(),buffers.begin()+sources_,[](auto* buffer) { return !buffer; }))
+        throw std::runtime_error("Missing intermediate video matrix input");
+    const auto* tool=dt_relay_ ? dt_matrix_tool : video_matrix_tool;
+    registered_ = tool_registry_global().register_tool({tool,"Video matrix switch",ToolCaps::None,{},
         [this] { return row(new Switch(*this)); }});
     const auto table = module(canvas_,"Video matrix board");
     constexpr auto schema = "nodus.table-class.v1\nclass VideoMatrix\nfield shell_source int64 1\n"
-                            "field projector_source int64 1\n";
-    const auto chip = table < 0 ? -1 : nodus_headless_bind_plugin_tool(canvas_,table,video_matrix_tool);
-    if (!registered_ || chip < 0 || !nodus_headless_set_module_class(canvas_,table,schema))
+                            "field projector_source int64 1\nfield tv_source int64 1\n";
+    const auto chip = table < 0 ? -1 : nodus_headless_bind_plugin_tool(canvas_,table,tool);
+    constexpr auto relay_schema="nodus.table-class.v1\nclass DtVideoMatrix\nfield dt_output_source int64 1\n";
+    if (!registered_ || chip < 0 || !nodus_headless_set_module_class(canvas_,table,dt_relay_ ? relay_schema : schema))
         throw std::runtime_error("Cannot mount the video matrix board");
-    for (int sink=0; sink<2; ++sink) {
+    for (int sink=0; sink<sink_count_; ++sink) {
         uint64_t count{};
         const char* type{};
         selection_[sink] = static_cast<int64_t*>(nodus_headless_module_object_field(
-            canvas_,table,video_routes[sink],&count,&type));
+            canvas_,table,dt_relay_ ? "dt_output_source" : video_routes[sink],&count,&type));
         if (!selection_[sink] || count != 1 || !type || std::string_view(type) != "int64")
             throw std::runtime_error("Missing video matrix selector");
     }
-    *selection_[1] = sources_; // Blueprint until the panel selects a live feed.
+    for (int sink=1;sink<sink_count_;++sink) *selection_[sink] = sources_; // Blueprint or TV off.
     auto fifo = video_fifo;
     fifo.slots = slots;
     for (int feed=0; feed<sources_; ++feed) {
         auto* buffer = buffers[feed];
         if (feed == map_console_feed) map_input_contact_ = nodus_headless_canvas_port_count(canvas_);
+        if (feed == slime_feed) slime_input_contact_ = nodus_headless_canvas_port_count(canvas_);
         const auto input = nodus_headless_declare_canvas_port(canvas_,video_inputs[feed],1,1);
         const auto in = nodus_headless_declare_canvas_port(buffer,"frame_in",1,1);
         const auto out = nodus_headless_declare_canvas_port(buffer,"frame_out",0,1);
@@ -182,29 +320,33 @@ void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadless
         connect_fifo(buffer,boundary,in,boundary,out,fifo);
         connect_fifo(canvas_,root,input,holders[feed],port(rows[feed]),video_fifo);
         connect_fifo(canvas_,holders[feed],port(rows[feed],1),table,port(chip,feed),video_fifo);
-        if (feed < 2) {
-            const auto output = nodus_headless_declare_canvas_port(canvas_,video_outputs[feed],0,1);
-            if (output < 0) throw std::runtime_error("Cannot connect the video mixer output");
-            connect_fifo(canvas_,table,port(chip,feed+sources_),root,output,video_fifo);
-        }
     }
-    for (int sink=0; sink<2; ++sink) {
+    const auto root = nodus_headless_canvas_root_module(canvas_);
+    for (int sink=0; sink<sink_count_; ++sink) {
+        output_contacts_[sink] = nodus_headless_canvas_port_count(canvas_);
+        const auto output = nodus_headless_declare_canvas_port(canvas_,video_outputs[sink],0,1);
+        if (output < 0) throw std::runtime_error("Cannot connect the video mixer output");
+        connect_fifo(canvas_,table,port(chip,sink+sources_),root,output,video_fifo);
+    }
+    for (int sink=0; sink<sink_count_; ++sink) {
         const auto input = nodus_headless_declare_canvas_port(canvas_,video_controls[sink],1,1);
         if (input < 0) throw std::runtime_error("Cannot connect the video selector");
-        connect_fifo(canvas_,nodus_headless_canvas_root_module(canvas_),input,table,port(chip,sources_+2+sink),
+        connect_fifo(canvas_,nodus_headless_canvas_root_module(canvas_),input,table,port(chip,sources_+sink_count_+sink),
                      selector_fifo);
     }
 }
 
 bool VideoMatrix::select(int sink,int steps) {
+    if (sink < 0 || sink >= sink_count_) return false;
     const int64_t value = steps ? steps : 1;
     return nodus_headless_canvas_port_publish(canvas_,video_controls[sink],&value,sizeof(value));
 }
 
 std::string_view VideoMatrix::source_label(int sink) const {
     const auto index = selected(sink);
-    if (index == sources_) return "Blueprint";
-    constexpr std::string_view labels[]{"Player","Studio","Map"};
+    if (index == sources_) return sink == projector_sink ? "Blueprint" : "Off";
+    if (dt_relay_) return index==0 ? "Slime" : "Aux";
+    constexpr std::string_view labels[]{"Player","Studio","Map","Slime"};
     return labels[index];
 }
 
@@ -212,6 +354,13 @@ bool VideoMatrix::publish(VideoFrame frame) {
     if (frame.feed == map_console_feed)
         return map_dvi_seated() &&
             nodus_headless_canvas_port_publish(map_console_,"console_frame",&frame,sizeof(frame));
+    if (frame.feed == slime_feed) {
+        if (!slime_routed() ||
+            !nodus_headless_canvas_port_publish(slime_producer_,"slime_frame",&frame,sizeof(frame)))
+            return false;
+        slime_published_=frame.sequence;
+        return true;
+    }
     return frame.feed < unsigned(sources_) &&
         nodus_headless_canvas_port_publish(canvas_,video_inputs[frame.feed],&frame,sizeof(frame));
 }
@@ -254,12 +403,141 @@ bool VideoMatrix::seat_map_dvi(bool seated) {
     }
     return true;
 }
+void VideoMatrix::attach_slime_dvi(NodusHeadlessGraph* graph,GP_CanvasEdgeDesc edge,
+                                    NodusHeadlessGraph* producer,const VideoMatrix& relay) {
+    slime_rack_ = graph;
+    slime_producer_ = producer;
+    slime_relay_ = &relay;
+    slime_edge_ = edge;
+    seat_slime_dvi(true);
+}
+
+bool VideoMatrix::slime_dvi_seated() const {
+    return slime_rack_ && gp_canvas_find_edge(nodus_headless_canvas_context(slime_rack_),&slime_edge_) >= 0;
+}
+
+bool VideoMatrix::seat_slime_dvi(bool seated) {
+    if (!slime_rack_) return false;
+    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(slime_rack_),&slime_edge_);
+    if (seated && edge < 0) {
+        connect_fifo(slime_rack_,slime_edge_.a_module,slime_edge_.a_contact_idx,
+                     slime_edge_.b_module,slime_edge_.b_contact_idx,video_fifo);
+        // The replacement FIFO only owes the texture producer new frames.
+        // Earlier packets may still reach the VCR on its separate link.
+        slime_mixer_connected_after_=slime_published_;
+    }
+    if (!seated && edge >= 0) {
+        inputs_[slime_feed] = {};
+        return nodus_headless_remove_edge(slime_rack_,edge) != 0;
+    }
+    return true;
+}
+
+bool VideoMatrix::needs_feed(int feed) const {
+    if (feed==slime_feed) {
+        if (!slime_dvi_seated() || (slime_relay_ && slime_relay_->selected(shell_sink)!=0)) return false;
+        if (vcr_connected_ && vcr_->active()) return true;
+    }
+    for (int sink=0;sink<sink_count_;++sink)
+        if ((sink!=tv_sink || tv_connected_) && selected(sink)==feed) return true;
+    return false;
+}
+
+void VideoMatrix::attach_tv(NodusHeadlessGraph* rack,int matrix_holder,int matrix_row,
+                            NodusHeadlessGraph* receiver,int tv_holder,int tv_row) {
+    tv_rack_ = rack;
+    tv_ = receiver;
+    const auto receiver_pin = nodus_headless_canvas_port_count(tv_);
+    const auto input = nodus_headless_declare_canvas_port(tv_,"tv_dvi",1,1);
+    const auto output = nodus_headless_declare_canvas_port(tv_,"tv_frame",0,1);
+    if (input < 0 || output < 0) throw std::runtime_error("Cannot connect the Lab TV receiver");
+    const auto root = nodus_headless_canvas_root_module(tv_);
+    connect_fifo(tv_,root,input,root,output,video_fifo);
+    tv_edge_ = {matrix_holder,port(matrix_row,output_contacts_[tv_sink]),tv_holder,port(tv_row,receiver_pin)};
+    seat_tv_dvi(true);
+}
+
+bool VideoMatrix::seat_tv_dvi(bool seated) {
+    if (!tv_) return false;
+    if (seated == tv_connected_) return true;
+    if (seated) {
+        connect_fifo(tv_rack_,tv_edge_.a_module,tv_edge_.a_contact_idx,tv_edge_.b_module,tv_edge_.b_contact_idx,video_fifo);
+        routes_[tv_sink] = -1;
+    } else {
+        const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(tv_rack_),&tv_edge_);
+        if (edge < 0 || !nodus_headless_remove_edge(tv_rack_,edge)) return false;
+        receive();
+        outputs_[tv_sink] = {};
+    }
+    tv_connected_ = seated;
+    return true;
+}
+
+void VideoMatrix::attach_vcr(NodusHeadlessGraph* rack,GP_CanvasEdgeDesc source,NodusHeadlessGraph* receiver,
+                             int holder,int row,std::filesystem::path directory) {
+    vcr_rack_=rack;
+    vcr_receiver_=receiver;
+    vcr_=std::make_unique<VideoRecorder>(std::move(directory));
+    const auto receiver_pin=nodus_headless_canvas_port_count(vcr_receiver_);
+    const auto input=nodus_headless_declare_canvas_port(vcr_receiver_,"vcr_dvi",1,1);
+    const auto output=nodus_headless_declare_canvas_port(vcr_receiver_,"vcr_frame",0,1);
+    if (input<0 || output<0) throw std::runtime_error("Cannot expose the Lab VCR DVI receiver");
+    const auto root=nodus_headless_canvas_root_module(vcr_receiver_);
+    auto latest=video_fifo;
+    latest.top_k=latest.slots;
+    connect_fifo(vcr_receiver_,root,input,root,output,latest);
+    vcr_edge_={source.a_module,source.a_contact_idx,holder,port(row,receiver_pin)};
+    seat_vcr_dvi(true);
+}
+
+bool VideoMatrix::seat_vcr_dvi(bool seated) {
+    if (!vcr_) return false;
+    if (seated==vcr_connected_) return true;
+    if (seated) {
+        auto latest=video_fifo;
+        latest.top_k=latest.slots;
+        connect_fifo(vcr_rack_,vcr_edge_.a_module,vcr_edge_.a_contact_idx,vcr_edge_.b_module,vcr_edge_.b_contact_idx,latest);
+    } else {
+        const auto edge=gp_canvas_find_edge(nodus_headless_canvas_context(vcr_rack_),&vcr_edge_);
+        if (edge<0 || !nodus_headless_remove_edge(vcr_rack_,edge)) return false;
+        receive();
+        vcr_frame_={};
+    }
+    vcr_connected_=seated;
+    return true;
+}
+
+VideoFrame VideoMatrix::take_vcr_frame() {
+    if (vcr_connected_ && vcr_->due()) return std::exchange(vcr_frame_,{});
+    return {};
+}
+
 void VideoMatrix::receive() {
-    for (int sink=0; sink<2; ++sink) {
+    if (vcr_) {
+        vcr_->poll();
         VideoFrame frame{};
         std::size_t size{};
-        auto* input = sink == 1 && projector_ ? projector_ : canvas_;
-        const auto* port = input == projector_ ? "live_frame" : video_outputs[sink];
+        while (nodus_headless_canvas_port_consume(vcr_receiver_,"vcr_frame",&frame,sizeof(frame),&size)) {
+            if (size!=sizeof(frame) || frame.feed!=slime_feed)
+                throw std::runtime_error("Invalid Lab VCR DVI frame");
+            vcr_seen_=frame.sequence;
+            if (vcr_connected_ && vcr_->active()) vcr_frame_=frame;
+        }
+        if (!vcr_->active()) vcr_frame_={};
+    }
+    for (int sink=0; sink<sink_count_; ++sink) {
+        VideoFrame frame{};
+        std::size_t size{};
+        if (sink == tv_sink && !tv_connected_) continue;
+        auto* input = canvas_;
+        const auto* port = video_outputs[sink];
+        if (sink == projector_sink && projector_) {
+            input = projector_;
+            port = "live_frame";
+        } else if (sink == tv_sink) {
+            input = tv_;
+            port = "tv_frame";
+        }
         while (nodus_headless_canvas_port_consume(input,port,&frame,sizeof(frame),&size)) {
             if (size != sizeof(frame)) throw std::runtime_error("Invalid video matrix output packet");
             outputs_[sink] = frame;
@@ -269,8 +547,14 @@ void VideoMatrix::receive() {
 
 bool VideoMatrix::retains(VideoFrame frame) const {
     const auto same = [frame](VideoFrame current) { return current.sequence == frame.sequence; };
-    return frame.sequence && (inputs_.at(frame.feed).sequence <= frame.sequence ||
-        std::any_of(outputs_.begin(),outputs_.end(),same) ||
+    const bool mixer_pending=(frame.feed!=slime_feed ||
+        (slime_dvi_seated() && (!slime_relay_ || slime_relay_->selected(shell_sink)==0) &&
+         frame.sequence>slime_mixer_connected_after_)) &&
+        inputs_.at(frame.feed).sequence<=frame.sequence;
+    const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && slime_dvi_seated() &&
+        (!slime_relay_ || slime_relay_->selected(shell_sink)==0) && vcr_seen_<frame.sequence;
+    return frame.sequence && (mixer_pending || vcr_pending ||
+        same(vcr_frame_) || std::any_of(outputs_.begin(),outputs_.end(),same) ||
         std::find(delivered_.begin(),delivered_.end(),frame.sequence) != delivered_.end());
 }
 
@@ -287,7 +571,7 @@ void BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint co
         !nodus_headless_row_canvas(house,projector.holder,projector.row))
         throw std::runtime_error("Cannot wire the matrix to the projector video input board");
     const auto lens = nodus_headless_canvas_root_module(projector.canvas);
-    connect_fifo(compute.canvas,matrix.holder,port(matrix.row,3),
+    connect_fifo(compute.canvas,matrix.holder,port(matrix.row,router.output_contacts_[VideoMatrix::projector_sink]),
                  nodus_headless_canvas_root_module(compute.canvas),transmit,video_fifo);
     connect_fifo(house,compute.holder,port(compute.row,compute_pin),
                  projector.holder,port(projector.row,projector_pin),video_fifo);
@@ -306,6 +590,14 @@ struct BlueprintMachine::Transport {
     uint64_t video_frames{};
 
     void metadata(std::string_view bytes);
+    // The packet crosses the fiber on the house's own ticks, so every reader
+    // may find it not delivered yet. A transmitter or receiver failure is
+    // reported to whoever reads the packet next.
+    bool complete() const { return revision && received == mesh_bytes && slide_received == slide_bytes; }
+    void check() const {
+        if (!send_error.empty()) throw std::runtime_error(send_error);
+        if (!receive_error.empty()) throw std::runtime_error(receive_error);
+    }
     struct Publisher;
     struct Receiver;
     struct VideoOut;
@@ -361,33 +653,41 @@ struct BlueprintMachine::Transport::Publisher final : FiberTool {
             uint64_t n{}; const char* storage{};
             return *static_cast<int64_t*>(context.object->field(context.object->host, key, &n, &storage));
         };
-        auto& command = scalar("control");
+        // The control slot is a mailbox of up to eight presses, one per byte, in order; all are taken each run.
+        auto& presses = scalar("control");
         auto& revision = scalar("revision");
-        if (command == 1 || command == 2) scalar("channel") = command-1;
-        if (command == 3 || command == 4) {
-            auto& selected = scalar("reference");
-            const auto count = scalar("cards");
-            if (count) selected = (selected + (command == 4 ? 1 : count-1)) % count;
+        for (auto box = static_cast<uint64_t>(presses); box; box >>= 8) {
+            const auto command = static_cast<int>(box & 0xff);
+            if (command == 1 || command == 2) scalar("channel") = command-1;
+            if (command == 3 || command == 4) {
+                auto& selected = scalar("reference");
+                const auto count = scalar("cards");
+                if (count) selected = (selected + (command == 4 ? 1 : count-1)) % count;
+            }
+            if (command == 5) ++revision;
+            if (command == 6) scalar("wall") = !scalar("wall");
         }
-        if (command == 5) ++revision;
-        if (command == 6) scalar("wall") = !scalar("wall");
-        command = 0;
+        presses = 0;
         const auto& fiber = *context.row_ports;
-        if (!fiber.can_publish || !fiber.can_publish(fiber.host, 0, 1)) return;
-        if (pending.id) pending.send(fiber, bytes);
-        else if (scalar("published") != revision) {
-            std::ifstream input(data.folder/"blueprint-map.txt", std::ios::binary);
-            if (!input) throw std::runtime_error("Cannot open Blueprint map data");
-            const std::string text{std::istreambuf_iterator<char>(input), {}};
-            if (text.size() > block_bytes) throw std::runtime_error("Blueprint map manifest exceeds one fiber packet");
-            const auto header = "nodus.blueprint.map.v1\n" + std::to_string(revision) + " ";
-            bytes.assign(1, 'M');
-            bytes.insert(bytes.end(), header.begin(), header.end());
-            bytes.insert(bytes.end(), text.begin(), text.end());
-            pending.send(fiber, bytes);
-            scalar("published") = revision;
-        } else if (block(mesh, "geometry.f32", 'G') || block(slide, "blueprint-projection.bmp", 'S'))
-            pending.send(fiber, bytes);
+        // Send for as long as the fiber accepts packets. A refused packet stays pending for the next run.
+        while (fiber.can_publish && fiber.can_publish(fiber.host, 0, 1)) {
+            if (pending.id) pending.send(fiber, bytes);
+            else if (scalar("published") != revision) {
+                std::ifstream input(data.folder/"blueprint-map.txt", std::ios::binary);
+                if (!input) throw std::runtime_error("Cannot open Blueprint map data");
+                const std::string text{std::istreambuf_iterator<char>(input), {}};
+                if (text.size() > block_bytes) throw std::runtime_error("Blueprint map manifest exceeds one fiber packet");
+                const auto header = "nodus.blueprint.map.v1\n" + std::to_string(revision) + " ";
+                bytes.assign(1, 'M');
+                bytes.insert(bytes.end(), header.begin(), header.end());
+                bytes.insert(bytes.end(), text.begin(), text.end());
+                pending.send(fiber, bytes);
+                scalar("published") = revision;
+            } else if (block(mesh, "geometry.f32", 'G') || block(slide, "blueprint-projection.bmp", 'S'))
+                pending.send(fiber, bytes);
+            else return;
+            if (pending.id) return;
+        }
     }
     bool block(std::ifstream& file, const char* asset, uint8_t kind) {
         if (!file.is_open()) {
@@ -421,32 +721,35 @@ struct BlueprintMachine::Transport::Receiver final : FiberTool {
     void execute(ToolStackContext& context) {
         if (!context.row_ports || !data.receive_error.empty()) return;
         const auto& fiber = *context.row_ports;
-        Tensor token;
-        std::size_t n{};
-        if (!fiber.consume(fiber.host, 0, &token.id, sizeof(token.id), &n)) return;
-        NodusTensorDesc desc{};
-        uint8_t kind{};
-        if (n != sizeof(token.id) || nodus_tensor_describe(token.id, &desc) != NODUS_OK ||
-            desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 || desc.shape[0] < 2 || desc.shape[0] > 1+block_bytes ||
-            nodus_tensor_read(token.id, 0, &kind, 1) != 1)
-            throw std::runtime_error("Invalid Blueprint fiber packet");
-        const auto payload = desc.shape[0]-1;
-        if (kind == 'M') {
-            std::string message(payload, '\0');
-            if (nodus_tensor_read(token.id, 1, message.data(), payload) != int64_t(payload))
-                throw std::runtime_error("Incomplete Blueprint map packet");
-            data.metadata(message);
-        } else if (kind == 'G' && data.received <= data.mesh_bytes && payload <= data.mesh_bytes-data.received) {
-            auto* target = reinterpret_cast<uint8_t*>(data.geometry.data()) + data.received;
-            if (nodus_tensor_read(token.id, 1, target, payload) != int64_t(payload))
-                throw std::runtime_error("Incomplete Blueprint mesh block");
-            data.received += payload;
-        } else if (kind == 'S' && data.slide_received <= data.slide_bytes &&
-                   payload <= data.slide_bytes-data.slide_received) {
-            if (nodus_tensor_read(token.id, 1, data.slide.data()+data.slide_received, payload) != int64_t(payload))
-                throw std::runtime_error("Incomplete Blueprint slide block");
-            data.slide_received += payload;
-        } else throw std::runtime_error("Unexpected Blueprint fiber payload");
+        // Take every packet the fiber holds, in order.
+        for (;;) {
+            Tensor token;
+            std::size_t n{};
+            if (!fiber.consume(fiber.host, 0, &token.id, sizeof(token.id), &n)) return;
+            NodusTensorDesc desc{};
+            uint8_t kind{};
+            if (n != sizeof(token.id) || nodus_tensor_describe(token.id, &desc) != NODUS_OK ||
+                desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 || desc.shape[0] < 2 || desc.shape[0] > 1+block_bytes ||
+                nodus_tensor_read(token.id, 0, &kind, 1) != 1)
+                throw std::runtime_error("Invalid Blueprint fiber packet");
+            const auto payload = desc.shape[0]-1;
+            if (kind == 'M') {
+                std::string message(payload, '\0');
+                if (nodus_tensor_read(token.id, 1, message.data(), payload) != int64_t(payload))
+                    throw std::runtime_error("Incomplete Blueprint map packet");
+                data.metadata(message);
+            } else if (kind == 'G' && data.received <= data.mesh_bytes && payload <= data.mesh_bytes-data.received) {
+                auto* target = reinterpret_cast<uint8_t*>(data.geometry.data()) + data.received;
+                if (nodus_tensor_read(token.id, 1, target, payload) != int64_t(payload))
+                    throw std::runtime_error("Incomplete Blueprint mesh block");
+                data.received += payload;
+            } else if (kind == 'S' && data.slide_received <= data.slide_bytes &&
+                       payload <= data.slide_bytes-data.slide_received) {
+                if (nodus_tensor_read(token.id, 1, data.slide.data()+data.slide_received, payload) != int64_t(payload))
+                    throw std::runtime_error("Incomplete Blueprint slide block");
+                data.slide_received += payload;
+            } else throw std::runtime_error("Unexpected Blueprint fiber payload");
+        }
     }
     Transport& data;
 };
@@ -580,23 +883,43 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
     join(house, source.holder, port(source.row), sink.holder, port(sink.row));
     field("cards") = cards_.size();
     field("revision") = 1;
-    const auto complete = [&] {
-        return packet_->revision && packet_->received == packet_->mesh_bytes &&
-               packet_->slide_received == packet_->slide_bytes;
-    };
-    for (int i = 0; i < 2000 && !complete(); ++i) {
-        if (!nodus_headless_step(root_, 1./120.) || !packet_->send_error.empty() || !packet_->receive_error.empty()) break;
-    }
-    if (!packet_->send_error.empty()) throw std::runtime_error(packet_->send_error);
-    if (!packet_->receive_error.empty()) throw std::runtime_error(packet_->receive_error);
-    if (!complete()) throw std::runtime_error("Walk / Collide did not receive the Blueprint map, geometry and slide");
+    // Boot only wires. The map, the geometry and the slide cross the fiber on
+    // the house's ordinary frame ticks; delivered() says when they have all arrived.
 }
 
-const std::vector<BlueprintMachine::Spawn>& BlueprintMachine::spawns() const { return packet_->spawns; }
-const std::string& BlueprintMachine::map_identity() const { return packet_->map; }
-const std::string& BlueprintMachine::collision() const { return packet_->walk; }
-std::vector<float> BlueprintMachine::take_geometry() { return std::move(packet_->geometry); }
-std::vector<uint8_t> BlueprintMachine::take_slide() { return std::move(packet_->slide); }
+bool BlueprintMachine::delivered() const {
+    packet_->check();
+    return packet_->complete();
+}
+
+const std::vector<BlueprintMachine::Spawn>& BlueprintMachine::spawns() const {
+    packet_->check();
+    return packet_->spawns;
+}
+
+const std::string& BlueprintMachine::map_identity() const {
+    packet_->check();
+    return packet_->map;
+}
+
+const std::string& BlueprintMachine::collision() const {
+    packet_->check();
+    return packet_->walk;
+}
+
+// The receiver is still writing into these buffers until the packet is
+// complete, so nothing is handed over before then.
+std::vector<float> BlueprintMachine::take_geometry() {
+    packet_->check();
+    if (!packet_->complete()) return {};
+    return std::move(packet_->geometry);
+}
+
+std::vector<uint8_t> BlueprintMachine::take_slide() {
+    packet_->check();
+    if (!packet_->complete()) return {};
+    return std::move(packet_->slide);
+}
 int BlueprintMachine::channel() const { return static_cast<int>(field("channel")); }
 std::size_t BlueprintMachine::reference() const { return static_cast<std::size_t>(field("reference")); }
 bool BlueprintMachine::wall_enabled() const { return field("wall") != 0; }
@@ -637,23 +960,25 @@ void BlueprintMachine::verify_video_buffer(std::ostream& receipt) {
 
 const std::vector<uint8_t>& BlueprintMachine::send_video(std::vector<uint8_t> pixels) {
     if (!video_tx_registered_ || pixels.empty()) throw std::runtime_error("Ceiling projector has no DVI-D signal");
-    const auto frame = packet_->video_frames;
+    // The DVI transmitter carries the frame on the house's own ticks; the
+    // projector shows whatever frame last arrived.
     const auto size = pixels.size();
     packet_->video_source = std::move(pixels);
-    for (int i = 0; i < 24 && packet_->video_frames == frame; ++i)
-        if (!nodus_headless_step(root_, 1./120.)) break;
-    if (packet_->video_frames != frame+1 || packet_->video_sink.size() != size)
-        throw std::runtime_error("The ceiling projector did not receive its DVI-D frame");
+    if (packet_->video_sink.size() != size) packet_->video_sink.assign(size,0);
     return packet_->video_sink;
 }
 
 void BlueprintMachine::control(int command) {
-    field("control") = command;
-    if (!nodus_headless_step(root_, 1./120.) || field("control"))
-        throw std::runtime_error("Blueprint controls did not reach their Nodus table");
+    // Append the press to the control mailbox; the transmitter takes every press in its next run.
+    auto& box = field("control");
+    for (int shift = 0; shift < 64; shift += 8)
+        if (!((static_cast<uint64_t>(box) >> shift) & 0xff)) {
+            box = static_cast<int64_t>(static_cast<uint64_t>(box) | (static_cast<uint64_t>(command & 0xff) << shift));
+            return;
+        }
 }
 
-void BlueprintMachine::verify(std::ostream& receipt) {
+void BlueprintMachine::verify(std::ostream& receipt, const std::function<void()>& frame) {
     control(2);
     if (channel() != 1) throw std::runtime_error("Blueprint reference channel did not switch");
     const auto selected = reference();
@@ -665,7 +990,7 @@ void BlueprintMachine::verify(std::ostream& receipt) {
     control(1);
     const auto previous = packet_->revision;
     control(5);
-    for (int i = 0; i < 24 && packet_->revision == previous; ++i) nodus_headless_step(root_, 1./120.);
+    for (int i = 0; i < 24 && packet_->revision == previous; ++i) frame();
     if (channel() != 0 || packet_->revision != previous + 1)
         throw std::runtime_error("Blueprint map revision did not cross the fiber");
     receipt << "Blueprint " << board_ << ", LC map " << packet_->map << ", revision " << packet_->revision

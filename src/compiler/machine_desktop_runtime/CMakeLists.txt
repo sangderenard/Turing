@@ -2,7 +2,7 @@
 # Nodus tree adds this directory through NODUS_HOSTS, so the engine's targets and dependencies are at hand here.
 find_package(OpenGL REQUIRED)
 add_executable(machine_shell machine_shell.cpp studio_property_scene.cpp studio_property_view.cpp studio_blueprint_machine.cpp studio_view_rack.cpp studio_house_power.cpp
-               studio_map_machine.cpp ${CMAKE_SOURCE_DIR}/module_library/source/tools/canvas_row.cpp
+               studio_map_machine.cpp studio_route_trace.cpp ${CMAKE_SOURCE_DIR}/module_library/source/tools/canvas_row.cpp
                ${CMAKE_SOURCE_DIR}/src/headless/nodus_headless_abi.cpp
                ${CMAKE_SOURCE_DIR}/src/headless/machine_table.cpp)
 target_compile_definitions(machine_shell PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX
