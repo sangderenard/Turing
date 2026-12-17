@@ -4990,10 +4990,16 @@ void MapMachine::verify_room_timing(std::ostream& report) {
             throw std::runtime_error("Blueprint Desk timers did not each offer two turns in twenty room seconds");
         std::array<double,3> load{};
         std::array<double,2> damage{};
-        if (!socket_card_outputs(integrity_id,std::array{20.,60.,40.,100.,1.},load) ||
-            !socket_card_outputs(breakage_id,std::array{load[2],0.,1.,1.},damage) ||
-            std::abs(load[2]-1.2)>1e-9 || std::abs(damage[0]-.2)>1e-9 ||
-            integrity_board.evaluations!=integrity_work+1 || breakage_board.evaluations!=breakage_work+1)
+        // Request now, read later: each work order is answered on a granted turn, and its outputs come back on
+        // the card's report wire.
+        const auto ask=[&](const std::string& id,const auto& board,auto work,auto& out,std::uint64_t before) {
+            socket_card_outputs(id,work,out);
+            for (int turn=0;turn<8 && board.evaluations==before;++turn) advance(.5,40);
+            return board.evaluations==before+1 && socket_card_outputs(id,work,out);
+        };
+        if (!ask(integrity_id,integrity_board,std::array{20.,60.,40.,100.,1.},load,integrity_work) ||
+            !ask(breakage_id,breakage_board,std::array{load[2],0.,1.,1.},damage,breakage_work) ||
+            std::abs(load[2]-1.2)>1e-9 || std::abs(damage[0]-.2)>1e-9)
             throw std::runtime_error("The timed Blueprint Desk work did not run on both fitted chips");
         report << "Blueprint Desk Structural Analysis and Breakage each offered two turns in twenty room seconds. "
                   "Fitted native chips stayed idle between work orders and solved a 1.2 load ratio and 0.2 damage.\n";
@@ -7609,26 +7615,6 @@ static bool self_powered_socket(std::string_view name) {
 }
 
 namespace {
-class StructureWorkGate final : public ITool {
-public:
-    StructureWorkGate(std::string id,bool& request,std::uint64_t& evaluations)
-        : id_(std::move(id)),request_(request),evaluations_(evaluations) {}
-    const char* id_cstr() const noexcept override { return id_.c_str(); }
-    const char* name_cstr() const noexcept override { return "Structural work request"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    ToolFlow flow_role() const override { return ToolFlow::Break; }
-    void execute_stack(ToolStackContext& context) override {
-        context.flow_taken=!std::exchange(request_,false);
-        if (!context.flow_taken) ++evaluations_;
-    }
-private:
-    std::string id_;
-    bool& request_;
-    std::uint64_t& evaluations_;
-};
 }
 
 void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder,
@@ -7660,11 +7646,26 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         if (graph==desk.canvas && room_timing_ && !room_timing_->desk_room_name.empty() &&
             (board.design.machine=="structure-integrity" || board.design.machine=="structure-breakage")) {
             const auto id="nodus.studio."+board.design.machine+".work";
-            if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},[id,&board] {
-                return ToolRegistry::Factory::result_type(new StructureWorkGate(id,board.work_requested,board.evaluations),
+            tool_registry_global().unregister_tool(id);
+            if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},[id] {
+                return ToolRegistry::Factory::result_type(studio::machines::make_work_gate(id),
                     [](ITool* tool){delete tool;});
             }})) throw std::runtime_error(identity+": cannot register the structural work gate");
             board.work_gate=id;
+        }
+        // A self-powered card's outputs are watched by a row on its table and leave on a wire when they change.
+        if (!board.cabled && identity!=edit_clearance_board && self_powered_socket(board.design.machine)) {
+            std::vector<studio::machines::FieldWatch> watches;
+            for (const auto& [_,field]:board.design.outputs) watches.push_back({field,0,field});
+            const auto id="nodus.studio.board_report."+identity;
+            auto& registry=tool_registry_global();
+            registry.unregister_tool(id);
+            if (!registry.register_tool({id,id,ToolCaps::None,{},[id,watches] {
+                    return ToolRegistry::Factory::result_type(studio::machines::make_field_mail(id,{},watches),
+                                                              [](ITool* tool){delete tool;});
+                }}))
+                throw std::runtime_error(identity+": cannot register its report");
+            board.report=id;
         }
         board.power.field_bytes=power_field_bytes(graph,board.table,board.design.class_text);
         // Every board with a time step has its own timing card, its first row; its room's clock is wired to it when
@@ -7683,9 +7684,32 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
                 throw std::runtime_error(identity+": cannot register its controls");
             board.controls=id;
         }
-        if (const auto gates=board.gates(); !gates.empty())
+        if (const auto gates=board.gates(); !gates.empty()) {
             if (!nodus::machine::bind_machine_socket_gated(graph,board.table,board.design,{},gates,&error))
                 throw std::runtime_error(identity+": "+error);
+            // The report's and the work gate's wires to the shell: outputs and evaluations out, requests in.
+            const auto boundary=nodus_headless_canvas_root_module(graph);
+            const auto row=[&](const std::string& id){
+                return int(std::ranges::find(gates,id)-gates.begin());
+            };
+            const auto wire=[&](const GP_CanvasEdgeDesc& ends,int bytes,bool latest) {
+                const auto edge=nodus_headless_add_edge(graph,&ends,0);
+                const NodusHeadlessFifoConfig fifo{bytes,latest?1:32,latest?1:0,-1,2,0,0};
+                if (edge<0 || !nodus_headless_configure_edge_fifo(graph,edge,&fifo))
+                    throw std::runtime_error(identity+": cannot wire its report");
+            };
+            if (!board.report.empty()) {
+                const auto port=nodus_headless_declare_canvas_port(graph,("report:"+identity).c_str(),0,1);
+                wire({board.table,board_port(row(board.report),2),boundary,port},
+                     int(sizeof(studio::machines::FieldMail)),false);
+            }
+            if (!board.work_gate.empty()) {
+                const auto ask=nodus_headless_declare_canvas_port(graph,("work:"+identity).c_str(),1,1);
+                const auto done=nodus_headless_declare_canvas_port(graph,("worked:"+identity).c_str(),0,1);
+                wire({boundary,ask,board.table,board_port(row(board.work_gate),0)},int(sizeof(int32_t)),true);
+                wire({board.table,board_port(row(board.work_gate),1),boundary,done},int(sizeof(uint64_t)),true);
+            }
+        }
         if (identity==edit_clearance_board || self_powered_socket(board.design.machine)) continue;
         for (const auto* field : {"dt","level","mode","reset","output_v"})
             if (board.field(field).empty()) throw std::runtime_error(identity + ": missing board field " + field);
@@ -7810,20 +7834,46 @@ bool MapMachine::socket_card_outputs(std::string_view identity,std::span<const d
     auto& board=found->second;
     if (!self_powered_socket(board.design.machine) || board.design.inputs.size()!=work.size() ||
         board.design.outputs.size()!=outputs.size()) return false;
+    if (board.report.empty()) return false;
+    // The inputs go to the card's controls on the desk's wire when they change, and a work request on its own;
+    // the outputs are what its report wire last carried.
     for (std::size_t i=0;i<work.size();++i) {
-        const auto field=board.field(board.design.inputs[i].second.c_str());
-        if (field.empty()) return false;
-        field[0]=work[i];
+        const auto& name=board.design.inputs[i].second;
+        const auto sent=board.inputs_sent.find(name);
+        if (sent!=board.inputs_sent.end() && sent->second==work[i]) continue;
+        if (!send_board_control(board,name.c_str(),0,studio::machines::BoardControl::set,work[i])) return false;
+        board.inputs_sent[name]=work[i];
     }
-    // The inputs are on the card; it runs in the house tick. The outputs read here are what it last produced.
-    board.work_requested=!board.work_gate.empty();
+    if (!board.work_gate.empty()) {
+        const int32_t ask=1;
+        nodus_headless_canvas_port_publish(board.graph,("work:"+std::string(identity)).c_str(),&ask,sizeof(ask));
+    }
+    receive_board_reports();
     if (!board.work_gate.empty() && !board.evaluations) return false;
     for (std::size_t i=0;i<outputs.size();++i) {
-        const auto field=board.field(board.design.outputs[i].second.c_str());
-        if (field.empty() || !std::isfinite(field[0])) return false;
-        outputs[i]=field[0];
+        const auto value=board.outputs.find(board.design.outputs[i].second);
+        if (value==board.outputs.end() || !std::isfinite(value->second)) return false;
+        outputs[i]=value->second;
     }
     return true;
+}
+
+void MapMachine::receive_board_reports() {
+    for (auto& [identity,board]:socketed_boards) {
+        if (board.report.empty() || !board.graph) continue;
+        studio::machines::FieldMail mail{};
+        size_t bytes{};
+        const auto report="report:"+identity;
+        while (nodus_headless_canvas_port_consume(board.graph,report.c_str(),&mail,sizeof(mail),&bytes))
+            if (bytes==sizeof(mail)) {
+                mail.field.back()=0;
+                board.outputs[mail.field.data()]=mail.d;
+            }
+        if (board.work_gate.empty()) continue;
+        const auto worked="worked:"+identity;
+        for (uint64_t count{}; nodus_headless_canvas_port_consume(board.graph,worked.c_str(),&count,sizeof(count),&bytes);)
+            if (bytes==sizeof(count)) board.evaluations=count;
+    }
 }
 
 std::string MapMachine::next_pond_clock_source(const std::string& current) const {
@@ -11181,6 +11231,7 @@ void MapMachine::frame(double dt) {
     receive_player();
     receive_inventory();
     receive_server();
+    receive_board_reports();
     receive_live_take();
     receive_signals();
     receive_printer_wifi(printer_wifi);

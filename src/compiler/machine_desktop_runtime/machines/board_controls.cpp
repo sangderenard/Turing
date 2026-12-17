@@ -104,4 +104,42 @@ private:
 ITool* make_board_controls(std::string id) { return new BoardControls(std::move(id)); }
 ITool* make_control_desk(std::string id, int boards) { return new ControlDesk(std::move(id), boards); }
 
+namespace {
+class WorkGate final : public ITool {
+public:
+    explicit WorkGate(std::string id) : id_(std::move(id)) {}
+    const char* id_cstr() const noexcept override { return id_.c_str(); }
+    const char* name_cstr() const noexcept override { return "Work request"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double, HostAPI&) override {}
+    void render(RenderContext&) override {}
+    ToolFlow flow_role() const override { return ToolFlow::Break; }
+    int32_t row_port_count() const override { return 2; }
+    ToolRowPort row_port(int32_t pin) const override {
+        return pin == 0 ? ToolRowPort{ToolPortKind::Argument, 0.f, .5f, "request", sizeof(std::int32_t)}
+                        : ToolRowPort{ToolPortKind::Return, 1.f, .5f, "evaluations", sizeof(std::uint64_t)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded = true;
+        bool requested = false;
+        if (context.row_ports) {
+            const auto& ports = *context.row_ports;
+            std::size_t used{};
+            for (std::int32_t r{}; ports.consume(ports.host, 0, &r, sizeof(r), &used);) requested |= used == sizeof(r);
+            if (requested) {
+                ++evaluations_;
+                ports.publish(ports.host, 1, &evaluations_, sizeof(evaluations_));
+            }
+        }
+        context.flow_taken = !requested;
+    }
+private:
+    std::string id_;
+    std::uint64_t evaluations_{};
+};
+} // namespace
+
+ITool* make_work_gate(std::string id) { return new WorkGate(std::move(id)); }
+
 } // namespace studio::machines

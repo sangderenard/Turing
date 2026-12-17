@@ -29,4 +29,8 @@ ITool* make_board_controls(std::string id);
 // The house's control desk. Pin 0: orders in (BoardControlOrder); pins 1..boards: each board's controls out.
 ITool* make_control_desk(std::string id, int boards);
 
+// A board's work gate: the chip runs only on a turn after a work request has arrived (any int32 on pin 0); each
+// run's count leaves on pin 1 (uint64), so whoever asked knows the answer on the card's outputs is fresh.
+ITool* make_work_gate(std::string id);
+
 } // namespace studio::machines

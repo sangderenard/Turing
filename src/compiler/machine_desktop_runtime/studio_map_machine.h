@@ -615,18 +615,20 @@ private:
         NodusHeadlessGraph* graph{};
         int table{-1};
         std::optional<std::size_t> seat, chassis, active_chip;
-        std::string work_gate;
+        std::string work_gate;     // its work request gate: the chip runs once per request
+        std::string report;        // its outputs, watched and sent on a wire when they change
+        std::map<std::string,double,std::less<>> outputs;   // what the report wire last carried
+        std::map<std::string,double,std::less<>> inputs_sent;
         std::string timing_card;   // the board's timing card row: it lets the chip run and writes its time step
         std::string controls;      // its controls row, the last gate: knobs, switches and inlets arrive on its wire
         int desk_pin{-1};          // its wire's pin on the house's control desk
         std::array<double,3> inlets_sent{NAN,NAN,NAN};   // mains, line, analog supply last sent
         std::vector<std::string> gates() const {
             std::vector<std::string> rows;
-            for (const auto* gate:{&timing_card,&work_gate,&controls}) if (!gate->empty()) rows.push_back(*gate);
+            for (const auto* gate:{&timing_card,&report,&work_gate,&controls}) if (!gate->empty()) rows.push_back(*gate);
             return rows;
         }
         bool cabled{};             // a cabled socket: its chip is bound with its contacts, and cables go on them
-        bool work_requested{};
         std::uint64_t evaluations{};
         CardPowerMetrics power;
         std::span<double> field(const char* name) const;
@@ -636,6 +638,7 @@ private:
     std::map<NodusHeadlessGraph*,bool> power_timing_;
     NodusHeadlessGraph* office_timing_graph_{};
     double power_sample_time_{};
+    void receive_board_reports();
     void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder,
                               const BlueprintMachine::Endpoint& desk,std::string_view desk_owner);
     void refresh_socketed_boards();

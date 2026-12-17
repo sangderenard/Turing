@@ -21,7 +21,6 @@ LightPanelChip                              tools=nodus.studio.light.panel  hold
 StillExecPort                               tools=nodus.studio.still.order,nodus.studio.still.receipt  built in the shell file; not yet audited
 HdrChip                                     tools=nodus.studio.hdr,nodus.studio.hdr.  holds the HDR circuit the map machine also reads and writes
 SlimeRow                                    tools=nodus.studio.slime.,nodus.studio.dt.system,nodus.studio.dt.video,nodus.studio.render_timing_card,nodus.studio.room_timing_card,nodus.studio.house_clock,nodus.studio.map.clock_location,nodus.studio.structure.timer,nodus.studio.breakage.timer  runs whatever function the map machine gives it
-StructureWorkGate                           tools=-  holds references to the map machine's request flag and counter (its ids are nodus.studio.<machine>.work)
 HalFrameTool                                tools=nodus.studio.hal.frame,nodus.studio.hal.receiver  runs whatever function the map machine gives it
 PhongShaderJob                              tools=nodus.studio.phong.opengl  holds the window's GL worker graphics
 BoardRow                                    tools=nodus.studio.geometry.  runs a step the view rack gives it over the rack's shared circuit
