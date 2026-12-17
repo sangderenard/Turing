@@ -1014,8 +1014,8 @@ struct PhongCircuit {
     bool paint{};
     mutable std::mutex importance_lock;
     std::vector<std::size_t> emissive_order;
-    // The scene chip's context, one slot per view (direct, feed 0, feed 1): the camera's last view token.
-    std::array<std::vector<double>,3> view_contexts;
+    // The values each of the resolve chip's view inputs holds (0 until the render job's slots exist).
+    std::atomic<std::size_t> view_values{};
 
     ~PhongCircuit() {
         if (work) nodus_tensor_destroy(work);
@@ -1060,8 +1060,14 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return chip_ == 0 ? 2 : chip_ == 2 ? 5 : 0; }
+    // Board traces: scene "context" (pin 2) -> shade "context" (pin 0); shade "linear" (pin 1) -> resolve
+    // "linear" (pin 5). Each carries the view signal the Player Camera sent.
+    int32_t row_port_count() const override { return chip_ == 0 ? 3 : chip_ == 1 ? 2 : chip_ == 2 ? 6 : 0; }
     ToolRowPort row_port(int32_t index) const override {
+        if (chip_ == 0 && index == 2) return {ToolPortKind::Return,1.f,.5f,"context",8};
+        if (chip_ == 1) return index == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"context",8}
+                                          : ToolRowPort{ToolPortKind::Return,1.f,.5f,"linear",8};
+        if (chip_ == 2 && index == 5) return {ToolPortKind::Argument,0.f,.6f,"linear",8};
         if (chip_ == 0 && index == 1) return {ToolPortKind::Argument,0.f,.7f,"importance",8};
         if (chip_ == 2 && index == 3) return {ToolPortKind::Argument,0.f,.9f,"frame",sizeof(PhongRequest)};
         if (chip_ == 2 && index == 4) return {ToolPortKind::Argument,0.f,.75f,"slime",sizeof(uint64_t)};
@@ -1111,11 +1117,23 @@ public:
                         plan.direction[1],plan.direction[2],plan.fov,plan.aspect,plan.exposure};
                     std::copy(columns.begin(),columns.end(),circuit_.columns<double>("view",9));
                     circuit_.scalar("camera_revision") = static_cast<int64_t>(packet.back());
-                    const std::lock_guard lock(circuit_.importance_lock);
-                    circuit_.view_contexts[std::size_t(view->feed+1)] = std::move(packet);
+                    // The view goes on along the board trace to the shade chip.
+                    auto context_signal = tensor(NODUS_DTYPE_F64,packet);
+                    if (!port.publish(port.host,2,&context_signal,sizeof(context_signal)))
+                        nodus_tensor_destroy(context_signal);
+                }
+            } else if (chip_ == 1 && context.row_ports) {
+                // Shade: the view the scene chip set up, on to the resolve chip.
+                const auto& port = *context.row_ports;
+                uint64_t signal{};
+                std::size_t size{};
+                while (port.can_publish(port.host,1,1) && port.consume(port.host,0,&signal,sizeof(signal),&size)) {
+                    if (size != sizeof(signal) || !port.publish(port.host,1,&signal,sizeof(signal)))
+                        nodus_tensor_destroy(signal);
                 }
             } else if (chip_ == 2 && context.row_ports) {
                 const auto& port = *context.row_ports;
+                resolve_views(port);
                 if (!circuit_.work) circuit_.work = order(port);
                 if (circuit_.work && port.can_publish(port.host,0,1) &&
                     port.publish(port.host,0,&circuit_.work,sizeof(circuit_.work)))
@@ -1129,6 +1147,35 @@ private:
     // Turn the next request into a worker order once the last one has finished.
     // Frames and images take alternate turns when both wait; a frame request
     // drains to the newest, keeping any redraw it carried.
+    // Each view arriving on the linear trace becomes the render job's view input for its feed.
+    void resolve_views(const ToolRowPortAccess& port) {
+        auto* library = circuit_.library.load(std::memory_order_acquire);
+        const auto capacity = circuit_.view_values.load(std::memory_order_acquire);
+        uint64_t handle{};
+        std::size_t size{};
+        while (port.consume(port.host,5,&handle,sizeof(handle),&size)) {
+            NodusTensorDesc desc{};
+            std::vector<double> packet;
+            if (size == sizeof(handle) && nodus_tensor_describe(handle,&desc) == NODUS_OK &&
+                desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1) {
+                packet.resize(desc.shape[0]);
+                const auto bytes = int64_t(packet.size()*sizeof(double));
+                if (nodus_tensor_read(handle,0,packet.data(),bytes) != bytes) packet.clear();
+            }
+            if (size == sizeof(handle)) nodus_tensor_destroy(handle);
+            const auto view = decode_phong_view(packet);
+            if (!view) throw std::runtime_error("Phong resolve chip rejected a view");
+            if (!library || !capacity) continue;   // no render job yet: the next view is current when it starts
+            if (packet.size() > capacity) throw std::runtime_error("A view exceeds the Phong render job's input");
+            auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_view+std::uint64_t(view->feed+1),true);
+            if (!state || state.bytes() != (capacity+1)*sizeof(double))
+                throw std::runtime_error("Cannot update the Phong view input");
+            auto* slot = static_cast<double*>(state.data());
+            slot[0] = double(packet.size());
+            std::copy(packet.begin(),packet.end(),slot+1);
+        }
+    }
+
     uint64_t order(const ToolRowPortAccess& port) {
         {
             uint64_t revision{};
@@ -2400,6 +2447,7 @@ private:
     std::optional<GP_CanvasEdgeDesc> phong_fiber;
     std::vector<std::size_t> phong_devices;
     std::optional<std::size_t> phong_device;
+    std::size_t phong_view_values{};   // the house's largest view signal, from the Player Camera
     void bind_phong_device(std::string_view adapter);
 };
 
@@ -2541,6 +2589,12 @@ void ComputeRack::bind_phong_device(std::string_view adapter) {
     store_phong_input(MapMachine::phong_frame,std::as_bytes(std::span(frame)));
     const uint64_t slime{};
     store_phong_input(MapMachine::phong_slime,std::as_bytes(std::span(&slime,1)));
+    if (phong_view_values) {
+        const std::vector<double> empty_view(phong_view_values+1);
+        for (std::uint64_t feed = 0; feed < 3; ++feed)
+            store_phong_input(MapMachine::phong_view+feed,std::as_bytes(std::span(empty_view)));
+        phong_board->view_values.store(phong_view_values,std::memory_order_release);
+    }
 
     phong_device = *device;
     phong_board->program.store(phong_program,std::memory_order_release);
@@ -2860,6 +2914,14 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             }
             phong.work_row = rows[2];
             phong.scene_row = rows[0];
+            for (const auto& [from,out,to,in] : {std::array{rows[0],2,rows[1],0},std::array{rows[1],1,rows[2],5}}) {
+                const GP_CanvasEdgeDesc trace{table,board_port(from,out),table,board_port(to,in)};
+                const NodusHeadlessFifoConfig config{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+                const auto edge = nodus_headless_add_edge(canvas,&trace,0);
+                if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config) ||
+                    !nodus_headless_set_edge_on_change(canvas,edge,1))
+                    throw std::runtime_error("Cannot lay the Phong board traces");
+            }
             for (int lane = 0; lane < 2; ++lane) {
                 const auto name = lane == 0 ? "phong_image_2" : "phong_image_3";
                 const auto contact = nodus_headless_declare_canvas_port(canvas,name,1,1);
@@ -9666,6 +9728,7 @@ bool MapMachine::spool_phong_image(std::string_view address, int port, std::stri
 
 void MapMachine::service_phong_images(std::string_view adapter, std::mutex& scene_access,
                                       const std::atomic<std::uint64_t>& finished) {
+    if (view_rack && compute && !compute->phong_view_values) compute->phong_view_values = view_rack->view_signal_values();
     if (compute && compute->phong()) compute->service_images(adapter,scene_access,finished);
 }
 
@@ -9673,6 +9736,7 @@ bool MapMachine::submit_phong(std::string_view adapter, const std::array<double,
                              std::mutex& scene_access, const std::atomic<uint64_t>& finished, bool wait) {
     if (!compute) throw std::runtime_error("There is no State Tensor Library in this house");
     if (!phong_render_cable_seated()) throw std::runtime_error("The Phong render fiber is unplugged");
+    if (view_rack && !compute->phong_view_values) compute->phong_view_values = view_rack->view_signal_values();
     if (!compute->submit_phong(adapter,frame,scene_access,finished,wait)) return false;
     if (!wait) return true;
     // An offline capture runs ordinary house frames until the board has ordered
@@ -9939,13 +10003,6 @@ LightMixValue MapMachine::light_mix(std::string_view profile, std::string_view g
 uint64_t MapMachine::light_mix_revision() const {
     const auto* light = compute ? compute->light() : nullptr;
     return light && !light->sources.empty() ? uint64_t(light->selection()[4]) : 0;
-}
-
-std::array<std::vector<double>,3> MapMachine::phong_view_contexts() const {
-    const auto* board = compute ? compute->phong() : nullptr;
-    if (!board) return {};
-    const std::lock_guard lock(board->importance_lock);
-    return board->view_contexts;
 }
 
 std::vector<std::size_t> MapMachine::phong_emissive_order() const {

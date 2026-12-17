@@ -65,6 +65,8 @@ public:
     // video matrix carries the feeds.
     void attach_lens(double fov, std::size_t lamps);
     void attach_video_matrix(bool buffered);
+    // The most values one view signal on the phong_view wire can hold in this house.
+    std::size_t view_signal_values() const;
     // Wire Walk / Collide's walker output into the Player Camera's walker pin.
     void wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int walk_row);
 

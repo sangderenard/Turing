@@ -136,6 +136,9 @@ public:
     static constexpr std::uint64_t phong_image = 1020;
     // A slime frame order: the slime's own low-priority job on the Phong board's auxiliary input.
     static constexpr std::uint64_t phong_slime = 1040;
+    // The resolve chip's view inputs for the render job, one per view (direct, walker's eye, selected head): the
+    // view signal the board carried from the Player Camera, length first.
+    static constexpr std::uint64_t phong_view = 1060;
     bool queue_phong_image(std::uint64_t image);
     bool spool_phong_image(std::string_view address, int port, std::string_view path, std::uint64_t image);
     void service_phong_images(std::string_view adapter, std::mutex& scene_access, const std::atomic<std::uint64_t>& finished);
@@ -426,8 +429,6 @@ public:
     LightMixDisplay light_mix_display() const;
     uint64_t light_mix_revision() const;
     std::vector<std::size_t> phong_emissive_order() const;
-    // The Phong scene chip's context: the last view token for the direct view and each video feed.
-    std::array<std::vector<double>,3> phong_view_contexts() const;
     std::optional<LightSurface> light_surface() const;
     double light_phase() const;
     double light_rate() const;

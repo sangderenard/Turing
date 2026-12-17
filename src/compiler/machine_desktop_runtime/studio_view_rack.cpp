@@ -1617,6 +1617,11 @@ void ViewRack::attach_lens(double fov, std::size_t lamps) {
 
 void ViewRack::attach_video_matrix(bool buffered) { circuit_->buffered = buffered; }
 
+std::size_t ViewRack::view_signal_values() const {
+    const auto& c = *circuit_;
+    return c.lamps ? phong_view_header+c.instances+c.lamps+1 : 0;
+}
+
 void ViewRack::wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int walk_row) {
     auto& c = *circuit_;
     if (!c.camera || c.camera_row < 0) return;

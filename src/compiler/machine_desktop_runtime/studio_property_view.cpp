@@ -641,6 +641,17 @@ struct PhongInputs {
     }
 };
 
+// The render job's view input for a feed (-1 the direct view): what the Phong board's resolve chip stored from
+// the view signal it carried; none until a view has arrived.
+std::optional<PhongViewContext> job_view(nodus::gpu::TensorStateLibraryTool& library, int feed) {
+    const auto loan = library.borrow_cpu(MapMachine::phong_card,MapMachine::phong_view+std::uint64_t(feed+1),false);
+    if (!loan || loan.bytes() < sizeof(double)) return std::nullopt;
+    const auto* slot = static_cast<const double*>(loan.data());
+    const auto values = slot[0];
+    if (!(values > 0) || (values+1)*sizeof(double) > loan.bytes()) return std::nullopt;
+    return decode_phong_view(std::span(slot+1,std::size_t(values)));
+}
+
 struct Renderer {
     explicit Renderer(Scene& scene, PhongInputs* inputs = nullptr);
     ~Renderer() {
@@ -1572,12 +1583,11 @@ const ViewRack::Plan* Renderer::update_view(int width, int height, double exposu
                                            std::span<const Mat> poses, const ViewRack::StillCamera* still) {
     auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
     if (!rack) return nullptr;
-    // A live view is the Phong board's context: the token the Player Camera sent its scene chip. Only offline
-    // stills (no feed) still ask the camera here.
+    // A live view is the render job's view input: the Player Camera's view signal, carried across the Phong
+    // board's scene, shade and resolve chips into the library. Only offline stills (no feed) still ask the camera.
     const bool live = inputs && (!still || live_feed >= 0);
     if (live) {
-        const auto contexts = scene.map_machine->phong_view_contexts();
-        context_view = decode_phong_view(contexts[std::size_t(live_feed+1)]);
+        context_view = job_view(inputs->library,live_feed);
         if (!context_view) return nullptr;
     }
     const auto& plan = live ? context_view->plan : rack->update(scene.view_pose(), scene.fov, double(width)/height,
@@ -3428,7 +3438,7 @@ private:
             // A feed's camera is the view its context token carries; none until the camera has sent one.
             std::optional<ViewRack::StillCamera> camera;
             if (!console && !slime)
-                if (const auto view = decode_phong_view(scene.map_machine->phong_view_contexts()[std::size_t(feed+1)]))
+                if (const auto view = job_view(library_,feed))
                     camera = ViewRack::StillCamera{view->plan.eye,view->plan.direction,view->plan.fov,view->plan.optics};
             if (!console && !slime && !camera) continue;
             std::vector<double> key;
