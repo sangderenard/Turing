@@ -42,8 +42,26 @@ def local_value(graph, identity):
     """Resolve an operand cell to its unique resident node without spelling."""
     from ..common.tensors.topological_reducer import node_identity_cell
     from .identity_concordance import _canonical_identity_base
+    from .concordance_declarations import CANONICAL_VALUE, INGESTION_VALUE
     book = current_identity_book()
     target = getattr(graph, 'G', graph)
+    # Program: EngineCycleSim.step's structural fold, which resolves every
+    # operand of every node (``reads_loop_exit``).  Wrong record: each
+    # resolution rebuilt the identity cell of every node in the graph to
+    # find one, so the fold cost nodes x operands x nodes book reads per
+    # specialized copy.  Rule: a node's identity cell is the row
+    # ``(scope, node)`` on canonical_value or ingestion_value, so the only
+    # node whose cell can equal ``identity`` is the one its row names.
+    row = getattr(identity, 'row', None)
+    if (
+        (getattr(identity, 'page', None) == CANONICAL_VALUE
+             or getattr(identity, 'page', None) == INGESTION_VALUE)
+        and isinstance(row, tuple) and len(row) == 2
+        and isinstance(row[1], int) and not isinstance(row[1], bool)
+        and row[1] in target
+        and node_identity_cell(graph, row[1]) == identity
+    ):
+        return row[1]
     resident = {int(node): node_identity_cell(graph, int(node)) for node in target}
     exact = [node for node, cell in resident.items() if cell == identity]
     if len(exact) == 1:
