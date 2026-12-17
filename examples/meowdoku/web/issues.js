@@ -46,7 +46,7 @@ async function load(append = false) {
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
 
-async function show(id, statusDraft = null) {
+async function show(id, statusDraft = null, readTeamDraft = null) {
   selected = id;
   const generation = ++detailGeneration;
   try {
@@ -64,7 +64,7 @@ async function show(id, statusDraft = null) {
     const save = el("button", "Save status and note"); save.type = "submit";
     const feedback = el("p", "Resolving preserves the report and its history; it does not delete the ticket."); feedback.setAttribute("role", "status");
     form.append(label, select, noteLabel, note, save, feedback);
-    let updating = false;
+    let updating = false, currentTeamDraft = null;
     form.onsubmit = async event => {
       event.preventDefault(); if (updating) return;
       // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
@@ -72,7 +72,7 @@ async function show(id, statusDraft = null) {
       updating = true; save.disabled = true; select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
-        if (generation === detailGeneration) await show(id);
+        if (generation === detailGeneration) await show(id, null, currentTeamDraft);
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. Refresh this ticket before retrying if the outcome is uncertain.`; }
       finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; }
@@ -81,6 +81,7 @@ async function show(id, statusDraft = null) {
     team.append(el("h3", "Ticket team"));
     const names = (ticket.assignees || []).map(person => person.username);
     team.append(el("p", names.length ? names.join(", ") : "No operators assigned."));
+    let restoreTeam = null;
     if (can_assign) {
       try {
         const roster = await request("/api/issues/operators");
@@ -103,6 +104,20 @@ async function show(id, statusDraft = null) {
           label.append(checkbox, document.createTextNode(person.username));
           teamForm.append(label); checkboxes.push(checkbox);
         }
+        // Read the previous form only after both requests, including edits made while waiting.
+        currentTeamDraft = () => {
+          if (!checkboxes.some(box => box.checked !== assigned.has(Number(box.value)))) return null;
+          return { assigned, feedback, chosen: new Set(checkboxes.filter(box => box.checked).map(box => Number(box.value))) };
+        };
+        restoreTeam = draft => {
+          if (draft.assigned.size !== assigned.size || [...assigned].some(id => !draft.assigned.has(id))) return false;
+          const chosen = draft.chosen;
+          if (chosen.size > limit || checkboxes.filter(box => chosen.has(Number(box.value))).length !== chosen.size) return false;
+          for (const box of checkboxes) box.checked = chosen.has(Number(box.value));
+          count.textContent = `${chosen.size} of ${limit} operator slots used`;
+          teamFeedback.textContent = "Team changes are still unsaved. Choose Save ticket team to apply them.";
+          return true;
+        };
         const saveTeam = el("button", "Save ticket team"); saveTeam.type = "submit";
         saveTeam.disabled = roster.operators.length === 0;
         teamForm.append(count, saveTeam, teamFeedback);
@@ -144,6 +159,10 @@ async function show(id, statusDraft = null) {
     };
     if (generation !== detailGeneration) return;
     // Read the other form after both requests so typing during the refresh survives.
+    const pendingTeam = readTeamDraft?.();
+    if (pendingTeam && !restoreTeam?.(pendingTeam)) {
+      team.append(el("p", "Status saved. Your unsaved team changes could not be restored. Review the current team before editing."));
+    }
     if (statusDraft) {
       note.value = statusDraft.note.value;
       if (statusDraft.select.value !== statusDraft.original) select.value = statusDraft.select.value;
@@ -158,6 +177,11 @@ async function show(id, statusDraft = null) {
     if (generation !== detailGeneration) return;
     if (statusDraft) {
       statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} Copy your draft before refreshing.`;
+      return;
+    }
+    const draft = readTeamDraft?.();
+    if (draft) {
+      draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} Record your team selections before refreshing.`;
       return;
     }
     byId("detail").replaceChildren(el("p", error.message));
