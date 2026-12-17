@@ -3260,6 +3260,12 @@ private:
             if (!std::filesystem::is_regular_file(output)) render_inventory_image(*renderer_,source,output,image_catalogue_);
             return;
         }
+        if (ticket[1] == MapMachine::phong_slime) {
+            // The slime's own order: only its feed is drawn, at the slime's pace.
+            if (graphics_.buffered && scene.map_machine->video_matrix())
+                run_video({},*scene.map_machine->video_matrix(),true);
+            return;
+        }
         if (ticket[1] != MapMachine::phong_frame) throw std::runtime_error("Unknown Phong work address");
         std::array<double,4> frame;
         {
@@ -3342,16 +3348,18 @@ private:
         return key;
     }
 
-    void run_video(const std::array<double,4>& frame,VideoMatrix& matrix) {
+    void run_video(const std::array<double,4>& frame,VideoMatrix& matrix,bool slime_order=false) {
         auto& scene = *graphics_.scene;
         const auto* views = scene.map_machine->views();
         if (!views) return;
         const auto& gl = renderer_->gl;
-        if (frame[2]!=0.) graphics_.live_changes.fill(true);
+        if (!slime_order && frame[2]!=0.) graphics_.live_changes.fill(true);
         for (int feed=0; feed<matrix.sources(); ++feed) {
             if (!matrix.needs_feed(feed)) continue;
             const bool console = feed == VideoMatrix::map_console_feed;
             const bool slime = feed == VideoMatrix::slime_feed;
+            // The slime feed is drawn only on its own orders; a player order draws the other feeds.
+            if (slime != slime_order) continue;
             const auto* geometry = slime ? scene.map_machine->slime_geometry() : nullptr;
             if (slime && (!matrix.slime_routed() || !geometry || graphics_.sent_slime==geometry->revision))
                 continue;

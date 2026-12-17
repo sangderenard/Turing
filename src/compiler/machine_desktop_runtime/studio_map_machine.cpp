@@ -853,6 +853,8 @@ struct PhongCircuit {
     std::atomic<uint64_t> generation{}, requested{}, issued{};
     std::atomic<std::size_t> queued_images{};
     bool image_next{};
+    // The slime's auxiliary input: the newest slime revision announced, and the newest ordered.
+    uint64_t slime_seen{}, slime_ordered{};
     bool paint{};
     mutable std::mutex importance_lock;
     std::vector<std::size_t> emissive_order;
@@ -900,10 +902,11 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return chip_ == 0 ? 2 : chip_ == 2 ? 4 : 0; }
+    int32_t row_port_count() const override { return chip_ == 0 ? 2 : chip_ == 2 ? 5 : 0; }
     ToolRowPort row_port(int32_t index) const override {
         if (chip_ == 0 && index == 1) return {ToolPortKind::Argument,0.f,.7f,"importance",8};
         if (chip_ == 2 && index == 3) return {ToolPortKind::Argument,0.f,.9f,"frame",sizeof(PhongRequest)};
+        if (chip_ == 2 && index == 4) return {ToolPortKind::Argument,0.f,.75f,"slime",sizeof(uint64_t)};
         if (index > 0) return {ToolPortKind::Argument,0.f,index*.3f,index == 1 ? "image 2" : "image 3",8};
         return chip_ == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"view",8}
                           : ToolRowPort{ToolPortKind::Return,1.f,.5f,"gpu_work",8};
@@ -964,6 +967,12 @@ private:
     // Frames and images take alternate turns when both wait; a frame request
     // drains to the newest, keeping any redraw it carried.
     uint64_t order(const ToolRowPortAccess& port) {
+        {
+            uint64_t revision{};
+            std::size_t bytes{};
+            while (port.consume(port.host,4,&revision,sizeof(revision),&bytes))
+                if (bytes == sizeof(revision)) circuit_.slime_seen = std::max(circuit_.slime_seen,revision);
+        }
         auto* library = circuit_.library.load(std::memory_order_acquire);
         const auto* finished = circuit_.finished.load(std::memory_order_acquire);
         const auto device = circuit_.device.load(std::memory_order_acquire);
@@ -991,6 +1000,15 @@ private:
                 circuit_.issued.store(static_cast<uint64_t>(frame[4]),std::memory_order_release);
                 address = MapMachine::phong_frame;
             }
+        }
+        // The slime's frames are their own orders at the slime's pace, behind the player's view.
+        if (!address && circuit_.slime_seen > circuit_.slime_ordered) {
+            auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_slime,true);
+            if (!state || state.bytes() != sizeof(circuit_.slime_seen))
+                throw std::runtime_error("Cannot update the Phong slime context");
+            std::memcpy(state.data(),&circuit_.slime_seen,sizeof(circuit_.slime_seen));
+            circuit_.slime_ordered = circuit_.slime_seen;
+            address = MapMachine::phong_slime;
         }
         if (!address && images) {
             uint64_t image{};
@@ -2352,6 +2370,8 @@ void ComputeRack::bind_phong_device(std::string_view adapter) {
     store_phong_input(MapMachine::phong_image,std::as_bytes(std::span(&image,1)));
     const std::array<double,4> frame{};
     store_phong_input(MapMachine::phong_frame,std::as_bytes(std::span(frame)));
+    const uint64_t slime{};
+    store_phong_input(MapMachine::phong_slime,std::as_bytes(std::span(&slime,1)));
 
     phong_device = *device;
     phong_board->program.store(phong_program,std::memory_order_release);
@@ -4052,8 +4072,16 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
                 slime_send(context,*shape);
             }
         });
-    const auto scene_row=mount(2,rack,geometry_board,{{"scene",in,sizeof(SlimeGeometry)}},[&core](auto& context) {
+    // The scene row keeps the newest slime geometry and announces its revision on the Phong board's slime input,
+    // where the board orders the slime's frame as its own job.
+    const auto scene_row=mount(2,rack,geometry_board,{{"scene",in,sizeof(SlimeGeometry)},
+        {"slime_scene",out,sizeof(std::uint64_t)}},[&core,announced=std::uint64_t{}](auto& context) mutable {
         while (slime_receive(context,core.frame)) {}
+        const auto& ports=*context.row_ports;
+        if (core.frame.revision>announced && ports.can_publish(ports.host,1,1)) {
+            slime_send(context,core.frame.revision);
+            announced=core.frame.revision;
+        }
     });
     const auto dvi_row=mount(3,compute_rack.canvas,phong->table,{{"frame",in,sizeof(VideoFrame)},
         {"DVI",out,sizeof(VideoFrame)},{"VCR",out,sizeof(VideoFrame)}},[](auto& context) {
@@ -4130,6 +4158,30 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
     }
     video_matrix_->attach_slime_dvi(house,{output_holder.holder,board_port(output_holder.row,room_output_contact),
         compute_rack.holder,board_port(compute_rack.row,input_contact)},rack,*dt_video_matrix_);
+    {
+        // The slime scene fiber to the Phong board's auxiliary input, along the rack video's canvas chain.
+        const auto expose=[](NodusHeadlessGraph* graph,const char* name,int direction) {
+            const auto outer=nodus_headless_canvas_port_count(graph);
+            const auto inner=nodus_headless_declare_canvas_port(graph,name,direction,1);
+            if (inner<0) throw std::runtime_error(std::string("Cannot expose ")+name);
+            return std::pair{inner,outer};
+        };
+        const auto bytes=sizeof(std::uint64_t);
+        const auto [rack_inner,rack_outer]=expose(rack,"slime_scene",GP_CANVAS_PORT_OUT);
+        slime_wire(rack,{geometry_board,board_port(scene_row,1),boundary,rack_inner},bytes,true,2);
+        auto outer=rack_outer;
+        if (room_timing_) {
+            const auto [room_inner,room_outer]=expose(rack_parent,"slime_scene",GP_CANVAS_PORT_OUT);
+            slime_wire(rack_parent,{placed_rack.holder,board_port(placed_rack.row,rack_outer),
+                nodus_headless_canvas_root_module(rack_parent),room_inner},bytes,true,2);
+            outer=room_outer;
+        }
+        const auto [compute_inner,compute_outer]=expose(house_video,"slime_scene",GP_CANVAS_PORT_IN);
+        slime_wire(house,{output_holder.holder,board_port(output_holder.row,outer),
+            compute_rack.holder,board_port(compute_rack.row,compute_outer)},bytes,true,2);
+        slime_wire(house_video,{nodus_headless_canvas_root_module(house_video),compute_inner,
+            phong->table,board_port(phong->work_row,4)},bytes,true,2);
+    }
     if (!lab_vcr_board_.empty()) {
         BlueprintMachine::Endpoint receiver;
         add_canvas(house_video,lab_vcr_board_,empty_canvas,&receiver);

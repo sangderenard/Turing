@@ -132,6 +132,8 @@ public:
     bool phong_render_cable_seated() const;
     std::optional<std::size_t> phong_render_cable_part() const;
     static constexpr std::uint64_t phong_image = 1020;
+    // A slime frame order: the slime's own low-priority job on the Phong board's auxiliary input.
+    static constexpr std::uint64_t phong_slime = 1040;
     bool queue_phong_image(std::uint64_t image);
     bool spool_phong_image(std::string_view address, int port, std::string_view path, std::uint64_t image);
     void service_phong_images(std::string_view adapter, std::mutex& scene_access, const std::atomic<std::uint64_t>& finished);
