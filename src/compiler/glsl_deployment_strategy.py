@@ -26932,6 +26932,7 @@ def _propagate_callsite_tensor_specializations(
 
     from .bounded_fixed_point import BoundedFixedPoint, bound_for
 
+    specialization_guard_start_state = specialization_state()[0]
     specialization_guard = BoundedFixedPoint(
         "callsite-specialization",
         bound_for(
@@ -26948,8 +26949,15 @@ def _propagate_callsite_tensor_specializations(
             ),
         ),
         scope=("whole-program",), progress=_planner_progress,
-        state=specialization_state()[0],
+        state=specialization_guard_start_state,
     )
+    # Program: EngineCycleSim.step (engine_toy), a callee specialized from
+    # inside another's result descriptor.  Wrong record: round 1 republished
+    # the descriptors it started with and ended in its starting state, but
+    # the settled-state rule below compared it with no previous round, so the
+    # guard refused it as a repeat (period 1).  Rule: the starting state is
+    # round 0's end state; a first round that returns to it has settled.
+    previous_round_state = specialization_guard_start_state
     changed = True
     while changed:
         round_index += 1
