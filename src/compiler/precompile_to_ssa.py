@@ -420,6 +420,32 @@ def _case_literal_int(spelling: Any) -> int | None:
         return None
 
 
+def _lookup_helper_returned_ids(lowering: Any) -> tuple[int, ...]:
+    """The value ids a generated lookup helper returns, in column order.
+
+    Program: ``first = base[key]`` over a mapping of tuple values.  Wrong
+    record: the call named only the caller's member ids as its outputs, so
+    the aggregate ABI took those ids as the helper's own outputs and the C
+    backend found no identity cell for them in the helper.  Rule: a call's
+    outputs pair the caller's ids with the values the callee returns; the
+    helper's single ``Ret`` is that list.
+    """
+
+    function = lowering.functions[0]
+    returns = [
+        instruction
+        for block in function.blocks.values()
+        for instruction in block.instrs
+        if instruction.op in {"Ret", "ret"}
+    ]
+    if len(returns) != 1:
+        raise ValueError(
+            f"lookup helper {function.name!r} has {len(returns)} returns; "
+            "its outputs need exactly one"
+        )
+    return tuple(int(value.id) for value in returns[0].args)
+
+
 @dataclass(frozen=True, order=True)
 class SSALoweringShortfall:
     domain: str
@@ -1316,8 +1342,17 @@ def resolve_sequence_schemas(
                 if str(policy).startswith("literal_table=")
                 else str(policy)
             )
+            # Program: ``self.base: dict = {}`` holding ``(float, float)``
+            # values.  Wrong record: the empty display's initialization was
+            # surveyed at the default value width of one beside its own
+            # declaration's two, and the survey refused the one table as
+            # two shapes.  Rule: an initialization fills the table its
+            # function declares, at that declaration's value width.
             _observe(
                 sequence_id, column_count, descriptor_policy, True, origin,
+                int(dict(shell.get("sequence_value_column_counts") or {}).get(
+                    int(sequence_id), 1
+                )),
             )
             sid = int(sequence_id)
             retains_union[sid] = retains_union.get(sid, False) or sid in deletion_ids
@@ -1536,6 +1571,7 @@ def _post_storage_roots(
     book: Any, scope: Any, lexical_read_scope: Any, *,
     formals: Mapping[int, Any], instructions: Iterable[Instr],
     aliases: Mapping[int, int], wanted: Iterable[int],
+    declared: Iterable[int] = (),
 ) -> dict[int, Ref]:
     """Post the ``storage_root`` row of every value in ``wanted`` (and of the
     values its row derives from) and return the cells by value id.
@@ -1552,6 +1588,7 @@ def _post_storage_roots(
     for instruction in instructions:
         if instruction.res is not None:
             producers.setdefault(int(instruction.res.id), instruction)
+    declared_ids = frozenset(int(value_id) for value_id in declared)
     read_scope = (
         None if lexical_read_scope is None else tuple(lexical_read_scope)
     )
@@ -1635,6 +1672,28 @@ def _post_storage_roots(
                         provenance=Novel(STORAGE_PRODUCED, (source,)),
                         mode=Mode.CONCORD,
                     )
+            elif value_id in declared_ids:
+                # Program: ``base: dict[int, tuple[float, float]] = {}``
+                # then ``first = base[1]``.  Wrong record: the lookup is a
+                # view of the table, and the table -- a sequence the
+                # function declares, which no instruction returns -- was
+                # refused as "no formal, alias or instruction result".
+                # Rule: a sequence the function declares is new storage, a
+                # PRODUCED root, so nothing viewing it is a formal's
+                # payload.
+                source = canonical_cell(value_id)
+                if source is None:
+                    raise ValueError(
+                        f"{STORAGE_ROOT.name}: no source cell for {row!r}"
+                        " -- the declared sequence has no canonical_value cell"
+                    )
+                cell = book.post(
+                    STORAGE_ROOT, row,
+                    StorageRootFact(StorageRootKind.PRODUCED),
+                    stage=STORAGE_ROOT_STAGE,
+                    provenance=Novel(STORAGE_PRODUCED, (source,)),
+                    mode=Mode.CONCORD,
+                )
             else:
                 raise ValueError(
                     f"{STORAGE_ROOT.name}: no source cell for {row!r} -- the "
@@ -4900,6 +4959,7 @@ class _ControlSSABuilder(TiledObject):
         if len(value_columns) > 1:
             call_attributes.update({
                 "output_ids": aggregate_member_ids,
+                "callee_output_ids": _lookup_helper_returned_ids(lowering),
                 "result_convention": "ssa.aggregate",
             })
         self.emit(
@@ -5495,6 +5555,7 @@ class _ControlSSABuilder(TiledObject):
                 "ssa_lookup_ownership": str(ownership),
                 "ssa_lookup_owner_ids": tuple(map(int, owner_ids)),
                 "output_ids": tuple(int(value.id) for value in outputs),
+                "callee_output_ids": _lookup_helper_returned_ids(lowering),
                 "result_convention": "ssa.aggregate",
                 "native_value_union_lookup_for_value_id": int(result_id),
             },
@@ -32581,6 +32642,7 @@ def lower_control_sections_to_ssa(
             storage_book, storage_scope, lexical_read_scope,
             formals=storage_formals, instructions=semantic_instructions,
             aliases=planning_aliases, wanted=sorted(payload_candidates),
+            declared=declared_sequence_ids,
         )
         variant_projected_target_ids.update(
             value_id for value_id in payload_candidates

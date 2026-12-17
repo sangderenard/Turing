@@ -94,6 +94,7 @@ from .ast_control_normalization import (
     _normalize_sequence_replication_display as _normalize_sequence_replication_display,
     _normalize_builtin_divmod as _normalize_builtin_divmod,
     _normalize_mapping_get as _normalize_mapping_get,
+    _normalize_field_mapping_setdefault as _normalize_field_mapping_setdefault,
     _normalize_set_constructor as _normalize_set_constructor,
     _normalize_direct_tail_recursion as _normalize_direct_tail_recursion,
     _normalize_none_default_assignments as _normalize_none_default_assignments,
@@ -20381,6 +20382,18 @@ def _sequence_row_operations(
             outer = graph_obj.nodes[outer_id]
             if str(outer.get("op") or outer.get("type") or "").casefold() != "indexed":
                 continue
+            # Program: ``first = base[1]`` over a mapping of ``tuple[float,
+            # float]`` values, then ``first[0]``.  Wrong record: the read was
+            # collected as a positional row load of the mapping, with the
+            # KEY as the row index, so it loaded the table's row 1 instead
+            # of the looked-up value.  Rule: a keyed lookup of a mapping
+            # whose values are tuples is that tuple (its members are the
+            # lookup's outputs, ``mapping_lookup_aggregate``); a constant
+            # index into it is a member, never a positional row.
+            if (outer.get("attributes") or {}).get(
+                "producer_kind"
+            ) == "mapping_lookup_aggregate":
+                continue
             outer_roles = roles(outer)
             base_node = outer_roles.get("base")
             row_index_node = outer_roles.get("index")
@@ -20927,6 +20940,22 @@ def _sequence_column_dtype_contracts(
             if str(role) != "value" or parent not in graph_obj:
                 continue
             destination = int(graph_obj.nodes[parent].get("value_id", parent))
+            # Program: ``self.base = {}`` whose methods store ``(a, b)``
+            # rows of floats.  Wrong record: only a one-value row reached
+            # the constructor, so its three-column table was born with no
+            # column type and no heap contract, beside the methods' heap
+            # table.  Rule: a tuple value row of the settled field contract
+            # is the display's value columns after its one key column.
+            value_columns = tuple(field_contract.get("mapping_value_columns") or ())
+            if (
+                len(value_columns) > 1
+                and declared.get(destination) == 1 + len(value_columns)
+                and destination not in contracts
+            ):
+                contracts[destination] = (
+                    str(field_contract["mapping_key_dtype"]),
+                    *(str(column["dtype"]) for column in value_columns),
+                )
             if declared.get(destination) == 2 and destination not in contracts:
                 contracts[destination] = (
                     str(field_contract["mapping_key_dtype"]),
@@ -31194,6 +31223,16 @@ def _class_surface_ssa_program(
         )
     lowered_symbol_contracts: dict[str, Any] = {}
     source_graphs_by_symbol: dict[str, Any] = {}
+    # Program: ``t.put(1, a) + t.put(1, a + 1.0) + t.put(2, b)`` where
+    # ``put`` stores into a dict field under ``if k not in self._d``.
+    # Wrong record: the two ``k=1`` callsites are two shells over ONE
+    # specialized process graph, so that graph was lowered twice; the
+    # second lowering reposted its conditional's control block after the
+    # first had emitted its sequence helpers against the earlier revision,
+    # and the final audit refused those helpers' literals.  Rule: a process
+    # graph is one function under one symbol; a later shell over it names
+    # that symbol (as the same-symbol branch below does) and lowers nothing.
+    lowered_process_graphs: dict[int, str] = {}
     for shell_index, shell in compile_iter(
         enumerate(planned_shells, 1), "functions", total=len(planned_shells),
         label="SSA lowering: shells completed",
@@ -31204,6 +31243,9 @@ def _class_surface_ssa_program(
             graph_obj.graph.get("function_name") if graph_obj is not None else None
         )
         if function_name is None:
+            continue
+        if id(graph_obj) in lowered_process_graphs:
+            shell_symbols[id(shell)] = lowered_process_graphs[id(graph_obj)]
             continue
         compile_count(
             "functions", shell_index - 1, total=len(planned_shells),
@@ -32172,6 +32214,7 @@ def _class_surface_ssa_program(
             )
         symbol = f"{artifact_name}__{symbol_suffix}"
         shell_symbols[id(shell)] = symbol
+        lowered_process_graphs[id(graph_obj)] = symbol
         if function_reference is not None:
             function_symbols[int(function_reference)] = symbol
         # Program: ``serial = int(serial); raise ValueError(f"serial
@@ -42371,6 +42414,21 @@ def _class_surface_ssa_program(
                     and column_count == 2
                     and key_columns == (0,)
                     and not child_pool
+                )
+                # Program: ``self.base: dict = {}`` in ``__init__`` and
+                # ``self.base.setdefault(key, (a, b))`` in a method.  Wrong
+                # record: the constructor's view of the empty display knew
+                # only the field's width (3), split it as two key columns
+                # with no column type, and was compared as structure with
+                # the method's exact one-key, two-value view.  Rule: a view
+                # that knows no column's type and owns no heap or child pool
+                # is no evidence of the table's structure.
+                or (
+                    column_count > 1
+                    and len(dtypes) == column_count
+                    and all(dtype == "unknown" for dtype in dtypes)
+                    and not child_pool
+                    and not _owner
                 )
             )
 
@@ -69914,6 +69972,7 @@ def _lower_ast_source_to_ssa_impl(
         _normalize_sequence_replication_display(tree)
     )
     chained_comparison_receipts.extend(_normalize_builtin_divmod(tree))
+    chained_comparison_receipts.extend(_normalize_field_mapping_setdefault(tree))
     chained_comparison_receipts.extend(_normalize_mapping_get(tree))
     chained_comparison_receipts.extend(_normalize_set_constructor(tree))
     # Exception conversion runs after source pursuit has resolved native call
@@ -70387,6 +70446,9 @@ def _lower_ast_source_to_ssa_impl(
         )
         chained_comparison_receipts.extend(
             _normalize_builtin_divmod(discovered_tree)
+        )
+        chained_comparison_receipts.extend(
+            _normalize_field_mapping_setdefault(discovered_tree)
         )
         chained_comparison_receipts.extend(
             _normalize_mapping_get(discovered_tree)

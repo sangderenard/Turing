@@ -5398,6 +5398,37 @@ def _planned_scalar_dtypes_from_graph(
                         node_id, member_dtype[1],
                     )
                     continue
+                # Program: ``first = base[1]`` over a mapping of
+                # ``tuple[float, float]`` values, then ``first[0] * 10.0``.
+                # Wrong record: the read took the mapping's element class
+                # (the int64 row handle), so a float member was loaded and
+                # used as an int.  Rule: a constant index into a keyed
+                # lookup's tuple result is that member, whose class is the
+                # member's own (``aggregate_leaf_value_ids``).
+                base_leaves = tuple(map(int, base_attributes.get(
+                    "aggregate_leaf_value_ids"
+                ) or ()))
+                # A member of that lookup (``mapping_lookup_member``) is
+                # one value column of the mapping; the reducer stamped the
+                # column's declared class on it.
+                member_column_dtype = (data.get("tensor") or {}).get("dtype")
+                if (
+                    attributes.get("producer_kind") == "mapping_lookup_member"
+                    and member_column_dtype not in {None, "", "unknown"}
+                ):
+                    settle(scalar, node_id, str(member_column_dtype))
+                    continue
+                if (
+                    base
+                    and member_index is not None
+                    and base_attributes.get("producer_kind")
+                    == "mapping_lookup_aggregate"
+                    and -len(base_leaves) <= member_index < len(base_leaves)
+                ):
+                    settle(scalar, node_id, scalar.get(
+                        base_leaves[member_index]
+                    ))
+                    continue
                 if base and base[0] in row_element:
                     # A row of a list of lists is a list of the shared class.
                     settle(element, node_id, row_element[base[0]])
@@ -7966,6 +7997,21 @@ def _build_shell_hierarchy_plan(
             parents = numerical_region_parents(value)
             opcode = str(node_data.get("op") or node_data.get("type"))
             line_attributes = dict(node_data.get("attributes") or {})
+            # Program: ``first = base[1]`` over a mapping of ``tuple[float,
+            # float]`` values, then ``first[0] * 10.0``.  Wrong record: the
+            # region's projection typing gave ``first[0]`` its base's class
+            # (the lookup's int64 handle), overriding the member's float64.
+            # Rule: a read of a keyed lookup's tuple result is a member, not
+            # an element of a homogeneous sequence; its line says so.
+            if any(
+                str(role) == "base"
+                and int(parent) in graph.G
+                and (graph.G.nodes[int(parent)].get("attributes") or {}).get(
+                    "producer_kind"
+                ) == "mapping_lookup_aggregate"
+                for parent, role in (node_data.get("parents") or ())
+            ):
+                line_attributes["aggregate_member_read"] = True
             layout_row = line_attributes.get("source_aggregate_layout_row")
             if layout_row is not None:
                 from .concordance_declarations import SOURCE_AGGREGATE_LAYOUT
@@ -13138,7 +13184,7 @@ def _dispatch_metadata_rule(graph: Any, node_id: int) -> Any:
             "authored_call_result_projection"
         )
         or (data.get("attributes") or {}).get("producer_kind")
-        == "sequence_query_member"
+        in {"sequence_query_member", "mapping_lookup_member"}
     ):
         # Specialization publishes typed leaves of a callee's tuple return.
         # A resident sequence query does the same for one aggregate row.

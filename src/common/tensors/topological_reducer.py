@@ -16070,6 +16070,39 @@ def _normalize_lexical_values(
             carried_member = carried_tuple_member_read(expression)
             if carried_member is not None:
                 return carried_member
+            # Program: ``first = base[key]`` over a mapping of tuple values,
+            # then ``first[0] * 10.0``.  Wrong record: the member read stayed
+            # an Indexed over the lookup's whole tuple, so its region took
+            # the lookup as one aggregate argument that no native lane has a
+            # layout for.  Rule: a keyed lookup's tuple result is defined
+            # member by member (``mapping_lookup_member``, its
+            # SOURCE_AGGREGATE_LAYOUT); a literal position reads that member.
+            lookup_id = (
+                resolve_expression(expression.value)
+                if isinstance(expression.value, ast.Name) else None
+            )
+            lookup_layout = (
+                source_aggregate_layout(int(lookup_id))[0]
+                if isinstance(lookup_id, int)
+                and not isinstance(lookup_id, bool)
+                and int(lookup_id) in graph.G
+                and (graph.G.nodes[int(lookup_id)].get("attributes") or {}).get(
+                    "producer_kind"
+                ) == "mapping_lookup_aggregate"
+                else None
+            )
+            if (
+                isinstance(lookup_layout, _SourceAggregateLayout)
+                and str(lookup_layout.aggregate_kind) == "tuple"
+                and node_id in graph.G
+            ):
+                position = literal_tuple_position(
+                    expression.slice, len(lookup_layout.members),
+                )
+                if position is not None:
+                    member_id = int(lookup_layout.members[position].value_id)
+                    _redirect_value(graph, node_id, member_id)
+                    return member_id
         if (
             isinstance(expression, ast.Call)
             and isinstance(expression.func, ast.Attribute)
@@ -16482,8 +16515,29 @@ def _normalize_lexical_values(
                         source="keyed value-record edge",
                         provenance=_Derived(value_sources),
                     )
+            # Program: ``base: dict[int, tuple[float, float]] = {}``, ``if 1
+            # not in base: base[1] = (a, b)``, ``first = base[1]``.  Wrong
+            # record: the read's immediate base is the conditional's merge
+            # of the store and the untouched table, which declares no value
+            # columns, so the lookup was minted with no members and its
+            # lowering refused ("multi-column mapping lookup has no exact
+            # aggregate member layout").  Rule: a store, loop or merge
+            # version of a mapping is that mapping's one storage
+            # (``_indexed_store_source``); its declaration states the
+            # value columns every version holds.
+            mapping_root_id = (
+                _indexed_store_source(graph, base_id)
+                if isinstance(base_id, int) else base_id
+            )
+            mapping_root_attributes = (
+                graph.G.nodes[mapping_root_id].get("attributes") or {}
+                if isinstance(mapping_root_id, int)
+                and mapping_root_id in graph.G else {}
+            )
             mapping_value_columns = tuple(
-                base_attributes.get("mapping_value_columns") or ()
+                base_attributes.get("mapping_value_columns")
+                or mapping_root_attributes.get("mapping_value_columns")
+                or ()
             )
             if (
                 not isinstance(expression.slice, ast.Slice)
@@ -16506,6 +16560,13 @@ def _normalize_lexical_values(
                     member_sources = tuple(dict.fromkeys(filter(None, (
                         lookup_cell, base_cell,
                     ))))
+                    # Program: ``first = base[1]`` over a mapping of
+                    # ``tuple[float, float]`` values.  Wrong record: the
+                    # member was minted from cells alone, so it had no
+                    # activity binding and control refused it ("process
+                    # node 19 lacks an ingested evaluation point").  Rule: a
+                    # member of a lookup's result is evaluated where the
+                    # authored subscript is.
                     member_id = new_node(
                         "Indexed",
                         f"mapping value member {index}",
@@ -16515,6 +16576,7 @@ def _normalize_lexical_values(
                             "producer_kind": "mapping_lookup_member",
                         },
                         parents=((int(node_id), "base"),),
+                        source=expression,
                         source_cell=member_sources,
                         cause=_AGGREGATE_MEMBER,
                     )
@@ -18833,6 +18895,25 @@ def _normalize_lexical_values(
                             element_annotation_cell
                         ),
                     })
+            inferred_rows = dict(
+                (local_mapping_contracts or {}).get(target.id) or {}
+            )
+            if (
+                aggregate_kind is None
+                and inferred_rows.pop("mapping_value_inferred_local", False)
+                and isinstance(value, int)
+                and int(value) in graph.G
+            ):
+                display_attributes = graph.G.nodes[int(value)].setdefault(
+                    "attributes", {}
+                )
+                display = graph.G.nodes[int(value)].get("expr_obj")
+                if (
+                    isinstance(display, ast.Dict)
+                    and not display.keys
+                    and not display_attributes.get("mapping_value_columns")
+                ):
+                    display_attributes.update(inferred_rows)
             scalar_declaration = local_scalar_declarations.get(target.id)
             if scalar_declaration is not None and int(value) in graph.G:
                 dtype, declaration_cell = scalar_declaration
@@ -18960,6 +19041,34 @@ def _normalize_lexical_values(
             node_data["type"] = "SetAttr"
             node_data["op"] = "setattr"
             node_data.setdefault("attributes", {})["attribute"] = target.attr
+            # Program: ``self.base: dict = {}`` in ``__init__``, whose
+            # tuple value row the class survey settled from
+            # ``self.base.setdefault(key, (a, b))`` in a method.  Wrong
+            # record: the stored display carried no value columns, so the
+            # constructor declared the field's three columns as two keys
+            # of unknown type beside the method's one key and two floats.
+            # Rule: a display stored into a field holds the field's
+            # declared mapping contract.
+            stored_attributes = graph.G.nodes[value].get("attributes") or {}
+            field_mapping_contract = (
+                (class_field_mapping_contracts or {}).get(
+                    (str(method_owner), str(target.attr))
+                )
+                if method_owner is not None
+                and isinstance(target.value, ast.Name)
+                and target.value.id in {"self", "cls"}
+                else None
+            ) or {}
+            if (
+                stored_attributes.get("aggregate_kind") == "dict"
+                and field_mapping_contract.get("mapping_value_columns")
+                and not stored_attributes.get("mapping_value_columns")
+            ):
+                graph.G.nodes[value].setdefault("attributes", {}).update({
+                    key: field_mapping_contract[key]
+                    for key in _MERGED_MAPPING_CONTRACT_KEYS
+                    if key in field_mapping_contract
+                })
             if static_value_path is not None:
                 node_data["attributes"]["static_value_boundary"] = (
                     static_value_path
@@ -20703,6 +20812,22 @@ def _normalize_lexical_values(
                                 )
                                 if key in body_attributes
                             })
+                            # Program: ``base: dict[int, tuple[float,
+                            # float]] = {}``; ``if 1 not in base: base[1] =
+                            # (a, b)``; ``first = base[1]``.  Wrong record:
+                            # the merged ``base`` kept only the row policy,
+                            # so it was declared a two-column table beside
+                            # its arms' three-column one, and its second
+                            # value column was never defined.  Rule: a
+                            # mapping contract both arms carry is the
+                            # merge's contract too.
+                            merged_attributes.update({
+                                key: body_attributes[key]
+                                for key in _MERGED_MAPPING_CONTRACT_KEYS
+                                if key in body_attributes
+                                and else_attributes.get(key)
+                                == body_attributes[key]
+                            })
                             merged_attributes["producer_kind"] = (
                                 "aggregate_phi"
                             )
@@ -21074,6 +21199,15 @@ def _normalize_lexical_values(
                                 "record_field",
                             )
                             if key in body_attributes
+                        })
+                        # As for a merged local: a mapping contract both arms
+                        # carry is the merged field state's contract too.
+                        merged_attributes.update({
+                            key: body_attributes[key]
+                            for key in _MERGED_MAPPING_CONTRACT_KEYS
+                            if key in body_attributes
+                            and else_attributes.get(key)
+                            == body_attributes[key]
                         })
                         merged_attributes["producer_kind"] = "aggregate_phi"
                     merged_value = new_node(
@@ -25156,6 +25290,199 @@ def reduce_abstract_tensor_topology(graph: Any) -> Any:
         _ACTIVE_CLASS_SPELLINGS.update(previous_spellings)
 
 
+# The keyed-row contract a mapping value carries: key and value widths,
+# classes and column dtypes.  A control merge of two arms that agree on one
+# of these carries it unchanged.
+_MERGED_MAPPING_CONTRACT_KEYS = (
+    "mapping_key_dtype",
+    "mapping_key_class_ref",
+    "mapping_key_column_count",
+    "mapping_key_column_dtypes",
+    "mapping_value_dtype",
+    "mapping_value_aggregate_kind",
+    "mapping_value_column_count",
+    "mapping_value_columns",
+    "mapping_value_optional",
+    "mapping_value_annotation_cell",
+    "mapping_child_column_dtypes",
+)
+
+
+_SCALAR_CAST_DTYPES = {"float": "float64", "int": "int64", "bool": "bool"}
+
+
+def _tuple_value_row_columns(
+    function: ast.AST, value: ast.AST,
+) -> tuple[str, ...] | None:
+    """Column dtypes of a stored tuple display, or None when any is unproved.
+
+    ``value`` is the display, or a name bound to it exactly once in
+    ``function`` (the setdefault normalization binds its default first).
+    Each member states its class by a builtin cast, a literal, or a formal
+    annotated ``float``/``int``/``bool`` that the function never rebinds.
+    """
+
+    def bindings(name: str) -> list[ast.AST]:
+        return [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Name) and node.id == name
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ]
+
+    if isinstance(value, ast.Name):
+        assigned = [
+            node.value for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == value.id
+        ]
+        if len(assigned) != 1 or len(bindings(value.id)) != 1:
+            return None
+        value = assigned[0]
+    if not isinstance(value, ast.Tuple) or len(value.elts) < 2:
+        return None
+    columns = []
+    for element in value.elts:
+        dtype = _proven_scalar_dtype(function, element)
+        if dtype is None:
+            return None
+        columns.append(dtype)
+    return tuple(columns)
+
+
+def _proven_scalar_dtype(function: ast.AST, element: ast.AST) -> str | None:
+    """The one scalar class ``element`` states in ``function``, or None.
+
+    A builtin cast (``float(x)``) never shadowed, a bool/int/float literal,
+    or a formal annotated ``float``/``int``/``bool`` that the function never
+    rebinds.
+    """
+
+    def bindings(name: str) -> list[ast.AST]:
+        return [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Name) and node.id == name
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ]
+
+    if (
+        isinstance(element, ast.Call)
+        and isinstance(element.func, ast.Name)
+        and element.func.id in _SCALAR_CAST_DTYPES
+        and not bindings(element.func.id)
+        and len(element.args) == 1
+        and not element.keywords
+    ):
+        return _SCALAR_CAST_DTYPES[element.func.id]
+    if isinstance(element, ast.Constant) and type(element.value) in (
+        float, int, bool,
+    ):
+        return _SCALAR_CAST_DTYPES[type(element.value).__name__]
+    arguments = getattr(function, "args", None)
+    formals = {
+        argument.arg: argument.annotation
+        for argument in (
+            (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)
+            if arguments is not None else ()
+        )
+    }
+    if isinstance(element, ast.Name) and element.id in formals:
+        annotation = formals[element.id]
+        if (
+            isinstance(annotation, ast.Name)
+            and annotation.id in _SCALAR_CAST_DTYPES
+            and not bindings(element.id)
+        ):
+            return _SCALAR_CAST_DTYPES[annotation.id]
+    return None
+
+
+def _local_mapping_value_rows(
+    function: ast.AST,
+) -> dict[str, tuple[str, ...]]:
+    """Key class and value row of unannotated local mappings, by local name.
+
+    A name qualifies when ``function`` binds it exactly once, to an empty
+    dict display, and every other write through it is a single-target keyed
+    store ``name[k] = <tuple>`` whose columns ``_tuple_value_row_columns``
+    proves, all the same.  A mutating method, a deletion, an augmented store
+    or a store whose row is unproved leaves the name without a row.
+    """
+
+    stored: dict[str, list[tuple[ast.AST, ast.AST]]] = {}
+    assigned_empty: dict[str, int] = {}
+    other_writes: set[str] = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.Assign):
+            if (
+                len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Dict)
+                and not node.value.keys
+            ):
+                name = node.targets[0].id
+                assigned_empty[name] = assigned_empty.get(name, 0) + 1
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Name)
+                ):
+                    if len(node.targets) == 1:
+                        stored.setdefault(target.value.id, []).append(
+                            (target.slice, node.value)
+                        )
+                    else:
+                        other_writes.add(target.value.id)
+        elif isinstance(node, ast.Subscript) and isinstance(
+            node.value, ast.Name
+        ) and isinstance(node.ctx, ast.Del):
+            other_writes.add(node.value.id)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            target = node.target
+            if isinstance(target, ast.Subscript) and isinstance(
+                target.value, ast.Name
+            ):
+                other_writes.add(target.value.id)
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.attr in {
+                "setdefault", "update", "pop", "popitem", "clear",
+                "__setitem__", "__ior__",
+            }
+        ):
+            other_writes.add(node.value.id)
+    name_stores: dict[str, int] = {}
+    for node in ast.walk(function):
+        if isinstance(node, ast.Name) and isinstance(
+            node.ctx, (ast.Store, ast.Del)
+        ):
+            name_stores[node.id] = name_stores.get(node.id, 0) + 1
+    rows: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for name, writes in stored.items():
+        if (
+            assigned_empty.get(name) != 1
+            or name_stores.get(name) != 1
+            or name in other_writes
+        ):
+            continue
+        proposed = {
+            (
+                _proven_scalar_dtype(function, key),
+                _tuple_value_row_columns(function, value),
+            )
+            for key, value in writes
+        }
+        if len(proposed) != 1:
+            continue
+        key_dtype, columns = next(iter(proposed))
+        if key_dtype is None or columns is None:
+            continue
+        rows[name] = (key_dtype, columns)
+    return rows
+
+
 def _reduce_abstract_tensor_topology(graph: Any) -> Any:
 
     from ...compiler.shell_telemetry import compile_substage, compile_iter
@@ -26033,6 +26360,30 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                         "sequence_column_count": len(dtypes),
                         "sequence_element_dtypes": dtypes,
                     }
+        # Program: ``base = {}`` then ``base[1] = (a, b)`` and
+        # ``first = base[1]; first[0] * 10.0`` (corpus c985).  Wrong record:
+        # the unannotated local declared no value columns, so its lookup was
+        # one value and the tuple's members had no physical transport.
+        # Rule: as for a mapping field (``_tuple_value_row_columns``), a
+        # local bound once to an empty display whose every keyed store is a
+        # tuple display of the same proven column classes declares that
+        # value row; any other writer of the name declares none.
+        for name, (key_dtype, columns) in _local_mapping_value_rows(
+            definition
+        ).items():
+            if name in contracts:
+                continue
+            contracts[name] = {
+                "mapping_key_dtype": str(key_dtype),
+                "mapping_value_aggregate_kind": "tuple",
+                "mapping_value_column_count": len(columns),
+                "mapping_value_columns": tuple(
+                    {"dtype": str(column)} for column in columns
+                ),
+                "mapping_value_dtype": "int64",
+                "mapping_value_optional": False,
+                "mapping_value_inferred_local": True,
+            }
         return contracts
 
     local_mapping_contracts_by_function = {
@@ -26653,6 +27004,7 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                         changed = True
 
     field_kind_conflicts: set[tuple[str, str]] = set()
+    field_value_row_conflicts: set[tuple[str, str]] = set()
     class_field_aliases: dict[tuple[str, str], str] = {}
     pending_field_aliases: list[tuple[str, str, str]] = list(
         sorted(class_declared_field_aliases)
@@ -26723,6 +27075,42 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                                 incumbent_width = contract.setdefault("mapping_key_column_count", width)
                                 if incumbent_width != width:
                                     raise ValueError(f"mapping key writers disagree on tuple width: {value_key!r}")
+                # Program: ``self._circuit_base: dict = {}`` and
+                # ``self._circuit_base.setdefault(cid, (float(h), float(f)))``
+                # (engine_cycle_sim), normalized to a keyed store of the
+                # bound display.  Wrong record: the field declared no value
+                # columns, so its lookup was not split into members and
+                # lowering refused ("multi-column mapping lookup has no
+                # exact aggregate member layout").  Rule: a keyed store of a
+                # tuple display whose every member states one scalar class
+                # (a cast, a literal, or a scalar-annotated formal never
+                # rebound) declares the field's value row; writers that
+                # disagree declare none.
+                if (
+                    isinstance(statement_member, ast.Assign)
+                    and len(statement_member.targets) == 1
+                    and isinstance(statement_member.targets[0], ast.Subscript)
+                    and isinstance(statement_member.targets[0].value, ast.Attribute)
+                    and isinstance(statement_member.targets[0].value.value, ast.Name)
+                    and statement_member.targets[0].value.value.id in {"self", "cls"}
+                ):
+                    row_key = (str(class_name), str(statement_member.targets[0].value.attr))
+                    row_columns = _tuple_value_row_columns(member, statement_member.value)
+                    if row_columns is not None and row_key not in field_value_row_conflicts:
+                        contract = class_field_mapping_contracts.setdefault(row_key, {})
+                        incumbent = contract.get("mapping_value_columns")
+                        proposed = tuple({"dtype": column} for column in row_columns)
+                        if incumbent is not None and tuple(incumbent) != proposed:
+                            field_value_row_conflicts.add(row_key)
+                            for stale in ("mapping_value_columns", "mapping_value_column_count"):
+                                contract.pop(stale, None)
+                        elif contract.get("mapping_value_aggregate_kind") in {None, "tuple"}:
+                            contract.update({
+                                "mapping_value_aggregate_kind": "tuple",
+                                "mapping_value_column_count": len(proposed),
+                                "mapping_value_columns": proposed,
+                                "mapping_value_dtype": "int64",
+                            })
                 if isinstance(statement_member, ast.Assign):
                     targets = tuple(statement_member.targets)
                     value = statement_member.value
@@ -33569,23 +33957,55 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                 or field_cell in mapping_contract_views or field_cell in unproved_mapping_fields
             ):
                 continue
-            classes = []
-            for operand in (*indices, *values):
+            def scalar_dtype(operand):
                 cell = current_identity_book().latest_ref(
                     _SOURCE_VALUE_CLASS, (scope, int(target.nodes[operand].get("value_id", operand))),
                 ) if operand in target else None
                 fact = None if cell is None else current_identity_book().page(_SOURCE_VALUE_CLASS).cell(cell.row, cell.column)
-                classes.append(
+                return (
                     {"builtins.int": "int64", "builtins.float": "float64", "builtins.bool": "bool"}.get(str(fact[0]))
                     if fact is not None and int(fact[1]) == 1 else None
                 )
-            scalar_store_views.setdefault(field_cell, set()).add(
-                tuple(classes) if len(indices) == 1 and len(values) == 1 else None
+
+            # Program: ``self._circuit_base: dict = {}`` then
+            # ``self._circuit_base.setdefault(cid, (float(h), float(f)))``
+            # (engine_cycle_sim).  Wrong record: a tuple value has no one
+            # scalar class, so the field kept no value contract and its
+            # lookup's members had no class.  Rule: a stored tuple display
+            # whose every member has one Python scalar class is a
+            # fixed-width value row of those column classes, as an
+            # authored ``dict[K, tuple[...]]`` declares.
+            def value_row(operand):
+                attrs = (target.nodes[operand].get("attributes") or {}) if operand in target else {}
+                if attrs.get("aggregate_kind") != "tuple":
+                    return scalar_dtype(operand)
+                leaves = tuple(map(int, attrs.get("aggregate_leaf_value_ids") or ()))
+                if len(leaves) < 2:
+                    return None
+                columns = tuple(scalar_dtype(leaf) for leaf in leaves)
+                return None if None in columns else columns
+
+            row = (
+                (scalar_dtype(indices[0]), value_row(values[0]))
+                if len(indices) == 1 and len(values) == 1 else None
             )
+            scalar_store_views.setdefault(field_cell, set()).add(row)
     for field_cell, writes in scalar_store_views.items():
         if len(writes) != 1 or None in writes or None in next(iter(writes)):
             continue
         key_dtype, value_dtype = next(iter(writes))
+        if isinstance(value_dtype, tuple):
+            mapping_contract_views[field_cell] = {
+                "mapping_key_dtype": key_dtype,
+                "mapping_value_dtype": "int64",
+                "mapping_value_aggregate_kind": "tuple",
+                "mapping_value_column_count": len(value_dtype),
+                "mapping_value_columns": tuple(
+                    {"dtype": str(column)} for column in value_dtype
+                ),
+                "mapping_value_optional": False,
+            }
+            continue
         mapping_contract_views[field_cell] = {
             "mapping_key_dtype": key_dtype, "mapping_value_dtype": value_dtype,
         }

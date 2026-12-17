@@ -1628,6 +1628,185 @@ _MAPPING_ANNOTATIONS = frozenset({
 })
 
 
+def _normalize_field_mapping_setdefault(
+    tree: ast.Module,
+) -> tuple[dict[str, Any], ...]:
+    """Spell ``r = self.f.setdefault(k, v)`` as its selection on a dict field.
+
+    Program: ``EngineCycleSim._step_once``: ``base =
+    self._circuit_base.setdefault(cid, (float(...), float(...)))`` with
+    ``self._circuit_base: dict = {}``.  Wrong record: deployment lowers a
+    mapping ``setdefault`` only as the child-pool row a ``setdefault(k,
+    []).append(...)`` selects, and refused this one ("mapping child
+    setdefault requires a proved empty mutable default").  Rule: for a dict
+    Python defines ``setdefault`` as exactly: evaluate the key and the
+    default once, store the default under the key when the key is absent,
+    and yield the value under the key -- the membership query, keyed store
+    and keyed read the compiler already lowers.  Only a ``self`` field every
+    assignment of which in its class is a dict display, a dict
+    comprehension, ``dict(...)`` or a mapping-annotated one of those is
+    rewritten, in a statement that is the call or assigns it to one name.
+    An empty list, set or dict display default keeps the child-pool form.
+    """
+
+    receipts: list[dict[str, Any]] = []
+    counter = [0]
+
+    def mapping_value(value: ast.AST | None) -> bool:
+        return isinstance(value, (ast.Dict, ast.DictComp)) or (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id == "dict"
+        )
+
+    def annotation_is_mapping(annotation: ast.AST | None) -> bool:
+        if annotation is None:
+            return False
+        base = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+        if isinstance(base, ast.Attribute):
+            return base.attr in _MAPPING_ANNOTATIONS
+        return isinstance(base, ast.Name) and base.id in _MAPPING_ANNOTATIONS
+
+    def self_field(node: ast.AST) -> str | None:
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+        ):
+            return node.attr
+        return None
+
+    def mapping_fields(cls: ast.ClassDef) -> frozenset[str]:
+        verdict: dict[str, bool] = {}
+        for node in ast.walk(cls):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    name = self_field(target)
+                    if name is not None:
+                        verdict[name] = verdict.get(name, True) and mapping_value(node.value)
+                    elif not isinstance(target, ast.Name):
+                        for inner in ast.walk(target):
+                            name = self_field(inner)
+                            if name is not None:
+                                verdict[name] = False
+            elif isinstance(node, ast.AnnAssign):
+                name = self_field(node.target)
+                if name is not None and node.value is not None:
+                    verdict[name] = verdict.get(name, True) and mapping_value(node.value)
+                elif name is not None and not annotation_is_mapping(node.annotation):
+                    verdict[name] = False
+            elif isinstance(node, (ast.AugAssign, ast.Delete, ast.For, ast.With, ast.NamedExpr)):
+                targets = (
+                    node.targets if isinstance(node, ast.Delete)
+                    else [item.optional_vars for item in node.items if item.optional_vars]
+                    if isinstance(node, ast.With)
+                    else [node.target]
+                )
+                for target in targets:
+                    for inner in ast.walk(target):
+                        name = self_field(inner)
+                        if name is not None:
+                            verdict[name] = False
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"setattr", "delattr"}:
+                return frozenset()
+        return frozenset(name for name, ok in verdict.items() if ok)
+
+    def keeps_child_pool(default: ast.AST) -> bool:
+        return (
+            isinstance(default, (ast.List, ast.Set)) and not default.elts
+            or isinstance(default, ast.Dict) and not default.keys
+        )
+
+    def setdefault_call(value: ast.AST, fields: frozenset[str]):
+        if not (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "setdefault"
+            and self_field(value.func.value) in fields
+            and not value.keywords
+            and len(value.args) == 2
+            and not any(isinstance(arg, ast.Starred) for arg in value.args)
+            and not keeps_child_pool(value.args[1])
+        ):
+            return None
+        return value
+
+    def rewrite(statements: list[ast.stmt], fields: frozenset[str]) -> list[ast.stmt]:
+        result: list[ast.stmt] = []
+        for statement in statements:
+            for field_name in ("body", "orelse", "finalbody"):
+                inner = getattr(statement, field_name, None)
+                if isinstance(inner, list) and inner and not isinstance(
+                    statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    setattr(statement, field_name, rewrite(inner, fields))
+            if isinstance(statement, ast.Try):
+                for handler in statement.handlers:
+                    handler.body = rewrite(handler.body, fields)
+            call = None
+            target = None
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+            ):
+                call = setdefault_call(statement.value, fields)
+                target = statement.targets[0]
+            elif isinstance(statement, ast.Expr):
+                call = setdefault_call(statement.value, fields)
+            if call is None:
+                result.append(statement)
+                continue
+            counter[0] += 1
+            key_name = f"__turing_setdefault_key_{counter[0]}"
+            value_name = f"__turing_setdefault_value_{counter[0]}"
+            receiver = call.func.value
+
+            def load(name):
+                return ast.Name(id=name, ctx=ast.Load())
+
+            def mapping():
+                return ast.Attribute(value=ast.Name(id="self", ctx=ast.Load()),
+                                     attr=receiver.attr, ctx=ast.Load())
+
+            replacement = [
+                ast.Assign(targets=[ast.Name(id=key_name, ctx=ast.Store())], value=call.args[0]),
+                ast.Assign(targets=[ast.Name(id=value_name, ctx=ast.Store())], value=call.args[1]),
+                ast.If(
+                    test=ast.Compare(left=load(key_name), ops=[ast.NotIn()], comparators=[mapping()]),
+                    body=[ast.Assign(
+                        targets=[ast.Subscript(value=mapping(), slice=load(key_name), ctx=ast.Store())],
+                        value=load(value_name),
+                    )],
+                    orelse=[],
+                ),
+            ]
+            if target is not None:
+                replacement.append(ast.Assign(
+                    targets=[ast.Name(id=target.id, ctx=ast.Store())],
+                    value=ast.Subscript(value=mapping(), slice=load(key_name), ctx=ast.Load()),
+                ))
+            for node in replacement:
+                ast.copy_location(node, statement)
+                ast.fix_missing_locations(node)
+            result.extend(replacement)
+            receipts.append({
+                "line": int(getattr(statement, "lineno", -1)),
+                "column": int(getattr(statement, "col_offset", -1)),
+                "receiver": f"self.{receiver.attr}",
+            })
+        return result
+
+    for cls in [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]:
+        fields = mapping_fields(cls)
+        if not fields:
+            continue
+        for member in cls.body:
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                member.body = rewrite(member.body, fields)
+    return tuple(receipts)
+
+
 def _normalize_mapping_get(
     tree: ast.Module,
 ) -> tuple[dict[str, Any], ...]:

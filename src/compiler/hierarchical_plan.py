@@ -774,7 +774,12 @@ def plan_region_to_ssa_instrs(
                 )
                 if opcode == "mod" and inferred is not None:
                     inferred = modulus_result_dtype(item, inferred)
-            elif opcode in projection_ops:
+            elif opcode in projection_ops and not dict(item.attributes).get(
+                "aggregate_member_read"
+            ):
+                # A member read of a keyed lookup's tuple result keeps its
+                # member's class (``aggregate_member_read``); the base's
+                # class is the lookup's handle, not any member's.
                 sources = semantic_input_ids(item)
                 inferred = (
                     None if not sources else dtype_of.get(int(sources[0]))
