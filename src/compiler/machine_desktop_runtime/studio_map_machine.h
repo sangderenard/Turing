@@ -889,18 +889,16 @@ private:
     std::shared_ptr<WalkWorld> walk_world;
     struct CurtainCard {
         NodusHeadlessGraph* graph{};
-        GP_CanvasEdgeDesc command{}, positions{};
-        std::uint64_t address{}, pending{};
-        int phase{};
-        double rail_frame{-1.};
-        bool seated{};
+        int table{-1};
+        std::uint64_t address{};
+        bool seated{};   // what the walker was last told
     };
     std::vector<CurtainCard> curtain_cards;
     std::string curtain_library, curtain_entry;
     NodusHeadlessGraph* house_canvas{};
     void boot_curtain_cards();
-    void feed_curtain_cards(double dt);
-    void receive_curtain_cards();
+    void seat_curtain_cards();
+    bool walk_canvas_ready() const { return walk_table >= 0; }
     struct ResidentRack {
         struct Cable {
             std::string plug;

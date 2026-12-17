@@ -606,18 +606,39 @@ public:
     using Resident = std::function<Receipt(const Order&)>;
     using Player = std::function<void(const PlayerControl&,double)>;
     struct WalkOrder { int64_t ticket{}; WalkCommand command{}; };
+    // A curtain card fitted in or pulled from its slot: the hand's order to the walker, which drives the card.
+    struct CurtainSeat { int32_t curtain{}, seated{}; };
+    // The curtains Walk / Collide drives through their spring fabric cards: one cable out with each command and one
+    // back with each answer. Its own record of where each card is in its setup.
+    struct CurtainDrive {
+        std::size_t curtain{};
+        std::uint64_t pending{};
+        int phase{};
+        double rail_frame{-1.};
+        bool seated{}, discard{};
+    };
     struct WalkReceipt { int64_t ticket{}, result{}; };
-    WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident, Resident controller, Player player={})
+    WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident, Resident controller, Player player={},
+                    std::vector<std::size_t> curtains={})
         : world_(std::move(world)), resident_(std::move(resident)), controller_(std::move(controller)),
-          player_(std::move(player)) {}
+          player_(std::move(player)) {
+        for (const auto curtain : curtains) drives_.push_back({curtain});
+    }
+    ~WalkCollideTool() override { for (auto& drive : drives_) if (drive.pending) nodus_tensor_destroy(drive.pending); }
     const char* id_cstr() const noexcept override { return "nodus.studio.walk_collide"; }
     const char* name_cstr() const noexcept override { return "Walk / Collide"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 10; }
+    int32_t row_port_count() const override { return 11+2*int32_t(drives_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin>=11) {
+            const bool answer=(pin-11)%2==1;
+            return {answer?ToolPortKind::Argument:ToolPortKind::Return,answer?0.f:1.f,.95f,
+                    answer?"curtain answer":"curtain command",sizeof(uint64_t)};
+        }
+        if (pin==10) return {ToolPortKind::Argument,0.f,.02f,"curtain seat",sizeof(CurtainSeat)};
         if (pin==9) return {ToolPortKind::Argument,0.f,.05f,"vane heading",sizeof(double)};
         if (pin==8) return {ToolPortKind::Argument,0.f,.1f,"geometry override",sizeof(uint64_t)};
         if (pin==7) return {ToolPortKind::Return,1.f,.1f,"walker",sizeof(uint64_t)};
@@ -671,6 +692,7 @@ public:
         }
         // The doors and curtains move in the walker's own tick, by the time it is given.
         if (context.dt>0.) world->move_doors(context.dt);
+        if (const auto* ports=context.row_ports) drive_curtains(*world,*ports,context.dt);
         // The weather vane turns to the heading the heavens send.
         if (const auto* ports=context.row_ports) {
             std::size_t used{};
@@ -727,10 +749,111 @@ public:
         }
     }
 private:
+    // Each curtain's spring fabric card: its configuration once fitted, its substeps, then a tick per walker tick
+    // carrying the rails where the curtain's track has moved them. One command in flight per card; its answer is the
+    // card's fabric positions, which become the curtain's cloth.
+    void drive_curtains(WalkWorld& world,const ToolRowPortAccess& ports,double dt) {
+        using namespace nodus::gpu;
+        std::size_t used{};
+        for (CurtainSeat seat{}; ports.consume(ports.host,10,&seat,sizeof(seat),&used);) {
+            if (used!=sizeof(seat)) continue;
+            for (auto& drive : drives_) if (int32_t(drive.curtain)==seat.curtain && drive.seated!=(seat.seated!=0)) {
+                drive.seated=seat.seated!=0;
+                drive.phase=0;
+                drive.rail_frame=-1.;
+                drive.discard=drive.pending!=0;   // a command still with the card: its answer is dropped
+                world.curtains[drive.curtain].positions.clear();
+            }
+        }
+        for (std::size_t k=0;k<drives_.size();++k) {
+            auto& drive=drives_[k];
+            auto& motion=world.curtains[drive.curtain];
+            const int out=11+2*int(k), in=out+1;
+            for (uint64_t reply{}; drive.pending && ports.consume(ports.host,in,&reply,sizeof(reply),&used);) {
+                nodus_tensor_destroy(std::exchange(drive.pending,0));
+                std::vector<double> positions(kFabricBatch);
+                const auto bytes=int64_t(positions.size()*sizeof(double));
+                const bool valid=used==sizeof(reply) && reply && nodus_tensor_read(reply,0,positions.data(),bytes)==bytes &&
+                    std::ranges::all_of(positions,[](double v) { return std::isfinite(v); });
+                if (reply) nodus_tensor_destroy(reply);
+                if (std::exchange(drive.discard,false) || !drive.seated) continue;
+                if (!valid) throw std::runtime_error("The curtain card published an invalid fabric position tensor");
+                if (drive.phase<2) ++drive.phase;
+                else {
+                    motion.positions=std::move(positions);
+                    ++motion.live_revision;
+                }
+            }
+            if (!drive.seated || drive.pending || dt<=0. || !ports.can_publish(ports.host,out,1)) continue;
+            const auto count=motion.nodes_per_leaf*2;
+            const auto frame=static_cast<std::size_t>(motion.frame);
+            const auto next=std::min(frame+1,static_cast<std::size_t>(motion.close_frame));
+            const auto point_at=[&](std::size_t node,int coordinate) {
+                return std::lerp(motion.rails[(frame*count+node)*6+coordinate],
+                                 motion.rails[(next*count+node)*6+coordinate],motion.frame-frame);
+            };
+            const auto each_node=[&](auto write) {
+                for (std::size_t index=0;index<count;++index) {
+                    const auto leaf=index/motion.nodes_per_leaf;
+                    const auto slot=leaf*kFabricNodes+index%motion.nodes_per_leaf;
+                    write(index,slot,leaf*motion.nodes_per_leaf);
+                }
+            };
+            const auto rail_value=[&](std::size_t index,std::size_t slot,std::size_t leaf,int binding,int axis) {
+                if (binding==0) return point_at(index,axis);
+                const auto neighbor=static_cast<std::size_t>(motion.configuration[slot*kFabricFields+17+binding-18]);
+                return point_at(leaf+neighbor,axis)-point_at(index,axis);
+            };
+            std::vector<std::uint64_t> shape;
+            std::vector<double> value;
+            if (drive.phase==0) {
+                shape={kFabricNetworks,kFabricNodes,kFabricFields};
+                value=motion.configuration;
+                each_node([&](auto index,auto slot,auto leaf) {
+                    auto* row=value.data()+slot*kFabricFields;
+                    for (int axis=0;axis<3;++axis) {
+                        row[axis]=point_at(index,axis+3);
+                        row[8+axis]=rail_value(index,slot,leaf,0,axis);
+                        for (int direction=0;direction<4;++direction)
+                            if (row[33+direction])
+                                row[21+direction*3+axis]=rail_value(index,slot,leaf,18+direction,axis);
+                    }
+                });
+            } else if (drive.phase==1) {
+                shape={2};
+                value={3.,8.};
+            } else if (drive.rail_frame!=motion.frame) {
+                // The tick with the track's rails: dt, then the anchor and the four rest offsets, NaN where unchanged.
+                shape={6,std::uint64_t(kFabricBatch)};
+                value.assign(std::size_t(6)*kFabricBatch,std::numeric_limits<double>::quiet_NaN());
+                value[0]=dt;
+                constexpr int bindings[5]{0,18,19,20,21};
+                for (int row=0;row<5;++row) {
+                    auto* column=value.data()+std::size_t(row+1)*kFabricBatch;
+                    each_node([&](auto index,auto slot,auto leaf) {
+                        if (bindings[row]!=0 && !motion.configuration[slot*kFabricFields+33+bindings[row]-18]) return;
+                        for (int axis=0;axis<3;++axis)
+                            column[slot*3+axis]=rail_value(index,slot,leaf,bindings[row],axis);
+                    });
+                }
+            } else value={dt};
+            const auto command=nodus_tensor_create(NODUS_DTYPE_F64,int(shape.size()),shape.data());
+            const auto bytes=int64_t(value.size()*sizeof(double));
+            if (!command || nodus_tensor_write(command,0,value.data(),bytes)!=bytes ||
+                !ports.publish(ports.host,out,&command,sizeof(command))) {
+                if (command) nodus_tensor_destroy(command);
+                continue;
+            }
+            drive.pending=command;
+            if (drive.phase!=1) drive.rail_frame=motion.frame;
+        }
+    }
+
     std::weak_ptr<WalkWorld> world_;
     Resident resident_;
     Resident controller_;
     Player player_;
+    std::vector<CurtainDrive> drives_;
 };
 
 constexpr char avatar_projector_tool[] = "nodus.studio.avatar_projector";
@@ -9914,149 +10037,22 @@ void MapMachine::boot_curtain_cards() {
         if (table < 0 || !nodus_headless_set_module_rows(card.graph,table,rows,3) ||
             !nodus_headless_set_module_stack_contract(card.graph,table,1))
             throw std::runtime_error("Cannot install the spring fabric card's Nodus table");
-        const auto input = nodus_headless_declare_canvas_port(card.graph,"command",1,1);
-        const auto output = nodus_headless_declare_canvas_port(card.graph,"positions",0,1);
-        const auto port = nodus_headless_canvas_root_module(card.graph);
-        if (input < 0 || output < 0)
-            throw std::runtime_error("Cannot create the curtain card's tensor ports");
-        card.command = {port,input,table,0};
-        card.positions = {table,1,port,output};
+        card.table = table;
     }
 }
 
-void MapMachine::feed_curtain_cards(double dt) {
-    if (curtain_cards.empty() || inventory_table < 0) return;
+void MapMachine::seat_curtain_cards() {
+    // The hand's fitted and pulled curtain cards, as orders to the walker that drives them.
+    if (curtain_cards.empty() || inventory_table < 0 || !walk_canvas_ready()) return;
     const auto fitted = installed_panel_boards();
-    using namespace nodus::gpu;
     for (std::size_t i=0; i<curtain_cards.size(); ++i) {
         auto& card = curtain_cards[i];
-        auto& motion = walk_world->curtains[i];
+        const auto& motion = walk_world->curtains[i];
         if (!card.graph) continue;
-        const auto edge = [&](const auto& link) {
-            return gp_canvas_find_edge(nodus_headless_canvas_context(card.graph),&link);
-        };
         const bool seated = fitted[*motion.socket] != 0;
-        if (seated != card.seated) {
-            for (const auto& link : {card.command,card.positions}) {
-                if (seated) compute_wire(card.graph,link.a_module,link.a_contact_idx,link.b_module,link.b_contact_idx,2);
-                else if (const auto wire = edge(link); wire >= 0) {
-                    std::uint64_t handle{};
-                    std::size_t size{};
-                    while (nodus_headless_consume_edge_token(card.graph,wire,&handle,sizeof(handle),&size))
-                        if (size==sizeof(handle) && handle!=card.pending) nodus_tensor_destroy(handle);
-                    if (!nodus_headless_remove_edge(card.graph,wire))
-                        throw std::runtime_error("Cannot unplug the curtain card's FIFO");
-                }
-            }
-            if (card.pending) nodus_tensor_destroy(std::exchange(card.pending,0));
-            card.seated = seated;
-            card.phase = 0;
-            card.rail_frame = -1.;
-            motion.positions.clear();
-        }
-        if (!seated || card.pending || dt <= 0.) continue;
-        const auto count = motion.nodes_per_leaf*2;
-        const auto frame = static_cast<std::size_t>(motion.frame);
-        const auto next = std::min(frame+1,static_cast<std::size_t>(motion.close_frame));
-        const auto point_at = [&](std::size_t node,int coordinate) {
-            return std::lerp(motion.rails[(frame*count+node)*6+coordinate],
-                             motion.rails[(next*count+node)*6+coordinate],motion.frame-frame);
-        };
-        const auto each_node = [&](auto write) {
-            for (std::size_t index=0; index<count; ++index) {
-                const auto leaf = index/motion.nodes_per_leaf;
-                const auto slot = leaf*kFabricNodes+index%motion.nodes_per_leaf;
-                write(index,slot,leaf*motion.nodes_per_leaf);
-            }
-        };
-        const auto rail_value = [&](std::size_t index,std::size_t slot,std::size_t leaf,int binding,int axis) {
-            if (binding == 0) return point_at(index,axis);
-            const auto neighbor = static_cast<std::size_t>(motion.configuration[slot*kFabricFields+17+binding-18]);
-            return point_at(leaf+neighbor,axis)-point_at(index,axis);
-        };
-        std::vector<std::uint64_t> shape;
-        std::vector<double> config;
-        std::array<double,2> substeps{3.,8.};
-        std::span<const double> value;
-        if (card.phase == 0) {
-            shape = {kFabricNetworks,kFabricNodes,kFabricFields};
-            config = motion.configuration;
-            each_node([&](auto index,auto slot,auto leaf) {
-                auto* row = config.data()+slot*kFabricFields;
-                for (int axis=0; axis<3; ++axis) {
-                    row[axis] = point_at(index,axis+3);
-                    row[8+axis] = rail_value(index,slot,leaf,0,axis);
-                    for (int direction=0; direction<4; ++direction)
-                        if (row[33+direction])
-                            row[21+direction*3+axis] = rail_value(index,slot,leaf,18+direction,axis);
-                }
-            });
-            value = config;
-        } else if (card.phase == 1) {
-            shape = {2};
-            value = substeps;
-        } else {
-            if (card.rail_frame != motion.frame) {
-                auto& library = compute->fabric_library();
-                for (int binding : {0,18,19,20,21}) {
-                    auto lease = library.borrow_cpu(card.address,4000+binding,true);
-                    if (!lease || lease.bytes() != kFabricBatch*sizeof(double))
-                        throw std::runtime_error("Curtain cannot borrow its fabric boundary column");
-                    auto* column = static_cast<double*>(lease.data());
-                    each_node([&](auto index,auto slot,auto leaf) {
-                        if (binding != 0 && !motion.configuration[slot*kFabricFields+33+binding-18]) return;
-                        for (int axis=0; axis<3; ++axis) column[slot*3+axis] = rail_value(index,slot,leaf,binding,axis);
-                    });
-                }
-            }
-            value = {&dt,1};
-        }
-        const auto command = nodus_tensor_create(NODUS_DTYPE_F64,static_cast<int>(shape.size()),shape.data());
-        NodusHeadlessPublishResult sent{};
-        if (!command || nodus_tensor_write(command,0,value.data(),value.size_bytes()) !=
-                         static_cast<std::int64_t>(value.size_bytes()) ||
-            !nodus_headless_publish_edge_token(card.graph,edge(card.command),&command,sizeof(command),&sent) ||
-            !sent.accepted) {
-            if (command) nodus_tensor_destroy(command);
-            if (card.phase < 2 && std::getenv("NODUS_VERIFY_OFFICE_STUDIO_DOOR"))
-                std::fprintf(stderr,"[curtain] command phase %d was not admitted to the card FIFO\n",card.phase);
-            continue;
-        }
-        card.pending = command;
-        if (card.phase < 2 && std::getenv("NODUS_VERIFY_OFFICE_STUDIO_DOOR"))
-            std::fprintf(stderr,"[curtain] command phase %d enqueued\n",card.phase);
-        if (card.phase != 1) card.rail_frame = motion.frame;
-    }
-}
-
-void MapMachine::receive_curtain_cards() {
-    using namespace nodus::gpu;
-    for (std::size_t i=0; i<curtain_cards.size(); ++i) {
-        auto& card = curtain_cards[i];
-        if (!card.pending) continue;
-        const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(card.graph),&card.positions);
-        std::uint64_t reply{};
-        std::size_t size{};
-        if (!nodus_headless_consume_edge_token(card.graph,edge,&reply,sizeof(reply),&size)) continue;
-        nodus_tensor_destroy(std::exchange(card.pending,0));
-        auto& motion = walk_world->curtains[i];
-        std::vector<double> positions(kFabricBatch);
-        if (size != sizeof(reply) || nodus_tensor_read(reply,0,positions.data(),positions.size()*sizeof(double)) !=
-            static_cast<std::int64_t>(positions.size()*sizeof(double)) ||
-            !std::ranges::all_of(positions,[](double v) { return std::isfinite(v); })) {
-            if (reply) nodus_tensor_destroy(reply);
-            throw std::runtime_error("The curtain card published an invalid fabric position tensor");
-        }
-        nodus_tensor_destroy(reply);
-        if (card.phase < 2) {
-            if (std::getenv("NODUS_VERIFY_OFFICE_STUDIO_DOOR"))
-                std::fprintf(stderr,"[curtain] command phase %d acknowledged by the card\n",card.phase);
-            ++card.phase;
-        }
-        else {
-            motion.positions = std::move(positions);
-            ++motion.live_revision;
-        }
+        if (seated == card.seated) continue;
+        const WalkCollideTool::CurtainSeat order{int32_t(i),seated?1:0};
+        if (nodus_headless_canvas_port_publish(canvas,"curtain_seat",&order,sizeof(order))) card.seated = seated;
     }
 }
 
@@ -10065,10 +10061,12 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     if (walk_tool != "nodus.studio.walk_collide") throw std::runtime_error("Unexpected Walk / Collide firmware");
     walk_world = std::move(world);
     boot_curtain_cards();
+    std::vector<std::size_t> driven;
+    for (std::size_t i=0;i<curtain_cards.size();++i) if (curtain_cards[i].graph) driven.push_back(i);
     const auto weak = std::weak_ptr<WalkWorld>(walk_world);
     resident_rack.avatar_pose = avatar_pose;
     if (resident_installed()) project_resident(run_resident({}));
-    walk_registered = tool_registry_global().register_tool({walk_tool, "Walk / Collide", ToolCaps::None, {}, [this,weak] {
+    walk_registered = tool_registry_global().register_tool({walk_tool, "Walk / Collide", ToolCaps::None, {}, [this,weak,driven] {
         WalkCollideTool::Resident resident,controller;
         if (resident_installed()) resident = [this](const auto& order) { return run_resident(order); };
         if (resident && has_ai_receivers()) controller=[this](auto order) {
@@ -10081,7 +10079,7 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
         if (!joystick_reader_board.empty())
             player=[this](const PlayerControl& control,double dt) { player_control(control,dt); };
         return std::unique_ptr<ITool, std::function<void(ITool*)>>(
-            new WalkCollideTool(weak,std::move(resident),std::move(controller),std::move(player)),
+            new WalkCollideTool(weak,std::move(resident),std::move(controller),std::move(player),driven),
             [](ITool* tool) { delete tool; });
     }});
     if (!walk_registered) throw std::runtime_error("Cannot register Walk / Collide firmware");
@@ -10107,6 +10105,28 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
             throw std::runtime_error("Cannot wire the Walk / Collide order and receipt edges");
     }
     if (resident_installed()) wire_resident_walk(walk_row);
+    // Each curtain's card: a cable from the walker to the card's command contact and one back from its answer;
+    // the hand's seat orders on the walker's canvas port.
+    if (!driven.empty()) {
+        const auto seat=nodus_headless_declare_canvas_port(canvas,"curtain_seat",1,1);
+        const auto boundary=nodus_headless_canvas_root_module(canvas);
+        const GP_CanvasEdgeDesc in{boundary,seat,walk_table,board_port(walk_row,10)};
+        const auto edge=seat<0?-1:nodus_headless_add_edge(canvas,&in,0);
+        const NodusHeadlessFifoConfig seats{int32_t(sizeof(WalkCollideTool::CurtainSeat)),64,0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&seats))
+            throw std::runtime_error("Cannot wire the curtain seat orders");
+        const NodusHeadlessFifoConfig packets{8,2,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+        for (std::size_t k=0;k<driven.size();++k) {
+            const auto& card=curtain_cards[driven[k]];
+            char error[256]{};
+            const auto name="curtain"+std::to_string(driven[k]);
+            if (nodus_headless_connect_across(canvas,walk_table,board_port(walk_row,11+2*int(k)),card.graph,
+                                              card.table,0,(name+"_command").c_str(),&packets,error,sizeof(error))<0 ||
+                nodus_headless_connect_across(card.graph,card.table,1,canvas,walk_table,board_port(walk_row,12+2*int(k)),
+                                              (name+"_answer").c_str(),&packets,error,sizeof(error))<0)
+                throw std::runtime_error(std::string("Cannot cable the curtain card: ")+error);
+        }
+    }
     // The heavens' heading to the weather vane: one direct wire from the house canvas to Walk / Collide.
     if (heavens_.table>=0 && house_canvas) {
         const NodusHeadlessFifoConfig heading{int32_t(sizeof(double)),2,2,-1,2,0,0};
@@ -10720,7 +10740,7 @@ void MapMachine::frame(double dt) {
     feed_learning();
     feed_slime(dt);
     refresh_socketed_boards();
-    feed_curtain_cards(dt);
+    seat_curtain_cards();
     feed_tones();
     feed_sheet_motion();
     feed_edit();
@@ -10736,7 +10756,6 @@ void MapMachine::frame(double dt) {
     receive_printer_wifi(printer_wifi);
     receive_printer_wifi(paper_wifi);
     receive_learning();
-    receive_curtain_cards();
     receive_edit();
     receive_avatar();
     publish_sheet_motion();
