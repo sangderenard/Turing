@@ -6722,9 +6722,40 @@ bool MapMachine::edit_has(bool input,std::string_view name) const {
     return std::ranges::find(sockets,name,&std::pair<std::string,std::string>::first)!=sockets.end();
 }
 
+int MapMachine::add_controls(NodusHeadlessGraph* graph,int table,const std::string& name) {
+    const auto id="nodus.studio.controls."+name;
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_board_controls(id),
+                                                      [](ITool* tool){delete tool;});
+        }}))
+        throw std::runtime_error(name+": cannot register its controls");
+    const auto row=nodus_headless_bind_plugin_tool(graph,table,id.c_str());
+    if (row<0) throw std::runtime_error(name+": cannot seat its controls");
+    control_targets_.push_back({graph,table,row,name});
+    return int(control_targets_.size())-1;
+}
+
+bool MapMachine::send_control(int target,const char* field,int index,int op,double value,double lo,double hi) {
+    if (target<0 || control_desk_table_<0 || !house_canvas) return false;
+    studio::machines::BoardControlOrder order{target,{}};
+    std::strncpy(order.control.field.data(),field,order.control.field.size()-1);
+    order.control.index=index;
+    order.control.op=op;
+    order.control.value=value;
+    order.control.lo=lo;
+    order.control.hi=hi;
+    return nodus_headless_canvas_port_publish(house_canvas,"board_controls",&order,sizeof(order))!=0;
+}
+
 void MapMachine::boot_control_desk(NodusHeadlessGraph* house) {
-    int boards{};
-    for (auto& [_,board]:socketed_boards) if (!board.controls.empty()) board.desk_pin=1+boards++;
+    // The socketed boards' controls are their last gate.
+    for (auto& [identity,board]:socketed_boards) if (!board.controls.empty()) {
+        board.desk_pin=1+int(control_targets_.size());
+        control_targets_.push_back({board.graph,board.table,int(board.gates().size())-1,identity});
+    }
+    const int boards=int(control_targets_.size());
     if (!boards) return;
     const std::string id="nodus.studio.control_desk";
     auto& registry=tool_registry_global();
@@ -6746,26 +6777,17 @@ void MapMachine::boot_control_desk(NodusHeadlessGraph* house) {
         throw std::runtime_error("Cannot wire the control desk");
     const NodusHeadlessFifoConfig controls{int32_t(sizeof(studio::machines::BoardControl)),32,0,-1,2,0,0};
     char error[256]{};
-    for (const auto& [identity,board]:socketed_boards) {
-        if (board.desk_pin<0) continue;
-        const int row=int(board.gates().size())-1;   // the controls are the last gate
-        if (nodus_headless_connect_across(house,control_desk_table_,board_port(0,board.desk_pin),board.graph,
-                board.table,board_port(row,0),("controls_"+identity).c_str(),&controls,error,sizeof(error))<0)
-            throw std::runtime_error(identity+": cannot wire its controls: "+error);
+    for (std::size_t k=0;k<control_targets_.size();++k) {
+        const auto& target=control_targets_[k];
+        if (nodus_headless_connect_across(house,control_desk_table_,board_port(0,1+int(k)),target.graph,target.table,
+                board_port(target.row,0),("controls_"+target.name).c_str(),&controls,error,sizeof(error))<0)
+            throw std::runtime_error(target.name+": cannot wire its controls: "+error);
     }
 }
 
 bool MapMachine::send_board_control(const SocketedBoard& board,const char* field,int index,int op,double value,
                                      double lo,double hi) {
-    if (board.desk_pin<0 || !house_canvas) return false;
-    studio::machines::BoardControlOrder order{board.desk_pin-1,{}};
-    std::strncpy(order.control.field.data(),field,order.control.field.size()-1);
-    order.control.index=index;
-    order.control.op=op;
-    order.control.value=value;
-    order.control.lo=lo;
-    order.control.hi=hi;
-    return nodus_headless_canvas_port_publish(house_canvas,"board_controls",&order,sizeof(order))!=0;
+    return board.desk_pin>0 && send_control(board.desk_pin-1,field,index,op,value,lo,hi);
 }
 
 void MapMachine::boot_edit_asker(NodusHeadlessGraph* house) {
@@ -7474,6 +7496,7 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
         if (tone.table < 0 || !nodus_headless_set_module_empty_input(canvas,tone.table,1))
             throw std::runtime_error("Cannot mount " + tone.board + ": " + error);
         tone.power.field_bytes=power_field_bytes(canvas,tone.table,table.class_text);
+        tone.control_target=add_controls(canvas,tone.table,"tone."+owner);   // its knobs and inlets
         for (const auto& [pin, control] : tone.controls)
             if (!tone.scalar(control.field)) throw std::runtime_error(tone.board + ": no field for " + pin);
         const auto* dt = tone.scalar("dt");
@@ -7514,10 +7537,15 @@ void MapMachine::feed_tones() {
         if (house_power_) {
             const auto rack_room=house_power_->rack_room(owner);
             const auto room=rack_room.empty()?power_room(owner):rack_room;
-            if (auto* inlet=tone.scalar("mains_inlet_v"))
-                *inlet=house_power_->rack_volts(owner).value_or(house_power_->volts_in(room));
-            if (const auto* supply=house_power_->transformer_for(room))
-                if (auto* inlet=tone.scalar("analog_supply_v")) *inlet=supply->secondary_v;
+            // DEFECT: read off the house power machines' states and sent as controls; the power machines should
+            // send the supply on wires to the generator's inlets themselves.
+            const auto send=[&](std::size_t k,const char* field,double volts) {
+                if (tone.inlets_sent[k]==volts || !tone.scalar(field)) return;
+                if (send_control(tone.control_target,field,0,studio::machines::BoardControl::fill,volts))
+                    tone.inlets_sent[k]=volts;
+            };
+            send(0,"mains_inlet_v",house_power_->rack_volts(owner).value_or(house_power_->volts_in(room)));
+            if (const auto* supply=house_power_->transformer_for(room)) send(1,"analog_supply_v",supply->secondary_v);
         }
     }
 }
@@ -7813,15 +7841,14 @@ bool MapMachine::tone_control(const std::string& owner, const std::string& pin, 
     if (!steps && !control.positions) return false;
     // The control writes its own column; the generator's table reads it on its
     // own ticks, Free-running or not. Nothing is stepped to make it take effect.
-    auto* value = tone->second.scalar(control.field);
-    if (value && !steps) {
-        *value = std::fmod(*value + 1., double(control.positions));
-    } else if (value) {
-        const double maximum = control.positions ? control.positions - 1. :
-            control.field == "frequency" ? tone->second.rate * .5 : std::numeric_limits<double>::max();
-        *value = std::clamp(*value + control.increment * steps, 0., maximum);
-    }
-    return value != nullptr;
+    // The knob is a control on the generator's own wire; its controls row turns it on the generator's turn.
+    using Control=studio::machines::BoardControl;
+    if (!tone->second.scalar(control.field)) return false;
+    if (!steps) return send_control(tone->second.control_target,control.field.c_str(),0,Control::cycle,1.,0.,
+                                    double(control.positions));
+    const double maximum = control.positions ? control.positions - 1. :
+        control.field == "frequency" ? tone->second.rate * .5 : std::numeric_limits<double>::max();
+    return send_control(tone->second.control_target,control.field.c_str(),0,Control::add,control.increment*steps,0.,maximum);
 }
 
 bool MapMachine::tone_powered(const std::string& owner) const {

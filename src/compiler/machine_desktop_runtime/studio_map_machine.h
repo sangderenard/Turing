@@ -556,6 +556,8 @@ private:
         int table{-1};
         std::uint64_t silence{};
         double period{}, rate{};
+        int control_target{-1};                          // its controls' target on the control desk
+        std::array<double,2> inlets_sent{NAN,NAN};       // mains and analog supply last sent
         CardPowerMetrics power;
         double* scalar(const std::string& field) const;
         bool request_mode(int mode) const;
@@ -1032,6 +1034,11 @@ private:
     int edit_waited{}, edit_asker_table{-1};
     void boot_edit_asker(NodusHeadlessGraph* house);
     int control_desk_table_{-1};
+    // The tables the control desk reaches: each has a controls row, wired from one of the desk's outputs.
+    struct ControlTarget { NodusHeadlessGraph* graph{}; int table{-1}, row{-1}; std::string name; };
+    std::vector<ControlTarget> control_targets_;
+    int add_controls(NodusHeadlessGraph* graph,int table,const std::string& name);   // binds a controls row
+    bool send_control(int target,const char* field,int index,int op,double value,double lo=0.,double hi=0.);
     void boot_control_desk(NodusHeadlessGraph* house);
     bool send_board_control(const SocketedBoard& board,const char* field,int index,int op,double value,
                             double lo=0.,double hi=0.);
