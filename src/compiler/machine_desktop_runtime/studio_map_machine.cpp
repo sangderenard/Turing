@@ -1733,14 +1733,23 @@ private:
 };
 
 constexpr char light_tool[] = "nodus.studio.light";
-constexpr char light_schema[] = "nodus.table-class.v1\nclass Light\n"
+// The time step a board's timing card wrote on this turn (the card skips the board on any turn it does not grant).
+double table_step(const ToolStackContext& context) {
+    if (!context.object) return 0.;
+    std::uint64_t count{};
+    const char* storage{};
+    const auto* dt=static_cast<const double*>(context.object->field(context.object->host,"dt",&count,&storage));
+    return dt && count && storage && std::string_view(storage)=="float64" && std::isfinite(*dt) ? *dt : 0.;
+}
+
+constexpr char light_schema[] = "nodus.table-class.v1\nclass Light\nfield dt float64 1\n"
     "field adjustments float64 8\nfield phase float64 1\nfield temperature float64 48\n"
     "field optical_load float64 1\nfield hull float64 3\nfield hold int64 1\n"
     "field jobs int64 1\nfield route int64 1\nfield light_limit int64 1\nfield exposure_limit int64 1\n";
 constexpr std::array light_scene_limits{16,32,64,100,LightBudget::max_sources};
 constexpr std::array light_exposure_limits{1,4,8,16,32,64,100};
 constexpr char light_panel_tool[] = "nodus.studio.light.panel";
-constexpr char light_panel_schema[] = "nodus.table-class.v1\nclass LightPanel\nfield position float64 8\n";
+constexpr char light_panel_schema[] = "nodus.table-class.v1\nclass LightPanel\nfield dt float64 1\nfield position float64 8\n";
 enum LightAdjustment { light_rate_slot,light_heat,light_cooling,light_diffusion,light_contrast,
                        light_gain,light_hull,light_refresh,light_adjustments };
 constexpr std::array<std::string_view,light_adjustments> light_adjustment_names{
@@ -1762,7 +1771,7 @@ struct LightCircuit {
     bool registered{};
     uint64_t pending{};
     std::uint32_t map_seed{}, observed_seed{};
-    double seed_elapsed{}, simulation_dt{};
+    double seed_elapsed{};
     std::vector<std::string> thermal_inputs;
     std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
     LightFirmware thermal{};
@@ -1926,7 +1935,7 @@ public:
                 board_.order = RestOrder{++board_.route_sequence,board_.ethernet_address,80};
             }
         }
-        board_.step(std::exchange(board_.simulation_dt,0.),sent);
+        board_.step(table_step(context),sent);
     }
 private:
     LightCircuit& board_;
@@ -1940,7 +1949,6 @@ struct LightPanel {
     std::array<std::size_t,19> slots{};
     int fifo_slots{}, table{-1}, row{-1};
     bool registered{}, changed{true};
-    double simulation_dt{};
     LightAutomationLanes lanes{};
     NodusHeadlessGraph* canvas{};
     std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
@@ -2007,7 +2015,7 @@ public:
                 panel_.changed = true;
             }
         }
-        panel_.step(std::exchange(panel_.simulation_dt,0.));
+        panel_.step(table_step(context));
         if (!port.can_publish(port.host,1,1)) return;
         LightPanelSample sample;
         for (std::size_t i=0; i<source_control_names.size(); ++i) {
@@ -2316,6 +2324,8 @@ public:
     void verify(const std::function<void(double)>& frame, std::ostream& receipt);
     MapMachine::PhongJobFactory phong_worker;
     std::function<std::unique_ptr<StudioStillJob>()> still_source;
+    // Fits a board's timing card on its table, before its chip, fed by its room's clock: returns the card's tool id.
+    std::function<std::string(const std::string& identity,NodusHeadlessGraph* canvas,int table)> fit_card;
     // A render timing card is fitted on the Phong board: the map machine wires the frame requests through it.
     bool frame_timing{};
     int phong_cable() const;
@@ -2742,6 +2752,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             panel.registered = registry.register_tool({light_panel_tool,"Light Controls",ToolCaps::None,{},[&panel] {
                 return ToolRegistry::Factory::result_type(new LightPanelChip(panel),[](ITool* tool){ delete tool; });
             }});
+            if (!fit_card || nodus_headless_bind_plugin_tool(canvas,table,fit_card(board,canvas,table).c_str())<0)
+                throw std::runtime_error("Cannot fit Light Controls' timing card");
             panel.row = nodus_headless_bind_plugin_tool(canvas,table,light_panel_tool);
             const auto automation = nodus_headless_declare_canvas_port(canvas,"light_automation",1,1);
             const GP_CanvasEdgeDesc wire{nodus_headless_canvas_root_module(canvas),automation,table,board_port(panel.row)};
@@ -2805,6 +2817,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             light.registered = registry.register_tool({light_tool,"Light",ToolCaps::None,{},[&light] {
                 return ToolRegistry::Factory::result_type(new LightChip(light),[](ITool* tool){ delete tool; });
             }});
+            if (!fit_card || nodus_headless_bind_plugin_tool(canvas,table,fit_card(board,canvas,table).c_str())<0)
+                throw std::runtime_error("Cannot fit Light's timing card");
             light.row = nodus_headless_bind_plugin_tool(canvas,table,light_tool);
             const auto input = nodus_headless_declare_canvas_port(canvas,"light_ray_in",1,1);
             if (!light.registered || light.row < 0 || input < 0)
@@ -3449,7 +3463,8 @@ struct DtSystem {
     bool running{true}, manual_window{}, room_scheduled{}, room_wired{};
     unsigned manual{},substeps{},last_substeps{};
     std::uint64_t clock_due{},clock_returned{},clock_runs{},clock_offers{};
-    double last_step_s{};
+    double last_step_s{}, last_clock{};
+    bool have_clock{};
 
     void execute(ToolStackContext& context) {
         const auto& ports=*context.row_ports;
@@ -3465,6 +3480,13 @@ struct DtSystem {
                 granted=turn.run!=0.;
             }
         }
+        RoomClockSample clock;
+        while (slime_receive(context,clock,4)) {
+            if (have_clock && !room_scheduled && running && std::isfinite(clock.seconds))
+                elapsed+=std::max(0.,clock.seconds-last_clock);
+            last_clock=clock.seconds;
+            have_clock=true;
+        }
         SlimeCommand order;
         while (slime_receive(context,order)) {
             if (order.dial==int(slime_window_dial))
@@ -3473,8 +3495,6 @@ struct DtSystem {
                 limit=std::clamp(limit+limit_range.step*order.steps,limit_range.low,limit_range.high);
             else if (order.dial==int(slime_dials.size()+2)) running=!running;
             else if (order.dial==int(slime_dials.size()+3) && !running) ++manual;
-            else if (!room_scheduled && running && order.elapsed>0. && std::isfinite(order.elapsed))
-                elapsed+=order.elapsed;
         }
         LawMetrics metrics;
         while (slime_receive(context,metrics,2)) {
@@ -3940,6 +3960,7 @@ struct MapMachine::RoomTiming {
         int64_t room{-1};          // the board's place; -1: unplaced, the house's own game time
         NodusHeadlessGraph* graph{};
         int table{-1}, pin{-1};    // the board's table and the house clock's pin that feeds it
+        int row{}, input{};        // the row and its pin the clock is wired to (a card: its first row, pin 0)
     };
     // The card's compiled law, loaded once for every card in the house (the room card's, the desk timers', each
     // board's): read from the packaged card table.
@@ -4337,12 +4358,15 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
         frame.feed=0;
         ports.publish(ports.host,1,&frame,sizeof(frame));
     });
-    const auto dt_row=mount(4,rack,dt_board,{{"clock and controls",in,sizeof(SlimeCommand)},
-        {"step",out,sizeof(LawStep)},{"metrics",in,sizeof(LawMetrics)},{"room turn",in,sizeof(RoomTurn)}},[&core](auto& context) {
+    const auto dt_row=mount(4,rack,dt_board,{{"controls",in,sizeof(SlimeCommand)},
+        {"step",out,sizeof(LawStep)},{"metrics",in,sizeof(LawMetrics)},{"room turn",in,sizeof(RoomTurn)},
+        {"room clock",in,sizeof(RoomClockSample)}},[&core](auto& context) {
         if (!context.object) throw std::runtime_error("The DT System chip has no board fields");
         core.timing->execute(context);
     });
     if (room_timing_) room_timing_->dt_row=dt_row;
+    // The DT board's free-running time is its room's clock, on a wire from the house clock.
+    subscribe_room_clock(dt_rack_identity_+"/dt",rack,dt_board,dt_row,4);
     const auto commands=nodus_headless_declare_canvas_port(rack,"slime_command",1,1);
     const auto frames=nodus_headless_declare_canvas_port(rack,"slime_frame",1,1);
     const auto dt_commands=nodus_headless_declare_canvas_port(rack,"dt_command",1,1);
@@ -4451,7 +4475,7 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
     timing.clock_owner=owner;
     timing.clock_row=clock;
     for (auto& [identity,board]:timing.board_clocks)
-        direct_wire(house,owner,board_port(clock,board.pin),board.graph,board.table,board_port(0),
+        direct_wire(house,owner,board_port(clock,board.pin),board.graph,board.table,board_port(board.row,board.input),
                     {int32_t(sizeof(RoomClockSample)),4,4,-1,2,0,0},("board_clock "+identity).c_str());
 
     const auto location=mount(map.canvas,table,"nodus.studio.map.clock_location",{{"player_place",output,sizeof(int64_t)}},
@@ -4662,9 +4686,6 @@ void MapMachine::verify_room_timing(std::ostream& report) {
 void MapMachine::feed_slime(double dt) {
     if (!slime_ || !slime_->rack || !(dt>0.)) return;
     if (auto* vcr=video_matrix_->recorder()) vcr->advance(dt);
-    const SlimeCommand order{dt};
-    // A refused clock pulse stays outside the queue. Pending packets remain in order.
-    nodus_headless_canvas_port_publish(slime_->rack,"dt_command",&order,sizeof(order));
 }
 
 bool MapMachine::dt_local_clock() const {
@@ -7138,11 +7159,13 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
     }
 }
 
-void MapMachine::subscribe_room_clock(const std::string& identity,NodusHeadlessGraph* graph,int table) {
+void MapMachine::subscribe_room_clock(const std::string& identity,NodusHeadlessGraph* graph,int table,int row,int input) {
     if (!room_timing_) throw std::runtime_error(identity+": it needs the house clock");
     auto& clock=room_timing_->board_clocks[identity];
     clock.graph=graph;
     clock.table=table;
+    clock.row=row;
+    clock.input=input;
     const auto owner_name=std::string_view(identity).substr(0,identity.rfind('/'));
     const auto rack_room=house_power_?house_power_->rack_room(owner_name):std::string_view{};
     clock.room=place(std::string(rack_room.empty()?power_room(owner_name):rack_room));
@@ -8281,7 +8304,12 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_generator_card(house,folder);
     if (rest_route) rest_route->boot(house,folder);
     BlueprintMachine::Endpoint compute_endpoint, matrix_endpoint;
-    if (compute) compute->boot(house, folder, compute_endpoint);
+    if (compute) {
+        compute->fit_card=[this,&folder](const std::string& identity,NodusHeadlessGraph* canvas,int table) {
+            return fit_timing_card(identity,canvas,table,folder,"dt");
+        };
+        compute->boot(house, folder, compute_endpoint);
+    }
     boot_render_timing(folder);
     if (!video_matrix_board_.empty()) {
         if (!compute_endpoint.canvas) throw std::runtime_error("The video matrix needs its compute rack");
@@ -9988,8 +10016,6 @@ void MapMachine::frame(double dt) {
     feed_sheet_motion();
     feed_edit();
     feed_avatar(dt);
-    if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
-    if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
     if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
     for (auto* pulse : std::exchange(pulses,{})) *pulse = 0.;
     receive_walk();

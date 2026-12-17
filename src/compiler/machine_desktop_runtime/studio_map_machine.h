@@ -590,7 +590,7 @@ private:
     std::string fit_timing_card(const std::string& identity,NodusHeadlessGraph* graph,int table,
                                 const std::filesystem::path& folder,const char* step_field);
     // Puts a table's first row on the house clock: its pin 0 is wired from the clock of the owner's room.
-    void subscribe_room_clock(const std::string& identity,NodusHeadlessGraph* graph,int table);
+    void subscribe_room_clock(const std::string& identity,NodusHeadlessGraph* graph,int table,int row=0,int input=0);
     // A card table with one plugin chip: the timing card, then the chip.
     void card_ahead_of_chip(const std::string& identity,NodusHeadlessGraph* graph,int table,const std::string& chip,
                             const std::filesystem::path& folder,const char* step_field);
