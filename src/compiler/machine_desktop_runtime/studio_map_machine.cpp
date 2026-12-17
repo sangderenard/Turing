@@ -5181,6 +5181,11 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (!h.sky_file.empty() || !(row >> std::quoted(h.sky_file) >> std::quoted(h.sunlight_file) >> h.view_steps) ||
             h.sky_file.empty() || h.sunlight_file.empty() || h.view_steps<1)
             throw std::runtime_error("Invalid heavens atmosphere");
+    } else if (key == "map_heavens_clouds") {
+        auto& h=heavens_;
+        if (!h.clouds_file.empty() || !(row >> std::quoted(h.clouds_file) >> std::quoted(h.cloud_card) >> h.cloud_base_m) ||
+            h.clouds_file.empty() || h.cloud_card.empty() || !(h.cloud_base_m > 0.))
+            throw std::runtime_error("Invalid heavens clouds");
     } else if (key == "map_energy_controller") {
         auto& e=energy_;
         if (!e.board.empty() || !(row >> std::quoted(e.board) >> std::quoted(e.schema) >> std::quoted(e.descriptor)
@@ -7312,8 +7317,12 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         }
         auto* graph=board.graph;
         std::string error;
+        // The heavens' cloud card is cabled: the cloud board asks it on its enable contact and takes its answer
+        // off its output contacts.
+        board.cabled=!heavens_.clouds_file.empty() && identity==heavens_.cloud_card;
         if (!nodus::machine::read_machine_table(packaged_file(folder,board.product).string(),board.design,&error) ||
-            (board.table = nodus::machine::add_socketed_machine_table(graph,board.design,identity,&error)) < 0)
+            (board.table = board.cabled ? nodus::machine::add_cabled_machine_socket(graph,board.design,identity,&error)
+                                        : nodus::machine::add_socketed_machine_table(graph,board.design,identity,&error)) < 0)
             throw std::runtime_error(identity + ": " + error);
         if (graph==desk.canvas && room_timing_ && !room_timing_->desk_room_name.empty() &&
             (board.design.machine=="structure-integrity" || board.design.machine=="structure-breakage")) {
@@ -7417,7 +7426,8 @@ void MapMachine::refresh_socketed_boards() {
                 char chip[1024]{};
                 if (!receipt.empty() && !gp_turing_product_loaded_tool(receipt.c_str(),chip,sizeof(chip)))
                     throw std::runtime_error(identity+": no adopted chip for "+receipt);
-                if (!nodus::machine::bind_machine_socket_gated(board.graph,board.table,board.design,chip,gates,&error))
+                if (board.cabled ? !nodus::machine::bind_machine_socket_tool(board.graph,board.table,board.design,chip,&error)
+                                 : !nodus::machine::bind_machine_socket_gated(board.graph,board.table,board.design,chip,gates,&error))
                     throw std::runtime_error(identity + ": " + error);
             }
             board.active_chip = active;
@@ -8010,10 +8020,8 @@ void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::
     const auto boundary=nodus_headless_canvas_root_module(house);
     const auto vane=nodus_headless_declare_canvas_port(house,"weather_vane",1,1);
     const auto epoch=nodus_headless_declare_canvas_port(house,"heavens_epoch",1,1);
-    const auto weather=nodus_headless_declare_canvas_port(house,"heavens_weather",1,1);
     const auto sky=nodus_headless_declare_canvas_port(house,"heavens_state",0,1);
-    if (boundary<0 || vane<0 || epoch<0 || weather<0 || sky<0) throw std::runtime_error("Cannot expose the heavens' ports");
-    wire({boundary,weather,h.table,board_port(0,5)},sizeof(studio::machines::SkyWeather),2,true,"weather");
+    if (boundary<0 || vane<0 || epoch<0 || sky<0) throw std::runtime_error("Cannot expose the heavens' ports");
     wire({boundary,vane,h.table,board_port(0,1)},sizeof(studio::machines::VaneSettings),2,true,"vane");
     wire({boundary,epoch,h.table,board_port(0,2)},sizeof(double),2,true,"epoch");
     if (h.sky_file.empty()) wire({h.table,board_port(0,3),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
@@ -8084,9 +8092,69 @@ void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::
         if (texture<0) throw std::runtime_error("Cannot expose the heavens' sky texture");
         wire({h.table,board_port(0,3),h.atmosphere_table,board_port(0,0)},sizeof(studio::machines::SkyState),2,true,
              "sky to the atmosphere");
-        wire({h.atmosphere_table,board_port(0,1),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
         wire({h.atmosphere_table,board_port(0,2),boundary,texture},sizeof(studio::machines::SkyTexture),2,true,
              "sky texture");
+        if (h.clouds_file.empty())
+            wire({h.atmosphere_table,board_port(0,1),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
+        else {
+            // The cloud board sits between the atmosphere and the sky port, takes game time from the house clock,
+            // asks the roof station's cloud card and tells the ephemeris how much of the sun's beam gets through.
+            studio::machines::CloudLayout clouds;
+            const auto [cloud_law,cloud_columns]=load(h.clouds_file,h.clouds_library,"cloud",clouds.buffer_slot,
+                                                      clouds.slots);
+            clouds.law=cloud_law;
+            clouds.noise=column(cloud_columns,"noise"); clouds.cover=column(cloud_columns,"cover");
+            clouds.rain=column(cloud_columns,"rain"); clouds.mu=column(cloud_columns,"mu");
+            clouds.mu_s=column(cloud_columns,"mu_s"); clouds.nu=column(cloud_columns,"nu");
+            clouds.transmittance=column(cloud_columns,"transmittance");
+            clouds.sun_transmittance=column(cloud_columns,"sun_transmittance");
+            clouds.lit=column(cloud_columns,"lit"); clouds.ambient=column(cloud_columns,"ambient");
+            const auto clouds_id="nodus.studio.heavens.clouds";
+            registry.unregister_tool(clouds_id);
+            studio::machines::CloudSetup cloud_setup;
+            cloud_setup.base_m=h.cloud_base_m;
+            if (!registry.register_tool({clouds_id,clouds_id,ToolCaps::None,{},
+                                         [id=std::string(clouds_id),clouds,cloud_setup] {
+                return ToolRegistry::Factory::result_type(studio::machines::make_heavens_clouds(id,clouds,cloud_setup),
+                                                          [](ITool* tool){delete tool;});
+            }})) throw std::runtime_error("Cannot register the heavens' cloud board");
+            h.clouds_table=add_table(house,"Heavens clouds");
+            if (h.clouds_table<0 || nodus_headless_bind_plugin_tool(house,h.clouds_table,clouds_id)<0)
+                throw std::runtime_error("Cannot seat the heavens' cloud board");
+            const auto cloud_port=nodus_headless_declare_canvas_port(house,"heavens_clouds",0,1);
+            if (cloud_port<0) throw std::runtime_error("Cannot expose the heavens' cloud texture");
+            wire({h.atmosphere_table,board_port(0,1),h.clouds_table,board_port(0,0)},sizeof(studio::machines::SkyState),
+                 2,true,"sky to the clouds");
+            wire({h.clouds_table,board_port(0,4),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
+            wire({h.clouds_table,board_port(0,6),h.table,board_port(0,5)},sizeof(studio::machines::SkyWeather),2,true,
+                 "weather");
+            wire({h.clouds_table,board_port(0,7),boundary,cloud_port},sizeof(studio::machines::CloudTexture),2,true,
+                 "cloud texture");
+            if (room_timing_) {
+                subscribe_room_clock("heavens/clouds",house,h.clouds_table,0,3);
+                room_timing_->board_clocks["heavens/clouds"].room=-1;
+            }
+            // The cloud card's cables: the board's question to its enable contact, its answer back on two cables.
+            const auto card=socketed_boards.find(h.cloud_card);
+            if (card==socketed_boards.end() || !card->second.cabled)
+                throw std::runtime_error("The heavens' cloud card is not a cabled socket: "+h.cloud_card);
+            const auto& board=card->second;
+            const NodusHeadlessFifoConfig packets{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+            const auto cable=[&](NodusHeadlessGraph* from,int from_module,int from_port,NodusHeadlessGraph* to,
+                                 int to_module,int to_port,const char* name) {
+                char message[256]{};
+                if (from_port<0 || to_port<0 ||
+                    nodus_headless_connect_across(from,from_module,from_port,to,to_module,to_port,name,&packets,
+                                                  message,sizeof(message))<0)
+                    throw std::runtime_error(std::string("Cannot cable the cloud card's ")+name+": "+message);
+            };
+            cable(house,h.clouds_table,board_port(0,5),board.graph,board.table,
+                  nodus::machine::machine_contact(board.design,"enable"),"cloud_enable");
+            cable(board.graph,board.table,nodus::machine::machine_contact(board.design,"light_loss"),house,
+                  h.clouds_table,board_port(0,1),"cloud_cover");
+            cable(board.graph,board.table,nodus::machine::machine_contact(board.design,"rain_mm_h"),house,
+                  h.clouds_table,board_port(0,2),"cloud_rain");
+        }
     }
     if (house_power_table_>=0)
         wire({h.table,board_port(0,4),house_power_table_,board_port(0,5)},sizeof(double),2,true,"sunlight");
@@ -8106,9 +8174,18 @@ void MapMachine::set_weather_vane(const studio::machines::VaneSettings& vane) {
     nodus_headless_canvas_port_publish(house_canvas,"weather_vane",&vane,sizeof(vane));
 }
 
-void MapMachine::set_heavens_weather(const studio::machines::SkyWeather& weather) {
-    if (heavens_.table<0 || !house_canvas) return;
-    nodus_headless_canvas_port_publish(house_canvas,"heavens_weather",&weather,sizeof(weather));
+bool MapMachine::take_cloud_texture() {
+    if (heavens_.clouds_table<0 || !house_canvas) return false;
+    auto texture=std::make_unique<studio::machines::CloudTexture>();
+    size_t bytes{};
+    bool taken=false;
+    while (nodus_headless_canvas_port_consume(house_canvas,"heavens_clouds",texture.get(),sizeof(*texture),&bytes))
+        if (bytes==sizeof(*texture)) {
+            cloud_texture_=std::move(texture);
+            texture=std::make_unique<studio::machines::CloudTexture>();
+            taken=true;
+        }
+    return taken;
 }
 
 bool MapMachine::take_sky_texture() {

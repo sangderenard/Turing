@@ -3685,16 +3685,6 @@ bool Scene::step_weather(double elapsed) {
             std::ranges::all_of(settings,[](double v) { return std::isfinite(v); })) vane=settings;
         publish_vane();
     }
-    weather.elapsed+=elapsed;
-    if (weather.elapsed>=.25) {
-        weather.elapsed=0.;
-        // DEFECT, until the heavens' cloud board: the shell reads the cloud card's outputs and puts them on the
-        // heavens' weather port. The sun, the moon, the season and the solar array's sun are the heavens' own.
-        const std::array enabled{1.};
-        std::array<double,2> cloud{};
-        if (map_machine->socket_card_outputs(weather.boards[0],enabled,cloud))
-            map_machine->set_heavens_weather({cloud[0],cloud[1]});
-    }
     // The heavens' sky, off its port: the outdoor light's direction and strength, and the rain.
     if (!map_machine->take_sky()) return false;
     const auto& sky=*map_machine->sky();
@@ -3705,6 +3695,7 @@ bool Scene::step_weather(double elapsed) {
     const bool changed=direction!=sun_direction || lights.front().intensity!=sky.light_intensity ||
                        lights.front().color!=color;
     map_machine->take_sky_texture();
+    map_machine->take_cloud_texture();
     sun_direction=direction;
     lights.front().color=color;
     if (!grouped_lights.empty()) grouped_lights.front().color=color;

@@ -610,10 +610,11 @@ def _package_room_timing(data, source, out, add, quoted):
                     quoted((target / "nodus-row-tool-product.receipt").as_posix()))
 
 
-def _package_heavens(heavens, out, add, quoted):
-    """The heavens' ephemeris and atmosphere law tables, and the property's starting place on Earth."""
+def _package_heavens(heavens, out, add, quoted, cloud_card):
+    """The heavens' ephemeris, atmosphere and cloud law tables, and the property's starting place on Earth."""
     from tempfile import TemporaryDirectory
     import atmosphere
+    import clouds
     import heavens as heavens_law
 
     with TemporaryDirectory(dir=out) as staging:
@@ -622,10 +623,13 @@ def _package_heavens(heavens, out, add, quoted):
         air = atmosphere.build(Path(staging) / "atmosphere")
         sky = _stage_law_table(Path(air["sky"]["table"]), out / "heavens-sky")
         sunlight = _stage_law_table(Path(air["sunlight"]["table"]), out / "heavens-sunlight")
+        cloud = _stage_law_table(Path(clouds.build(Path(staging) / "clouds")["table"]), out / "heavens-clouds")
     add("map_heavens", quoted(destination.relative_to(out).as_posix()), heavens["heading_deg"],
         heavens["latitude_deg"], heavens["longitude_deg"], heavens["rated_sun_sine"])
     add("map_heavens_atmosphere", quoted(sky.relative_to(out).as_posix()),
         quoted(sunlight.relative_to(out).as_posix()), atmosphere.VIEW_STEPS)
+    # The cloud board, and the roof station's cloud card it asks (a cabled socket, by its board's identity).
+    add("map_heavens_clouds", quoted(cloud.relative_to(out).as_posix()), quoted(cloud_card), clouds.BASE_M)
     if face := heavens.get("vane_face"):
         add("weather_vane", *face, heavens["heading_deg"], heavens["latitude_deg"], heavens["longitude_deg"])
 
@@ -1972,7 +1976,7 @@ void main() {""")
             add("roof_weather", *access["bottom"], *access["top"], *access["from"], *access["to"],
                 *(quoted(boards[stage]) for stage in ("cloud","sun","season","moon")))
             if heavens := weather.get("heavens"):
-                _package_heavens(heavens, out, add, quoted)
+                _package_heavens(heavens, out, add, quoted, boards["cloud"])
     if data.get("map_machine") and not standalone_walk:
         terrain_links = [fiber for fiber in data.get("fiber_backbone", ()) if fiber.get("updates")]
         if terrain_links:

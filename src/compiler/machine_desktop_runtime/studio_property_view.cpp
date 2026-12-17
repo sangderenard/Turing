@@ -696,8 +696,8 @@ struct Renderer {
     Program phong, shadow;
     std::unique_ptr<Program> accumulate;
     std::unique_ptr<Program> sky_program;
-    GLuint sky_texture{}, sky_shadow{};
-    double sky_revision{-1.};
+    GLuint sky_texture{}, sky_shadow{}, cloud_texture{};
+    double sky_revision{-1.}, cloud_revision{-1.};
     Mat sky_matrix{};
     bool sky_shadow_ready{};
     Mat sun;
@@ -817,7 +817,7 @@ constexpr int studio_light_slots = 100;
 constexpr int live_shadow_unit = 18;
 constexpr int light_profile_unit = 25;
 constexpr int lab_tv_unit = 26;
-constexpr int sky_unit = 27, sky_shadow_unit = 28, sky_shadow_size = 1024;
+constexpr int sky_unit = 27, sky_shadow_unit = 28, sky_shadow_size = 1024, cloud_unit = 29;
 constexpr double point_near = .02;
 
 void shadow_atlas(const Gl& gl, GLuint texture, int unit, int size, int layers) {
@@ -1920,10 +1920,10 @@ void main() {
 })", R"(#version 430 core
 in vec2 vNdc;
 out vec4 FragColor;
-uniform sampler2D uSky;
-uniform vec3 uRight, uUp, uForward, uSun, uSunDisk;
+uniform sampler2D uSky, uClouds;
+uniform vec3 uRight, uUp, uForward, uSun, uSunDisk, uCloudSun, uCloudSky;
 uniform float uExposure, uSunCos;
-uniform bool uLinearOutput;
+uniform bool uLinearOutput, uHasClouds;
 vec3 display(vec3 c) {
     vec3 lin = max(c, vec3(0.0)) * max(uExposure, 0.0);
     lin = clamp((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14), 0.0, 1.0);
@@ -1940,6 +1940,12 @@ void main() {
     float c = (hl > 1e-5 && sl > 1e-5) ? dot(h / hl, s / sl) : 1.0;
     vec3 radiance = texture(uSky, vec2(acos(clamp(c, -1.0, 1.0)) / 3.14159265, 0.5 * (t + 1.0))).rgb;
     radiance += uSunDisk * smoothstep(uSunCos - 2e-6, uSunCos + 2e-6, dot(d, uSun));
+    if (uHasClouds && mu > 0.0) {
+        // The cloud layer: rows by sqrt(mu), columns by the house-frame azimuth. It lets through its share of the
+        // sky and the sun behind it, and adds the sun's and the sky's light it scatters toward the eye.
+        vec3 cloud = texture(uClouds, vec2(atan(d.z, d.x) / 6.28318531, sqrt(mu))).rgb;
+        radiance = radiance * cloud.b + cloud.r * uCloudSun + cloud.g * uCloudSky;
+    }
     FragColor = uLinearOutput ? vec4(radiance, 1.0) : vec4(display(radiance), 1.0);
 })");
         glGenTextures(1, &sky_texture);
@@ -1949,6 +1955,22 @@ void main() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenTextures(1, &cloud_texture);
+        gl.ActiveTexture(GL_TEXTURE0 + cloud_unit);
+        glBindTexture(GL_TEXTURE_2D, cloud_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    const auto* clouds = scene.map_machine->cloud_texture();
+    gl.ActiveTexture(GL_TEXTURE0 + cloud_unit);
+    glBindTexture(GL_TEXTURE_2D, cloud_texture);
+    if (clouds && clouds->revision != cloud_revision) {
+        using Texture = studio::machines::CloudTexture;
+        // Its columns run from azimuth 0 (+x) round to 360 degrees; the lookup wraps (negative azimuths repeat).
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, Texture::width, Texture::height, 0, GL_RGBA, GL_FLOAT, clouds->texel);
+        cloud_revision = clouds->revision;
     }
     gl.ActiveTexture(GL_TEXTURE0 + sky_unit);
     glBindTexture(GL_TEXTURE_2D, sky_texture);
@@ -1964,6 +1986,13 @@ void main() {
     const auto& p = *sky_program;
     gl.UseProgram(p.id);
     p.integer("uSky", sky_unit);
+    p.integer("uClouds", cloud_unit);
+    p.integer("uHasClouds", clouds != nullptr);
+    // The clouds are lit by the sun's light after the air (zero with the sun down) and the sky's light from above.
+    const double sun_up = sky->sun[1] > 0. ? 1. : 0.;
+    gl.Uniform3f(p.location("uCloudSun"), float(sky->light_color[0] * sun_up), float(sky->light_color[1] * sun_up),
+                 float(sky->light_color[2] * sun_up));
+    gl.Uniform3f(p.location("uCloudSky"), texture->irradiance_up[0], texture->irradiance_up[1], texture->irradiance_up[2]);
     const auto vec3 = [&](const char* name, const Vec& v) {
         gl.Uniform3f(p.location(name), float(v[0]), float(v[1]), float(v[2]));
     };

@@ -13,6 +13,7 @@
 #include "machines/energy_link.h"
 #include "machines/heavens_ephemeris.h"
 #include "machines/heavens_atmosphere.h"
+#include "machines/heavens_clouds.h"
 
 #include <cstdint>
 #include <atomic>
@@ -211,10 +212,12 @@ public:
     // The atmosphere's sky texture, as it last left the house canvas's heavens_sky port (null until the first).
     bool take_sky_texture();
     const studio::machines::SkyTexture* sky_texture() const { return sky_texture_.get(); }
+    // The cloud board's texture, as it last left the house canvas's heavens_clouds port (null until the first).
+    bool take_cloud_texture();
+    const studio::machines::CloudTexture* cloud_texture() const { return cloud_texture_.get(); }
     bool has_heavens() const { return heavens_.table>=0; }
     void set_heavens_epoch(double days_since_j2000);
     void set_weather_vane(const studio::machines::VaneSettings& vane);
-    void set_heavens_weather(const studio::machines::SkyWeather& weather);
     const studio::machines::EnergyReading* energy_reading() const { return energy_reading_ ? &*energy_reading_ : nullptr; }
     void observe_office_timing(NodusHeadlessGraph* graph);
     std::optional<std::size_t> table_field_bytes(NodusHeadlessGraph* graph, int module) const;
@@ -590,6 +593,7 @@ private:
         std::optional<std::size_t> seat, chassis, active_chip;
         std::string work_gate;
         std::string timing_card;   // the board's timing card row: it lets the chip run and writes its time step
+        bool cabled{};             // a cabled socket: its chip is bound with its contacts, and cables go on them
         bool work_requested{};
         std::uint64_t evaluations{};
         CardPowerMetrics power;
@@ -835,9 +839,15 @@ private:
         std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> sky_library{nullptr,SDL_UnloadObject};
         std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> sunlight_library{nullptr,SDL_UnloadObject};
         int atmosphere_table{-1};
+        // The cloud board's law, the cloud card it asks (a cabled socket among the socketed boards), its table.
+        std::string clouds_file, cloud_card;
+        double cloud_base_m{};
+        std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> clouds_library{nullptr,SDL_UnloadObject};
+        int clouds_table{-1};
     } heavens_;
     std::optional<studio::machines::SkyState> sky_;
     std::unique_ptr<studio::machines::SkyTexture> sky_texture_;
+    std::unique_ptr<studio::machines::CloudTexture> cloud_texture_;
     int house_power_table_{-1};
     void boot_heavens(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
