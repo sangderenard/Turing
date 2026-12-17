@@ -98,11 +98,10 @@ class IntegerRegionAllocator:
         # Growth copies the whole arena (``on_grow``).  Growing by only the
         # shortfall made building a graph of n edge records copy O(n^2)
         # bytes (EngineCycleSim's topology reduction, ProcessGraph build).
-        # Growing by at least an eighth of the arena bounds the copying to
-        # O(n) with at most 12.5% unused tail.  Offsets are unchanged:
+        # The arena doubles: copying is O(n).  Offsets are unchanged:
         # first-fit lands at the same tail start whatever the tail's length.
         extra = align_up(
-            max(1, int(minimum_extra), self.capacity // 8),
+            max(1, int(minimum_extra), self.capacity),
             self.growth_quantum,
         )
         old_capacity, new_capacity = self.capacity, self.capacity + extra
