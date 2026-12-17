@@ -961,12 +961,15 @@ public:
     void render(RenderContext&) override {}
     // Board traces: scene "context" (pin 2) -> shade "context" (pin 0); shade "linear" (pin 1) -> resolve
     // "linear" (pin 5). Each carries the view signal the Player Camera sent.
-    int32_t row_port_count() const override { return chip_ == 0 ? 3 : chip_ == 1 ? 2 : chip_ == 2 ? 6 : 0; }
+    int32_t row_port_count() const override { return chip_ == 0 ? 3 : chip_ == 1 ? 2 : chip_ == 2 ? 8 : 0; }
     ToolRowPort row_port(int32_t index) const override {
         if (chip_ == 0 && index == 2) return {ToolPortKind::Return,1.f,.5f,"context",8};
         if (chip_ == 1) return index == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"context",8}
                                           : ToolRowPort{ToolPortKind::Return,1.f,.5f,"linear",8};
         if (chip_ == 2 && index == 5) return {ToolPortKind::Argument,0.f,.6f,"linear",8};
+        if (chip_ == 2 && index >= 6)
+            return {ToolPortKind::Argument,0.f,index == 6 ? .15f : .3f,index == 6 ? "projector" : "lab tv",
+                    sizeof(VideoFrame)};
         if (chip_ == 0 && index == 1) return {ToolPortKind::Argument,0.f,.7f,"importance",8};
         if (chip_ == 2 && index == 3) return {ToolPortKind::Argument,0.f,.9f,"frame",sizeof(PhongRequest)};
         if (chip_ == 2 && index == 4) return {ToolPortKind::Argument,0.f,.75f,"slime",sizeof(uint64_t)};
@@ -1033,6 +1036,7 @@ public:
             } else if (chip_ == 2 && context.row_ports) {
                 const auto& port = *context.row_ports;
                 resolve_views(port);
+                resolve_screens(port);
                 if (!circuit_.work) circuit_.work = order(port);
                 if (circuit_.work && port.can_publish(port.host,0,1) &&
                     port.publish(port.host,0,&circuit_.work,sizeof(circuit_.work)))
@@ -1072,6 +1076,25 @@ private:
             auto* slot = static_cast<double*>(state.data());
             slot[0] = double(packet.size());
             std::copy(packet.begin(),packet.end(),slot+1);
+        }
+    }
+
+    // The newest frame on each screen's wire becomes the render job's screen input; the draw reads only that.
+    void resolve_screens(const ToolRowPortAccess& port) {
+        auto* library = circuit_.library.load(std::memory_order_acquire);
+        for (int screen : {MapMachine::projector_screen,MapMachine::lab_tv_screen}) {
+            VideoFrame frame{};
+            std::size_t size{};
+            bool arrived{};
+            for (VideoFrame next{}; port.consume(port.host,6+screen,&next,sizeof(next),&size);) {
+                if (size != sizeof(next)) throw std::runtime_error("Phong resolve chip rejected a screen frame");
+                frame = next;
+                arrived = true;
+            }
+            if (!arrived || !library) continue;
+            auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_screens+std::uint64_t(screen),true);
+            if (!state || state.bytes() != sizeof(frame)) throw std::runtime_error("Cannot update a Phong screen input");
+            std::memcpy(state.data(),&frame,sizeof(frame));
         }
     }
 
@@ -2488,6 +2511,10 @@ void ComputeRack::bind_phong_device(std::string_view adapter) {
     store_phong_input(MapMachine::phong_frame,std::as_bytes(std::span(frame)));
     const uint64_t slime{};
     store_phong_input(MapMachine::phong_slime,std::as_bytes(std::span(&slime,1)));
+    for (const auto screen : {MapMachine::projector_screen,MapMachine::lab_tv_screen}) {
+        const VideoFrame none{};
+        store_phong_input(MapMachine::phong_screens+std::uint64_t(screen),std::as_bytes(std::span(&none,1)));
+    }
     if (phong_view_values) {
         const std::vector<double> empty_view(phong_view_values+1);
         for (std::uint64_t feed = 0; feed < 3; ++feed)
@@ -8202,6 +8229,14 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             add_canvas(compute_endpoint.canvas,lab_tv_board_,empty_canvas,&tv);
             video_matrix_->attach_tv(compute_endpoint.canvas,matrix_endpoint.holder,matrix_endpoint.row,
                                      tv.canvas,tv.holder,tv.row);
+            // The Lab TV's frames on a wire to the Phong board's Lab TV input.
+            if (const auto* phong = compute ? compute->phong() : nullptr) {
+                if (phong->canvas != compute_endpoint.canvas || phong->work_row < 0 ||
+                    !nodus_headless_row_canvas(compute_endpoint.canvas,tv.holder,tv.row))
+                    throw std::runtime_error("Cannot wire the Lab TV to the Phong board");
+                slime_wire(compute_endpoint.canvas,{tv.holder,board_port(tv.row,video_matrix_->tv_output_contact()),
+                    phong->table,board_port(phong->work_row,6+MapMachine::lab_tv_screen)},sizeof(VideoFrame),true,2);
+            }
         }
         boot_slime(house,compute_endpoint,matrix_endpoint,folder);
     }
@@ -8255,8 +8290,22 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             boot_room_timing(house,walk_endpoint,folder);
             boot_desk_timing(house,producer);
         }
-        if (video_matrix_ && video.canvas)
-            BlueprintMachine::wire_live_projector(house,compute_endpoint,matrix_endpoint,video,*video_matrix_);
+        if (video_matrix_ && video.canvas) {
+            const auto projector_out =
+                BlueprintMachine::wire_live_projector(house,compute_endpoint,matrix_endpoint,video,*video_matrix_);
+            // The projector's frames on a wire across the house to the Phong board's projector input.
+            const auto* phong = compute ? compute->phong() : nullptr;
+            const auto outer = phong ? nodus_headless_canvas_port_count(compute_endpoint.canvas) : -1;
+            const auto inner = phong ? nodus_headless_declare_canvas_port(compute_endpoint.canvas,"projector_screen",
+                                                                          GP_CANVAS_PORT_IN,1) : -1;
+            if (phong && (phong->canvas != compute_endpoint.canvas || phong->work_row < 0 || inner < 0 ||
+                !nodus_headless_row_canvas(house,compute_endpoint.holder,compute_endpoint.row)))
+                throw std::runtime_error("Cannot wire the projector to the Phong board");
+            if (phong) slime_wire(house,{video.holder,board_port(video.row,projector_out),
+                compute_endpoint.holder,board_port(compute_endpoint.row,outer)},sizeof(VideoFrame),true,2);
+            if (phong) slime_wire(compute_endpoint.canvas,{nodus_headless_canvas_root_module(compute_endpoint.canvas),inner,
+                phong->table,board_port(phong->work_row,6+MapMachine::projector_screen)},sizeof(VideoFrame),true,2);
+        }
         if (!filter_board.empty()) {
             BlueprintMachine::Endpoint camera, filter;
             add_canvas(house, camera_board.substr(0, camera_board.rfind('/')), empty_canvas, &camera);
@@ -9644,6 +9693,15 @@ void MapMachine::service_phong_images(std::string_view adapter, std::mutex& scen
                                       const std::atomic<std::uint64_t>& finished) {
     if (view_rack && compute && !compute->phong_view_values) compute->phong_view_values = view_rack->view_signal_values();
     if (compute && compute->phong()) compute->service_images(adapter,scene_access,finished);
+}
+
+VideoFrame MapMachine::phong_screen(int screen) const {
+    VideoFrame frame{};
+    if (!compute || !compute->phong() || !compute->phong()->library.load(std::memory_order_acquire)) return frame;
+    auto& library = *compute->phong()->library.load(std::memory_order_acquire);
+    const auto loan = library.borrow_cpu(phong_card,phong_screens+std::uint64_t(screen),false);
+    if (loan && loan.bytes() == sizeof(frame)) std::memcpy(&frame,loan.data(),sizeof(frame));
+    return frame;
 }
 
 bool MapMachine::submit_phong(std::string_view adapter, const std::array<double,4>& frame,

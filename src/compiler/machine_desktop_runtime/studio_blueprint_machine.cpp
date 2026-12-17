@@ -459,6 +459,7 @@ void VideoMatrix::attach_tv(NodusHeadlessGraph* rack,int matrix_holder,int matri
     const auto root = nodus_headless_canvas_root_module(tv_);
     connect_fifo(tv_,root,input,root,output,video_fifo);
     tv_edge_ = {matrix_holder,port(matrix_row,output_contacts_[tv_sink]),tv_holder,port(tv_row,receiver_pin)};
+    tv_output_contact_ = receiver_pin+1;
     seat_tv_dvi(true);
 }
 
@@ -471,8 +472,9 @@ bool VideoMatrix::seat_tv_dvi(bool seated) {
     } else {
         const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(tv_rack_),&tv_edge_);
         if (edge < 0 || !nodus_headless_remove_edge(tv_rack_,edge)) return false;
-        receive();
-        outputs_[tv_sink] = {};
+        // An unplugged DVI is no signal: an empty frame goes down the receiver's wire to the screen.
+        const VideoFrame none{};
+        nodus_headless_canvas_port_publish(tv_,"tv_dvi",&none,sizeof(none));
     }
     tv_connected_ = seated;
     return true;
@@ -522,28 +524,10 @@ void VideoMatrix::receive() {
             vcr_seen_=frame.sequence;
         }
     }
-    for (int sink=0; sink<sink_count_; ++sink) {
-        VideoFrame frame{};
-        std::size_t size{};
-        if (sink == tv_sink && !tv_connected_) continue;
-        auto* input = canvas_;
-        const auto* port = video_outputs[sink];
-        if (sink == projector_sink && projector_) {
-            input = projector_;
-            port = "live_frame";
-        } else if (sink == tv_sink) {
-            input = tv_;
-            port = "tv_frame";
-        }
-        while (nodus_headless_canvas_port_consume(input,port,&frame,sizeof(frame),&size)) {
-            if (size != sizeof(frame)) throw std::runtime_error("Invalid video matrix output packet");
-            outputs_[sink] = frame;
-        }
-    }
+    // No sink is drained here: the window drains its own FIFO, the screens' frames go on wires to the Phong board.
 }
 
 bool VideoMatrix::retains(VideoFrame frame) const {
-    const auto same = [frame](VideoFrame current) { return current.sequence == frame.sequence; };
     const bool mixer_pending=(frame.feed!=slime_feed ||
         (slime_dvi_seated() && (!slime_relay_ || slime_relay_->selected(shell_sink)==0) &&
          frame.sequence>slime_mixer_connected_after_)) &&
@@ -551,11 +535,11 @@ bool VideoMatrix::retains(VideoFrame frame) const {
     const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && slime_dvi_seated() &&
         (!slime_relay_ || slime_relay_->selected(shell_sink)==0) && vcr_seen_<frame.sequence;
     return frame.sequence && (mixer_pending || vcr_pending ||
-        std::any_of(outputs_.begin(),outputs_.end(),same) ||
+
         std::find(delivered_.begin(),delivered_.end(),frame.sequence) != delivered_.end());
 }
 
-void BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,
+int BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,
                                            Endpoint projector,VideoMatrix& router) {
     const auto compute_pin = nodus_headless_canvas_port_count(compute.canvas);
     const auto projector_pin = nodus_headless_canvas_port_count(projector.canvas);
@@ -574,6 +558,7 @@ void BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint co
                  projector.holder,port(projector.row,projector_pin),video_fifo);
     connect_fifo(projector.canvas,lens,input,lens,output,video_fifo);
     router.attach_projector(projector.canvas);
+    return projector_pin+1;
 }
 
 struct BlueprintMachine::Transport {

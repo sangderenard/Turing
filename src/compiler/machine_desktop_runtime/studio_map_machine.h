@@ -143,6 +143,12 @@ public:
     // The resolve chip's view inputs for the render job, one per view (direct, walker's eye, selected head): the
     // view signal the board carried from the Player Camera, length first.
     static constexpr std::uint64_t phong_view = 1060;
+    // The resolve chip's screen inputs for the render job: the newest frame on the projector's wire (0) and on the
+    // Lab TV's wire (1), as each receiver sent it to the Phong board. No signal is an empty frame.
+    static constexpr std::uint64_t phong_screens = 1080;
+    static constexpr int projector_screen = 0, lab_tv_screen = 1;
+    // A screen input as the resolve chip last stored it; empty before the render job exists.
+    VideoFrame phong_screen(int screen) const;
     bool queue_phong_image(std::uint64_t image);
     bool spool_phong_image(std::string_view address, int port, std::string_view path, std::uint64_t image);
     void service_phong_images(std::string_view adapter, std::mutex& scene_access, const std::atomic<std::uint64_t>& finished);

@@ -632,6 +632,14 @@ struct PhongInputs {
         return buffers.view(address).buffer;
     }
 
+    // A screen input the resolve chip stored from its wire: the projector's or the Lab TV's newest frame.
+    VideoFrame screen(int index) const {
+        VideoFrame frame{};
+        const auto loan = library.borrow_cpu(MapMachine::phong_card,MapMachine::phong_screens+std::uint64_t(index),false);
+        if (loan && loan.bytes() == sizeof(frame)) std::memcpy(&frame,loan.data(),sizeof(frame));
+        return frame;
+    }
+
     std::string shader(uint64_t address,const std::filesystem::path& path) {
         const auto source = read_text(path);
         map.store_phong_input(address,std::as_bytes(std::span(source.data(),source.size())));
@@ -1832,14 +1840,14 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
     const auto* plan = filter_view ? update_view(width,height,exposure,scene.lights.size(),poses,video_camera) : nullptr;
     prepare_displays();
     if (wall && inputs && scene.map_machine && scene.map_machine->video_matrix()) {
-        const auto& frame = scene.map_machine->video_matrix()->output(1);
+        const auto frame = inputs->screen(MapMachine::projector_screen);
         gl.ActiveTexture(GL_TEXTURE17);
         glBindTexture(GL_TEXTURE_2D,frame.texture ? frame.texture : projector_slide);
         phong.integer("uWallLiveVideo",frame.texture != 0);
         projected_video = frame.sequence;
     }
     if (scene.lab_tv && inputs && scene.map_machine && scene.map_machine->video_matrix()) {
-        const auto& frame = scene.map_machine->video_matrix()->output(VideoMatrix::tv_sink);
+        const auto frame = inputs->screen(MapMachine::lab_tv_screen);
         gl.ActiveTexture(GL_TEXTURE0+lab_tv_unit);
         glBindTexture(GL_TEXTURE_2D,frame.texture);
         phong.integer("uLabTvEnabled",frame.texture != 0);
@@ -3045,9 +3053,20 @@ struct PhongWorkerGraphics {
         return result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED;
     }
 
+    // The newest frame off the window's own FIFO, and its sequence for the render worker's slot reuse.
+    VideoFrame shown{};
+    std::atomic<uint64_t> shown_sequence{};
+
     void poll_video(VideoMatrix& matrix) {
         const Gl gl;
         matrix.receive();
+        std::size_t size{};
+        for (VideoFrame frame{}; nodus_headless_canvas_port_consume(matrix.shell_canvas(),VideoMatrix::shell_port,
+                                                                    &frame,sizeof(frame),&size);) {
+            if (size != sizeof(frame)) throw std::runtime_error("Invalid window video frame");
+            shown = frame;
+            shown_sequence.store(frame.sequence,std::memory_order_release);
+        }
         if (!matrix.map_dvi_seated()) {
             sent_console = 0;
             for (auto& slot : live_slots[VideoMatrix::map_console_feed])
@@ -3393,7 +3412,8 @@ private:
         }
         key.push_back(double(renderer_->console_revision));
         if (const auto* matrix = machine.video_matrix())
-            key.insert(key.end(),{double(matrix->output(1).sequence),double(matrix->output(VideoMatrix::tv_sink).sequence)});
+            key.insert(key.end(),{double(scene.map_machine->phong_screen(MapMachine::projector_screen).sequence),
+                                 double(scene.map_machine->phong_screen(MapMachine::lab_tv_screen).sequence)});
         for (int layer = 0; layer < 2; ++layer)
             if (const auto* monitor = machine.hdr_monitor(layer)) key.push_back(double(monitor->revision));
         if (const auto* blueprint = machine.blueprint())
@@ -3448,7 +3468,10 @@ private:
             }
             auto& pool = graphics_.live_slots[feed];
             const auto slot = std::find_if(pool.begin(),pool.end(),[&](const auto& item) {
-                return !item.ready && (!item.published || !matrix.retains(item.frame)) &&
+                return !item.ready && (!item.published || (!matrix.retains(item.frame) &&
+                        item.frame.sequence!=graphics_.shown_sequence.load(std::memory_order_acquire) &&
+                        item.frame.sequence!=screen_sequence(MapMachine::projector_screen) &&
+                        item.frame.sequence!=screen_sequence(MapMachine::lab_tv_screen))) &&
                     PhongWorkerGraphics::signalled(gl,item.read);
             });
             if (slot == pool.end()) continue;
@@ -10428,7 +10451,7 @@ WalkFrame present_walk_frame(Window& window, Scene& scene, PhongWorkerGraphics& 
             };
             if (auto* matrix = scene.map_machine->video_matrix(); matrix && worker.buffered) {
                 worker.poll_video(*matrix);
-                if (worker.present_video(matrix->output(0),width,height,scene.map_machine.get())) return presented();
+                if (worker.present_video(worker.shown,width,height,scene.map_machine.get())) return presented();
                 if (const auto held = hold_last()) return *held;
             } else {
                 // The order rides the house's next tick; show the newest finished frame meanwhile.
@@ -10639,7 +10662,7 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         for (int tick=0; tick<120 && presented<4; ++tick) {
             map.idle(1./120.);
             worker.poll_video(*matrix);
-            const auto shell = matrix->output(0), projector = matrix->output(1);
+            const auto shell = worker.shown, projector = scene.map_machine->phong_screen(MapMachine::projector_screen);
             if (shell.texture && projector.texture && shell.feed == unsigned(feeds[0]) &&
                 projector.feed == unsigned(feeds[1]) && shell.texture != projector.texture &&
                 shell.sequence != last && worker.present_video(shell,320,180)) {
@@ -10663,7 +10686,7 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             for (int tick=0; tick<240; ++tick) {
                 map.idle(1./120.);
                 worker.poll_video(*matrix);
-                const auto frame = matrix->output(sink);
+                const auto frame = sink == 0 ? worker.shown : scene.map_machine->phong_screen(MapMachine::projector_screen);
                 if (frame.texture && frame.feed == console &&
                     (sink == 0 || (worker.renderer && worker.renderer->projected_video == frame.sequence)))
                     return frame;
@@ -10771,8 +10794,8 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         for (int tick=0;tick<240 && delivered<4;++tick) {
             map.idle(1./120.);
             worker.poll_video(*matrix);
-            frame=matrix->output(0);
-            const auto projector=matrix->output(1);
+            frame=worker.shown;
+            const auto projector=scene.map_machine->phong_screen(MapMachine::projector_screen);
             if (frame.feed==VideoMatrix::slime_feed && frame.texture && frame.sequence!=last &&
                 projector.sequence==frame.sequence && worker.present_video(frame,320,180)) {
                 last=frame.sequence;
@@ -10811,14 +10834,14 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             map.idle(1./120.);
             worker.poll_video(*matrix);
         }
-        if (matrix->output(0).texture || matrix->output(1).texture || !matrix->seat_slime_dvi(true))
+        if (worker.shown.texture || scene.map_machine->phong_screen(MapMachine::projector_screen).texture || !matrix->seat_slime_dvi(true))
             throw std::runtime_error("An unplugged Slime DVI held a live signal");
         bool resumed=false;
         for (int tick=0;tick<32 && !resumed;++tick) {
             map.idle(1./120.);
             worker.poll_video(*matrix);
             worker.submit({320.,180.,0.,0.});
-            const auto screen=matrix->output(0), projector=matrix->output(1);
+            const auto screen=worker.shown, projector=scene.map_machine->phong_screen(MapMachine::projector_screen);
             resumed=screen.texture && screen.feed==VideoMatrix::slime_feed && screen.sequence>frame.sequence &&
                 screen.sequence==projector.sequence;
             SDL_Delay(1);
@@ -10838,8 +10861,8 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         for (int tick=0;tick<240 && (received<4 || !sampled);++tick) {
             map.idle(1./120.);
             worker.poll_video(*matrix);
-            const auto frame=matrix->output(tv);
-            const auto player=matrix->output(VideoMatrix::shell_sink);
+            const auto frame=scene.map_machine->phong_screen(MapMachine::lab_tv_screen);
+            const auto player=worker.shown;
             if (player.texture && player.feed==0) worker.present_video(player,320,180);
             worker.submit({640.,360.,0.,0.});
             if (frame.feed==VideoMatrix::slime_feed && frame.texture) {
@@ -10851,8 +10874,8 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             }
             SDL_Delay(1);
         }
-        if (received<4 || !sampled || matrix->output(VideoMatrix::shell_sink).feed!=0 ||
-            matrix->output(VideoMatrix::projector_sink).sequence)
+        if (received<4 || !sampled || worker.shown.feed!=0 ||
+            scene.map_machine->phong_screen(MapMachine::projector_screen).sequence)
             throw std::runtime_error("The Lab TV did not show Slime independently of the Screen and Projector");
         if (!scene.lab_tv) throw std::runtime_error("The Lab TV has no physical display");
         const auto& screen=*scene.lab_tv;
@@ -10862,13 +10885,13 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
         scene.look((std::atan2(heading[2],heading[0])-walk.yaw)/walk.sensitivity,
                    (walk.pitch-std::asin(heading[1]))/walk.sensitivity);
         const auto photograph = [&](const std::filesystem::path& path) {
-            auto last_view=matrix->output(VideoMatrix::shell_sink).sequence;
+            auto last_view=worker.shown.sequence;
             int views{};
             for (int tick=0;tick<100;++tick) {
                 worker.submit({640.,360.,tick==0 ? 1. : 0.,0.});
                 map.idle(1./120.);
                 worker.poll_video(*matrix);
-                const auto view=matrix->output(VideoMatrix::shell_sink);
+                const auto view=worker.shown;
                 if (view.texture && view.feed==0 && view.sequence!=last_view && view.width==640 && view.height==360) {
                     last_view=view.sequence;
                     // The double buffer may still hold frames from before the camera moved or the cable changed.
@@ -10888,7 +10911,10 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             throw std::runtime_error("The Player feed did not render the Lab TV");
         };
         const auto on=photograph(receipt.parent_path()/"lab-tv-slime.bmp");
-        if (!matrix->seat_tv_dvi(false) || matrix->output(tv).texture)
+        if (!matrix->seat_tv_dvi(false)) throw std::runtime_error("Cannot unplug the Lab TV's DVI");
+        for (int tick=0;tick<60 && scene.map_machine->phong_screen(MapMachine::lab_tv_screen).texture;++tick)
+            map.idle(1./120.);
+        if (scene.map_machine->phong_screen(MapMachine::lab_tv_screen).texture)
             throw std::runtime_error("The Lab TV's unplugged DVI did not clear the screen");
         const auto off=photograph({});
         const auto on_bytes=std::as_bytes(std::span(on)), off_bytes=std::as_bytes(std::span(off));
@@ -10912,7 +10938,7 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
     }
     if (map.slime_position("particle_scene")) {
         select(VideoMatrix::shell_sink,VideoMatrix::slime_feed);
-        const auto prior=matrix->output(VideoMatrix::shell_sink).sequence;
+        const auto prior=worker.shown.sequence;
         if (!map.slime_control("particle_scene",1)) throw std::runtime_error("Cannot start Slime particles");
         VideoFrame particles{};
         for (int tick=0;tick<48 && !particles.sequence;++tick) {
@@ -10920,7 +10946,7 @@ void verify_live_video(Window& window,Scene& scene,PhongWorkerGraphics& worker,
             worker.submit({320.,180.,0.,0.});
             worker.poll_video(*matrix);
             const auto* scene_shape=map.slime_geometry();
-            const auto sample=matrix->output(VideoMatrix::shell_sink);
+            const auto sample=worker.shown;
             if (scene_shape && scene_shape->cloud.count==SLIME_PARTICLE_COUNT &&
                 sample.texture && sample.feed==VideoMatrix::slime_feed &&
                 sample.sequence>prior)
@@ -11019,7 +11045,7 @@ void verify_lab_vcr(Scene& scene,PhongWorkerGraphics& worker,const std::filesyst
     }
     const auto apng=stop();
     const auto apng_frames=vcr.frames();
-    if (apng.extension()!=".png" || matrix->output(VideoMatrix::tv_sink).feed!=VideoMatrix::slime_feed)
+    if (apng.extension()!=".png" || scene.map_machine->phong_screen(MapMachine::lab_tv_screen).feed!=VideoMatrix::slime_feed)
         throw std::runtime_error("APNG recording did not run alongside the Lab TV");
     press("codec",1);
     if (!matrix->seat_slime_dvi(false)) throw std::runtime_error("Cannot isolate the recorder from the mixer");
@@ -11142,14 +11168,17 @@ void verify_route_trace(Scene& scene,const std::filesystem::path& receipt) {
             throw std::runtime_error("Video buffer trace did not reach the mixer and its shell output");
         bool displayed=false;
         for (std::uint64_t sequence=100;sequence<105;++sequence) {
+            displayed=false;
             if (!video->publish({sequence,0,320,180,0}))
                 throw std::runtime_error("Cannot publish the verification frame");
             for (int tick=0;tick<12;++tick) {
                 map.idle(1./120.);
-                video->receive();
+                std::size_t size{};
+                for (VideoFrame frame{}; nodus_headless_canvas_port_consume(video->shell_canvas(),
+                        VideoMatrix::shell_port,&frame,sizeof(frame),&size);)
+                    if (size==sizeof(frame) && frame.sequence==sequence) displayed=true;
             }
             if (!trace.sample()) throw std::runtime_error("The video trace lost an edge during verification");
-            displayed=video->output(VideoMatrix::shell_sink).sequence==sequence;
         }
         if (!displayed || !shell->writes || *shell->writes<5 || !shell->writes_per_second ||
             *shell->writes_per_second<=0. || !shell->reads || *shell->reads!=*shell->writes)

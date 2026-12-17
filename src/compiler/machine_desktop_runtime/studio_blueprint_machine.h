@@ -70,6 +70,8 @@ public:
                           const VideoMatrix& relay);
     int slime_input_contact() const { return slime_input_contact_; }
     int output_contact(int sink) const { return output_contacts_.at(sink); }
+    // The Lab TV receiver board's pin its frames leave on, for the wire to the Phong board's Lab TV input.
+    int tv_output_contact() const { return tv_output_contact_; }
     bool slime_dvi_seated() const;
     bool slime_routed() const { return slime_dvi_seated(); }
     void attach_vcr(NodusHeadlessGraph* rack,GP_CanvasEdgeDesc source,NodusHeadlessGraph* receiver,
@@ -90,13 +92,17 @@ public:
     bool seat_tv_dvi(bool seated);
     bool select(int sink,int steps);
     std::string_view source_label(int sink) const;
-    const VideoFrame& output(int sink) const { return outputs_.at(sink); }
+    // The window's video leaves the house on this canvas port, a FIFO the window drains itself; the matrix never
+    // collects the window's frames.
+    static constexpr char shell_port[]="shell_video";
+    NodusHeadlessGraph* shell_canvas() const { return canvas_; }
     bool retains(VideoFrame frame) const;
 
 private:
     struct Switch;
     NodusHeadlessGraph* canvas_{};
     NodusHeadlessGraph* projector_{};
+    int tv_output_contact_{-1};
     NodusHeadlessGraph* map_console_{};
     NodusHeadlessGraph* map_link_{};
     GP_CanvasEdgeDesc map_edge_{};
@@ -120,7 +126,6 @@ private:
     std::array<int,3> output_contacts_{};
     std::array<std::int64_t*,3> selection_{};
     std::array<VideoFrame,max_sources> inputs_{};
-    std::array<VideoFrame,3> outputs_{};
     std::array<std::uint64_t,3> delivered_{};
     std::array<int,3> routes_{-1,-1,-1};
     std::uint64_t slime_published_{}, slime_mixer_connected_after_{};
@@ -142,7 +147,8 @@ public:
     void boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Endpoint source, Endpoint sink,
               const std::filesystem::path& folder, Endpoint video, const std::string& video_board,
               Endpoint buffer, int buffer_slots);
-    static void wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,
+    // Returns the projector board's pin its frames leave on, for the wire to the Phong board's projector input.
+    static int wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,
                                     Endpoint projector,VideoMatrix& router);
     static void wire_map_console(NodusHeadlessGraph* house,Endpoint map,Endpoint compute,Endpoint matrix,
                                  VideoMatrix& router);
