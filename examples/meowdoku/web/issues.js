@@ -46,7 +46,7 @@ async function load(append = false) {
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
 
-async function show(id) {
+async function show(id, statusDraft = null) {
   selected = id;
   const generation = ++detailGeneration;
   try {
@@ -116,7 +116,7 @@ async function show(id) {
               operator_ids: checkboxes.filter(item => item.checked).map(item => Number(item.value)),
               version: ticket.version,
             });
-            if (generation === detailGeneration) await show(id);
+            if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
             await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept; refresh before retrying if the ticket changed.`; }
           finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; }
@@ -143,13 +143,26 @@ async function show(id) {
       finally { older.disabled = false; }
     };
     if (generation !== detailGeneration) return;
+    // Read the other form after both requests so typing during the refresh survives.
+    if (statusDraft) {
+      note.value = statusDraft.note.value;
+      if (statusDraft.select.value !== statusDraft.original) select.value = statusDraft.select.value;
+    }
     byId("detail").replaceChildren(heading, meta, description, details, team, form, history);
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
       url.searchParams.set("id", ticket.id);
       window.history.replaceState(window.history.state, "", url);
     }
-  } catch (error) { if (generation === detailGeneration) { byId("detail").replaceChildren(el("p", error.message)); status(error.message); } }
+  } catch (error) {
+    if (generation !== detailGeneration) return;
+    if (statusDraft) {
+      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} Copy your draft before refreshing.`;
+      return;
+    }
+    byId("detail").replaceChildren(el("p", error.message));
+    status(error.message);
+  }
 }
 
 // ?new=1 asks the page to open the form once. Leaving the form (submit or Cancel)
