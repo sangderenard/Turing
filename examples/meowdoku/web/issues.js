@@ -14,7 +14,7 @@ async function request(path, body) {
   try { result = await response.json(); }
   catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); result = {}; }
   if (!response.ok) {
-    if (response.status === 401) { byId("signin").hidden = false; byId("account-content").hidden = true; }
+    if (response.status === 401) showSignIn();
     throw new Error(result.error || `HTTP ${response.status}`);
   }
   return result;
@@ -226,9 +226,12 @@ byId("create-form").onsubmit = async event => {
   if (detailGeneration === detailAtSubmit) await show(result.id);
   if (submission === submissionGeneration) status(`Ticket ${result.id} submitted.`);
 };
-// Sign in brings the visitor back here with ?new=1, source and id intact (login.js reads ?next=),
-// so a report started from the site header is not lost behind the sign-in page.
-byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
+// Cancel and ticket selection change the URL before a session can expire.
+function showSignIn() {
+  byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
+  byId("signin").hidden = false;
+  byId("account-content").hidden = true;
+}
 byId("new-ticket").onclick = openForm;
 byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
 byId("refresh").onclick = async () => {
@@ -248,7 +251,7 @@ byId("scope").onchange = byId("filter").onchange = () => {
 byId("more").onclick = () => load(true);
 try {
   const who = await request("/api/whoami");
-  if (!who.signed_in) { byId("signin").hidden = false; status("Sign in to use issue tickets."); }
+  if (!who.signed_in) { showSignIn(); status("Sign in to use issue tickets."); }
   else {
     byId("account-content").hidden = false;
     byId("ticket-team-room").hidden = !["operator", "admin"].includes(who.role);
