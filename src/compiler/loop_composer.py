@@ -193,6 +193,22 @@ def _destructure_loop_target(
     )
 
 
+
+def _item_at_target_path(item: object, path: tuple[int, ...]) -> object:
+    """The value one loop target binds from one iterated item.
+
+    Program: a loop over a constant iterable with a nested target,
+    ``for (x0, y0), (x1, y1) in ...``.  Wrong record: targets are listed
+    flat in lexical order and each was read as ``item[position]``, so x1 read
+    index 2 of a 2-element item (IndexError in EngineCycleSim.step's
+    deployment).  Rule: a target reads its own index path into the item.
+    """
+
+    value = item
+    for index in path:
+        value = tuple(value)[index]
+    return value
+
 @dataclass(frozen=True)
 class LoopDescriptor(TiledObject):
     node_id: int
@@ -205,6 +221,9 @@ class LoopDescriptor(TiledObject):
     continue_nodes: tuple[tuple[int, int | None, bool], ...] = ()
     return_nodes: tuple[tuple[int, int | None, bool], ...] = ()
     target_bindings: tuple[tuple[str, int], ...] = ()
+    # Per target binding, its index path into one iterated item:
+    # ``for i, (x, y) in ...`` binds i=(0,), x=(1, 0), y=(1, 1).
+    target_paths: tuple[tuple[int, ...], ...] = ()
     carried_bindings: tuple[tuple[str, int, int], ...] = ()
     start: Any = None
     stop: Any = None
@@ -5866,6 +5885,23 @@ class LoopComposer:
             if isinstance(expression, (ast.For, ast.comprehension))
             else tuple(target_bindings)
         )
+
+        def lexical_target_paths(
+            target_node: ast.AST, prefix: tuple[int, ...] = (),
+        ) -> dict[str, tuple[int, ...]]:
+            if isinstance(target_node, ast.Name):
+                return {target_node.id: prefix}
+            paths: dict[str, tuple[int, ...]] = {}
+            if isinstance(target_node, (ast.Tuple, ast.List)):
+                for index, element in enumerate(target_node.elts):
+                    paths.update(lexical_target_paths(element, (*prefix, index)))
+            return paths
+
+        target_name_paths = (
+            lexical_target_paths(expression.target)
+            if isinstance(expression, (ast.For, ast.comprehension))
+            else {}
+        )
         if (
             iterable_constant is not None
             and isinstance(expression, ast.comprehension)
@@ -5940,6 +5976,13 @@ class LoopComposer:
                 )
                 for name in ordered_target_names
                 if name in target_bindings
+            ),
+            target_paths=tuple(
+                tuple(target_name_paths.get(name, (index,)))
+                for index, name in enumerate(
+                    name for name in ordered_target_names
+                    if name in target_bindings
+                )
             ),
             carried_bindings=tuple(
                 sorted(
@@ -8723,7 +8766,12 @@ def analyze_shader_loop_reductions(
                             induction_name,
                             tuple(
                                 (
-                                    tuple(item)[position]
+                                    _item_at_target_path(
+                                        item,
+                                        loop.target_paths[position]
+                                        if position < len(loop.target_paths)
+                                        else (position,),
+                                    )
                                     if len(loop.target_bindings) > 1
                                     else item
                                 )
