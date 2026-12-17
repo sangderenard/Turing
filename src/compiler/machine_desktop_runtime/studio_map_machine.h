@@ -37,7 +37,7 @@ class VideoMatrix;
 // The Game Events board resolves simultaneously reachable panels in this order.
 enum class GamePopup : std::uint8_t {
     memory, irrigation, power, booklet, clock, geometry, output,
-    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, office_profile, bulletin, energy, none
+    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, office_profile, bulletin, energy, vane, none
 };
 using GamePopupOffers = std::uint32_t;
 constexpr GamePopupOffers popup_offer(GamePopup popup) {

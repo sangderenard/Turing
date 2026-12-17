@@ -6555,6 +6555,86 @@ private:
 
 // The estate energy controller's page, on its server's front panel: what the strategy decided, what the backbone's
 // meter reads, and the plant, as the controller last reported them on the house canvas's energy_state port.
+// The weather vane's page: the property's heading, latitude and longitude, and the heavens' sun and moon for them.
+class VanePage {
+public:
+    explicit VanePage(Scene& scene) : scene_(scene) { paint(); }
+    void present(int width,int height) {
+        if (SDL_GetTicks()-last_paint_>=250) paint();
+        sheet_.present(width,height);
+    }
+    void key(SDL_Scancode key,bool shift) {
+        if (key==SDL_SCANCODE_TAB || key==SDL_SCANCODE_DOWN) field_=(field_+1)%3;
+        else if (key==SDL_SCANCODE_UP) field_=(field_+2)%3;
+        else if (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT) {
+            const double sign=key==SDL_SCANCODE_RIGHT?1.:-1.;
+            const double step=field_==0 ? (shift?15.:1.) : (shift?1.:.1);
+            auto next=scene_.vane;
+            next[std::size_t(field_)]+=sign*step;
+            if (!scene_.set_vane(next)) failed_=true;
+        }
+        paint();
+    }
+private:
+    Scene& scene_;
+    PageSurface sheet_;
+    Uint64 last_paint_{};
+    int field_{};
+    bool failed_{};
+
+    static std::string fmt(double value,int decimals=1) {
+        std::ostringstream out;
+        out << std::fixed << std::setprecision(decimals) << value;
+        return out.str();
+    }
+    static std::string bearing(double degrees) {
+        constexpr std::array<std::string_view,16> points{"N","NNE","NE","ENE","E","ESE","SE","SSE","S","SSW","SW",
+                                                         "WSW","W","WNW","NW","NNW"};
+        const auto at=std::size_t(std::lround(std::fmod(std::fmod(degrees,360.)+360.,360.)/22.5))%16;
+        return fmt(degrees,1)+" ("+std::string(points[at])+")";
+    }
+    static std::string utc(double days) {
+        const auto seconds=std::time_t(std::llround(days*86400.+946728000.));
+        std::tm parts{};
+        gmtime_s(&parts,&seconds);
+        char text[32]{};
+        std::strftime(text,sizeof(text),"%Y-%m-%d %H:%M UT",&parts);
+        return text;
+    }
+    void paint() {
+        last_paint_=SDL_GetTicks();
+        constexpr SDL_Color paper{226,232,228,255}, ink{20,38,42,255}, accent{26,83,81,255}, muted{92,108,110,255},
+                            warn{140,47,31,255};
+        auto* canvas=sheet_.canvas();
+        color(canvas,paper);
+        SDL_RenderClear(canvas);
+        text_at(canvas,42,30,"WEATHER VANE",3,ink);
+        text_at(canvas,42,84,"The property's place on Earth. The heavens take their sun and moon from it.",1.5,muted);
+        const std::array<std::string,3> rows{"Property heading  "+bearing(scene_.vane[0])+"  (its front)",
+                                             "Latitude          "+fmt(scene_.vane[1],2)+(scene_.vane[1]>=0.?" N":" S"),
+                                             "Longitude         "+fmt(scene_.vane[2],2)+(scene_.vane[2]>=0.?" E":" W")};
+        for (int k=0;k<3;++k) {
+            const int y=140+40*k;
+            if (k==field_) text_at(canvas,24,y,">",2,accent);
+            text_at(canvas,42,y,rows[std::size_t(k)],2,k==field_?accent:ink);
+        }
+        text_at(canvas,42,300,"THE HEAVENS NOW",2,muted);
+        if (const auto* sky=scene_.map_machine?scene_.map_machine->sky():nullptr) {
+            text_at(canvas,42,334,utc(sky->days),2,ink);
+            text_at(canvas,42,370,"Sun   elevation "+fmt(sky->sun_elevation_deg)+"   bearing "+bearing(sky->sun_azimuth_deg)+
+                    "   declination "+fmt(sky->sun_declination_deg),2,ink);
+            text_at(canvas,42,406,"Moon  elevation "+fmt(sky->moon_elevation_deg)+"   bearing "+
+                    bearing(sky->moon_azimuth_deg)+"   lit "+fmt(sky->moon_illuminated*100.,0)+"%",2,ink);
+            text_at(canvas,42,442,"Outdoor light "+fmt(sky->light_intensity,2)+"   solar array "+
+                    fmt(sky->sunlight_fraction*100.,0)+"% of rated   cloud "+fmt(sky->cloud_cover*100.,0)+"%",2,ink);
+        } else text_at(canvas,42,334,"No sky from the heavens yet",2,muted);
+        if (failed_) text_at(canvas,42,600,"Could not save the vane's settings",2,warn);
+        text_at(canvas,42,650,"Tab / Up / Down  choose     Left / Right  nudge (Shift: 15 deg heading, 1 deg place)",1.5,ink);
+        text_at(canvas,42,686,"Esc  Close",1.5,ink);
+        sheet_.upload();
+    }
+};
+
 class EnergyPage {
 public:
     explicit EnergyPage(const MapMachine& map) : map_(map) { paint(); }
@@ -13675,6 +13755,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     std::unique_ptr<StockPage> stock;
     std::unique_ptr<BulletinPage> bulletin;
     std::unique_ptr<EnergyPage> energy;
+    std::unique_ptr<VanePage> vane_page;
     std::unique_ptr<GeometryGroupsPage> geometry_groups;
     std::unique_ptr<HouseClockPage> house_clock;
     std::unique_ptr<RoomPlanPage> room_plans;
@@ -13801,6 +13882,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (scene.aimed_office_tower()) offered|=popup_offer(GamePopup::office_profile);
         if (scene.aimed_office_bulletin()) offered|=popup_offer(GamePopup::bulletin);
         if (scene.map_machine && scene.aimed_energy_controller()) offered|=popup_offer(GamePopup::energy);
+        if (scene.map_machine && scene.aimed_weather_vane()) offered|=popup_offer(GamePopup::vane);
         if (office_computer || scene.aimed_office_catalogue()) offered|=popup_offer(GamePopup::catalogue);
         if (chassis) offered|=popup_offer(GamePopup::rack_stock);
         if (scene.map_machine && scene.map_machine->has_circuit_editor() && scene.aimed_circuit_sketchbook())
@@ -13835,6 +13917,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         case GamePopup::energy:
             capture(false);
             energy=std::make_unique<EnergyPage>(*scene.map_machine);
+            return;
+        case GamePopup::vane:
+            capture(false);
+            vane_page=std::make_unique<VanePage>(scene);
             return;
         case GamePopup::clock:
         case GamePopup::geometry:
@@ -13906,7 +13992,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     return pad && SDL_GetGamepadID(pad)==e.gbutton.which;
                 })) {
                 const bool popup=room_plans || memory_cards || irrigation || house_power || house_clock || geometry_groups ||
-                                 manual || stock || bulletin || energy || circuit || sketchbook || notebook;
+                                 manual || stock || bulletin || energy || vane_page || circuit || sketchbook || notebook;
                 const auto key=e.gbutton.button==SDL_GAMEPAD_BUTTON_WEST && captured && !popup ? SDL_SCANCODE_E :
                                e.gbutton.button==SDL_GAMEPAD_BUTTON_EAST && popup ? SDL_SCANCODE_ESCAPE :
                                e.gbutton.button==SDL_GAMEPAD_BUTTON_START && !popup ? SDL_SCANCODE_I :
@@ -14121,6 +14207,14 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_E)) {
                     energy.reset();
                     capture(true);
+                }
+            }
+            else if (vane_page) {
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id) {
+                    if (!e.key.repeat && (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_E)) {
+                        vane_page.reset();
+                        capture(true);
+                    } else vane_page->key(e.key.scancode,(e.key.mod & SDL_KMOD_SHIFT)!=0);
                 }
             }
             else if (bulletin) {
@@ -14525,6 +14619,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         else if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_office_bulletin()) title = "Marble Studio | E read the bulletin board";
         if (captured && scene.aimed_energy_controller()) title = "Marble Studio | E read the energy controller";
+        if (captured && scene.aimed_weather_vane()) title = "Marble Studio | E set the weather vane";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_game_io()) title="Marble Studio | Game I/O · E open memory cards";
         if (captured && scene.aimed_game_receiver()) title="Marble Studio | Game I/O · E swap Resident and Player receivers";
@@ -14665,6 +14760,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         else if (stock) stock->present(width,height);
         else if (bulletin) bulletin->present(width,height);
         else if (energy) energy->present(width,height);
+        else if (vane_page) vane_page->present(width,height);
         else if (scene.map_machine && !scene.map_machine->inventory_slots().empty()) {
             if (!hotbar) hotbar.emplace();
             hotbar->present(scene,width,height,wall_hint,&worker);

@@ -692,6 +692,10 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         else if (key == "office_tower") {
             if (!(row >> office_tower.emplace())) throw std::runtime_error("Invalid office CPU tower placement");
         }
+        else if (key == "weather_vane") {
+            if (!(row >> weather_vane_face.emplace() >> vane[0] >> vane[1] >> vane[2]))
+                throw std::runtime_error("Invalid weather vane");
+        }
         else if (key == "energy_controller_face") {
             if (!(row >> energy_controller_face.emplace())) throw std::runtime_error("Invalid energy controller face");
         }
@@ -2794,6 +2798,32 @@ bool Scene::aimed_office_catalogue() const {
         aimed_workbench_surface(walking(),heading(),office_stock->catalogue,.11);
 }
 
+bool Scene::aimed_weather_vane() const {
+    return aimed_workbench_surface(walking(),heading(),weather_vane_face,.30);
+}
+
+bool Scene::set_vane(const std::array<double,3>& settings) {
+    std::array<double,3> next{std::fmod(std::fmod(settings[0],360.)+360.,360.),std::clamp(settings[1],-90.,90.),
+                              std::clamp(settings[2],-180.,180.)};
+    const auto path=folder/"vane-state.txt", pending=folder/"vane-state.txt.tmp";
+    {
+        std::ofstream out(pending);
+        out << "studio-vane-v1 " << std::setprecision(17) << next[0] << ' ' << next[1] << ' ' << next[2] << '\n';
+        if (!out) return false;
+    }
+    std::error_code error;
+    std::filesystem::rename(pending,path,error);
+    if (error) return false;
+    vane=next;
+    publish_vane();
+    return true;
+}
+
+void Scene::publish_vane() {
+    if (map_machine) map_machine->set_weather_vane({vane[0],vane[1],vane[2]});
+    vane_published=true;
+}
+
 bool Scene::aimed_energy_controller() const {
     return aimed_workbench_surface(walking(),heading(),energy_controller_face,.30);
 }
@@ -3632,6 +3662,15 @@ bool Scene::use_weather_control() {
 bool Scene::step_weather(double elapsed) {
     if (!roof_weather || !map_machine || lights.empty()) return false;
     auto& weather=*roof_weather;
+    // The vane's saved settings, once, on the heavens' vane port.
+    if (!vane_published && weather_vane_face) {
+        std::ifstream saved(folder/"vane-state.txt");
+        std::string schema;
+        std::array<double,3> settings{};
+        if (saved >> schema >> settings[0] >> settings[1] >> settings[2] && schema=="studio-vane-v1" &&
+            std::ranges::all_of(settings,[](double v) { return std::isfinite(v); })) vane=settings;
+        publish_vane();
+    }
     weather.elapsed+=elapsed;
     if (weather.elapsed>=.25) {
         weather.elapsed=0.;

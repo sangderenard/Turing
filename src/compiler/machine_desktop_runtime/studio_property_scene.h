@@ -754,6 +754,14 @@ struct Scene {
     // The energy controller's server front panel, where its page is read.
     std::optional<Vec> energy_controller_face;
     bool aimed_energy_controller() const;
+    // The weather vane on the roof weather station's landing: the property's heading (degrees from north of its +z
+    // front), latitude and longitude, put on the heavens' vane port and saved in vane-state.txt.
+    std::optional<Vec> weather_vane_face;
+    std::array<double,3> vane{};
+    bool vane_published{};
+    bool aimed_weather_vane() const;
+    bool set_vane(const std::array<double,3>& settings);
+    void publish_vane();
     std::optional<Vec> office_bulletin;
     std::string office_bulletin_env;
     struct TimingCrystal { std::string board, reference, frequency; };

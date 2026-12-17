@@ -620,6 +620,8 @@ def _package_heavens(heavens, out, add, quoted):
         destination = _stage_law_table(Path(product["table"]), out / "heavens")
     add("map_heavens", quoted(destination.relative_to(out).as_posix()), heavens["heading_deg"],
         heavens["latitude_deg"], heavens["longitude_deg"], heavens["rated_sun_sine"])
+    if face := heavens.get("vane_face"):
+        add("weather_vane", *face, heavens["heading_deg"], heavens["latitude_deg"], heavens["longitude_deg"])
 
 
 def _package_render_timing(data, out, add, quoted):
