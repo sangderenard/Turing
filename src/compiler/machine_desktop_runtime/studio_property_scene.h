@@ -1,4 +1,7 @@
 #pragma once
+#ifdef STUDIO_MACHINE_ROW
+#error "Machine code cannot include studio_property_scene.h: a machine reads its pins, its own table and the system calls it drives, never the shell."
+#endif
 #include <numbers>
 
 #include "studio_terrain.h"

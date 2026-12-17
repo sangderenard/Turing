@@ -1,4 +1,7 @@
 #pragma once
+#ifdef STUDIO_MACHINE_ROW
+#error "Machine code cannot include studio_route_trace.h: a machine reads its pins, its own table and the system calls it drives, never the shell."
+#endif
 
 #include "nodus_headless_abi.h"
 

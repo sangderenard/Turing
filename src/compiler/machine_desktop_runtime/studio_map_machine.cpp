@@ -2,6 +2,7 @@
 #include "table_abi.h"
 #include "studio_blueprint_machine.h"
 #include "studio_view_rack.h"
+#include "machines/game_io_rows.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -249,137 +250,12 @@ struct AiMotion {
     int64_t resident;
 };
 using PlayerControl = MapMachine::PlayerControl;
-// Mouse motion x/y and whether the game holds the cursor: what the window's main thread hands the Game I/O.
-using MouseHand = std::array<double,3>;
-constexpr char joystick_reader_tool[]="nodus.studio.joystick_reader";
-constexpr char game_controller_tool[]="nodus.studio.game.controllers";
+using signals::MouseHand;
+using signals::merge_control;
+using signals::player_sprint, signals::player_jump, signals::player_crouch, signals::player_bend;
+using machines::joystick_reader_tool, machines::game_controller_tool, machines::joystick_schema;
 constexpr char mouse_hand_port[]="mouse_hand";
-constexpr char joystick_schema[]="nodus.table-class.v1\nclass JoystickReader\nfield select int64 1\n";
-// Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
-constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8;
-constexpr double stick_dead_zone=.12, stick_look_rate=2.4;   // look rate in radians a second at full stick
 
-PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {
-    into[0]=next[0];
-    into[1]=next[1];
-    for (int i=2;i<6;++i) into[i]+=next[i];
-    into[6]=double(int64_t(into[6])|int64_t(next[6]));
-    into[7]=1.;
-    return into;
-}
-
-// The Joystick Reader's chip: reads the connected gamepads itself (SDL's gamepad calls are safe from any thread);
-// its PAD selector picks which one it passes on. Pad 1 is the first connected, pad 2 the second.
-class JoystickReaderTool final : public ITool {
-public:
-    ~JoystickReaderTool() override { close(); }
-    const char* id_cstr() const noexcept override { return joystick_reader_tool; }
-    const char* name_cstr() const noexcept override { return "Joystick Reader"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override { close(); }
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 1; }
-    ToolRowPort row_port(int32_t) const override {
-        return {ToolPortKind::Return,1.f,.5f,"control",sizeof(PlayerControl)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        context.succeeded=true;
-        if (!context.row_ports || !context.object) return;
-        const auto& object=*context.object;
-        uint64_t count{};
-        const char* storage{};
-        const auto* select=static_cast<const int64_t*>(object.field(object.host,"select",&count,&storage));
-        open();
-        const auto slot=select?*select:0;
-        auto* pad=slot==1||slot==2?pads_[std::size_t(slot-1)]:nullptr;
-        const bool south=pad && SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_SOUTH);
-        const bool jump=south && !south_;
-        south_=south;
-        if (!pad) return;
-        const auto axis=[pad](SDL_GamepadAxis index) {
-            const double value=SDL_GetGamepadAxis(pad,index)/32768.;
-            return std::abs(value)<stick_dead_zone?0.:value;
-        };
-        const double turn=std::max(context.dt,0.)*stick_look_rate;
-        const auto flags=(SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_LEFT_STICK)?player_sprint:0)|
-                         (jump?player_jump:0);
-        const PlayerControl control{-axis(SDL_GAMEPAD_AXIS_LEFTY),axis(SDL_GAMEPAD_AXIS_LEFTX),0.,0.,
-                                    axis(SDL_GAMEPAD_AXIS_RIGHTX)*turn,axis(SDL_GAMEPAD_AXIS_RIGHTY)*turn,
-                                    double(flags),1.};
-        const auto& ports=*context.row_ports;
-        if (ports.can_publish(ports.host,0,1)) ports.publish(ports.host,0,&control,sizeof(control));
-    }
-private:
-    void open() {
-        int count=0;
-        SDL_JoystickID* ids=SDL_GetGamepads(&count);
-        for (int i=0;i<2;++i) {
-            const SDL_JoystickID wanted=ids && i<count?ids[i]:0;
-            auto*& pad=pads_[std::size_t(i)];
-            if (pad && SDL_GetGamepadID(pad)==wanted) continue;
-            if (pad) SDL_CloseGamepad(std::exchange(pad,nullptr));
-            if (wanted) pad=SDL_OpenGamepad(wanted);
-        }
-        SDL_free(ids);
-    }
-    void close() { for (auto*& pad:pads_) if (pad) SDL_CloseGamepad(std::exchange(pad,nullptr)); }
-    std::array<SDL_Gamepad*,2> pads_{};
-    bool south_{};
-};
-
-// The Game I/O controller chip: input A is the keyboard, which the chip reads itself, with the mouse motion and
-// play flag the window hands in; input B is the Joystick Reader. It adds them into one control frame a tick.
-class GameControllerTool final : public ITool {
-public:
-    const char* id_cstr() const noexcept override { return game_controller_tool; }
-    const char* name_cstr() const noexcept override { return "Game I/O controllers"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 3; }
-    ToolRowPort row_port(int32_t pin) const override {
-        if (pin==0) return {ToolPortKind::Argument,0.f,.3f,"input A",sizeof(MouseHand)};
-        if (pin==1) return {ToolPortKind::Argument,0.f,.7f,"input B",sizeof(PlayerControl)};
-        return {ToolPortKind::Return,1.f,.5f,"control",sizeof(PlayerControl)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        context.succeeded=true;
-        if (!context.row_ports) return;
-        const auto& ports=*context.row_ports;
-        std::size_t used{};
-        double dx{}, dy{};
-        for (MouseHand hand{}; ports.consume(ports.host,0,&hand,sizeof(hand),&used);) {
-            if (used!=sizeof(hand)) throw std::runtime_error("Invalid Game I/O mouse input");
-            dx+=hand[0];
-            dy+=hand[1];
-            play_=hand[2]!=0.;
-        }
-        PlayerControl pad{};
-        for (PlayerControl frame{}; ports.consume(ports.host,1,&frame,sizeof(frame),&used);) {
-            if (used!=sizeof(frame)) throw std::runtime_error("Invalid Joystick Reader input");
-            pad=merge_control(pad,frame);
-        }
-        const bool* keys=SDL_GetKeyboardState(nullptr);
-        const auto key=[keys](SDL_Scancode code) { return keys && keys[code]?1.:0.; };
-        const bool space=key(SDL_SCANCODE_SPACE)!=0.;
-        const bool jump=space && !space_;
-        space_=space;
-        if (!play_) return;
-        auto flags=int64_t(pad[6]);
-        if (key(SDL_SCANCODE_LSHIFT) || key(SDL_SCANCODE_RSHIFT)) flags|=player_sprint;
-        if (jump) flags|=player_jump;
-        if (key(SDL_SCANCODE_LCTRL) || key(SDL_SCANCODE_RCTRL)) flags|=player_crouch;
-        else if (key(SDL_SCANCODE_C)) flags|=player_bend;
-        const PlayerControl control{std::clamp(key(SDL_SCANCODE_W)-key(SDL_SCANCODE_S)+pad[0],-1.,1.),
-                                    std::clamp(key(SDL_SCANCODE_D)-key(SDL_SCANCODE_A)+pad[1],-1.,1.),
-                                    dx,dy,pad[4],pad[5],double(flags),1.};
-        if (ports.can_publish(ports.host,2,1)) ports.publish(ports.host,2,&control,sizeof(control));
-    }
-private:
-    bool play_{}, space_{};
-};
 static_assert(sizeof(AiMotion)==6*sizeof(int64_t));
 
 class InventoryTool final : public ITool {
@@ -9420,9 +9296,9 @@ void MapMachine::wire_player_controls(int walk_table,int walk_row) {
         return [make] { return ToolRegistry::Factory::result_type(make(),[](ITool* tool) { delete tool; }); };
     };
     joystick_registered=tool_registry_global().register_tool(
-        {joystick_reader_tool,"Joystick Reader",ToolCaps::None,{},factory([] { return new JoystickReaderTool; })});
+        {joystick_reader_tool,"Joystick Reader",ToolCaps::None,{},factory(machines::make_joystick_reader)});
     game_controller_registered=tool_registry_global().register_tool(
-        {game_controller_tool,"Game I/O controllers",ToolCaps::None,{},factory([] { return new GameControllerTool; })});
+        {game_controller_tool,"Game I/O controllers",ToolCaps::None,{},factory(machines::make_game_controller)});
     if (!joystick_registered || !game_controller_registered)
         throw std::runtime_error("Cannot register the Joystick Reader and Game I/O controller chips");
     const auto reader_table=add_table(canvas,joystick_reader_board);

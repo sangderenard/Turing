@@ -1,8 +1,23 @@
 # The machine product's desktop shell: our program, Nodus linked in (machine_shell.cpp). Built as a Nodus host: the
 # Nodus tree adds this directory through NODUS_HOSTS, so the engine's targets and dependencies are at hand here.
 find_package(OpenGL REQUIRED)
-add_executable(machine_shell machine_shell.cpp studio_property_scene.cpp studio_property_view.cpp studio_blueprint_machine.cpp studio_view_rack.cpp studio_house_power.cpp
-               studio_map_machine.cpp studio_route_trace.cpp ${CMAKE_SOURCE_DIR}/module_library/source/tools/canvas_row.cpp
+
+# The machines: every row the house runs. Built apart from the shell with STUDIO_MACHINE_ROW, under which every shell
+# header refuses to open, so a machine can only read its pins, its own table and the system calls it drives.
+add_library(studio_machines OBJECT machines/game_io_rows.cpp)
+target_compile_definitions(studio_machines PRIVATE STUDIO_MACHINE_ROW=1 NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_link_libraries(studio_machines PRIVATE canvas_tables_static nodus_runtime SDL3::SDL3)
+target_compile_features(studio_machines PRIVATE cxx_std_20)
+target_include_directories(studio_machines PRIVATE "${CMAKE_SOURCE_DIR}/module_library/source/tools")
+
+set(studio_shell_sources machine_shell.cpp studio_property_scene.cpp studio_property_view.cpp studio_blueprint_machine.cpp
+    studio_view_rack.cpp studio_house_power.cpp studio_map_machine.cpp studio_route_trace.cpp)
+include("${CMAKE_CURRENT_LIST_DIR}/machines/check_rows.cmake")
+list(TRANSFORM studio_shell_sources PREPEND "${CMAKE_CURRENT_LIST_DIR}/" OUTPUT_VARIABLE studio_shell_paths)
+studio_check_machine_rows("${studio_shell_paths}")
+
+add_executable(machine_shell ${studio_shell_sources} $<TARGET_OBJECTS:studio_machines>
+               ${CMAKE_SOURCE_DIR}/module_library/source/tools/canvas_row.cpp
                ${CMAKE_SOURCE_DIR}/src/headless/nodus_headless_abi.cpp
                ${CMAKE_SOURCE_DIR}/src/headless/machine_table.cpp)
 target_compile_definitions(machine_shell PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX

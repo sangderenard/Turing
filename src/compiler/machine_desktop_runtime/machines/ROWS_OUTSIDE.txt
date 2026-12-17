@@ -1,0 +1,23 @@
+# Machine rows still built outside machines/, each with what it reaches beyond its pins and its own table.
+# machines/check_rows.cmake refuses any new row outside machines/ and any name listed here that has left: the
+# list only shrinks. A row moves into machines/ once it reads only its pins, its table and its system calls.
+InventoryTool        uses the scene's mount type and a revision string shared with the shell
+WalkCollideTool      holds the walker's world by pointer; calls into the map machine for Resident orders, AI control and player control
+AvatarProjectorTool  calls into the map machine to project each walk receipt
+MapConsoleTool       built in the shell file; not yet audited
+PhongChip            holds the Phong circuit the map machine also reads and writes
+GameEventTool        calls a signal sink the map machine gives it
+TerrainGeometryTool  calls a receive function the map machine gives it
+SpeakToMeBridgeIo    built in the shell file; not yet audited
+EthernetOrders       built in the shell file; reads the shell's RestOrder format
+RestDispatch         calls the shell's route and action lookups
+LightChip            holds the light circuit the map machine also reads and writes
+LightPanelChip       holds the light panel the map machine also reads and writes
+StillExecPort        built in the shell file; not yet audited
+HdrChip              holds the HDR circuit the map machine also reads and writes
+SlimeRow             runs whatever function the map machine gives it
+StructureWorkGate    holds references to the map machine's request flag and counter
+HalFrameTool         runs whatever function the map machine gives it
+PhongShaderJob       holds the window's GL worker graphics
+BoardRow             runs a step the view rack gives it over the rack's shared circuit
+CameraHeadRow        built in the shell file; not yet audited

@@ -1,4 +1,7 @@
 #pragma once
+#ifdef STUDIO_MACHINE_ROW
+#error "Machine code cannot include studio_view_rack.h: a machine reads its pins, its own table and the system calls it drives, never the shell."
+#endif
 
 #include "studio_blueprint_machine.h"
 #include <functional>

@@ -1,4 +1,7 @@
 #pragma once
+#ifdef STUDIO_MACHINE_ROW
+#error "Machine code cannot include studio_map_machine.h: a machine reads its pins, its own table and the system calls it drives, never the shell."
+#endif
 
 #include "studio_property_scene.h"
 #include "studio_terrain.h"
@@ -6,6 +9,7 @@
 #include "studio_view_rack.h"
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
+#include "machines/machine_signals.h"
 
 #include <cstdint>
 #include <atomic>
@@ -408,7 +412,7 @@ public:
     bool joystick_control(std::string_view action, int steps);
     std::optional<double> joystick_position(std::string_view action) const;
     // forward, strafe, look x/y in mouse counts, look x/y in radians, action flags, present.
-    using PlayerControl = std::array<double,8>;
+    using PlayerControl = signals::PlayerControl;
     // The Game I/O controller chip and the Joystick Reader move the player inside the house tick.
     bool player_on_machines() const { return player_wired; }
     // The two things only the window's main thread can read: mouse motion and whether the game holds the cursor.
