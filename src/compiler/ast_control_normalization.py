@@ -1707,7 +1707,18 @@ def _normalize_field_mapping_setdefault(
                         name = self_field(inner)
                         if name is not None:
                             verdict[name] = False
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"setattr", "delattr"}:
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in {"setattr", "delattr"}
+                and (
+                    not node.args
+                    or isinstance(node.args[0], ast.Name) and node.args[0].id == "self"
+                )
+            ):
+                # Only ``setattr(self, ...)`` can rebind one of this class's
+                # fields; ``setattr(self.state, flag, False)``
+                # (engine_cycle_sim) writes another object's attribute.
                 return frozenset()
         return frozenset(name for name, ok in verdict.items() if ok)
 
