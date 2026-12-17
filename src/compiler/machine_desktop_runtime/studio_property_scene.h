@@ -165,6 +165,11 @@ struct WalkWorld : WalkActor {
     std::vector<double> inputs, outputs;
     // The doors and curtains move by the time the walker's tick is given.
     bool move_doors(double dt);
+    // The weather vane's cross and arrow: one pose turned about the mast from the heading they were built at.
+    int vane_pose{};
+    Vec vane_pivot{};
+    double vane_built_heading{}, vane_heading{};
+    bool turn_vane(double heading_deg);
 
 private:
     void horizontal(const Vec& previous, Vec& target);

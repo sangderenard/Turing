@@ -12942,6 +12942,25 @@ void verify_weather(Scene& scene,const std::filesystem::path& receipt,bool resto
     const auto* sky=mount("Roof moon card",3);
     if (sky->sun_elevation_deg<=0. && scene.house_power.read("pv_available_a")!=0.)
         throw std::runtime_error("The solar array charged with the sun below the horizon");
+    // The vane: turning the property a quarter turn turns the vane's cross with it and the sky the other way in the
+    // house frame (a body at x, z lies at z, -x after the house turns 90 degrees clockwise).
+    if (scene.weather_vane_face) {
+        const auto original=scene.vane;
+        const Vec before{sky->sun[0],sky->sun[1],sky->sun[2]};
+        auto turned=original;
+        turned[0]=std::fmod(original[0]+90.,360.);
+        if (!scene.set_vane(turned)) throw std::runtime_error("Cannot save the weather vane's heading");
+        const auto* after=settle();
+        for (int turn=0;turn<64 && scene.walking().vane_pose>0 && scene.walking().vane_heading!=turned[0];++turn)
+            scene.move_doors(.25);
+        if (scene.walking().vane_pose>0 && scene.walking().vane_heading!=turned[0])
+            throw std::runtime_error("The weather vane's cross did not turn to the heading");
+        if (std::abs(after->sun[0]-before[2])>.01 || std::abs(after->sun[2]+before[0])>.01 ||
+            std::abs(after->sun[1]-before[1])>.01)
+            throw std::runtime_error("The sky did not turn with the property's heading");
+        if (!scene.set_vane(original)) throw std::runtime_error("Cannot restore the weather vane");
+        settle();
+    }
     aim(weather.top);
     if (!scene.use_weather_control() || std::abs(scene.walking().eye()[1]-weather.ground_eye[1])>.1)
         throw std::runtime_error("Cannot descend from the weather landing");

@@ -616,8 +616,9 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 9; }
+    int32_t row_port_count() const override { return 10; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==9) return {ToolPortKind::Argument,0.f,.05f,"vane heading",sizeof(double)};
         if (pin==8) return {ToolPortKind::Argument,0.f,.1f,"geometry override",sizeof(uint64_t)};
         if (pin==7) return {ToolPortKind::Return,1.f,.1f,"walker",sizeof(uint64_t)};
         if (pin==6) return {ToolPortKind::Argument,0.f,.5f,"player control",sizeof(PlayerControl)};
@@ -670,6 +671,12 @@ public:
         }
         // The doors and curtains move in the walker's own tick, by the time it is given.
         if (context.dt>0.) world->move_doors(context.dt);
+        // The weather vane turns to the heading the heavens send.
+        if (const auto* ports=context.row_ports) {
+            std::size_t used{};
+            for (double heading{};ports->consume(ports->host,9,&heading,sizeof(heading),&used);)
+                if (used==sizeof(heading) && std::isfinite(heading)) world->turn_vane(heading);
+        }
         {
             AiMotion motion{};
             const auto* ports=context.row_ports;
@@ -9776,6 +9783,14 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
             throw std::runtime_error("Cannot wire the Walk / Collide order and receipt edges");
     }
     if (resident_installed()) wire_resident_walk(walk_row);
+    // The heavens' heading to the weather vane: one direct wire from the house canvas to Walk / Collide.
+    if (heavens_.table>=0 && house_canvas) {
+        const NodusHeadlessFifoConfig heading{int32_t(sizeof(double)),2,2,-1,2,0,0};
+        char error[256]{};
+        if (nodus_headless_connect_across(house_canvas,heavens_.table,board_port(0,6),canvas,walk_table,
+                                          board_port(walk_row,9),"vane_heading",&heading,error,sizeof(error))<0)
+            throw std::runtime_error(std::string("Cannot wire the heavens to the weather vane: ")+error);
+    }
     if (!walk_ai_board.empty()) {
         if (has_ai_receivers() && !resident_installed())
             throw std::runtime_error("The Game I/O AI receiver needs the independent Resident rack");

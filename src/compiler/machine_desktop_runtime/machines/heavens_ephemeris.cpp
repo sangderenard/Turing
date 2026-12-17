@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace studio::machines {
 namespace {
@@ -24,7 +25,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 6; }
+    int32_t row_port_count() const override { return 7; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .2f, "game clock", std::uint32_t(sizeof(ClockSample))};
@@ -32,7 +33,8 @@ public:
         case 2: return {ToolPortKind::Argument, 0.f, .8f, "epoch", std::uint32_t(sizeof(double))};
         case 3: return {ToolPortKind::Return, 1.f, .33f, "sky", std::uint32_t(sizeof(SkyState))};
         case 4: return {ToolPortKind::Return, 1.f, .67f, "sunlight", std::uint32_t(sizeof(double))};
-        default: return {ToolPortKind::Argument, 0.f, .95f, "weather", std::uint32_t(sizeof(SkyWeather))};
+        case 5: return {ToolPortKind::Argument, 0.f, .95f, "weather", std::uint32_t(sizeof(SkyWeather))};
+        default: return {ToolPortKind::Return, 1.f, .9f, "vane heading", std::uint32_t(sizeof(double))};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -99,6 +101,9 @@ private:
         sky.rain_mm_h = weather_.rain_mm_h;
         sky.revision = ++revision_;
         ports.publish(ports.host, 3, &sky, sizeof(sky));
+        if (vane_.heading_deg != heading_sent_ && ports.can_publish(ports.host, 6, 1) &&
+            ports.publish(ports.host, 6, &vane_.heading_deg, sizeof(double)))
+            heading_sent_ = vane_.heading_deg;
         if (sky.sunlight_fraction != sunlight_ && ports.can_publish(ports.host, 4, 1) &&
             ports.publish(ports.host, 4, &sky.sunlight_fraction, sizeof(double)))
             sunlight_ = sky.sunlight_fraction;
@@ -110,7 +115,7 @@ private:
     std::vector<void*> buffers_;
     VaneSettings vane_{};
     SkyWeather weather_{};
-    double epoch_{}, seconds_{}, last_{}, sunlight_{-1.}, revision_{};
+    double epoch_{}, seconds_{}, last_{}, sunlight_{-1.}, revision_{}, heading_sent_{std::numeric_limits<double>::quiet_NaN()};
     bool evaluated_{};
 };
 }

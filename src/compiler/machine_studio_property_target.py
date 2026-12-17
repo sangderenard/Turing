@@ -1497,6 +1497,12 @@ void main() {""")
             add("hinge", next_pose, *door["axis"], *door["hinge_m"])
             owners.update(dict.fromkeys([door["part"], *door["members"]], next_pose))
             next_pose += 1
+    vane = data.get("property_services", {}).get("weather", {}).get("heavens", {}).get("vane")
+    if vane and vane["members"]:
+        # the weather vane's cross and arrow: one pose, turned about the mast by Walk / Collide to the heading
+        add("vane_pose", next_pose, *vane["pivot"], vane["heading_deg"])
+        owners.update(dict.fromkeys(vane["members"], next_pose))
+        next_pose += 1
     for door in data.get("cabinet_doors", ()):
         right, up, normal = door["axes"]
         add("door",quoted(door["name"]),*door["center"],door["width_m"],door["initial_deg"],door["open_deg"],0)

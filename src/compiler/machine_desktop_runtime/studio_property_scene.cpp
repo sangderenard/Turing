@@ -488,6 +488,10 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             row >> std::quoted(door.name) >> door.threshold >> door.width >> door.initial >> door.open >> door.locked;
             door.target = door.value = door.initial;
             state.doors.push_back(door);
+        } else if (key == "vane_pose") {
+            row >> state.vane_pose >> state.vane_pivot >> state.vane_built_heading;
+            if (!row || state.vane_pose<=0) throw std::runtime_error("Invalid weather vane pose");
+            state.vane_heading=state.vane_built_heading;
         } else if (key == "hinge" && !state.doors.empty()) {
             auto& door = state.doors.back();
             row >> door.pose >> door.axis >> door.hinge;
@@ -1709,6 +1713,16 @@ const Door* Scene::use_and_wait() {
     send({WalkOperation::use},true,[&index](int result) { index = result; });
     if (!index) move_doors(1./120.);
     return !index || *index < 0 ? nullptr : &walking().doors.at(static_cast<std::size_t>(*index));
+}
+
+bool WalkWorld::turn_vane(double heading_deg) {
+    if (vane_pose<=0 || std::size_t(vane_pose)>=poses.size() || heading_deg==vane_heading) return false;
+    vane_heading=heading_deg;
+    // North at heading h lies at (sin h, 0, cos h): turning +z toward +x about +y by the change in heading.
+    poses[std::size_t(vane_pose)]=rigid({0.,1.,0.},(heading_deg-vane_built_heading)*std::numbers::pi/180.,
+                                        vane_pivot,vane_pivot);
+    ++motion_revision;
+    return true;
 }
 
 bool Scene::move_doors(double dt) {
