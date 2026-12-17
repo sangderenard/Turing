@@ -1602,6 +1602,8 @@ void main() {""")
             add("office_tower",*tower)
         if bulletin := data.get("office_bulletin"):
             add("office_bulletin",quoted(bulletin["folder_env"]),*bulletin["face"])
+        if (controller := data.get("energy_controller")) and controller.get("face"):
+            add("energy_controller_face",*controller["face"])
         if office := data.get("office_stock"):
             add("office_stock",indexes[office["mail"]],*office["position"])
             if computer := office.get("computer"):

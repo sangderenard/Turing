@@ -692,6 +692,9 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         else if (key == "office_tower") {
             if (!(row >> office_tower.emplace())) throw std::runtime_error("Invalid office CPU tower placement");
         }
+        else if (key == "energy_controller_face") {
+            if (!(row >> energy_controller_face.emplace())) throw std::runtime_error("Invalid energy controller face");
+        }
         else if (key == "office_bulletin") {
             if (!(row >> std::quoted(office_bulletin_env) >> office_bulletin.emplace()) || office_bulletin_env.empty())
                 throw std::runtime_error("Invalid office bulletin board");
@@ -1499,6 +1502,7 @@ bool Scene::step_house_power(double) {
         map_machine->request_generator(house_power.generator_start(),house_power.read("gen_demand_w"));
     }
     const bool power_tick=map_machine->take_house_power();
+    map_machine->take_energy();
     if (generator_pose && generator_pose->angle!=house_power.crank_angle()) {
         auto& engine=*generator_pose;
         engine.angle=house_power.crank_angle();
@@ -2783,6 +2787,10 @@ bool Scene::aimed_circuit_sketchbook() const {
 bool Scene::aimed_office_catalogue() const {
     return office_stock && map_machine && map_machine->has_office_stock() &&
         aimed_workbench_surface(walking(),heading(),office_stock->catalogue,.11);
+}
+
+bool Scene::aimed_energy_controller() const {
+    return aimed_workbench_surface(walking(),heading(),energy_controller_face,.30);
 }
 
 bool Scene::aimed_office_bulletin() const {

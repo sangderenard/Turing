@@ -747,6 +747,9 @@ struct Scene {
     std::optional<Vec> office_tower;
     // The office bulletin board's face and the environment variable naming its folder of documents.
     bool aimed_office_bulletin() const;
+    // The energy controller's server front panel, where its page is read.
+    std::optional<Vec> energy_controller_face;
+    bool aimed_energy_controller() const;
     std::optional<Vec> office_bulletin;
     std::string office_bulletin_env;
     struct TimingCrystal { std::string board, reference, frequency; };

@@ -6553,6 +6553,71 @@ private:
     }
 };
 
+// The estate energy controller's page, on its server's front panel: what the strategy decided, what the backbone's
+// meter reads, and the plant, as the controller last reported them on the house canvas's energy_state port.
+class EnergyPage {
+public:
+    explicit EnergyPage(const MapMachine& map) : map_(map) { paint(); }
+    void present(int width,int height) {
+        if (SDL_GetTicks()-last_paint_>=250) paint();
+        sheet_.present(width,height);
+    }
+private:
+    const MapMachine& map_;
+    PageSurface sheet_;
+    Uint64 last_paint_{};
+
+    static std::string fmt(double value,int decimals=1) {
+        std::ostringstream out;
+        out << std::fixed << std::setprecision(decimals) << value;
+        return out.str();
+    }
+
+    void paint() {
+        last_paint_=SDL_GetTicks();
+        constexpr SDL_Color paper{226,232,228,255}, ink{20,38,42,255}, accent{26,83,81,255}, warn{140,47,31,255},
+                            muted{92,108,110,255};
+        auto* canvas=sheet_.canvas();
+        color(canvas,paper);
+        SDL_RenderClear(canvas);
+        text_at(canvas,42,30,"ESTATE ENERGY CONTROLLER",3,ink);
+        const auto* r=map_.energy_reading();
+        if (!r) {
+            text_at(canvas,42,100,"No reading from the controller yet",2,muted);
+            text_at(canvas,42,686,"Esc  Close",1.5,ink);
+            sheet_.upload();
+            return;
+        }
+        constexpr std::array<std::string_view,3> modes{"GRID: the city carries the estate",
+            "PARALLEL: the plant at its economic load, the city the rest",
+            "ISLAND: the plant carries the estate load"};
+        const auto mode=std::clamp(int(std::lround(r->mode)),0,2);
+        text_at(canvas,42,84,std::string(modes[std::size_t(mode)]),2,accent);
+        text_at(canvas,42,130,"STRATEGY",2,muted);
+        text_at(canvas,42,164,"Grid judged at      "+fmt(r->grid_rate*100.,2)+" c/kWh",2,ink);
+        text_at(canvas,42,194,"Plant judged at     "+fmt(r->plant_rate*100.,2)+" c/kWh  ("+fmt(r->l_per_kwh,3)+
+                " L/kWh)",2,ink);
+        text_at(canvas,42,224,"Plant dispatch      "+fmt(r->plant_w/1e3)+" kW",2,ink);
+        text_at(canvas,42,254,"Grid import planned "+fmt(r->grid_w/1e3)+" kW",2,ink);
+        text_at(canvas,42,306,"BACKBONE METER",2,muted);
+        text_at(canvas,42,340,"Estate load         "+fmt(r->load_w/1e3)+" kW   "+fmt(r->load_var/1e3)+" kvar",2,ink);
+        text_at(canvas,42,370,"City delivers       "+fmt(r->service_w/1e3)+" kW   "+fmt(r->service_var/1e3)+" kvar",2,
+                r->service_w<0. ? accent : ink);
+        text_at(canvas,42,422,"PLANT",2,muted);
+        const auto state=r->plant_synchronized!=0. ? std::string("synchronized") :
+                         r->plant_running!=0. ? std::string("running, not synchronized") : std::string("stopped");
+        text_at(canvas,42,456,"C18  "+state+"   "+fmt(r->plant_rpm,0)+" rpm   "+fmt(r->plant_frequency_hz,2)+" Hz",2,ink);
+        text_at(canvas,42,486,"Head  "+fmt(r->plant_output_w/1e3)+" kW   "+fmt(r->plant_output_var/1e3)+" kvar   pad-mount "+
+                fmt(r->plant_port_v)+" V",2,ink);
+        text_at(canvas,42,538,"FUEL",2,muted);
+        text_at(canvas,42,572,"Day tank            "+fmt(r->fuel_l,0)+" L",2,r->resupply_needed!=0. ? warn : ink);
+        if (r->resupply_needed!=0.) text_at(canvas,560,572,"RESUPPLY CALLED",2,warn);
+        text_at(canvas,42,602,"Cost of error: last "+fmt(r->last_error,2)+"   total "+fmt(r->error_total,2),2,ink);
+        text_at(canvas,42,686,"Esc  Close",1.5,ink);
+        sheet_.upload();
+    }
+};
+
 class InventoryImages {
 public:
     bool refresh(SDL_Renderer* canvas,const InventoryPart& part) {
@@ -13595,6 +13660,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     std::unique_ptr<CircuitPage> circuit;
     std::unique_ptr<StockPage> stock;
     std::unique_ptr<BulletinPage> bulletin;
+    std::unique_ptr<EnergyPage> energy;
     std::unique_ptr<GeometryGroupsPage> geometry_groups;
     std::unique_ptr<HouseClockPage> house_clock;
     std::unique_ptr<RoomPlanPage> room_plans;
@@ -13720,6 +13786,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         const bool office_computer = scene.aimed_office_computer();
         if (scene.aimed_office_tower()) offered|=popup_offer(GamePopup::office_profile);
         if (scene.aimed_office_bulletin()) offered|=popup_offer(GamePopup::bulletin);
+        if (scene.map_machine && scene.aimed_energy_controller()) offered|=popup_offer(GamePopup::energy);
         if (office_computer || scene.aimed_office_catalogue()) offered|=popup_offer(GamePopup::catalogue);
         if (chassis) offered|=popup_offer(GamePopup::rack_stock);
         if (scene.map_machine && scene.map_machine->has_circuit_editor() && scene.aimed_circuit_sketchbook())
@@ -13750,6 +13817,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         case GamePopup::bulletin:
             capture(false);
             bulletin=std::make_unique<BulletinPage>(scene.office_bulletin_env);
+            return;
+        case GamePopup::energy:
+            capture(false);
+            energy=std::make_unique<EnergyPage>(*scene.map_machine);
             return;
         case GamePopup::clock:
         case GamePopup::geometry:
@@ -13821,7 +13892,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     return pad && SDL_GetGamepadID(pad)==e.gbutton.which;
                 })) {
                 const bool popup=room_plans || memory_cards || irrigation || house_power || house_clock || geometry_groups ||
-                                 manual || stock || bulletin || circuit || sketchbook || notebook;
+                                 manual || stock || bulletin || energy || circuit || sketchbook || notebook;
                 const auto key=e.gbutton.button==SDL_GAMEPAD_BUTTON_WEST && captured && !popup ? SDL_SCANCODE_E :
                                e.gbutton.button==SDL_GAMEPAD_BUTTON_EAST && popup ? SDL_SCANCODE_ESCAPE :
                                e.gbutton.button==SDL_GAMEPAD_BUTTON_START && !popup ? SDL_SCANCODE_I :
@@ -14029,6 +14100,13 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 } else if (e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.windowID == id) {
                     const int wheel = int(std::round(e.wheel.y));
                     manual->scroll(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? wheel : -wheel);
+                }
+            }
+            else if (energy) {
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id && !e.key.repeat &&
+                    (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_E)) {
+                    energy.reset();
+                    capture(true);
                 }
             }
             else if (bulletin) {
@@ -14432,6 +14510,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (captured && scene.aimed_office_tower()) title = "Marble Studio | E inspect processor and memory";
         else if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
         if (captured && scene.aimed_office_bulletin()) title = "Marble Studio | E read the bulletin board";
+        if (captured && scene.aimed_energy_controller()) title = "Marble Studio | E read the energy controller";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_game_io()) title="Marble Studio | Game I/O · E open memory cards";
         if (captured && scene.aimed_game_receiver()) title="Marble Studio | Game I/O · E swap Resident and Player receivers";
@@ -14571,6 +14650,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         else if (manual) manual->present(width,height,&worker);
         else if (stock) stock->present(width,height);
         else if (bulletin) bulletin->present(width,height);
+        else if (energy) energy->present(width,height);
         else if (scene.map_machine && !scene.map_machine->inventory_slots().empty()) {
             if (!hotbar) hotbar.emplace();
             hotbar->present(scene,width,height,wall_hint,&worker);

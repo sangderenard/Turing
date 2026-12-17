@@ -4527,6 +4527,16 @@ void MapMachine::boot_house_power(NodusHeadlessGraph* house) {
     }
 }
 
+bool MapMachine::take_energy() {
+    if (energy_.table<0 || !house_canvas) return false;
+    studio::machines::EnergyReading reading;
+    size_t bytes{};
+    bool taken=false;
+    while (nodus_headless_canvas_port_consume(house_canvas,"energy_state",&reading,sizeof(reading),&bytes))
+        if (bytes==sizeof(reading)) energy_reading_=reading, taken=true;
+    return taken;
+}
+
 bool MapMachine::take_house_power() {
     if (!house_power_ || !house_canvas) return false;
     bool changed=false;

@@ -10,6 +10,7 @@
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
 #include "machines/machine_signals.h"
+#include "machines/energy_link.h"
 
 #include <cstdint>
 #include <atomic>
@@ -35,7 +36,7 @@ class VideoMatrix;
 // The Game Events board resolves simultaneously reachable panels in this order.
 enum class GamePopup : std::uint8_t {
     memory, irrigation, power, booklet, clock, geometry, output,
-    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, office_profile, bulletin, none
+    catalogue, rack_stock, circuit, sketchbook, binder, notebook, inventory, office_profile, bulletin, energy, none
 };
 using GamePopupOffers = std::uint32_t;
 constexpr GamePopupOffers popup_offer(GamePopup popup) {
@@ -200,6 +201,9 @@ public:
     void sample_house_power();
     // The house power machine's newest state, off its port, into the shell's view. True when the view changed.
     bool take_house_power();
+    // The energy controller's reading, as it last left the house canvas's energy_state port.
+    bool take_energy();
+    const studio::machines::EnergyReading* energy_reading() const { return energy_reading_ ? &*energy_reading_ : nullptr; }
     void observe_office_timing(NodusHeadlessGraph* graph);
     std::optional<std::size_t> table_field_bytes(NodusHeadlessGraph* graph, int module) const;
     bool tone_panel_connected(const std::string& owner) const;
@@ -805,6 +809,7 @@ private:
         double terms[6]{}, plant_kw{}, day_tank_l{};
         int table{-1};
     } energy_;
+    std::optional<studio::machines::EnergyReading> energy_reading_;
     void boot_energy_controller(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
