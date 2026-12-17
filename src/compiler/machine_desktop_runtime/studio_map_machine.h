@@ -158,6 +158,9 @@ public:
     bool resident_service_submit(std::string_view request);
     std::optional<std::string> resident_service_reply();
     void verify_resident_bridge(std::ostream& report);
+    // The relay avatar link: an agent's orders arrive at the Resident's relay address through the SpeakToMe
+    // Bridge, go to the Resident's order port one at a time, and each receipt goes back to its sender.
+    const std::string& avatar_status() const { return avatar_link.status; }
     void suspend_walk_for_verification();
     void reset();
     void idle(double dt);
@@ -779,6 +782,18 @@ private:
     std::int64_t* ai_walk_sequence{};
     bool ai_walk_registered{}, ai_receiver_registered{}, ai_receivers_swapped{};
     std::optional<std::array<double,8>> ai_resident_receipt;
+    struct AvatarLink {
+        struct Order { std::int64_t id{}; std::string from; int op{}; double seconds{}; std::array<double,4> p{}; };
+        bool checked{}, enabled{}, waiting{}, order_out{};
+        std::int64_t after{};
+        double since_poll{};
+        std::deque<Order> orders;
+        std::optional<Order> current;
+        std::vector<std::string> receipts;   // {"to":...,"receipt":{...}} fragments the next exchange carries
+        std::string status;
+    } avatar_link;
+    void feed_avatar(double dt);
+    void receive_avatar();
     std::uint64_t walk_count{};
     std::vector<double*> pulses;   // one-tick control pulses, cleared after the frame tick
     std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};

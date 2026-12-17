@@ -8570,6 +8570,121 @@ WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& 
             stored_feet[2],actor.yaw,actor.height()};
 }
 
+namespace {
+std::string json_text(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        if (c == '"' || c == '\\') { out += '\\'; out += c; }
+        else if (static_cast<unsigned char>(c) < 0x20) out += ' ';
+        else out += c;
+    }
+    return out;
+}
+
+// The string value of "key" in a flat JSON reply, unescaped (the bridge's avatar lines are ASCII).
+std::optional<std::string> json_string(std::string_view reply, std::string_view key) {
+    const auto at = reply.find("\""+std::string(key)+"\":\"");
+    if (at == std::string_view::npos) return std::nullopt;
+    std::string out;
+    for (auto i = at+key.size()+4; i < reply.size(); ++i) {
+        const char c = reply[i];
+        if (c == '"') return out;
+        if (c != '\\' || i+1 >= reply.size()) { out += c; continue; }
+        const char next = reply[++i];
+        out += next == 'n' ? '\n' : next == 't' ? ' ' : next;
+    }
+    return std::nullopt;
+}
+} // namespace
+
+void MapMachine::feed_avatar(double dt) {
+    auto& link = avatar_link;
+    if (!link.checked) {
+        link.checked = true;
+        const auto* relay = std::getenv("SPEAKTOME_RESIDENT_RELAY");
+        link.enabled = relay && *relay && resident_installed() && !resident_rack.service_tool.empty();
+        link.status = link.enabled ? "Avatar link: listening on relay address "+std::string(relay) :
+            "Avatar link off: set SPEAKTOME_RESIDENT_RELAY and fit the Resident's SpeakToMe Bridge";
+    }
+    if (!link.enabled || ai_receivers_swapped) return;
+    link.since_poll += dt;
+    if (!link.current && !link.orders.empty()) {
+        link.current = std::move(link.orders.front());
+        link.orders.pop_front();
+    }
+    if (link.current && !link.order_out) {
+        auto& order = *link.current;
+        WalkCommand command{static_cast<WalkOperation>(order.op),order.p};
+        if (order.op == static_cast<int>(WalkOperation::walk)) {
+            const auto step = std::min(1./30.,order.seconds);
+            command.parameters = {step,order.p[0],order.p[1],order.p[2]};
+            order.seconds -= step;
+        }
+        link.order_out = resident_submit(command);
+    }
+    if (!link.waiting && (link.since_poll >= .5 || !link.receipts.empty())) {
+        std::ostringstream request;
+        request << "{\"avatar\":{\"after\":" << link.after << ",\"receipts\":[";
+        std::size_t sent = 0, length = 64;
+        for (; sent < link.receipts.size() && length+link.receipts[sent].size()+1 < bridge_request_bytes; ++sent) {
+            request << (sent ? "," : "") << link.receipts[sent];
+            length += link.receipts[sent].size()+1;
+        }
+        request << "]}}";
+        if (resident_service_submit(request.str())) {
+            link.receipts.erase(link.receipts.begin(),link.receipts.begin()+static_cast<std::ptrdiff_t>(sent));
+            link.waiting = true;
+            link.since_poll = 0.;
+        }
+    }
+}
+
+void MapMachine::receive_avatar() {
+    auto& link = avatar_link;
+    if (!link.enabled) return;
+    if (link.waiting) if (const auto reply = resident_service_reply()) {
+        link.waiting = false;
+        const auto lines = json_string(*reply,"avatar");
+        if (!lines) link.status = "Avatar link: the bridge answered "+reply->substr(0,160);
+        else {
+            std::istringstream text(*lines);
+            for (std::string line; std::getline(text,line);) {
+                std::istringstream row(line);
+                std::string word;
+                row >> word;
+                if (word == "AFTER") row >> link.after;
+                else if (word == "ORDER") {
+                    MapMachine::AvatarLink::Order order;
+                    if (row >> order.id >> order.from >> order.op >> order.seconds >>
+                        order.p[0] >> order.p[1] >> order.p[2] >> order.p[3]) link.orders.push_back(std::move(order));
+                } else if (word == "REFUSED") {
+                    std::int64_t id{};
+                    std::string from, why;
+                    row >> id >> from;
+                    std::getline(row >> std::ws,why);
+                    link.receipts.push_back("{\"to\":\""+json_text(from)+"\",\"receipt\":{\"order\":"+
+                        std::to_string(id)+",\"refused\":\""+json_text(why)+"\"}}");
+                }
+            }
+            link.status = "Avatar link: "+std::to_string(link.orders.size()+(link.current ? 1 : 0))+" orders waiting";
+        }
+    }
+    if (!link.order_out) return;
+    const auto receipt = resident_receipt();
+    if (!receipt) return;
+    link.order_out = false;
+    auto& order = *link.current;
+    if (order.op == static_cast<int>(WalkOperation::walk) && order.seconds > 1e-9 && (*receipt)[1] >= 0.) return;
+    std::ostringstream body;
+    body.precision(9);
+    const auto& r = *receipt;
+    body << "{\"to\":\"" << json_text(order.from) << "\",\"receipt\":{\"order\":" << order.id
+         << ",\"result\":" << r[1] << ",\"room\":" << r[2] << ",\"feet\":[" << r[3] << ',' << r[4] << ',' << r[5]
+         << "],\"yaw\":" << r[6] << ",\"eye\":" << r[7] << "}}";
+    link.receipts.push_back(body.str());
+    link.current.reset();
+}
+
 void MapMachine::project_resident(const WalkCollideTool::Receipt& pose) {
     if (!walk_world || !resident_rack.avatar_pose || pose[1] == -3.) return;
     // The authored body's front is +Z. Apply heading and stance in its existing instance transform.
@@ -9265,6 +9380,7 @@ void MapMachine::frame(double dt) {
     feed_tones(dt);
     feed_sheet_motion(std::exchange(sheet_advance,std::nullopt).value_or(dt));
     feed_edit();
+    feed_avatar(dt);
     if (panel_order.period) *panel_order.period = std::exchange(fabricator_advance,std::nullopt).value_or(dt);
     if (generator_card.period) *generator_card.period = dt;
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
@@ -9281,6 +9397,7 @@ void MapMachine::frame(double dt) {
     receive_learning();
     receive_curtain_cards();
     receive_edit();
+    receive_avatar();
     refresh_socketed_boards(0.);
     if (panel_order.period) *panel_order.period = 0.;
     if (generator_card.period) *generator_card.period = 0.;
