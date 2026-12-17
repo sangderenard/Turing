@@ -13402,6 +13402,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     PlacementGimbal gimbal;
     std::optional<ConstructionGhost> construction_ghost;
     bool running = true, captured = false, dirty = true, jump = false, respawn = false, quit_after_press = false;
+    bool video_dirty = true;
     bool rebuild_on_exit = false;
     bool resume_after_manual = true;
     bool render_status = false;
@@ -14309,7 +14310,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             glClear(GL_COLOR_BUFFER_BIT);
             glDisable(GL_SCISSOR_TEST);
         }
-        const bool video_dirty = std::exchange(dirty,false);
+        // A change waits for the next video order the worker accepts: an order is refused while one is in flight.
+        video_dirty = std::exchange(dirty,false) || video_dirty;
         if (notebook) notebook->present(width,height);
         if (terminal) terminal->present(width,height);
         else if (circuit) circuit->present(width,height);
@@ -14332,7 +14334,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (swapped && worker.buffered && scene.map_machine && worker.connected(scene) &&
             scene.map_machine->phong_renderer() == PhongRenderer::library) {
             try {
-                worker.submit({double(width),double(height),video_dirty ? 1. : 0.,exposure});
+                // One order in flight, never waited on: the house is not stepped to wait for a render, and
+                // the window keeps presenting the newest published feed frame meanwhile.
+                if (worker.submit_live({double(width),double(height),video_dirty ? 1. : 0.,exposure}))
+                    video_dirty = false;
             } catch (const std::exception& error) {
                 if (render_error != error.what()) std::fprintf(stderr,"Live video order: %s\n",error.what());
                 render_error = error.what();
