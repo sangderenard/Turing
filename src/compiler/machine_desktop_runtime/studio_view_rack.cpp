@@ -446,6 +446,7 @@ struct ViewRack::Circuit {
     // built in its tick from the display input and the walker's world; one filter request a tick, in turn.
     CameraDisplay display{};
     bool display_live{};
+    std::uint64_t phong_sequence{};
     std::optional<Plan> direct_plan;
     std::array<std::optional<StillCamera>,2> feed_views;
     std::array<std::optional<Plan>,2> feed_plans;
@@ -853,12 +854,6 @@ struct ViewRack::Circuit {
         ++rendered_revision;
     }
 
-    void stage_phong_view() {
-        if (!has_phong) return;
-        phong_view = {plan.eye[0],plan.eye[1],plan.eye[2],plan.direction[0],plan.direction[1],plan.direction[2],
-                      plan.fov,plan.aspect,plan.exposure,double(revision)};
-    }
-
     double& camera_field(const char* name) const {
         uint64_t count{};
         const char* kind{};
@@ -1050,14 +1045,19 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
                 const double aspect = width/height;
                 const auto poses = sampled_visibility_enabled() ? std::span<const Mat>(world->poses) : std::span<const Mat>{};
                 const auto lights = static_cast<std::size_t>(lamps);
+                int planned = -1;
                 if (buffered == 0.) c.direct_plan = update(walk,fov,aspect,exposure,lights,poses,int(width),int(height));
                 else {
                     for (int feed = 0; feed < 2; ++feed) c.feed_views[feed] = video_camera(walk,fov,aspect,feed);
-                    const int feed = c.feed_views[c.next_feed] ? c.next_feed : 0;
-                    c.next_feed = c.feed_views[1] ? 1-feed : 0;
-                    c.feed_plans[feed] = update(walk,fov,aspect,exposure,lights,poses,int(width),int(height),
-                                                &*c.feed_views[feed]);
+                    planned = c.feed_views[c.next_feed] ? c.next_feed : 0;
+                    c.next_feed = c.feed_views[1] ? 1-planned : 0;
+                    c.feed_plans[planned] = update(walk,fov,aspect,exposure,lights,poses,int(width),int(height),
+                                                   &*c.feed_views[planned]);
                 }
+                // The view just planned goes to the Phong board on this tick's phong_view token.
+                const auto& sent = planned < 0 ? *c.direct_plan : *c.feed_plans[planned];
+                if (c.has_phong) c.phong_view = encode_phong_view(planned,sent,c.rendered_revision,++c.phong_sequence);
+            }
             }
             c.collect(p);
         },
@@ -1229,7 +1229,6 @@ void ViewRack::seat_fiber(const std::string& name, bool seated) {
         c.pending_geometry = c.current_geometry;
         c.last_rendered_poses.clear();
     }
-    if (name == "phong_view" && seated) c.stage_phong_view();
     if (name == "camera_view" || name == "camera_plan") {
         c.light_key.clear();
         c.light_mask.clear();
@@ -1456,7 +1455,7 @@ const ViewRack::Plan& ViewRack::update(const ViewPose& walk, double fov, double 
     }
     c.revision = c.request;
     ++c.rendered_revision;
-    c.stage_phong_view();   // published; the house's next tick carries it
+    // The Phong board's view comes from the camera's own tick, not from this call.
     if (!c.error.empty()) throw std::runtime_error(c.error);
     return c.plan;
 }
@@ -1588,18 +1587,7 @@ bool ViewRack::publish_display(int width, int height, double exposure, bool buff
         nodus_headless_canvas_port_publish(circuit_->camera,"camera_display",&display,sizeof(display));
 }
 
-const ViewRack::Plan* ViewRack::live_plan(int feed) const {
-    const auto& c = *circuit_;
-    if (feed < 0) return c.direct_plan ? &*c.direct_plan : nullptr;
-    if (feed > 1) return nullptr;
-    const auto& plan = c.feed_plans[std::size_t(feed)];
-    return plan ? &*plan : nullptr;
-}
 
-std::optional<ViewRack::StillCamera> ViewRack::live_camera(int feed) const {
-    const auto& c = *circuit_;
-    return c.display_live && feed >= 0 && feed < 2 ? c.feed_views[std::size_t(feed)] : std::nullopt;
-}
 
 void ViewRack::enable_guidance(bool enabled) {
     circuit_->guidance_enabled = enabled;
@@ -1648,5 +1636,47 @@ std::size_t ViewRack::capture(int width, int height, int tile, const std::functi
 
 std::uint64_t ViewRack::revision() const { return circuit_->revision; }
 std::uint64_t ViewRack::render_revision() const { return circuit_->rendered_revision; }
+
+std::vector<double> encode_phong_view(int feed, const ViewRack::Plan& plan, std::uint64_t render_revision,
+                                      std::uint64_t sequence) {
+    const auto& o = plan.optics.value_or(ViewRack::Optics{});
+    std::vector<double> packet{double(feed),plan.eye[0],plan.eye[1],plan.eye[2],
+        plan.direction[0],plan.direction[1],plan.direction[2],plan.fov,plan.aspect,plan.exposure,
+        plan.high_detail ? 1. : 0.,plan.from_filter ? 1. : 0.,double(plan.scene_occluded),plan.optics ? 1. : 0.,
+        o.focal_mm,o.focus_m,o.f_number,o.gate_width,o.gate_height,o.image_distance,o.pupil_radius,o.film_irradiance,
+        plan.sampled ? 1. : 0.,double(render_revision),double(plan.visible.size()),double(plan.linear_passes.size())};
+    packet.insert(packet.end(),plan.visible.begin(),plan.visible.end());
+    packet.insert(packet.end(),plan.linear_passes.begin(),plan.linear_passes.end());
+    packet.push_back(double(sequence));
+    return packet;
+}
+
+std::optional<PhongViewContext> decode_phong_view(std::span<const double> p) {
+    if (p.size() < phong_view_header+1 || !std::all_of(p.begin(),p.end(),[](double v) { return std::isfinite(v); }))
+        return std::nullopt;
+    const auto feed = p[0];
+    const auto visible = p[24], passes = p[25];
+    if ((feed != -1. && feed != 0. && feed != 1.) || visible < 0 || passes < 0 ||
+        p.size() != phong_view_header+std::size_t(visible)+std::size_t(passes)+1)
+        return std::nullopt;
+    PhongViewContext view{int(feed)};
+    auto& plan = view.plan;
+    plan.eye = {p[1],p[2],p[3]};
+    plan.direction = {p[4],p[5],p[6]};
+    plan.fov = p[7];
+    plan.aspect = p[8];
+    plan.exposure = p[9];
+    plan.high_detail = p[10] != 0.;
+    plan.from_filter = p[11] != 0.;
+    plan.scene_occluded = static_cast<std::size_t>(p[12]);
+    if (p[13] != 0.) plan.optics = ViewRack::Optics{p[14],p[15],p[16],p[17],p[18],p[19],p[20],p[21]};
+    plan.sampled = p[22] != 0.;
+    view.render_revision = static_cast<std::uint64_t>(p[23]);
+    const auto mask = p.begin()+phong_view_header;
+    plan.visible.assign(mask,mask+std::ptrdiff_t(visible));
+    for (auto it = mask+std::ptrdiff_t(visible); it != p.end()-1; ++it)
+        plan.linear_passes.push_back(static_cast<unsigned>(*it));
+    return view;
+}
 std::uint64_t ViewRack::override_revision() const { return circuit_->walk_revision; }
 } // namespace studio

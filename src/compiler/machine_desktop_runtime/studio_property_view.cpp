@@ -708,6 +708,8 @@ struct Renderer {
     // The video feed being drawn (0 the walker's eye, 1 the selected head), or -1 for the direct view: the
     // Player Camera's own plan for it is used once its tick has built one.
     int live_feed = -1;
+    // The view this draw uses, as the Phong scene chip holds it: decoded from the board's context token.
+    std::optional<PhongViewContext> context_view;
     std::vector<std::pair<Draw, const Placement*>> glass;
     std::vector<std::pair<Draw, const Placement*>> alternate_glass;
     bool high_detail{}, mesh_changed{};
@@ -1570,16 +1572,22 @@ const ViewRack::Plan* Renderer::update_view(int width, int height, double exposu
                                            std::span<const Mat> poses, const ViewRack::StillCamera* still) {
     auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
     if (!rack) return nullptr;
-    // Live views come from the Player Camera's tick; only offline stills (no feed) still ask it here.
-    const auto* live = !inputs ? nullptr : still ? (live_feed >= 0 ? rack->live_plan(live_feed) : nullptr)
-                                                 : rack->live_plan(-1);
-    const auto& plan = live ? *live : rack->update(scene.view_pose(), scene.fov, double(width)/height, exposure,
-                                                  lights,poses,width,height,still);
+    // A live view is the Phong board's context: the token the Player Camera sent its scene chip. Only offline
+    // stills (no feed) still ask the camera here.
+    const bool live = inputs && (!still || live_feed >= 0);
+    if (live) {
+        const auto contexts = scene.map_machine->phong_view_contexts();
+        context_view = decode_phong_view(contexts[std::size_t(live_feed+1)]);
+        if (!context_view) return nullptr;
+    }
+    const auto& plan = live ? context_view->plan : rack->update(scene.view_pose(), scene.fov, double(width)/height,
+                                                                exposure,lights,poses,width,height,still);
+    const auto revision = live ? context_view->render_revision : rack->render_revision();
     select_mesh_detail(plan.high_detail);
     if (plan.visible.size() != scene.placements.size())
         throw std::runtime_error("Geometry Filter plan does not match the current house");
-    if (rack->render_revision() == filter_revision) return &plan;
-    filter_revision = rack->render_revision();
+    if (revision == filter_revision) return &plan;
+    filter_revision = revision;
     visible.clear();
     for (const auto& [command, source] : opaque_instances) {
         if (!plan.visible[source]) continue;
@@ -3417,8 +3425,11 @@ private:
             }
             const int width = slime ? SlimeGeometry::width : console ? scene.monitor->width : int(frame[0]);
             const int height = slime ? SlimeGeometry::height : console ? scene.monitor->height : int(frame[1]);
-            auto camera = (console || slime) ? std::nullopt : views->live_camera(feed);
-            if (!console && !slime && !views->live_plan(feed)) camera.reset();   // the camera has not planned it yet
+            // A feed's camera is the view its context token carries; none until the camera has sent one.
+            std::optional<ViewRack::StillCamera> camera;
+            if (!console && !slime)
+                if (const auto view = decode_phong_view(scene.map_machine->phong_view_contexts()[std::size_t(feed+1)]))
+                    camera = ViewRack::StillCamera{view->plan.eye,view->plan.direction,view->plan.fov,view->plan.optics};
             if (!console && !slime && !camera) continue;
             std::vector<double> key;
             if (!console && !slime) {

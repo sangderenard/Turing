@@ -1004,6 +1004,8 @@ struct PhongCircuit {
     bool paint{};
     mutable std::mutex importance_lock;
     std::vector<std::size_t> emissive_order;
+    // The scene chip's context, one slot per view (direct, feed 0, feed 1): the camera's last view token.
+    std::array<std::vector<double>,3> view_contexts;
 
     ~PhongCircuit() {
         if (work) nodus_tensor_destroy(work);
@@ -1088,14 +1090,19 @@ public:
                         circuit_.emissive_order = std::move(groups);
                         return;
                     }
-                    std::array<double,10> view{};
-                    const bool camera = pin == 0 && valid && desc.shape[0] == view.size() &&
-                        nodus_tensor_read(handle,0,view.data(),sizeof(view)) == sizeof(view);
+                    std::vector<double> packet(pin == 0 && valid ? desc.shape[0] : 0);
+                    const auto bytes = int64_t(packet.size()*sizeof(double));
+                    const bool read = !packet.empty() && nodus_tensor_read(handle,0,packet.data(),bytes) == bytes;
                     nodus_tensor_destroy(handle);
-                    if (!camera || !std::isfinite(view.back()) || view.back() < 1)
-                        throw std::runtime_error("Phong scene chip rejected the Camera view");
-                    std::copy_n(view.begin(),9,circuit_.columns<double>("view",9));
-                    circuit_.scalar("camera_revision") = static_cast<int64_t>(view.back());
+                    const auto view = read ? decode_phong_view(packet) : std::nullopt;
+                    if (!view) throw std::runtime_error("Phong scene chip rejected the Camera view");
+                    const auto& plan = view->plan;
+                    const std::array<double,9> columns{plan.eye[0],plan.eye[1],plan.eye[2],plan.direction[0],
+                        plan.direction[1],plan.direction[2],plan.fov,plan.aspect,plan.exposure};
+                    std::copy(columns.begin(),columns.end(),circuit_.columns<double>("view",9));
+                    circuit_.scalar("camera_revision") = static_cast<int64_t>(packet.back());
+                    const std::lock_guard lock(circuit_.importance_lock);
+                    circuit_.view_contexts[std::size_t(view->feed+1)] = std::move(packet);
                 }
             } else if (chip_ == 2 && context.row_ports) {
                 const auto& port = *context.row_ports;
@@ -9921,6 +9928,13 @@ LightMixValue MapMachine::light_mix(std::string_view profile, std::string_view g
 uint64_t MapMachine::light_mix_revision() const {
     const auto* light = compute ? compute->light() : nullptr;
     return light && !light->sources.empty() ? uint64_t(light->selection()[4]) : 0;
+}
+
+std::array<std::vector<double>,3> MapMachine::phong_view_contexts() const {
+    const auto* board = compute ? compute->phong() : nullptr;
+    if (!board) return {};
+    const std::lock_guard lock(board->importance_lock);
+    return board->view_contexts;
 }
 
 std::vector<std::size_t> MapMachine::phong_emissive_order() const {

@@ -62,10 +62,7 @@ public:
     // exposure, whether the video matrix carries the feeds, the field of view and the lamp count. The camera
     // builds its views and filter requests from it and the walker's world in its own tick.
     bool publish_display(int width, int height, double exposure, bool buffered, double fov, std::size_t lights);
-    // What the camera's tick last built: the direct view (feed < 0) or a video feed's view and plan; null and
-    // empty until the camera has had a display and a walker.
-    const Plan* live_plan(int feed) const;
-    std::optional<StillCamera> live_camera(int feed) const;
+
     std::optional<StillCamera> video_camera(const ViewPose& walk,double fov,double aspect,int feed) const;
     bool has_sampled_visibility() const;
     bool sampled_visibility_enabled() const;
@@ -125,4 +122,18 @@ private:
     struct Circuit;
     std::unique_ptr<Circuit> circuit_;
 };
+
+// One view's context as the Player Camera sends it to the Phong scene chip on the phong_view fiber:
+// feed (-1 the direct view, 0 the walker's eye, 1 the selected head), eye, direction, field of view,
+// aspect, exposure, detail, filtered, occluded instances, optics, the camera's render revision, the
+// visibility mask, the light passes, and a closing sequence number.
+struct PhongViewContext {
+    int feed{-1};
+    ViewRack::Plan plan;
+    std::uint64_t render_revision{};
+};
+inline constexpr std::size_t phong_view_header = 26;
+std::vector<double> encode_phong_view(int feed, const ViewRack::Plan& plan, std::uint64_t render_revision,
+                                      std::uint64_t sequence);
+std::optional<PhongViewContext> decode_phong_view(std::span<const double> packet);
 } // namespace studio

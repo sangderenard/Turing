@@ -426,6 +426,8 @@ public:
     LightMixDisplay light_mix_display() const;
     uint64_t light_mix_revision() const;
     std::vector<std::size_t> phong_emissive_order() const;
+    // The Phong scene chip's context: the last view token for the direct view and each video feed.
+    std::array<std::vector<double>,3> phong_view_contexts() const;
     std::optional<LightSurface> light_surface() const;
     double light_phase() const;
     double light_rate() const;
