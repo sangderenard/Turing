@@ -1535,13 +1535,6 @@ bool Scene::step_house_power(double) {
     if (!house_power.booted() || !map_machine) return false;
     bool dirty=false;
     map_machine->sample_house_power();
-    if (map_machine->has_generator_card()) {
-        // Request now, read later: the card ran on the house's last tick; this frame's request rides the next.
-        const auto card=map_machine->generator_reading();
-        house_power.take_generator({card.rpm,card.crank_angle_deg,card.phase_v,card.line_v,card.frequency_hz,
-                                    card.output_w,card.fuel_frac,card.running});
-        map_machine->request_generator(house_power.generator_start(),house_power.read("gen_demand_w"));
-    }
     const bool power_tick=map_machine->take_house_power();
     map_machine->take_energy();
     if (generator_pose && generator_pose->angle!=house_power.crank_angle()) {

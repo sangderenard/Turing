@@ -408,7 +408,7 @@ public:
         bool running{};
     };
     bool has_generator_card() const { return generator_card.table >= 0; }
-    void request_generator(bool start, double demand_w);
+
     GeneratorCardReading generator_reading() const;
     bool has_fabricator_jobs() const { return panel_order.period != nullptr; }
     bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
@@ -766,9 +766,7 @@ private:
         std::string board, schema, descriptor;
         NodusHeadlessGraph* graph{};
         int table{-1};
-        double* period{};
-        uint8_t* start{};
-        double* demand{};
+        int link_row{-1};   // its link to the house power machine, a row after its chip
         template <class T> T* field(const char* name, std::string_view storage) const;
     } generator_card;
     void boot_generator_card(NodusHeadlessGraph* house, const std::filesystem::path& folder);

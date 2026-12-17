@@ -390,7 +390,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 6; }
+    int32_t row_port_count() const override { return 8; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .25f, "room clock", std::uint32_t(sizeof(ClockSample))};
@@ -398,6 +398,8 @@ public:
         case 2: return {ToolPortKind::Argument, 0.f, .75f, "orders", std::uint32_t(sizeof(HousePowerOrder))};
         case 3: return {ToolPortKind::Return, 1.f, .33f, "service norton", std::uint32_t(sizeof(BoundaryNorton))};
         case 4: return {ToolPortKind::Return, 1.f, .67f, "state", std::uint32_t(sizeof(HousePowerModel*))};
+        case 6: return {ToolPortKind::Argument, 0.f, .95f, "generator reading", std::uint32_t(sizeof(GeneratorLinkReading))};
+        case 7: return {ToolPortKind::Return, 1.f, .9f, "generator request", std::uint32_t(sizeof(GeneratorLinkRequest))};
         default: return {ToolPortKind::Argument, 0.f, .9f, "sunlight", std::uint32_t(sizeof(double))};
         }
     }
@@ -438,6 +440,19 @@ public:
             core_.step(0.);
             started_ = changed = true;
         }
+        for (GeneratorLinkReading r{}; ports.consume(ports.host, 6, &r, sizeof(r), &used);) {
+            if (used != sizeof(r)) continue;
+            // the generator card's reading: Engine Sim ran on the house's own tick
+            m.state["gen_rpm"] = r.rpm;
+            m.crank_angle = r.crank_angle_deg;
+            m.state["gen_v"] = r.phase_v;
+            m.state["gen_line_v"] = r.line_v;
+            m.state["gen_hz"] = r.frequency_hz;
+            m.state["gen_output_w"] = r.output_w;
+            m.state["gen_fuel"] = r.fuel_frac;
+            m.state["engine_running"] = r.running > .5 ? 1. : 0.;
+            m.engine_ready = true;
+        }
         if (pending_ >= .25) {
             core_.step(pending_);
             pending_ = 0.;
@@ -464,12 +479,18 @@ public:
             ports.publish(ports.host, 3, &norton, sizeof(norton));
             norton_due_ = false;
         }
+        // The run and demand to the generator card, when they change.
+        const GeneratorLinkRequest request{m.read("gen_run") > .5 ? 1. : 0., std::max(0., m.read("gen_demand_w"))};
+        if ((request.start != request_.start || request.demand_w != request_.demand_w) &&
+            ports.can_publish(ports.host, 7, 1) && ports.publish(ports.host, 7, &request, sizeof(request)))
+            request_ = request;
         if (outbox_ && ports.can_publish(ports.host, 4, 1)) {
             auto* state = outbox_.release();
             if (!ports.publish(ports.host, 4, &state, sizeof(state))) delete state;
         }
     }
 private:
+    GeneratorLinkRequest request_{-1., -1.};
     HousePowerModel::Breaker* branch(int index) {
         auto& rows = core_.m.branches;
         return index >= 0 && std::size_t(index) < rows.size() ? &rows[std::size_t(index)] : nullptr;

@@ -12,6 +12,7 @@
 #include "machines/game_io_rows.h"
 #include "machines/card_asker.h"
 #include "machines/board_controls.h"
+#include "machines/generator_link.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -4660,7 +4661,21 @@ void MapMachine::boot_house_power(NodusHeadlessGraph* house) {
         const auto table=add_table(house,title);
         if (table<0 || nodus_headless_bind_plugin_tool(house,table,id.c_str())<0)
             throw std::runtime_error("Cannot seat the "+building+" power machine");
-        if (k==0) house_power_table_=table;
+        if (k==0) {
+            house_power_table_=table;
+            // The house's small generator card on wires: its reading in, the run and demand back to it.
+            if (has_generator_card()) {
+                char error[256]{};
+                const NodusHeadlessFifoConfig request{int32_t(sizeof(studio::machines::GeneratorLinkRequest)),2,2,-1,2,0,0};
+                const NodusHeadlessFifoConfig reading{int32_t(sizeof(studio::machines::GeneratorLinkReading)),2,2,-1,2,0,0};
+                if (nodus_headless_connect_across(house,table,board_port(0,7),generator_card.graph,generator_card.table,
+                        board_port(generator_card.link_row,0),"generator_request",&request,error,sizeof(error))<0 ||
+                    nodus_headless_connect_across(generator_card.graph,generator_card.table,
+                        board_port(generator_card.link_row,1),house,table,board_port(0,6),"generator_reading",&reading,
+                        error,sizeof(error))<0)
+                    throw std::runtime_error(std::string("Cannot wire the generator card to the house power: ")+error);
+            }
+        }
         // Its time: its building's clock (the house's power sits in the generator room), on a wire from the house clock.
         if (room_timing_) subscribe_room_clock((k==0?std::string("generator"):building)+"/power",house,table,0,0);
         // Its supply: its transformer's secondary on the estate backbone, and what it draws there back as a Norton.
@@ -8180,16 +8195,17 @@ void MapMachine::boot_generator_card(NodusHeadlessGraph* house, const std::files
         nodus_headless_bind_plugin_tool(generator_card.graph,generator_card.table,tool.c_str()) < 0)
         throw std::runtime_error("Cannot boot the generator panel card");
     card_ahead_of_chip(generator_card.board,generator_card.graph,generator_card.table,tool,folder,"period_s");
-    generator_card.period = generator_card.field<double>("period_s","float64");
-    generator_card.start = generator_card.field<uint8_t>("start","uint8");
-    generator_card.demand = generator_card.field<double>("demand_w","float64");
-    *generator_card.period = 0.;
-}
-
-void MapMachine::request_generator(bool start, double demand_w) {
-    if (!has_generator_card()) return;
-    *generator_card.start = start ? 1 : 0;
-    *generator_card.demand = std::isfinite(demand_w) && demand_w > 0. ? demand_w : 0.;
+    // Its link, after the chip: the house power machine's run and demand in, the card's reading out. The house
+    // power machine boots later and wires itself to it.
+    const auto id="nodus.studio.generator_link";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_generator_link(id),
+                                                      [](ITool* tool){delete tool;});
+        }}) ||
+        (generator_card.link_row=nodus_headless_bind_plugin_tool(generator_card.graph,generator_card.table,id))<0)
+        throw std::runtime_error("Cannot link the generator panel card");
 }
 
 MapMachine::GeneratorCardReading MapMachine::generator_reading() const {

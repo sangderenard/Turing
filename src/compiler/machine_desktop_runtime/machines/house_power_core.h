@@ -151,5 +151,10 @@ struct HousePowerOrder {
 
 // Pins: 0 room clock, 1 service volts (the backbone's volts at the house transformer), 2 orders; outputs 3 service
 // Norton (to the backbone), 4 state (an owned HousePowerModel*, the reader deletes it).
+// The house's small generator card and the house power machine, on wires: the card's reading in, the run and
+// demand back out to it.
+struct GeneratorLinkReading { double rpm{}, crank_angle_deg{}, phase_v{}, line_v{}, frequency_hz{}, output_w{}, fuel_frac{}, running{}; };
+struct GeneratorLinkRequest { double start{}, demand_w{}; };
+
 ITool* make_house_power(std::string id, HousePowerCore core);
 }
