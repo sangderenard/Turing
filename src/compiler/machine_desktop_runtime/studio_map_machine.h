@@ -775,6 +775,11 @@ private:
     struct RenderTiming;
     std::unique_ptr<RenderTiming> render_timing_;
     void boot_render_timing(const std::filesystem::path& folder);
+    // The estate's 12.47 kV backbone (packaged by mv_backbone_model) and the city's source at its service point.
+    std::string mv_backbone_package_;
+    double mv_line_kv_{},mv_short_circuit_mva_{},mv_x_over_r_{};
+    std::shared_ptr<void> mv_solve_library_;
+    void boot_estate_backbone(NodusHeadlessGraph* house,const std::filesystem::path& folder);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
     void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);

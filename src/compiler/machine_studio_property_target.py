@@ -700,6 +700,25 @@ def _package_house_electrical(electric, native, out, add, quoted):
             add("house_power_rack_outlet", outlet["index"], quoted(outlet["owner"]), outlet["admittance"])
 
 
+def _package_mv_backbone(data, out, add, quoted):
+    """The estate's 12.47 kV backbone: its port law and compiled solve (engine_toy mv_backbone_model), and the
+    city's source at its service point."""
+    if not (record := data.get("mv_backbone")) or not record.get("spans"):
+        return
+    turing = Path(__file__).resolve().parents[2]
+    engine = Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "engine_toy"))
+    sys.path.insert(0, str(engine))
+    try:
+        import mv_backbone_model
+        package = mv_backbone_model.write_package(record, out / "mv-backbone")
+    finally:
+        sys.path.pop(0)
+    add("map_mv_backbone", quoted(package.relative_to(out).as_posix()))
+    city = record.get("city", {})
+    add("map_mv_city", float(record["line_kv"]), float(city.get("short_circuit_mva", 100.)),
+        float(city.get("x_over_r", 10.)))
+
+
 def _package_static_file(source, destination):
     """Share immutable package inputs on the same drive, including across install moves."""
     destination = Path(destination)
@@ -1363,6 +1382,7 @@ void main() {""")
 
     if (electric := data.get("house_electrical")) and electric.get("kernels"):
         _package_house_electrical(electric,manifest.parent/"native",out,add,quoted)
+    _package_mv_backbone(data, out, add, quoted)
 
     surfaces = [surface for room in walk["floor_surfaces"].values() for surface in room]
     surfaces.extend(walk.get("terrain_surfaces", ()))

@@ -5,6 +5,7 @@
 #include "studio_direct_wire.h"
 #include "machines/board_timing_card.h"
 #include "machines/tone_sample_clock.h"
+#include "machines/estate_backbone.h"
 #include "machines/game_io_rows.h"
 
 #include "canvas_row_tool.h"
@@ -4412,6 +4413,48 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
     }
 }
 
+void MapMachine::boot_estate_backbone(NodusHeadlessGraph* house,const std::filesystem::path& folder) {
+    if (mv_backbone_package_.empty()) return;
+    const auto path=folder/mv_backbone_package_;
+    studio::machines::BackbonePackage package;
+    std::string error;
+    if (!studio::machines::read_backbone_package(path.string(),package,&error))
+        throw std::runtime_error("Cannot read the estate backbone: "+error);
+    // Loading the compiled solve is a system call: the shell's, at load. The row only calls it.
+    const auto library=(path.parent_path()/package.library).string();
+    mv_solve_library_.reset(SDL_LoadObject(library.c_str()),[](void* object) {
+        if (object) SDL_UnloadObject(static_cast<SDL_SharedObject*>(object));
+    });
+    if (mv_solve_library_)
+        package.solve=reinterpret_cast<void (*)(void**,const int32_t*)>(
+            SDL_LoadFunction(static_cast<SDL_SharedObject*>(mv_solve_library_.get()),package.entry.c_str()));
+    if (!package.solve) throw std::runtime_error("Cannot load the estate backbone's compiled solve "+library);
+    const auto inputs=package.boundaries();
+    const std::string backbone_id="estate/mv_backbone",city_id="estate/city_service";
+    if (!tool_registry_global().register_tool({backbone_id,backbone_id,ToolCaps::None,{},[backbone_id,package] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_estate_backbone(backbone_id,package),
+                                                      [](ITool* tool){delete tool;});
+        }}) ||
+        !tool_registry_global().register_tool({city_id,city_id,ToolCaps::None,{},
+            [city_id,kv=mv_line_kv_,mva=mv_short_circuit_mva_,xr=mv_x_over_r_] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_city_service(city_id,kv,mva,xr),
+                                                      [](ITool* tool){delete tool;});
+        }}))
+        throw std::runtime_error("Cannot register the estate backbone");
+    const auto backbone=add_table(house,"Estate 12.47 kV backbone");
+    const auto city=add_table(house,"City service");
+    if (backbone<0 || city<0 || nodus_headless_bind_plugin_tool(house,backbone,backbone_id.c_str())<0 ||
+        nodus_headless_bind_plugin_tool(house,city,city_id.c_str())<0)
+        throw std::runtime_error("Cannot seat the estate backbone");
+    // The city's Norton on its wire into the backbone's first input. The wire keeps the newest pair: the backbone
+    // holds the last one it read, so a boundary that has not spoken this turn keeps its last word (the tear's loss).
+    const NodusHeadlessFifoConfig fifo{sizeof(studio::machines::BoundaryNorton),2,1,-1,2,0,0};
+    const GP_CanvasEdgeDesc wire{city,board_port(0,0),backbone,board_port(0,0)};
+    const auto edge=nodus_headless_add_edge(house,&wire,0);
+    if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+        throw std::runtime_error("Cannot wire the city to the estate backbone");
+}
+
 void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                                   const std::filesystem::path& folder) {
     auto& timing=*room_timing_;
@@ -5014,6 +5057,13 @@ void MapMachine::record(const std::string& key, std::istream& row) {
             throw std::runtime_error("Invalid render timing card placement");
         if (!compute) compute = std::make_shared<ComputeRack>();
         compute->frame_timing=true;
+    } else if (key == "map_mv_backbone") {
+        if (!(row >> std::quoted(mv_backbone_package_)))
+            throw std::runtime_error("Invalid estate backbone package");
+    } else if (key == "map_mv_city") {
+        if (!(row >> mv_line_kv_ >> mv_short_circuit_mva_ >> mv_x_over_r_) || !(mv_line_kv_ > 0.) ||
+            !(mv_short_circuit_mva_ > 0.))
+            throw std::runtime_error("Invalid city service at the estate's service point");
     } else if (key == "map_room_timing") {
         room_timing_=std::make_unique<RoomTiming>();
         auto& timing=*room_timing_;
@@ -8377,6 +8427,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     *field("edge_count") = static_cast<int64_t>(crossings.size());
     *field("node_count") = static_cast<int64_t>(places.size());
     for (const auto& [path, column] : reads) (void)field(column.c_str());
+    boot_estate_backbone(house,folder);
     if (blueprint_machine) {
         BlueprintMachine::Endpoint video;
         if (!blueprint_video_board.empty())
