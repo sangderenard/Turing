@@ -2391,6 +2391,7 @@ public:
                       const std::atomic<std::uint64_t>& finished, bool wait = true);
     void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
     PhongCircuit* phong() const { return phong_board.get(); }
+    std::size_t phong_view_values{};   // the house's largest view signal, from the Player Camera
     LightCircuit* light() const { return light_board.get(); }
     LightPanel* light_controls() const { return light_panel.get(); }
     HdrCircuit* hdr() const { return hdr_board.get(); }
@@ -2447,7 +2448,6 @@ private:
     std::optional<GP_CanvasEdgeDesc> phong_fiber;
     std::vector<std::size_t> phong_devices;
     std::optional<std::size_t> phong_device;
-    std::size_t phong_view_values{};   // the house's largest view signal, from the Player Camera
     void bind_phong_device(std::string_view adapter);
 };
 
