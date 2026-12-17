@@ -61,7 +61,7 @@ int contact(int row, int ordinal) {
 }
 
 int connect(NodusHeadlessGraph* canvas, int from, int output, int to, int input,
-            const ViewRack::Fiber& policy = {"",4,0}) {
+            const ViewRack::Fiber& policy = {"",4,0}, bool on_change = false) {
     GP_CanvasEdgeDesc edge{from,output,to,input};
     const NodusHeadlessFifoConfig fifo{8,policy.slots,policy.keep,nodus_headless_abstract_tensor_type_id(),2,16,0};
     const auto link = nodus_headless_add_edge(canvas, &edge, 0);
@@ -71,20 +71,22 @@ int connect(NodusHeadlessGraph* canvas, int from, int output, int to, int input,
     if (!nodus_headless_get_edge_fifo_config(canvas,link,&actual) ||
         actual.slots != policy.slots || actual.top_k != policy.keep)
         throw std::runtime_error("View FIFO contract mismatch for " + policy.plug);
+    if (on_change && !nodus_headless_set_edge_on_change(canvas,link,1))
+        throw std::runtime_error("Cannot set " + policy.plug + " to advance on change");
     return link;
 }
 
 struct Port {
     BlueprintMachine::Endpoint endpoint;
     int table, row, pin;
-    int expose(const char* name, bool input, const ViewRack::Fiber& policy) const {
+    int expose(const char* name, bool input, const ViewRack::Fiber& policy, bool on_change = false) const {
         auto* graph = endpoint.canvas;
         const auto ordinal = nodus_headless_canvas_port_count(graph);
         const auto link = nodus_headless_declare_canvas_port(graph, name, input ? 1 : 0, 1);
         const auto root = nodus_headless_canvas_root_module(graph);
         if (link < 0) throw std::runtime_error("Cannot expose a view rack optical port");
-        if (input) connect(graph, root, link, table, contact(row,pin),policy);
-        else connect(graph, table, contact(row,pin), root, link,policy);
+        if (input) connect(graph, root, link, table, contact(row,pin),policy,on_change);
+        else connect(graph, table, contact(row,pin), root, link,policy,on_change);
         return contact(endpoint.row, ordinal);
     }
 };
@@ -1199,7 +1201,8 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
         const GP_CanvasEdgeDesc edge{nodus_headless_canvas_root_module(camera.canvas),link,tables[2],contact(rows[2],10)};
         const NodusHeadlessFifoConfig fifo{int32_t(sizeof(CameraDisplay)),1,1,-1,2,0,0};
         const auto display = link < 0 ? -1 : nodus_headless_add_edge(camera.canvas,&edge,0);
-        if (display < 0 || !nodus_headless_configure_edge_fifo(camera.canvas,display,&fifo))
+        if (display < 0 || !nodus_headless_configure_edge_fifo(camera.canvas,display,&fifo) ||
+            !nodus_headless_set_edge_on_change(camera.canvas,display,1))
             throw std::runtime_error("Cannot wire the Player Camera's display input");
     }
     if (phong.canvas && scene_row >= 0) {
@@ -1619,10 +1622,11 @@ void ViewRack::wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int 
     if (!c.camera || c.camera_row < 0) return;
     const ViewRack::Fiber policy{"walker",4,0};
     const Port tx{walk,walk_table,walk_row,7}, rx{c.camera_endpoint,c.camera_table,c.camera_row,11};
-    const auto output = tx.expose("walker",false,policy);
-    const auto input = rx.expose("walker",true,policy);
+    // Walk / Collide sends its walker every tick; the wire advances only when the walker moved.
+    const auto output = tx.expose("walker",false,policy,true);
+    const auto input = rx.expose("walker",true,policy,true);
     for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(c.house,lane.holder,lane.row);
-    connect(c.house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy);
+    connect(c.house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy,true);
     c.links.emplace("walker",Circuit::Link{{tx.endpoint.holder,output,rx.endpoint.holder,input},policy,true});
 }
 
