@@ -615,6 +615,14 @@ private:
         std::optional<std::size_t> seat, chassis, active_chip;
         std::string work_gate;
         std::string timing_card;   // the board's timing card row: it lets the chip run and writes its time step
+        std::string controls;      // its controls row, the last gate: knobs, switches and inlets arrive on its wire
+        int desk_pin{-1};          // its wire's pin on the house's control desk
+        std::array<double,3> inlets_sent{NAN,NAN,NAN};   // mains, line, analog supply last sent
+        std::vector<std::string> gates() const {
+            std::vector<std::string> rows;
+            for (const auto* gate:{&timing_card,&work_gate,&controls}) if (!gate->empty()) rows.push_back(*gate);
+            return rows;
+        }
         bool cabled{};             // a cabled socket: its chip is bound with its contacts, and cables go on them
         bool work_requested{};
         std::uint64_t evaluations{};
@@ -967,7 +975,6 @@ private:
     void feed_avatar(double dt);
     void receive_avatar();
     std::uint64_t walk_count{};
-    std::vector<double*> pulses;   // one-tick control pulses, cleared after the frame tick
     std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root{nullptr, nodus_headless_destroy};
     NodusHeadlessGraph* canvas{};
     int table{-1};
@@ -1024,6 +1031,10 @@ private:
     std::uint64_t edit_ticket{};
     int edit_waited{}, edit_asker_table{-1};
     void boot_edit_asker(NodusHeadlessGraph* house);
+    int control_desk_table_{-1};
+    void boot_control_desk(NodusHeadlessGraph* house);
+    bool send_board_control(const SocketedBoard& board,const char* field,int index,int op,double value,
+                            double lo=0.,double hi=0.);
     bool edit_has(bool input,std::string_view name) const;
     const std::vector<double>* edit_answer(std::span<const double> work);
     void feed_edit();

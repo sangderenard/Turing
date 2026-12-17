@@ -11,6 +11,7 @@
 #include "machines/energy_link.h"
 #include "machines/game_io_rows.h"
 #include "machines/card_asker.h"
+#include "machines/board_controls.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -6721,6 +6722,52 @@ bool MapMachine::edit_has(bool input,std::string_view name) const {
     return std::ranges::find(sockets,name,&std::pair<std::string,std::string>::first)!=sockets.end();
 }
 
+void MapMachine::boot_control_desk(NodusHeadlessGraph* house) {
+    int boards{};
+    for (auto& [_,board]:socketed_boards) if (!board.controls.empty()) board.desk_pin=1+boards++;
+    if (!boards) return;
+    const std::string id="nodus.studio.control_desk";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id,boards] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_control_desk(id,boards),
+                                                      [](ITool* tool){delete tool;});
+        }}))
+        throw std::runtime_error("Cannot register the control desk");
+    control_desk_table_=add_table(house,"Control desk");
+    if (control_desk_table_<0 || nodus_headless_bind_plugin_tool(house,control_desk_table_,id.c_str())<0)
+        throw std::runtime_error("Cannot seat the control desk");
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    const auto port=nodus_headless_declare_canvas_port(house,"board_controls",1,1);
+    const GP_CanvasEdgeDesc ends{boundary,port,control_desk_table_,board_port(0,0)};
+    const auto edge=boundary<0||port<0?-1:nodus_headless_add_edge(house,&ends,0);
+    const NodusHeadlessFifoConfig orders{int32_t(sizeof(studio::machines::BoardControlOrder)),256,0,-1,2,0,0};
+    if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&orders))
+        throw std::runtime_error("Cannot wire the control desk");
+    const NodusHeadlessFifoConfig controls{int32_t(sizeof(studio::machines::BoardControl)),32,0,-1,2,0,0};
+    char error[256]{};
+    for (const auto& [identity,board]:socketed_boards) {
+        if (board.desk_pin<0) continue;
+        const int row=int(board.gates().size())-1;   // the controls are the last gate
+        if (nodus_headless_connect_across(house,control_desk_table_,board_port(0,board.desk_pin),board.graph,
+                board.table,board_port(row,0),("controls_"+identity).c_str(),&controls,error,sizeof(error))<0)
+            throw std::runtime_error(identity+": cannot wire its controls: "+error);
+    }
+}
+
+bool MapMachine::send_board_control(const SocketedBoard& board,const char* field,int index,int op,double value,
+                                     double lo,double hi) {
+    if (board.desk_pin<0 || !house_canvas) return false;
+    studio::machines::BoardControlOrder order{board.desk_pin-1,{}};
+    std::strncpy(order.control.field.data(),field,order.control.field.size()-1);
+    order.control.index=index;
+    order.control.op=op;
+    order.control.value=value;
+    order.control.lo=lo;
+    order.control.hi=hi;
+    return nodus_headless_canvas_port_publish(house_canvas,"board_controls",&order,sizeof(order))!=0;
+}
+
 void MapMachine::boot_edit_asker(NodusHeadlessGraph* house) {
     const auto found=socketed_boards.find(edit_clearance_board);
     if (found==socketed_boards.end() || !found->second.cabled) return;
@@ -7551,12 +7598,21 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         // the house clock boots (boot_room_timing).
         if (identity!=edit_clearance_board && !board.field("dt").empty())
             board.timing_card=fit_timing_card(identity,graph,board.table,folder,"dt");
-        if (!board.timing_card.empty() || !board.work_gate.empty()) {
-            std::vector<std::string> gates;
-            for (const auto* gate:{&board.timing_card,&board.work_gate}) if (!gate->empty()) gates.push_back(*gate);
+        // Its controls, the last gate: the hand on its knobs and the supply on its inlets arrive on a wire.
+        if (!board.cabled && identity!=edit_clearance_board) {
+            const auto id="nodus.studio.board_controls."+identity;
+            auto& registry=tool_registry_global();
+            registry.unregister_tool(id);
+            if (!registry.register_tool({id,id,ToolCaps::None,{},[id] {
+                    return ToolRegistry::Factory::result_type(studio::machines::make_board_controls(id),
+                                                              [](ITool* tool){delete tool;});
+                }}))
+                throw std::runtime_error(identity+": cannot register its controls");
+            board.controls=id;
+        }
+        if (const auto gates=board.gates(); !gates.empty())
             if (!nodus::machine::bind_machine_socket_gated(graph,board.table,board.design,{},gates,&error))
                 throw std::runtime_error(identity+": "+error);
-        }
         if (identity==edit_clearance_board || self_powered_socket(board.design.machine)) continue;
         for (const auto* field : {"dt","level","mode","reset","output_v"})
             if (board.field(field).empty()) throw std::runtime_error(identity + ": missing board field " + field);
@@ -7633,9 +7689,9 @@ void MapMachine::refresh_socketed_boards() {
                 mount_edit_card(board,product ? product->receipt : std::filesystem::path{});
             else {
                 const auto receipt=product ? product->receipt.string() : std::string{};
-                // The board's gates (its timing card, a structural work gate) stay first as chips come and go.
-                std::vector<std::string> gates;
-                for (const auto* gate:{&board.timing_card,&board.work_gate}) if (!gate->empty()) gates.push_back(*gate);
+                // The board's gates (its timing card, a structural work gate, its controls) stay first as chips
+                // come and go.
+                const auto gates=board.gates();
                 char chip[1024]{};
                 if (!receipt.empty() && !gp_turing_product_loaded_tool(receipt.c_str(),chip,sizeof(chip)))
                     throw std::runtime_error(identity+": no adopted chip for "+receipt);
@@ -7646,14 +7702,20 @@ void MapMachine::refresh_socketed_boards() {
             board.active_chip = active;
         }
         if (active && identity!=edit_clearance_board) {
+            // DEFECT: the supply is read off the house power machines' states here and sent to the board's inlets
+            // as controls; the power machines should send it on wires to the boards' inlets themselves.
+            const auto send=[&](std::size_t k,const char* field,double volts) {
+                if (board.inlets_sent[k]==volts) return;
+                if (send_board_control(board,field,0,studio::machines::BoardControl::fill,volts))
+                    board.inlets_sent[k]=volts;
+            };
             if (house_power_) {
-                std::ranges::fill(board.field("mains_inlet_v"),mains);
-                const auto line=board.design.machine=="dimmer-pack" && !studio_lights?
-                    house_power_->volts_at("studio-lighting"):mains;
-                std::ranges::fill(board.field("line_v"),line);
+                send(0,"mains_inlet_v",mains);
+                send(1,"line_v",board.design.machine=="dimmer-pack" && !studio_lights?
+                    house_power_->volts_at("studio-lighting"):mains);
             }
-            if (supply) std::ranges::fill(board.field("analog_supply_v"),supply->secondary_v);
-        }
+            if (supply) send(2,"analog_supply_v",supply->secondary_v);
+        } else board.inlets_sent={NAN,NAN,NAN};
     }
 }
 
@@ -7724,20 +7786,15 @@ bool MapMachine::dimmer_control(std::string_view owner,std::string_view pin,int 
     const auto parsed = std::from_chars(pin.data()+3,end,channel);
     if (parsed.ec != std::errc{} || parsed.ptr != end || !channel || channel > board.design.frame) return false;
     const auto control = pin.substr(split+1);
-    if (control == "level" && steps) {
-        auto& level = board.field("level")[channel-1];
-        level = std::clamp(level+.05*steps,0.,1.);
-    } else if (control == "mode") {
-        auto& mode = board.field("mode")[channel-1];
-        mode = steps ? std::clamp(mode+steps,0.,2.) : std::fmod(mode+1.,3.);
-    } else if (control == "breaker_reset" && !steps) {
-        // A pulse: the pack reads it on the house's next tick, then it is cleared.
-        auto& reset = board.field("reset")[channel-1];
-        reset = 1.;
-        pulses.push_back(&reset);
-        return true;
-    } else return false;
-    return true;
+    using Control=studio::machines::BoardControl;
+    const int i=int(channel-1);
+    if (control == "level" && steps) return send_board_control(board,"level",i,Control::add,.05*steps,0.,1.);
+    if (control == "mode")
+        return steps ? send_board_control(board,"mode",i,Control::add,steps,0.,2.)
+                     : send_board_control(board,"mode",i,Control::cycle,1.,0.,3.);
+    // A pulse: the pack reads it on its next turn, then its controls clear it.
+    if (control == "breaker_reset" && !steps) return send_board_control(board,"reset",i,Control::pulse,1.);
+    return false;
 }
 
 std::optional<double> MapMachine::dimmer_voltage(std::string_view identity,std::size_t channel) const {
@@ -9447,6 +9504,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         BlueprintMachine::wire_map_console(house,walk_endpoint,compute_endpoint,matrix_endpoint,*video_matrix_);
     boot_ground(house);
     boot_edit_asker(house);
+    boot_control_desk(house);
     reset();
     if (!blueprint_machine) seed_occupants();
 }
@@ -10957,7 +11015,6 @@ void MapMachine::frame(double dt) {
     feed_edit();
     feed_avatar(dt);
     if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
-    for (auto* pulse : std::exchange(pulses,{})) *pulse = 0.;
     receive_walk();
     receive_player();
     receive_inventory();
