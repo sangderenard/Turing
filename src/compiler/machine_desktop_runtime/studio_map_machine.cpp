@@ -668,6 +668,8 @@ public:
             }
             if (control[7]!=0.) player_(control,context.dt);
         }
+        // The doors and curtains move in the walker's own tick, by the time it is given.
+        if (context.dt>0.) world->move_doors(context.dt);
         {
             AiMotion motion{};
             const auto* ports=context.row_ports;

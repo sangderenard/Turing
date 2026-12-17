@@ -158,6 +158,8 @@ struct WalkWorld : WalkActor {
     std::vector<Collider> colliders;
     std::vector<double> geometry_override;
     std::uint64_t geometry_override_revision{};
+    // Counts the doors' and curtains' moves, so a reader sees that they moved without being told by the mover.
+    std::uint64_t motion_revision{};
     std::vector<Support> surfaces;
     std::map<std::string, std::size_t> physics_in, physics_out;
     std::vector<double> inputs, outputs;
@@ -374,6 +376,7 @@ struct Scene {
     void use();                     // posted; the door, if any, is used in the next frame tick
     const Door* use_and_wait();     // verification: post, run one frame, return the used door
     bool move_doors(double dt);
+    std::uint64_t seen_motion_revision{};
     void walk(double dt, double forward, double strafe, bool sprint, bool jump,
               WalkStance stance = WalkStance::standing);
     void stop();

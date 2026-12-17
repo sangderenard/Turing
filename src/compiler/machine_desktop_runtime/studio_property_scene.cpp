@@ -1708,7 +1708,12 @@ const Door* Scene::use_and_wait() {
 }
 
 bool Scene::move_doors(double dt) {
-    bool moved = send({WalkOperation::doors, {dt}}) != 0;
+    // Walk / Collide moves the doors and curtains in its own tick. Until the house runs on its own clock the shell
+    // still steps it here, once a frame; with the walker lost, the shell's local walker moves them itself.
+    if (local_walk) local_walk->move_doors(dt);
+    else if (map_machine) map_machine->frame(dt);
+    bool moved = walking().motion_revision != seen_motion_revision;
+    seen_motion_revision = walking().motion_revision;
     const auto& curtains = walking().curtains;
     for (std::size_t i=0; i<curtain_meshes.size(); ++i) {
         auto& mesh = curtain_meshes[i];
@@ -6420,6 +6425,7 @@ bool WalkWorld::move_doors(double dt) {
         curtain.step(dt);
         dirty = curtain.sample() != before || dirty;
     }
+    if (dirty) ++motion_revision;
     return dirty;
 }
 
