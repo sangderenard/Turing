@@ -1,7 +1,7 @@
 const byId = id => document.getElementById(id);
 const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
 let selected = null, nextOffset = null, listGeneration = 0, detailGeneration = 0;
-let pendingSubmission = null, sending = false;
+let pendingSubmission = null, sending = false, submissionGeneration = 0;
 const params = new URLSearchParams(location.search);
 const source = params.get("source");
 const sourcePath = source && source.startsWith("/") && !/[?#\r\n]/.test(source) ? source.slice(0, 2000) : location.pathname;
@@ -181,21 +181,26 @@ byId("create-form").onsubmit = async event => {
     diagnostics: byId("attach-details").checked ? { url: sourcePath, ua: navigator.userAgent } : {} };
   const fingerprint = JSON.stringify(content);
   if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) pendingSubmission = { fingerprint, key: crypto.randomUUID().replaceAll("-", "") };
+  // Retire older refreshes before they can change the selection during this POST.
+  const submission = ++submissionGeneration;
   const detailAtSubmit = detailGeneration;
+  let result;
   sending = true;
   for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
   byId("create-status").textContent = "Sending…";
   try {
-    const result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
+    result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
     consumeNewFlag();
-    await load();
-    // A later ticket selection may already contain an unsaved note.
-    if (detailGeneration === detailAtSubmit) await show(result.id);
-    status(`Ticket ${result.id} submitted.`);
-  } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; }
+  } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
   finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
+  // A new report can start while the submitted ticket is still loading.
+  await load();
+  if (submission !== submissionGeneration) return;
+  // A later ticket selection may already contain an unsaved note.
+  if (detailGeneration === detailAtSubmit) await show(result.id);
+  if (submission === submissionGeneration) status(`Ticket ${result.id} submitted.`);
 };
 // Sign in brings the visitor back here with ?new=1, source and id intact (login.js reads ?next=),
 // so a report started from the site header is not lost behind the sign-in page.
