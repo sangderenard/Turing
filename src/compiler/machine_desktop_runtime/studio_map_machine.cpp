@@ -253,8 +253,9 @@ using PlayerControl = MapMachine::PlayerControl;
 using signals::MouseHand;
 using signals::merge_control;
 using signals::player_sprint, signals::player_jump, signals::player_crouch, signals::player_bend;
-using machines::joystick_reader_tool, machines::game_controller_tool, machines::joystick_schema;
-constexpr char mouse_hand_port[]="mouse_hand";
+using machines::sdl_input_tool, machines::joystick_reader_tool, machines::game_controller_tool, machines::joystick_schema;
+// The house's one boundary port for devices: the system-call bridge puts the SDL dump here.
+constexpr char sdl_dump_port[]="sdl_dump";
 
 static_assert(sizeof(AiMotion)==6*sizeof(int64_t));
 
@@ -5253,6 +5254,7 @@ MapMachine::~MapMachine() {
     for (const auto& tool:tone_tools) tool_registry_global().unregister_tool(tool);
     if (ai_walk_registered) tool_registry_global().unregister_tool(ai_motion_tool);
     if (ai_receiver_registered) tool_registry_global().unregister_tool(ai_receiver_tool);
+    if (sdl_input_registered) tool_registry_global().unregister_tool(sdl_input_tool);
     if (joystick_registered) tool_registry_global().unregister_tool(joystick_reader_tool);
     if (game_controller_registered) tool_registry_global().unregister_tool(game_controller_tool);
     unmount_edit_card();
@@ -9295,12 +9297,14 @@ void MapMachine::wire_player_controls(int walk_table,int walk_row) {
     const auto factory=[](auto make) {
         return [make] { return ToolRegistry::Factory::result_type(make(),[](ITool* tool) { delete tool; }); };
     };
+    sdl_input_registered=tool_registry_global().register_tool(
+        {sdl_input_tool,"SDL Input",ToolCaps::None,{},factory(machines::make_sdl_input)});
     joystick_registered=tool_registry_global().register_tool(
         {joystick_reader_tool,"Joystick Reader",ToolCaps::None,{},factory(machines::make_joystick_reader)});
     game_controller_registered=tool_registry_global().register_tool(
         {game_controller_tool,"Game I/O controllers",ToolCaps::None,{},factory(machines::make_game_controller)});
-    if (!joystick_registered || !game_controller_registered)
-        throw std::runtime_error("Cannot register the Joystick Reader and Game I/O controller chips");
+    if (!sdl_input_registered || !joystick_registered || !game_controller_registered)
+        throw std::runtime_error("Cannot register the SDL Input, Joystick Reader and Game I/O controller chips");
     const auto reader_table=add_table(canvas,joystick_reader_board);
     if (reader_table<0 || !nodus_headless_set_module_class(canvas,reader_table,joystick_schema))
         throw std::runtime_error("Cannot install the placed Joystick Reader board");
@@ -9310,11 +9314,26 @@ void MapMachine::wire_player_controls(int walk_table,int walk_row) {
     const auto controller_row=io_table<0?-1:nodus_headless_bind_plugin_tool(canvas,io_table,game_controller_tool);
     if (reader_row<0 || controller_row<0)
         throw std::runtime_error("Cannot mount the Joystick Reader and Game I/O controller chips");
-    wire_control_input(canvas,io_table,controller_row,0,mouse_hand_port,sizeof(MouseHand));
-    resident_wire(canvas,{reader_table,board_port(reader_row,0),io_table,board_port(controller_row,1)},
+    // SDL Input: its own table, Free, so it runs whenever a dump reaches it. Its one input is the boundary port; its
+    // four wires go to whatever plugs into them.
+    const auto sdl_table=add_table(canvas,"SDL Input");
+    const auto sdl_row=sdl_table<0?-1:nodus_headless_bind_plugin_tool(canvas,sdl_table,sdl_input_tool);
+    if (sdl_row<0) throw std::runtime_error("Cannot mount the SDL Input node");
+    wire_control_input(canvas,sdl_table,sdl_row,0,sdl_dump_port,sizeof(signals::SdlDump));
+    resident_wire(canvas,{sdl_table,board_port(sdl_row,1),io_table,board_port(controller_row,0)},
+                  sizeof(signals::KeySet));
+    resident_wire(canvas,{sdl_table,board_port(sdl_row,2),io_table,board_port(controller_row,1)},
+                  sizeof(signals::MouseHand));
+    resident_wire(canvas,{sdl_table,board_port(sdl_row,3),reader_table,board_port(reader_row,0)},
+                  sizeof(signals::PadState));
+    resident_wire(canvas,{sdl_table,board_port(sdl_row,4),reader_table,board_port(reader_row,1)},
+                  sizeof(signals::PadState));
+    resident_wire(canvas,{reader_table,board_port(reader_row,2),io_table,board_port(controller_row,2)},
                   sizeof(PlayerControl));
-    resident_wire(canvas,{io_table,board_port(controller_row,2),walk_table,board_port(walk_row,6)},
+    resident_wire(canvas,{io_table,board_port(controller_row,3),walk_table,board_port(walk_row,6)},
                   sizeof(PlayerControl));
+    if (!nodus_headless_set_module_exec_mode(canvas,sdl_table,3))
+        throw std::runtime_error("Cannot run the SDL Input table Free");
     uint64_t count{};
     const char* type{};
     joystick_select=static_cast<int64_t*>(nodus_headless_module_object_field(canvas,reader_table,"select",&count,&type));
@@ -9375,10 +9394,8 @@ void MapMachine::receive_player() {
     }
 }
 
-bool MapMachine::hand_mouse(double dx,double dy,bool play) {
-    if (!player_wired) return false;
-    const MouseHand hand{dx,dy,play?1.:0.};
-    return nodus_headless_canvas_port_publish(canvas,mouse_hand_port,&hand,sizeof(hand));
+bool MapMachine::sdl_dump(const signals::SdlDump& dump) {
+    return player_wired && nodus_headless_canvas_port_publish(canvas,sdl_dump_port,&dump,sizeof(dump));
 }
 
 bool MapMachine::joystick_control(std::string_view action,int steps) {

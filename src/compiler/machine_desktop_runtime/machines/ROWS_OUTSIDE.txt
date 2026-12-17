@@ -3,6 +3,7 @@
 # listed here that has left: the list only shrinks. A row moves into machines/ once it reads only its pins, its table
 # and its system calls.
 #
+# Every row listed here is DEFECTIVE: it reaches beyond its own wires, which a KPN node never does.
 # In the house these are machines with outdated, unsupported firmware: the packager marks every machine whose chip
 # runs one of these tools as faulted (machine_studio_property_target.py). A tool id ending in "." names its family.
 InventoryTool                               tools=nodus.studio.inventory  uses the scene's mount type and a revision string shared with the shell

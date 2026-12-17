@@ -416,7 +416,8 @@ public:
     // The Game I/O controller chip and the Joystick Reader move the player inside the house tick.
     bool player_on_machines() const { return player_wired; }
     // The two things only the window's main thread can read: mouse motion and whether the game holds the cursor.
-    bool hand_mouse(double dx, double dy, bool play);
+    // The system-call bridge's SDL dump onto the house's boundary port; false while the port is full.
+    bool sdl_dump(const signals::SdlDump& dump);
     std::optional<double> phong_position(std::string_view action) const;
     bool has_hdr() const;
     HdrOutput run_hdr(const std::vector<float>& samples, int width, int height, double ev,
@@ -806,7 +807,7 @@ private:
     } resident_rack;
     std::string walk_board, walk_tool, walk_ai_board, walk_ai_receiver_board;
     std::string joystick_reader_board, joystick_game_io_board;
-    bool joystick_registered{}, game_controller_registered{}, player_wired{};
+    bool sdl_input_registered{}, joystick_registered{}, game_controller_registered{}, player_wired{};
     int game_io_table{-1};
     int64_t* joystick_select{};
     // Walk / Collide's player input, applied in its tick; what the main thread does with it after the tick.

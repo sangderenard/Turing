@@ -13613,7 +13613,16 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         return std::abs(value)<.12?0.:value;
     };
     bool pad_respawn = false;
-    // Mouse motion for the Game I/O, handed over once a frame; only this thread may read the mouse.
+    // Mouse motion for the SDL dump, collected from this thread's events between dumps.
+    static_assert(SDL_SCANCODE_A==signals::key_a && SDL_SCANCODE_C==signals::key_c && SDL_SCANCODE_D==signals::key_d &&
+                  SDL_SCANCODE_S==signals::key_s && SDL_SCANCODE_W==signals::key_w &&
+                  SDL_SCANCODE_SPACE==signals::key_space && SDL_SCANCODE_LCTRL==signals::key_lctrl &&
+                  SDL_SCANCODE_LSHIFT==signals::key_lshift && SDL_SCANCODE_RCTRL==signals::key_rctrl &&
+                  SDL_SCANCODE_RSHIFT==signals::key_rshift);
+    static_assert(SDL_GAMEPAD_AXIS_LEFTX+1==signals::pad_left_x && SDL_GAMEPAD_AXIS_LEFTY+1==signals::pad_left_y &&
+                  SDL_GAMEPAD_AXIS_RIGHTX+1==signals::pad_right_x && SDL_GAMEPAD_AXIS_RIGHTY+1==signals::pad_right_y &&
+                  SDL_GAMEPAD_BUTTON_SOUTH==signals::pad_button_south &&
+                  SDL_GAMEPAD_BUTTON_LEFT_STICK==signals::pad_button_left_stick);
     double hand_dx{}, hand_dy{};
     const auto machines_move=[&] {
         return scene.map_machine && scene.map_machine->player_on_machines() && !scene.using_walk_recovery();
@@ -14218,7 +14227,27 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         const auto buttons=SDL_GetMouseState(nullptr,nullptr);
         if (pending > 0.) {
             // The Game I/O reads the keyboard and the Joystick Reader the pads in this frame's house tick.
-            if (machines_move() && scene.map_machine->hand_mouse(hand_dx,hand_dy,captured)) hand_dx=hand_dy=0.;
+            if (machines_move()) {
+                // The system-call bridge: one SDL dump a frame onto the house's boundary port, the devices as SDL
+                // reports them. The house's SDL Input node takes it apart; no machine reads SDL.
+                signals::SdlDump dump{};
+                int key_count=0;
+                const bool* held=SDL_GetKeyboardState(&key_count);
+                for (int code=0;held && code<std::min(key_count,512);++code)
+                    if (held[code]) dump.keys[std::size_t(code>>6)]|=uint64_t(1)<<(code&63);
+                dump.mouse={hand_dx,hand_dy,captured?1.:0.};
+                for (std::size_t i=0;i<pads.size();++i) if (auto* pad=pads[i]) {
+                    auto& state=dump.pads[i];
+                    state[0]=1.;
+                    for (int axis_index=0;axis_index<6;++axis_index)
+                        state[std::size_t(1+axis_index)]=SDL_GetGamepadAxis(pad,SDL_GamepadAxis(axis_index))/32768.;
+                    int64_t buttons{};
+                    for (int button=0;button<SDL_GAMEPAD_BUTTON_COUNT && button<53;++button)
+                        if (SDL_GetGamepadButton(pad,SDL_GamepadButton(button))) buttons|=int64_t(1)<<button;
+                    state[7]=double(buttons);
+                }
+                if (scene.map_machine->sdl_dump(dump)) hand_dx=hand_dy=0.;
+            }
             dirty = scene.move_doors(dt) || dirty;
             dirty = scene.step_weather(dt) || dirty;
             dirty = scene.step_house_power(dt) || dirty;

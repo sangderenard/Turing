@@ -6,7 +6,7 @@ find_package(OpenGL REQUIRED)
 # header refuses to open, so a machine can only read its pins, its own table and the system calls it drives.
 add_library(studio_machines OBJECT machines/game_io_rows.cpp)
 target_compile_definitions(studio_machines PRIVATE STUDIO_MACHINE_ROW=1 NODUS_HEADLESS_BUILD=1 NOMINMAX)
-target_link_libraries(studio_machines PRIVATE canvas_tables_static nodus_runtime SDL3::SDL3)
+target_link_libraries(studio_machines PRIVATE canvas_tables_static nodus_runtime)
 target_compile_features(studio_machines PRIVATE cxx_std_20)
 target_include_directories(studio_machines PRIVATE "${CMAKE_SOURCE_DIR}/module_library/source/tools")
 

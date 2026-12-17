@@ -52,6 +52,16 @@ function(studio_check_machine_rows shell_sources)
       message(FATAL_ERROR "Machine row ${name} is no longer outside machines/: remove it from machines/ROWS_OUTSIDE.txt.")
     endif()
   endforeach()
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${shell_sources}
+  # A node reads only its pins: no machine code touches SDL. Devices reach the house only as the SDL dump on its
+  # boundary port, taken apart by the SDL Input node; video leaves the house on a wire.
+  file(GLOB machine_sources "${studio_machines_dir}/*.cpp" "${studio_machines_dir}/*.h")
+  foreach(source IN LISTS machine_sources)
+    file(STRINGS "${source}" reaches REGEX "#[ \t]*include[ \t]*[<\"]SDL|SDL_[A-Za-z]+[ \t]*\\(")
+    if(reaches)
+      message(FATAL_ERROR "Defective machine: ${source} reads SDL. A node reads only its pins; devices arrive as the "
+                          "SDL dump on the house's boundary port, through the SDL Input node.")
+    endif()
+  endforeach()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${shell_sources} ${machine_sources}
                "${studio_machines_dir}/ROWS_OUTSIDE.txt")
 endfunction()

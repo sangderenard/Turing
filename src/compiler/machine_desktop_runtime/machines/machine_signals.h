@@ -2,13 +2,33 @@
 // The signal formats that travel on the house's wires: what a machine's pin carries. Machines and the shell's
 // canvas ports both speak these; nothing here holds state or reaches any object.
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace studio::signals {
 // A player control frame: forward, strafe, look x/y in mouse counts, look x/y in radians, action flags, present.
 using PlayerControl = std::array<double,8>;
-// What the window's main thread hands the Game I/O: mouse motion x/y and whether the game holds the cursor.
+// Mouse motion x/y since the last dump, and whether the game holds the cursor.
 using MouseHand = std::array<double,3>;
+// Keys held: one bit per SDL scancode, 0..511.
+using KeySet = std::array<uint64_t,8>;
+// One gamepad: present, left x, left y, right x, right y, left trigger, right trigger, buttons held (one bit each).
+using PadState = std::array<double,8>;
+// The SDL dump: what the system-call bridge puts on the house's boundary port once a frame, the devices as SDL
+// reports them. The SDL Input node takes it apart onto its wires; no machine reads SDL.
+struct SdlDump {
+    KeySet keys{};
+    MouseHand mouse{};
+    std::array<PadState,2> pads{};
+};
+inline bool key_held(const KeySet& keys, int code) {
+    return code>=0 && code<512 && ((keys[std::size_t(code>>6)]>>(code&63))&1u);
+}
+// SDL's scancode and gamepad numbering as the dump carries it (the bridge checks these against SDL).
+inline constexpr int key_a=4, key_c=6, key_d=7, key_s=22, key_w=26, key_space=44,
+                     key_lctrl=224, key_lshift=225, key_rctrl=228, key_rshift=229;
+inline constexpr int pad_left_x=1, pad_left_y=2, pad_right_x=3, pad_right_y=4;   // index in PadState
+inline constexpr int pad_button_south=0, pad_button_left_stick=7;
 // Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
 inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8;
 
