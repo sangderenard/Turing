@@ -13,6 +13,7 @@
 #include "machines/card_asker.h"
 #include "machines/board_controls.h"
 #include "machines/generator_link.h"
+#include "machines/field_mail.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -5924,23 +5925,47 @@ void MapMachine::stock_command(std::string_view request, Reply then) {
 // The Server's request slots are mailboxes: every pending order is a "ticket\tbody" line, the server row
 // handles all of them in its run and answers each on its reply slot. Nothing waits and nothing steps.
 void MapMachine::post_server(const char* slot, std::string body, Reply then) {
-    auto box = panel_order.field(slot);
-    const auto used = static_cast<std::size_t>(std::find(box.begin(),box.end(),0)-box.begin());
+    // The line goes to the server's mail slot; a full mailbox comes back as a refusal with its ticket.
     const auto line = std::to_string(++server_ticket) + '\t' + body + '\n';
-    if (used + line.size() >= box.size()) {
+    if (line.size() >= studio::machines::FieldMail{}.text.size() ||
+        !mail_panel(studio::machines::FieldMail::append_text,slot,line,0,server_ticket)) {
         if (then) then("The Fabricator Server is busy");
         return;
     }
-    std::copy(line.begin(),line.end(),box.begin()+static_cast<std::ptrdiff_t>(used));
     server_replies.emplace(server_ticket,std::move(then));
 }
 
+bool MapMachine::mail_panel(int op,const char* field,std::string_view text,int64_t i,std::uint64_t tag) {
+    if (!panel_order.graph || panel_order.mail_row<0) return false;
+    studio::machines::FieldMail mail{};
+    std::strncpy(mail.field.data(),field,mail.field.size()-1);
+    mail.op=op;
+    mail.tag=tag;
+    mail.i=i;
+    if (text.size()>=mail.text.size()) return false;
+    mail.length=std::uint32_t(text.size());
+    std::memcpy(mail.text.data(),text.data(),text.size());
+    return nodus_headless_canvas_port_publish(panel_order.graph,"server_mail",&mail,sizeof(mail))!=0;
+}
+
 void MapMachine::receive_server() {
-    if (!panel_order.graph || server_replies.empty()) return;
+    if (!panel_order.graph || panel_order.mail_row<0) return;
+    std::map<std::string,std::string> drained;
+    studio::machines::FieldReport report{};
+    size_t bytes{};
+    while (nodus_headless_canvas_port_consume(panel_order.graph,"server_reports",&report,sizeof(report),&bytes)) {
+        if (bytes!=sizeof(report)) continue;
+        report.field.back()=0;
+        if (report.kind==studio::machines::FieldReport::refused) {
+            if (const auto reply=server_replies.find(report.tag); reply!=server_replies.end()) {
+                auto then=std::move(reply->second);
+                server_replies.erase(reply);
+                if (then) then("The Fabricator Server is busy");
+            }
+        } else drained[report.field.data()].append(report.text.data(),std::min<std::size_t>(report.length,report.text.size()));
+    }
     for (const char* slot : {"reply","stock_reply"}) {
-        auto box = panel_order.field(slot);
-        std::istringstream lines(panel_order.text(slot));
-        std::fill(box.begin(),box.end(),0);
+        std::istringstream lines(drained[slot]);
         for (std::string line; std::getline(lines,line);) {
             const auto tab = line.find('\t');
             if (tab == std::string::npos) continue;
@@ -6523,20 +6548,21 @@ std::string MapMachine::inventory_class(std::size_t items) const {
 }
 
 std::optional<MapMachine::FabricatorPickup> MapMachine::next_fabricator_pickup() const {
-    if (!panel_order.offered || *panel_order.offered <= *panel_order.pickup_after) return {};
+    if (!panel_order.offered || *panel_order.offered <= panel_order.pickup_after_value()) return {};
     return FabricatorPickup{*panel_order.offered,panel_order.text("offer_identity"),panel_order.text("offer_name"),
                             panel_order.text("offer_revision")};
 }
 
 void MapMachine::register_fabricator_pickup(const FabricatorPickup& pickup, std::size_t index) {
     if (inventory_table < 0 || index != inventory_items || !panel_order.offered ||
-        pickup.number != *panel_order.offered || pickup.number <= *panel_order.pickup_after)
+        pickup.number != *panel_order.offered || pickup.number <= panel_order.pickup_after_value())
         throw std::runtime_error("Invalid Fabricator workpiece offer");
     const auto [registration,inserted] = live_pickups.emplace(index,pickup.number);
     if (!inserted) throw std::runtime_error("The Fabricator workpiece is already registered");
     try { append_inventory_pickup(index,pickup.revision); }
     catch (...) { live_pickups.erase(registration); throw; }
-    *panel_order.pickup_after = pickup.number;
+    mail_panel(studio::machines::FieldMail::set_i64,"pickup_after",{},pickup.number);
+    panel_order.pickup_sent = pickup.number;
 }
 
 std::optional<MapMachine::PrintPickup> MapMachine::next_print_pickup() const {
@@ -7038,10 +7064,11 @@ void MapMachine::register_restored_workpiece(std::size_t index,std::string revis
 
 void MapMachine::reattach_restored_fabricator_pickup(const FabricatorPickup& pickup,std::size_t index) {
     if (index>=inventory_items || !panel_order.offered || pickup.number!=*panel_order.offered ||
-        pickup.number<=*panel_order.pickup_after || inventory_revisions->at(index)!=pickup.revision)
+        pickup.number<=panel_order.pickup_after_value() || inventory_revisions->at(index)!=pickup.revision)
         throw std::runtime_error("Rebuilt property received a different Fabricator workpiece");
     if (fabrication_output_ready(index)) live_pickups.insert_or_assign(index,pickup.number);
-    *panel_order.pickup_after=pickup.number;
+    mail_panel(studio::machines::FieldMail::set_i64,"pickup_after",{},pickup.number);
+    panel_order.pickup_sent=pickup.number;
 }
 
 void MapMachine::restore_saved_card_slot(std::size_t item) {
@@ -7080,25 +7107,28 @@ int MapMachine::collect_fabricator_output(std::size_t index) {
     }
     const auto live = live_pickups.find(index);
     if (live == live_pickups.end()) return inventory_request(4,static_cast<int64_t>(index));
-    const auto revision = panel_order.field("pickup_revision");
     const auto& key = inventory_revisions->at(index);
-    if (key.size() >= revision.size()) throw std::runtime_error("Fabricator pickup revision does not fit its card");
+    if (key.size() >= panel_order.field("pickup_revision").size())
+        throw std::runtime_error("Fabricator pickup revision does not fit its card");
     // The server row takes the workpiece in its next run and reports it on `taken`; the take slot holds one.
-    return collect_inventory_pickup(index,[this,revision,key,take=live->second](auto done) {
-        if (*panel_order.take) return done(false);
-        std::fill(revision.begin(),revision.end(),0);
-        std::copy(key.begin(),key.end(),revision.begin());
-        *panel_order.take = take;
+    return collect_inventory_pickup(index,[this,key,take=live->second](auto done) {
+        if (*panel_order.take || live_take.done) return done(false);
+        // The revision and the take go to the server's mail slot; the server takes the workpiece in its next run.
+        if (!mail_panel(studio::machines::FieldMail::set_text,"pickup_revision",key) ||
+            !mail_panel(studio::machines::FieldMail::set_i64,"take",{},take)) return done(false);
         live_take = {take,std::move(done)};
     });
 }
 
 void MapMachine::receive_live_take() {
-    if (!live_take.done || *panel_order.take) return;   // still in the slot: not yet run
+    if (!live_take.done) return;
+    // The take is in the slot once its mail has arrived, and done once the server has cleared it.
+    if (*panel_order.take == live_take.take) live_take.seen = true;
+    const bool taken = *panel_order.taken == live_take.take;
+    if (!taken && (!live_take.seen || *panel_order.take) && ++live_take.waited < 1200) return;
     auto done = std::move(live_take.done);
-    const auto take = live_take.take;
     live_take = {};
-    done(*panel_order.taken == take);
+    done(taken);
 }
 
 int MapMachine::collect_inventory_pickup(std::size_t index, Accept accept) {
@@ -8892,6 +8922,32 @@ void MapMachine::boot_panel_order(NodusHeadlessGraph* house, const std::filesyst
         panel_order.graph,panel_order.table,"circuit_request",&count,&storage);
     if (circuit && count == 1 && storage && std::string_view(storage) == "uint8")
         panel_order.circuit_request = static_cast<uint8_t*>(circuit);
+    // Its mail slot, a row after the server: the shell's posts and pickup marks arrive on a wire into its fields,
+    // and the reply mailboxes leave on another.
+    {
+        const auto id="nodus.studio.fabricator.mail";
+        auto& registry=tool_registry_global();
+        registry.unregister_tool(id);
+        if (!registry.register_tool({id,id,ToolCaps::None,{},[id] {
+                return ToolRegistry::Factory::result_type(
+                    studio::machines::make_field_mail(id,{"reply","stock_reply"}),[](ITool* tool){delete tool;});
+            }}) ||
+            (panel_order.mail_row=nodus_headless_bind_plugin_tool(panel_order.graph,panel_order.table,id))<0)
+            throw std::runtime_error("Cannot fit the Fabricator's mail slot");
+        auto* g=panel_order.graph;
+        const auto boundary=nodus_headless_canvas_root_module(g);
+        const auto mail=nodus_headless_declare_canvas_port(g,"server_mail",1,1);
+        const auto reports=nodus_headless_declare_canvas_port(g,"server_reports",0,1);
+        const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes) {
+            const auto edge=nodus_headless_add_edge(g,&ends,0);
+            const NodusHeadlessFifoConfig fifo{int32_t(bytes),32,0,-1,2,0,0};
+            return edge>=0 && nodus_headless_configure_edge_fifo(g,edge,&fifo);
+        };
+        if (boundary<0 || mail<0 || reports<0 ||
+            !wire({boundary,mail,panel_order.table,board_port(panel_order.mail_row,0)},sizeof(studio::machines::FieldMail)) ||
+            !wire({panel_order.table,board_port(panel_order.mail_row,1),boundary,reports},sizeof(studio::machines::FieldReport)))
+            throw std::runtime_error("Cannot wire the Fabricator's mail slot");
+    }
     if (panel_order.offered) {
         panel_order.pickup_after = pickup_field("pickup_after");
         panel_order.take = pickup_field("take");

@@ -756,6 +756,9 @@ private:
         bool sheets{};
         bool fitted_pcbs{};
         bool fitted_harnesses{};
+        int mail_row{-1};              // its mail slot: posts and pickup marks in, the reply mailboxes out
+        int64_t pickup_sent{};         // the newest pickup mark mailed to it
+        int64_t pickup_after_value() const { return std::max(pickup_after?*pickup_after:0,pickup_sent); }
         bool stock{};
         uint8_t* circuit_request{};
         std::span<char> field(const char* name) const;
@@ -1049,7 +1052,8 @@ private:
     void append_inventory_pickup(std::size_t index, std::string revision);
     using Accept = std::function<void(std::function<void(bool)>)>;
     int collect_inventory_pickup(std::size_t index, Accept accept);
-    struct { int64_t take{}; std::function<void(bool)> done; } live_take;
+    struct { int64_t take{}; std::function<void(bool)> done; bool seen{}; int waited{}; } live_take;
+    bool mail_panel(int op,const char* field,std::string_view text={},int64_t i=0,std::uint64_t tag=0);
     void receive_live_take();
     std::map<std::size_t,std::string> office_parcels;
     // Inventory orders go down an edge; the board consumes all of them each run
