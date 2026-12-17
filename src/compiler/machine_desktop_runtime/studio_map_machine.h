@@ -669,7 +669,8 @@ private:
         std::size_t selected() const;
         std::size_t slot(std::string_view name) const;
         double count(const char* field, std::size_t job) const;
-        void load_job(std::size_t job) const;
+        void load_job(std::size_t job) const;   // at boot only; while the house runs, mail_sheet_job
+        int mail_row{-1};                       // its mail slot: jobs, recipe and costs arrive on its wire
     };
     void boot_sheet_motion(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     struct PrinterWifi {
@@ -1054,6 +1055,9 @@ private:
     int collect_inventory_pickup(std::size_t index, Accept accept);
     struct { int64_t take{}; std::function<void(bool)> done; bool seen{}; int waited{}; } live_take;
     bool mail_panel(int op,const char* field,std::string_view text={},int64_t i=0,std::uint64_t tag=0);
+    bool mail_sheet(const SheetMotion& card,int op,const char* field,std::string_view bytes={},int64_t i=0);
+    void mail_sheet_job(const SheetMotion& card,std::size_t job);
+    void fit_sheet_mail(const std::string& board,SheetMotion& card);
     void receive_live_take();
     std::map<std::size_t,std::string> office_parcels;
     // Inventory orders go down an edge; the board consumes all of them each run

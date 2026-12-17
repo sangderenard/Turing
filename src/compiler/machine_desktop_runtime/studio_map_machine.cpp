@@ -6149,7 +6149,7 @@ void MapMachine::load_sheet_order(std::vector<SheetOrder>& orders) {
         })->second;
         card.jobs[output.job].phases = std::move(order.phases);
         (*inventory_revisions)[order.item] = order.revision;
-        if (card.selected() == output.job) card.load_job(output.job);
+        if (card.selected() == output.job) mail_sheet_job(card,output.job);
     }
 }
 
@@ -9011,6 +9011,17 @@ void MapMachine::boot_sheet_motion(NodusHeadlessGraph* house, const std::filesys
         }
         card.load_job(card.selected());
     }
+    for (auto& [board,card]:sheet_motion) if (card.table>=0) fit_sheet_mail(board,card);
+    // The cutters' completed covers, on wires from their mail slots to the folders'.
+    char error[256]{};
+    const NodusHeadlessFifoConfig fifo{int32_t(sizeof(studio::machines::FieldMail)),8,0,-1,2,0,0};
+    for (auto& [board,card]:sheet_motion) {
+        if (card.table<0 || card.source.empty()) continue;
+        const auto& cutter=sheet_motion.at(card.source);
+        if (nodus_headless_connect_across(cutter.graph,cutter.table,board_port(cutter.mail_row,2),card.graph,card.table,
+                board_port(card.mail_row,3),("covers:"+board).c_str(),&fifo,error,sizeof(error))<0)
+            throw std::runtime_error("Cannot wire the covers to "+board+": "+error);
+    }
 }
 
 const MapMachine::SheetMotion* MapMachine::sheet_card(std::string_view owner) const {
@@ -9219,8 +9230,8 @@ void MapMachine::print_preset(std::string_view recipe,Reply then) {
             if (!answered) return then("The bench printer is offline");
             const auto& card = sheet_motion.at(board);
             if (card.jobs.size() > 1 && card.selected() != index) {
-                card.field<int32_t>("recipe","int32")[0] = int32_t(index);   // the job the printer acknowledged
-                card.load_job(index);
+                mail_sheet(card,studio::machines::FieldMail::set_i32,"recipe",{},int64_t(index));   // the job acknowledged
+                mail_sheet_job(card,index);
             }
             std::string feedback;
             sheet_control(std::string_view(board).substr(0,board.rfind('/')),"start",feedback);
@@ -9267,10 +9278,10 @@ void MapMachine::prepare_print(std::string_view source,std::string_view key,
     job.filament = filament;
     job.phases.front().program = std::move(program);
     job.phases.front().duration = duration;
-    const auto consumption = card.field<uint8_t>("consumption","uint8");
     const auto cost = double(filament);
-    std::memcpy(consumption.data()+slot*sizeof(cost),&cost,sizeof(cost));
-    if (card.selected() == slot) card.load_job(slot);
+    mail_sheet(card,studio::machines::FieldMail::write_bytes,"consumption",
+               {reinterpret_cast<const char*>(&cost),sizeof(cost)},int64_t(slot*sizeof(cost)));
+    if (card.selected() == slot) mail_sheet_job(card,slot);
     (*inventory_revisions)[part] = print.revision;
     custom_print_ready = true;
     done(std::move(print));
@@ -9279,13 +9290,65 @@ void MapMachine::prepare_print(std::string_view source,std::string_view key,
 }
 
 void MapMachine::feed_sheet_motion() {
-    for (const auto& [_,card] : sheet_motion) {
-        if (card.table < 0) continue;
-        if (!card.source.empty()) {
-            const auto& cutter = sheet_motion.at(card.source);
-            card.field<double>("available","float64")[0] = cutter.count("completed",cutter.slot("cover"));
-        }
+    // The cutters' completed covers reach the folders on wires between their mail slots (fit_sheet_mail).
+}
+
+void MapMachine::fit_sheet_mail(const std::string& board,SheetMotion& card) {
+    // A cutter watches its completed covers for the cards that fold them.
+    std::vector<studio::machines::FieldWatch> watches;
+    for (const auto& [_,other]:sheet_motion)
+        if (other.source==board) watches.push_back({"completed",card.slot("cover"),"available"});
+    const auto id="nodus.studio.sheet_mail."+board;
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id,watches] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_field_mail(id,{},watches),
+                                                      [](ITool* tool){delete tool;});
+        }}) ||
+        (card.mail_row=nodus_headless_bind_plugin_tool(card.graph,card.table,id.c_str()))<0)
+        throw std::runtime_error("Cannot fit the mail slot of "+board);
+    auto* g=card.graph;
+    const auto boundary=nodus_headless_canvas_root_module(g);
+    const auto port=nodus_headless_declare_canvas_port(g,("mail:"+board).c_str(),1,1);
+    const GP_CanvasEdgeDesc ends{boundary,port,card.table,board_port(card.mail_row,0)};
+    const auto edge=boundary<0||port<0?-1:nodus_headless_add_edge(g,&ends,0);
+    const NodusHeadlessFifoConfig fifo{int32_t(sizeof(studio::machines::FieldMail)),64,0,-1,2,0,0};
+    if (edge<0 || !nodus_headless_configure_edge_fifo(g,edge,&fifo))
+        throw std::runtime_error("Cannot wire the mail slot of "+board);
+}
+
+bool MapMachine::mail_sheet(const SheetMotion& card,int op,const char* field,std::string_view bytes,int64_t i) {
+    if (card.mail_row<0) return false;
+    const auto board=std::ranges::find_if(sheet_motion,[&](const auto& entry){return &entry.second==&card;});
+    if (board==sheet_motion.end()) return false;
+    studio::machines::FieldMail mail{};
+    std::strncpy(mail.field.data(),field,mail.field.size()-1);
+    mail.op=op;
+    mail.i=i;
+    if (bytes.size()>mail.text.size()) return false;
+    mail.length=std::uint32_t(bytes.size());
+    std::memcpy(mail.text.data(),bytes.data(),bytes.size());
+    return nodus_headless_canvas_port_publish(card.graph,("mail:"+board->first).c_str(),&mail,sizeof(mail))!=0;
+}
+
+void MapMachine::mail_sheet_job(const SheetMotion& card,std::size_t index) {
+    // The job's tapes and origin, in pieces, to the card's mail slot; the card loads them on its turn.
+    using Mail=studio::machines::FieldMail;
+    const auto& job=card.jobs.at(index);
+    mail_sheet(card,Mail::zero,"tape");
+    mail_sheet(card,Mail::zero,"next_tape");
+    const auto piece=Mail{}.text.size();
+    for (std::size_t p=0;p<job.phases.size() && p<2;++p) {
+        const auto& program=job.phases[p].program;
+        const auto* bytes=reinterpret_cast<const char*>(program.data());
+        const auto size=program.size()*sizeof(*program.data());
+        for (std::size_t at=0;at<size;at+=piece)
+            mail_sheet(card,Mail::write_bytes,p?"next_tape":"tape",{bytes+at,std::min(piece,size-at)},int64_t(at));
     }
+    const auto origin=std::as_bytes(std::span(job.phases.front().origin));
+    const std::string_view o(reinterpret_cast<const char*>(origin.data()),origin.size());
+    mail_sheet(card,Mail::write_bytes,"base",o,0);
+    mail_sheet(card,Mail::write_bytes,"pos",o,0);
 }
 
 void MapMachine::publish_sheet_motion() {
@@ -9325,7 +9388,7 @@ bool MapMachine::sheet_control(std::string_view owner, std::string_view pin, std
         case 2: feedback = "Motion held"; break;
         case 3: feedback = "Motion resumed"; break;
         case 4:
-            card->load_job(card->selected());
+            mail_sheet_job(*card,card->selected());
             feedback = card->jobs.at(card->selected()).label;
             break;
         case -1: feedback = card->filament ? "Not enough filament" :

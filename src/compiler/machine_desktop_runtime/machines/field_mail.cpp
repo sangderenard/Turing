@@ -14,17 +14,20 @@ namespace {
 
 class FieldMailRow final : public ITool {
 public:
-    FieldMailRow(std::string id, std::vector<std::string> drained) : id_(std::move(id)), drained_(std::move(drained)) {}
+    FieldMailRow(std::string id, std::vector<std::string> drained, std::vector<FieldWatch> watches)
+        : id_(std::move(id)), drained_(std::move(drained)), watches_(std::move(watches)), sent_(watches_.size(), NAN) {}
     const char* id_cstr() const noexcept override { return id_.c_str(); }
     const char* name_cstr() const noexcept override { return "Mail slot"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
-        return pin == 0 ? ToolRowPort{ToolPortKind::Argument, 0.f, .5f, "mail", sizeof(FieldMail)}
-                        : ToolRowPort{ToolPortKind::Return, 1.f, .5f, "reports", sizeof(FieldReport)};
+        if (pin == 0) return {ToolPortKind::Argument, 0.f, .5f, "mail", sizeof(FieldMail)};
+        if (pin == 1) return {ToolPortKind::Return, 1.f, .4f, "reports", sizeof(FieldReport)};
+        if (pin == 2) return {ToolPortKind::Return, 1.f, .6f, "watched", sizeof(FieldMail)};
+        return {ToolPortKind::Argument, 0.f, .7f, "watched in", sizeof(FieldMail)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -37,11 +40,12 @@ public:
             const char* kind{};
             auto* data = static_cast<char*>(table.field(table.host, name, &count, &kind));
             if (!data || !kind || storage != kind) return {};
-            const std::size_t width = storage == "uint8" ? 1 : 8;
+            const std::size_t width = storage == "uint8" ? 1 : storage == "int32" ? 4 : 8;
             return {data, std::size_t(count) * width};
         };
         std::size_t used{};
-        for (FieldMail mail{}; ports.consume(ports.host, 0, &mail, sizeof(mail), &used);) {
+        for (int pin : {0, 3})
+        for (FieldMail mail{}; ports.consume(ports.host, pin, &mail, sizeof(mail), &used);) {
             if (used != sizeof(mail)) continue;
             mail.field.back() = 0;
             const std::string_view text(mail.text.data(), std::min<std::size_t>(mail.length, mail.text.size()));
@@ -61,6 +65,17 @@ public:
                 if (auto f = field(mail.field.data(), "int64"); f.size() >= 8) { std::memcpy(f.data(), &mail.i, 8); done = true; }
             } else if (mail.op == FieldMail::set_f64 && std::isfinite(mail.d)) {
                 if (auto f = field(mail.field.data(), "float64"); f.size() >= 8) { std::memcpy(f.data(), &mail.d, 8); done = true; }
+            } else if (mail.op == FieldMail::set_i32) {
+                const auto v = std::int32_t(mail.i);
+                if (auto f = field(mail.field.data(), "int32"); f.size() >= 4) { std::memcpy(f.data(), &v, 4); done = true; }
+            } else if (mail.op == FieldMail::zero) {
+                if (auto f = field(mail.field.data(), "uint8"); !f.empty()) { std::ranges::fill(f, 0); done = true; }
+            } else if (mail.op == FieldMail::write_bytes && mail.i >= 0) {
+                auto f = field(mail.field.data(), "uint8");
+                if (std::size_t(mail.i) + text.size() <= f.size()) {
+                    std::memcpy(f.data() + mail.i, text.data(), text.size());
+                    done = true;
+                }
             }
             if (!done) {
                 FieldReport refusal{mail.field, FieldReport::refused, 0, mail.tag, {}};
@@ -85,17 +100,34 @@ public:
             }
             std::ranges::fill(box, 0);
         }
+        // The watched values, to the tables that take them.
+        for (std::size_t w = 0; w < watches_.size(); ++w) {
+            const auto& watch = watches_[w];
+            double value = NAN;
+            if (auto f = field(watch.source.c_str(), "float64"); f.size() >= (watch.index + 1) * 8)
+                std::memcpy(&value, f.data() + watch.index * 8, 8);
+            else if (auto b = field(watch.source.c_str(), "uint8"); b.size() >= (watch.index + 1) * 8)
+                std::memcpy(&value, b.data() + watch.index * 8, 8);
+            if (!std::isfinite(value) || value == sent_[w]) continue;
+            FieldMail mail{};
+            std::strncpy(mail.field.data(), watch.target.c_str(), mail.field.size() - 1);
+            mail.op = FieldMail::set_f64;
+            mail.d = value;
+            if (ports.can_publish(ports.host, 2, 1) && ports.publish(ports.host, 2, &mail, sizeof(mail))) sent_[w] = value;
+        }
     }
 
 private:
     std::string id_;
     std::vector<std::string> drained_;
+    std::vector<FieldWatch> watches_;
+    std::vector<double> sent_;
 };
 
 } // namespace
 
-ITool* make_field_mail(std::string id, std::vector<std::string> drained) {
-    return new FieldMailRow(std::move(id), std::move(drained));
+ITool* make_field_mail(std::string id, std::vector<std::string> drained, std::vector<FieldWatch> watches) {
+    return new FieldMailRow(std::move(id), std::move(drained), std::move(watches));
 }
 
 } // namespace studio::machines

@@ -13,7 +13,8 @@ struct ITool;
 namespace studio::machines {
 
 struct FieldMail {
-    enum Op : std::int32_t { append_text, set_text, set_i64, set_f64 };
+    // write_bytes: the text's bytes at byte offset i of a byte field; zero: clears a byte field; set_i32: i.
+    enum Op : std::int32_t { append_text, set_text, set_i64, set_f64, write_bytes, zero, set_i32 };
     std::array<char,32> field{};
     std::int32_t op{};
     std::uint32_t length{};
@@ -32,7 +33,12 @@ struct FieldReport {
     std::array<char,2048> text{};        // a drained mailbox, in pieces when it is longer
 };
 
-// Pins: 0 mail in (FieldMail), 1 reports out (FieldReport).
-ITool* make_field_mail(std::string id, std::vector<std::string> drained);
+// A watched value: element `index` of a float64 field (or of the doubles a byte field holds), sent when it changes
+// as mail setting `target` (a float64) in another table's mail slot.
+struct FieldWatch { std::string source; std::size_t index{}; std::string target; };
+
+// Pins: 0 mail in (FieldMail), 1 reports out (FieldReport), 2 watched values out (FieldMail), 3 another table's
+// watched values in (FieldMail).
+ITool* make_field_mail(std::string id, std::vector<std::string> drained, std::vector<FieldWatch> watches = {});
 
 } // namespace studio::machines
