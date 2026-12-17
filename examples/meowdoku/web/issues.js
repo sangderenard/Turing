@@ -47,7 +47,7 @@ async function load(append = false) {
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
 
-async function show(id, statusDraft = null, readTeamDraft = null) {
+async function show(id, statusDraft = null, statusSave = null) {
   selected = id;
   const generation = ++detailGeneration;
   try {
@@ -73,7 +73,7 @@ async function show(id, statusDraft = null, readTeamDraft = null) {
       updating = true; save.disabled = true; select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
-        if (generation === detailGeneration) await show(id, null, currentTeamDraft);
+        if (generation === detailGeneration) await show(id, null, { readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. Refresh this ticket before retrying if the outcome is uncertain.`; }
       finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; }
@@ -160,7 +160,7 @@ async function show(id, statusDraft = null, readTeamDraft = null) {
     };
     if (generation !== detailGeneration) return;
     // Read the other form after both requests so typing during the refresh survives.
-    const pendingTeam = readTeamDraft?.();
+    const pendingTeam = statusSave?.readTeamDraft?.();
     if (pendingTeam && !restoreTeam?.(pendingTeam)) {
       team.append(el("p", "Status saved. Your unsaved team changes could not be restored. Review the current team before editing."));
     }
@@ -180,9 +180,13 @@ async function show(id, statusDraft = null, readTeamDraft = null) {
       statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} Copy your draft before refreshing.`;
       return;
     }
-    const draft = readTeamDraft?.();
+    const draft = statusSave?.readTeamDraft?.();
     if (draft) {
       draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} Record your team selections before refreshing.`;
+      return;
+    }
+    if (statusSave) {
+      byId("detail").replaceChildren(el("p", `Status and note saved, but the ticket could not reload. ${error.message} Use Refresh to see the saved ticket.`));
       return;
     }
     byId("detail").replaceChildren(el("p", error.message));
