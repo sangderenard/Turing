@@ -21,3 +21,9 @@ HalFrameTool         runs whatever function the map machine gives it
 PhongShaderJob       holds the window's GL worker graphics
 BoardRow             runs a step the view rack gives it over the rack's shared circuit
 CameraHeadRow        built in the shell file; not yet audited
+FiberTool                                   base of the Blueprint machine's fiber rows; built in the shell file
+VideoMatrix::Switch                         reads and writes the video matrix the shell also holds
+BlueprintMachine::Transport::Publisher      sends from the Blueprint transport the shell also holds
+BlueprintMachine::Transport::Receiver       delivers into the Blueprint transport the shell also holds
+BlueprintMachine::Transport::VideoOut       sends from the Blueprint transport the shell also holds
+BlueprintMachine::Transport::VideoIn        delivers into the Blueprint transport the shell also holds
