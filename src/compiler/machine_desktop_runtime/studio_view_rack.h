@@ -102,7 +102,6 @@ public:
     std::vector<std::uint32_t> shadow_casters(std::span<const Mat> views, bool standalone_still = false);
     void invalidate_view();
     void translate_geometry(int pose, const Vec& translation);
-    void attach_walk(const std::shared_ptr<WalkWorld>& world);
     void enable_guidance(bool enabled);
     void scene_occlusion_for_verification(bool enabled);
     bool high_detail() const;

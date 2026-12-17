@@ -7,6 +7,7 @@
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
+#include <deque>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -23,7 +24,7 @@ namespace {
 constexpr const char* names[]{"nodus.studio.geometry.bounds", "nodus.studio.geometry.pose",
                              "nodus.studio.geometry.camera", "nodus.studio.geometry.filter",
                              "nodus.studio.geometry.emissive_input", "nodus.studio.geometry.emissive_output"};
-constexpr std::array<int,6> board_ports{2,2,12,12,1,1};
+constexpr std::array<int,6> board_ports{2,4,13,12,1,1};
 // The Player Camera's display pin: window width, height, and the player's exposure.
 using CameraDisplay = std::array<double,3>;
 constexpr std::size_t emissive_batch = 512;
@@ -136,15 +137,15 @@ public:
     void render(RenderContext&) override {}
     int32_t row_port_count() const override { return board_ports[kind_]; }
     ToolRowPort row_port(int32_t pin) const override {
-        static constexpr const char* ports[][12]{{"bounds","backup"},{"pose","override"},
+        static constexpr const char* ports[][13]{{"bounds","backup"},{"pose","override","camera_pose","walker_override"},
             {"view","plan","backup","phong","head_pose","groups","shadow_views","shadow_masks","importance","phong_importance",
-             "display","walker"},
+             "display","walker","geometry_pose"},
             {"bounds","pose","view","plan","override","emissive_result","emissive_view",
              "group_mask","shadow_views","shadow_masks","importance","room_proximity"},
             {"emissive_view"},{"emissive_result"}};
         if (kind_ == 2 && pin == 10) return {ToolPortKind::Argument,0.f,.95f,"display",sizeof(CameraDisplay)};
         if (kind_ == 2 && pin == 11) return {ToolPortKind::Argument,0.f,.05f,"walker",8};
-        const bool input = (kind_ == 1 && pin == 1) || (kind_ == 2 && (pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8)) ||
+        const bool input = (kind_ == 1 && (pin == 1 || pin == 2)) || (kind_ == 2 && (pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8)) ||
                            (kind_ == 3 && (pin < 3 || pin == 5 || pin == 7 || pin == 8 || pin == 11)) || kind_ == 4;
         return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .1f+.8f*pin/board_ports[kind_],
                 ports[kind_][pin], 8};
@@ -457,6 +458,12 @@ struct ViewRack::Circuit {
     std::optional<ViewPose> walker;
     std::vector<Mat> walker_poses;
     int camera_row{-1};
+    // The pose board's own state: the camera's geometry poses waiting to go on to the filter, the newest
+    // request and plan floor the camera announced with them, and a pending clear of the walker's override.
+    std::deque<std::vector<double>> pose_relay;
+    double pose_request{}, pose_floor{};
+    bool clear_override{};
+    int pose_table{-1}, pose_row{-1};
     std::optional<Plan> direct_plan;
     std::array<std::optional<StillCamera>,2> feed_views;
     std::array<std::optional<Plan>,2> feed_plans;
@@ -475,7 +482,6 @@ struct ViewRack::Circuit {
     double importance_revision{};
     bool importance_batch_ready{};
     bool has_phong{};
-    std::weak_ptr<WalkWorld> walk_world;
     std::vector<double> last_pose, last_view;
     std::map<int,Vec> pending_geometry, geometry_translations, current_geometry;
     std::size_t instances{};
@@ -1025,21 +1031,27 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
             if (c.desk_sent && !c.layout_source.empty() && publish(p,0,c.layout_source)) c.layout_source.clear();
         },
         [&c](const ToolRowPortAccess& p) {
-            if (!c.pose_source.empty() && publish(p,0,c.pose_source)) {
-                c.pose_source.clear();
-                c.pending_geometry.clear();
+            // From the camera: its plan floor, then a geometry pose (or rendered poses) for the filter.
+            for (std::vector<double> signal; receive(p,2,signal);) {
+                if (signal.size() < 2) throw std::runtime_error("Walk / Collide pose output received an invalid pose");
+                c.pose_floor = signal.front();
+                signal.erase(signal.begin());
+                if (signal.back() != rendered_poses_packet) c.pose_request = signal.back();
+                c.pose_relay.push_back(std::move(signal));
             }
-            if (c.pose_source.empty() && !c.rendered_poses_source.empty() &&
-                publish(p,0,c.rendered_poses_source)) c.rendered_poses_source.clear();
+            while (!c.pose_relay.empty() && publish(p,0,c.pose_relay.front())) c.pose_relay.pop_front();
+            // To Walk / Collide: the filter's override, or an empty one that clears it; revision last.
+            if (c.clear_override && publish(p,3,std::array{0.})) {
+                c.clear_override = false;
+                c.walk_revision = 0;
+            }
             if (receive(p,1,c.walk_override) && c.links.at("walk_override").seated) {
-                if (c.walk_override.size() <= c.instances+10 || c.walk_override.back() > double(c.request))
+                if (c.walk_override.size() <= c.instances+10 || c.walk_override.back() > c.pose_request)
                     throw std::runtime_error("Walk / Collide received an invalid geometry override");
-                if (c.walk_override.back() < double(c.minimum_plan)) return;
-                c.walk_revision = static_cast<uint64_t>(c.walk_override.back());
-                if (auto world = c.walk_world.lock()) {
-                    world->geometry_override.assign(c.walk_override.begin(),c.walk_override.begin()+c.instances);
-                    world->geometry_override_revision = c.walk_revision;
-                }
+                if (c.walk_override.back() < c.pose_floor) return;
+                std::vector<double> override(c.walk_override.begin(),c.walk_override.begin()+c.instances);
+                override.push_back(c.walk_override.back());
+                if (publish(p,3,override)) c.walk_revision = static_cast<uint64_t>(c.walk_override.back());
             }
         },
         [this,&c](const ToolRowPortAccess& p) {
@@ -1080,6 +1092,17 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
                 const auto& sent = planned < 0 ? *c.direct_plan : *c.feed_plans[planned];
                 if (c.has_phong) c.phong_view = encode_phong_view(planned,sent,c.rendered_revision,++c.phong_sequence);
             }
+            // The camera's geometry poses go to the Walk / Collide pose output board, its plan floor first.
+            const auto send_pose = [&](std::vector<double>& source) {
+                if (source.empty()) return false;
+                std::vector<double> signal{double(c.minimum_plan)};
+                signal.insert(signal.end(),source.begin(),source.end());
+                if (!publish(p,12,signal)) return false;
+                source.clear();
+                return true;
+            };
+            if (send_pose(c.pose_source)) c.pending_geometry.clear();
+            if (c.pose_source.empty()) send_pose(c.rendered_poses_source);
             c.collect(p);
         },
         [&c](const ToolRowPortAccess& p) { c.filter(p); }
@@ -1123,6 +1146,8 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     }
     c.camera_table = tables[2];
     c.camera_row = rows[2];
+    c.pose_table = tables[1];
+    c.pose_row = rows[1];
     c.filter_table = tables[3];
     c.filter_row = rows[3];
     const auto importance_product = folder/"emissive-importance";
@@ -1194,6 +1219,14 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     wire(2,6,3,8,"shadow_views");
     wire(3,9,2,7,"shadow_masks");
     wire(3,10,2,8,"emissive_importance");
+    {
+        // Camera geometry_pose -> Walk / Collide pose output camera_pose: the poses the filter answers.
+        const ViewRack::Fiber policy{"camera_pose",8,0};
+        const Port tx{endpoints[2],tables[2],rows[2],12}, rx{endpoints[1],tables[1],rows[1],2};
+        const auto output = tx.expose("camera_pose",false,policy), input = rx.expose("camera_pose",true,policy);
+        for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(house,lane.holder,lane.row);
+        connect(house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy);
+    }
     if (c.visibility_chip && !nodus_headless_set_module_exec_mode(filter.canvas,tables[3],3))
         throw std::runtime_error("Cannot set the placed Geometry Filter table to Free");
     {
@@ -1231,13 +1264,7 @@ void ViewRack::seat_fiber(const std::string& name, bool seated) {
     if ((gp_canvas_find_edge(canvas,&e) >= 0) != seated)
         throw std::runtime_error("Camera fiber state disagrees with its canvas edge");
     link.seated = seated;
-    if (name == "walk_override" && !seated) {
-        c.walk_revision = 0;
-        if (auto world = c.walk_world.lock()) {
-            world->geometry_override.clear();
-            world->geometry_override_revision = 0;
-        }
-    }
+    if (name == "walk_override" && !seated) c.clear_override = true;   // the pose board clears the walker
     if (name == "shadow_views" || name == "shadow_masks" || name == "camera_groups" ||
         name == "geometry_bounds" || name == "geometry_pose") {
         c.shadow_key.clear();
@@ -1489,11 +1516,7 @@ void ViewRack::invalidate_view() {
     auto& c = *circuit_;
     c.last_view.clear();
     c.minimum_plan = c.request+1;
-    c.walk_revision = 0;
-    if (auto world = c.walk_world.lock()) {
-        world->geometry_override.clear();
-        world->geometry_override_revision = 0;
-    }
+    c.clear_override = true;   // the pose board clears the walker's override on its next tick
 }
 
 void ViewRack::translate_geometry(int pose,const Vec& translation) {
@@ -1602,7 +1625,6 @@ std::optional<double> ViewRack::camera_position(std::string_view action) const {
     return double(c.camera_detent(index))/(stops-1);
 }
 
-void ViewRack::attach_walk(const std::shared_ptr<WalkWorld>& world) { circuit_->walk_world = world; }
 
 bool ViewRack::publish_display(int width, int height, double exposure) {
     const CameraDisplay display{double(width),double(height),exposure};
@@ -1632,6 +1654,8 @@ void ViewRack::wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int 
     const auto input = rx.expose("walker",true,policy,true);
     for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(c.house,lane.holder,lane.row);
     connect(c.house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy,true);
+    // Walk / Collide pose output walker_override -> Walk / Collide geometry override, on the walker's canvas.
+    connect(walk.canvas,c.pose_table,contact(c.pose_row,3),walk_table,contact(walk_row,8),ViewRack::Fiber{"walker_override",4,0});
     c.links.emplace("walker",Circuit::Link{{tx.endpoint.holder,output,rx.endpoint.holder,input},policy,true});
 }
 

@@ -732,8 +732,9 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 8; }
+    int32_t row_port_count() const override { return 9; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==8) return {ToolPortKind::Argument,0.f,.1f,"geometry override",sizeof(uint64_t)};
         if (pin==7) return {ToolPortKind::Return,1.f,.1f,"walker",sizeof(uint64_t)};
         if (pin==6) return {ToolPortKind::Argument,0.f,.5f,"player control",sizeof(PlayerControl)};
         if (pin==3) return {ToolPortKind::Argument,0.f,.7f,"AI motion",sizeof(AiMotion)};
@@ -800,6 +801,27 @@ public:
                     ++*sequence;
             }
             context.succeeded=true;
+        }
+        // The Geometry Filter's override, through the pose output board: one value per instance, revision last;
+        // a revision alone clears it.
+        if (const auto* ports=context.row_ports) {
+            uint64_t signal{};
+            std::size_t used{};
+            while (ports->consume(ports->host,8,&signal,sizeof(signal),&used)) {
+                NodusTensorDesc desc{};
+                std::vector<double> override;
+                if (used==sizeof(signal) && nodus_tensor_describe(signal,&desc)==NODUS_OK &&
+                    desc.dtype==NODUS_DTYPE_F64 && desc.rank==1 && desc.shape[0]) {
+                    override.resize(desc.shape[0]);
+                    const auto bytes=int64_t(override.size()*sizeof(double));
+                    if (nodus_tensor_read(signal,0,override.data(),bytes)!=bytes) override.clear();
+                }
+                if (used==sizeof(signal)) nodus_tensor_destroy(signal);
+                if (override.empty()) throw std::runtime_error("Walk / Collide received an invalid geometry override");
+                world->geometry_override_revision=static_cast<uint64_t>(override.back());
+                override.pop_back();
+                world->geometry_override.assign(override.begin(),override.end());
+            }
         }
         // The walker wire: eye, heading, then every part pose, to the Player Camera.
         if (const auto* ports=context.row_ports; ports && ports->can_publish(ports->host,7,1)) {
@@ -9298,7 +9320,6 @@ void MapMachine::receive_curtain_cards() {
 }
 
 bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
-    if (view_rack) view_rack->attach_walk(world);
     if (walk_board.empty()) return false;
     if (walk_tool != "nodus.studio.walk_collide") throw std::runtime_error("Unexpected Walk / Collide firmware");
     walk_world = std::move(world);
