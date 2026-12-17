@@ -1221,6 +1221,31 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         restore_irrigation();
         if (map_machine) map_machine->set_irrigation(*irrigation);
     }
+    if (pond && map_machine) {
+        // The fountain's laws and card slots, before the house boots its machine.
+        MapMachine::PondSeed seed;
+        auto& setup=seed.setup;
+        for (std::size_t k=0;k<pond->kernels.size();++k) {
+            const auto& kernel=pond->kernels[k];
+            seed.library[k]=kernel.library;
+            seed.entry[k]=kernel.entry;
+            seed.board[k]=kernel.board;
+            setup.laws[k].inputs=kernel.inputs;
+            setup.laws[k].columns=int(std::min(std::size_t(4),k+2));
+        }
+        if (!pond->float_pose) seed.library[3].clear(), seed.board[3].clear();
+        setup.length=pond->length;
+        setup.initial=pond->initial;
+        setup.capacity=pond->capacity;
+        setup.area=pond->area;
+        setup.angle=pond->angle;
+        setup.fill_length=pond->fill_length;
+        setup.fill_low=pond->fill_low;
+        setup.fill_high=pond->fill_high;
+        setup.float_switch=pond->float_pose>0;
+        setup.fill_wired=map_machine->pond_fill_wired();
+        map_machine->set_pond(std::move(seed));
+    }
     if (map_machine) {
         if (configure) configure(*map_machine);
         auto sources = lamps;
@@ -1313,6 +1338,7 @@ void Scene::complete_load(PendingLoad& load) {
     restore_excavations(state);
     restore_pond(state);
     load_pond_terrain(state);
+    send_pond_restore();   // the saved level and settings, with the terrain's, to the fountain
     if (irrigation) {
         auto& water=*irrigation;
         std::set<int> planted;
@@ -3698,14 +3724,6 @@ void Scene::restore_pond(WalkWorld& world) {
     auto& p=*pond;
     if (p.water_pose<=0 || p.jet_pose<=0 || std::size_t(std::max(p.water_pose,p.jet_pose))>=world.poses.size())
         throw std::runtime_error("Pond parts have no pose");
-    for (auto& kernel:p.kernels) {
-        if (kernel.library.empty() && &kernel==&p.kernels.back() && !p.float_pose) continue;
-        const auto file=(folder/kernel.library).u8string();
-        kernel.object.reset(SDL_LoadObject(reinterpret_cast<const char*>(file.c_str())));
-        if (!kernel.object) throw std::runtime_error(SDL_GetError());
-        kernel.law=reinterpret_cast<PhysicsLaw>(SDL_LoadFunction(kernel.object.get(),kernel.entry.c_str()));
-        if (!kernel.law) throw std::runtime_error(SDL_GetError());
-    }
     restore_pond_settings();
     world.poses[p.water_pose][13]=float((p.liters-p.initial)/(p.area*1000.));
     world.poses[p.jet_pose][13]=1024.f;
@@ -3785,8 +3803,7 @@ bool Scene::use_pond_control() {
         return true;
     }
     if (hits(p.shutoff,.14)) {
-        p.supply=!p.supply;
-        if (!save_pond()) { p.supply=!p.supply; inventory_feedback="Could not save the pond shutoff"; }
+        if (!set_pond_supply(!p.supply)) inventory_feedback="Could not turn the pond shutoff";
         else inventory_feedback=p.supply?"Pond city-water shutoff open":"Pond city-water shutoff closed";
         return true;
     }
@@ -3805,39 +3822,114 @@ bool Scene::use_pond_control() {
     return false;
 }
 
+bool Scene::send_pond(studio::machines::PondOrder order) {
+    if (!pond || !map_machine) return false;
+    order.ticket=++pond->ticket;
+    if (!map_machine->send_pond(order)) { --pond->ticket; return false; }
+    if (pond_fixture_settle) pond_fixture_settle();
+    return true;
+}
+
+void Scene::send_pond_restore() {
+    if (!pond) return;
+    studio::machines::PondOrder order{};
+    order.kind=studio::machines::PondOrder::restore;
+    order.value={pond->liters,pond->supply?1.:0.,pond->phase,pond->float_contact?1.:0.};
+    send_pond(order);
+}
+
+void Scene::draw_pond(double litres) {
+    // Water the other pond systems take from the fountain's pond (or return): shown at once, sent as an order.
+    if (!pond || litres==0.) return;
+    pond->liters=std::clamp(pond->liters+litres,0.,pond->capacity);
+    studio::machines::PondOrder order{};
+    order.kind=studio::machines::PondOrder::draw;
+    order.value[0]=litres;
+    order.ticket=++pond->ticket;
+    if (!map_machine || !map_machine->send_pond(order)) --pond->ticket;
+}
+
+void Scene::set_pond_level(double litres) {
+    studio::machines::PondOrder order{};
+    order.kind=studio::machines::PondOrder::level;
+    order.value[0]=litres;
+    send_pond(order);
+}
+
+bool Scene::set_pond_supply(bool open) {
+    if (!pond) return false;
+    studio::machines::PondOrder order{};
+    order.kind=studio::machines::PondOrder::supply;
+    order.value[0]=open?1.:0.;
+    if (!send_pond(order)) return false;
+    pond->supply=open;
+    return true;
+}
+
+void Scene::settle_pond() {
+    if (!map_machine || !pond) return;
+    for (int turn=0;turn<2400 && (!pond->state || pond->state->answered<pond->ticket);++turn) {
+        map_machine->idle(1./120.);
+        step_pond(0.);
+    }
+    if (!pond->state || pond->state->answered<pond->ticket)
+        throw std::runtime_error("The pond fountain did not apply its orders");
+}
+
+void Scene::advance_pond(double seconds) {
+    // Verification only: run the house until the pond's clock has carried the fountain the given time.
+    if (!map_machine || !pond) return;
+    const auto start=pond->state?pond->state->clock:0.;
+    for (int turn=0;turn<20000 && (!pond->state || pond->state->clock<start+seconds-1e-9);++turn) {
+        map_machine->idle(1./120.);
+        step_pond(0.);
+    }
+    if (!pond->state || pond->state->clock<start+seconds-1e-9)
+        throw std::runtime_error("The pond fountain's clock did not advance");
+}
+
 bool Scene::step_pond(double dt) {
+    // The fountain runs on the house's own ticks. Here the shell hands it the hand's patch and fitted cards, steps the
+    // pond terrain (not yet a machine) on the pond room's time, and takes the fountain's newest state to show.
     if (!pond || !map_machine) return false;
     auto& p=*pond;
-    // The pond runs on the pond room's time: near it, it keeps pace; far away, it barely moves.
     if (const auto seconds=map_machine->room_seconds("pond")) {
         dt=p.room_seconds ? std::max(0.,*seconds-*p.room_seconds) : 0.;
         p.room_seconds=*seconds;
     }
     const bool terrain_changed=step_pond_terrain(dt);
-    p.elapsed+=dt;
-    if (p.elapsed<.125) return terrain_changed;
-    const auto elapsed=std::exchange(p.elapsed,0.);
-    const auto tone=map_machine->pond_clock_hz(p.clock_source);
-    const bool waiting=!p.clock_source.empty() && !tone;
-    const auto rate=tone?std::clamp(*tone/880.,.125,3.):.46;
-    if (!waiting) p.phase=std::fmod(p.phase+2.*std::numbers::pi*rate*elapsed,2.*std::numbers::pi);
-    const auto gate=waiting?0.:.60+.38*std::sin(p.phase);
-    const auto evaluate=[&](std::size_t stage,std::span<const double> values) {
-        const auto& kernel=p.kernels[stage];
-        if (const auto value=map_machine->pond_card_output(kernel.board,values)) return *value;
-        double inputs[4]{}, result{};
-        for (std::size_t i=0;i<values.size();++i) inputs[kernel.inputs[i]]=values[i];
-        kernel.law(inputs,&result);
-        return result;
-    };
-    const auto aperture=std::clamp(evaluate(0,std::array{gate,p.angle}),0.,1.);
-    p.flow=p.supply?std::clamp(evaluate(1,std::array{250000.,aperture,p.length}),0.,1.):0.;
-    if (p.float_pose) {
-        p.float_contact=evaluate(3,std::array{p.liters,p.fill_low,p.fill_high,double(p.float_contact)})>.5;
-        const auto fill=map_machine->pond_fill_contact(p.float_contact);
-        p.fill_flow=p.supply && fill?std::clamp(evaluate(1,std::array{250000.,.40,p.fill_length}),0.,.5):0.;
+    // DEFECT: the patched tone's clock, read by the shell until the tone generators send it on a contact.
+    const auto tone=p.clock_source.empty()?std::optional<double>{}:map_machine->pond_clock_hz(p.clock_source);
+    const int mode=p.clock_source.empty()?0:tone?2:1;
+    const double hz=tone.value_or(0.);
+    if (mode!=p.tone_mode_sent || hz!=p.tone_hz_sent) {
+        studio::machines::PondOrder order{};
+        order.kind=studio::machines::PondOrder::tone;
+        order.value[0]=mode;
+        order.value[1]=hz;
+        if (map_machine->send_pond(order)) p.tone_mode_sent=mode, p.tone_hz_sent=hz;
     }
-    p.liters=std::clamp(evaluate(2,std::array{p.liters,p.flow+p.fill_flow,elapsed,p.capacity}),0.,p.capacity);
+    for (std::size_t k=0;k<p.kernels.size();++k) {
+        if (p.kernels[k].board.empty()) continue;
+        const int fitted=map_machine->socket_card_active(p.kernels[k].board);
+        if (fitted==p.fitted_sent[k]) continue;
+        studio::machines::PondOrder order{};
+        order.kind=studio::machines::PondOrder::fitted;
+        order.stage=int(k);
+        order.value[0]=fitted;
+        order.ticket=++p.ticket;
+        if (map_machine->send_pond(order)) p.fitted_sent[k]=fitted;
+        else --p.ticket;
+    }
+    const auto state=map_machine->take_pond();
+    if (!state) return terrain_changed;
+    p.state=*state;
+    p.liters=state->liters;
+    p.flow=state->flow;
+    p.fill_flow=state->fill_flow;
+    p.phase=state->phase;
+    p.float_contact=state->float_contact;
+    p.supply=state->supply;
     auto water=identity, jet=identity;
     water[13]=float((p.liters-p.initial)/(p.area*1000.));
     if (p.flow<.015) jet[13]=1024.f;
@@ -3849,11 +3941,7 @@ bool Scene::step_pond(double dt) {
     map_machine->set_inventory_pose(p.water_pose,water);
     map_machine->set_inventory_pose(p.jet_pose,jet);
     if (p.float_pose) map_machine->set_inventory_pose(p.float_pose,water);
-    p.save_elapsed+=elapsed;
-    if (p.save_elapsed>=5.) {
-        p.save_elapsed=0.;
-        save_pond();
-    }
+    if (state->save_due) save_pond();
     return true;
 }
 
@@ -4786,7 +4874,7 @@ bool Scene::step_airlock(double dt) {
         return out[0];
     };
     const auto fill=flow(pond->liters,capacity-s.lock_l,pond->liters/(1000.*pond->area),area,opening(s.poses[0]),1.);
-    pond->liters-=fill;
+    draw_pond(-fill);
     s.lock_l+=fill;
     // The piston enters from the sump. A shut outlet hydraulically limits its travel.
     const auto available=s.capacity()-s.tank_l-1000.*s.displacement();
@@ -4921,7 +5009,8 @@ bool Scene::step_pond_terrain(double elapsed) {
         cell.standing=result[1];
         return result[2]+result[3];
     };
-    auto& reservoir=pond->liters;
+    // The pond's water is the fountain's: what the spill takes from it goes back to it as an order.
+    double reservoir=pond->liters;
     const bool active_stack=terrain.aquarium && terrain.aquarium->installed && terrain.aquarium->stack;
     const bool chamber_changed=step_airlock(water_dt);
     if (water_dt>0. && terrain.spill_steps) {
@@ -4961,6 +5050,7 @@ bool Scene::step_pond_terrain(double elapsed) {
             for (int face=0;face<5;++face) transfer(i,terrain.neighbor(i,face),face==0);
         }
     }
+    if (reservoir!=pond->liters) draw_pond(reservoir-pond->liters);
     if (soil_dt==0.) {
         finish();
         return chamber_changed || !changed.empty();

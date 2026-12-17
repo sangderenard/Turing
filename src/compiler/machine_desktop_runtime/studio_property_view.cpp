@@ -13389,7 +13389,7 @@ void verify_pond_terrain(Scene& scene,const std::filesystem::path& receipt,bool 
     aim(terrain.cell_center(top));
     if (!settle_card(scene,scene.dig_excavation()) || terrain.cells[top].mass>1e-6)
         throw std::runtime_error("The liner did not expose diggable soil");
-    scene.pond->supply=false;
+    scene.set_pond_supply(false);
     scene.resume_after_wall_press(terrain.center+Vec{-2.6,1.65,0.},{1.,0.,0.});
     const auto water_before=scene.pond->liters;
     double peak_standing{}, slump{};
@@ -13399,6 +13399,7 @@ void verify_pond_terrain(Scene& scene,const std::filesystem::path& receipt,bool 
             [](double sum,const auto& cell) { return sum+cell.standing; }));
         slump=std::max(slump,terrain.cells[top].mass);
     }
+    scene.settle_pond();   // the fountain has applied every draw of the spill
     double pore{}, standing{}, soil=terrain.spoil;
     std::size_t wet{};
     for (std::size_t i=0;i<terrain.cells.size();++i) {
@@ -13459,24 +13460,26 @@ void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
     if (!scene.pond) throw std::runtime_error("The pond is missing its city-water service");
     auto& pond=*scene.pond;
     const auto start=pond.liters;
-    pond.supply=true;
-    for (int i=0;i<20;++i) scene.step_pond(.125);
+    scene.set_pond_supply(true);
+    scene.advance_pond(2.5);
     if (!(pond.flow>0. && pond.liters>start)) throw std::runtime_error("The factory pond pipe did not deliver water");
     if (pond.float_pose) {
-        pond.liters=pond.fill_low-1.;
-        scene.step_pond(.125);
+        // The coil follows the float a step later: two steps at each level.
+        scene.set_pond_level(pond.fill_low-1.);
+        scene.advance_pond(.25);
         if (!(pond.float_contact && pond.fill_flow>0.))
             throw std::runtime_error("The low pond float did not energize the fill coil");
-        pond.liters=pond.fill_high+1.;
-        scene.step_pond(.125);
+        scene.set_pond_level(pond.fill_high+1.);
+        scene.advance_pond(.25);
         if (pond.float_contact || pond.fill_flow!=0. || pond.flow<=0.)
             throw std::runtime_error("The high pond float did not close the dedicated fill valve independently");
-        pond.liters=start;
+        scene.set_pond_level(start);
     }
-    pond.supply=false;
+    scene.set_pond_supply(false);
+    scene.advance_pond(.125);
     const auto isolated=pond.liters;
-    for (int i=0;i<10;++i) scene.step_pond(.125);
-    if (pond.flow!=0. || pond.liters!=isolated || !scene.save_pond())
+    scene.advance_pond(1.25);
+    if (pond.flow!=0. || std::abs(pond.liters-isolated)>1e-9 || !scene.save_pond())
         throw std::runtime_error("The pond city shutoff did not stop water");
     const auto seats=std::ranges::count_if(scene.inventory_parts,[](const auto& part) {
         return part.chip_board.find("garden.pond.")!=std::string::npos && !part.panel_cover;
@@ -13495,9 +13498,11 @@ void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
         } while (!pond.clock_source.empty() && !clock);
         if (!clock) throw std::runtime_error("The pond did not receive a clock from any patchable source");
         const auto source=pond.clock_source;
+        scene.advance_pond(.125);   // the patch has reached the fountain
         const auto phase=pond.phase;
-        scene.step_pond(.125);
-        const auto expected=std::fmod(phase+2.*std::numbers::pi*std::clamp(*clock/880.,.125,3.)*.125,
+        const auto from=pond.state->clock;
+        scene.advance_pond(.125);
+        const auto expected=std::fmod(phase+2.*std::numbers::pi*std::clamp(*clock/880.,.125,3.)*(pond.state->clock-from),
                                       2.*std::numbers::pi);
         if (std::abs(pond.phase-expected)>1e-8 || !scene.save_pond())
             throw std::runtime_error("The valve sequencer did not follow the patched clock");
@@ -13506,13 +13511,14 @@ void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
         if (pond.clock_source!=source || map->pond_clock_hz(source)!=clock)
             throw std::runtime_error("The pond did not restore the saved clock patch");
         pond.clock_source="unavailable-clock-for-verification";
+        scene.advance_pond(.125);   // the silent patch has reached the fountain
         const auto paused=pond.phase;
-        scene.step_pond(.125);
+        scene.advance_pond(.125);
         if (pond.phase!=paused) throw std::runtime_error("An unavailable patch switched to another pond clock");
         while (!pond.clock_source.empty()) {
             if (!scene.use_pond_control()) throw std::runtime_error("The pond patch could not return to local clock");
         }
-        scene.step_pond(.125);
+        scene.advance_pond(.25);
         if (pond.phase==paused) throw std::runtime_error("The unpatched pond clock did not resume");
         if (!scene.save_pond()) throw std::runtime_error("Could not save the unpatched pond clock");
     }
@@ -13522,8 +13528,11 @@ void verify_pond(Scene& scene,const std::filesystem::path& receipt) {
         map->use_inventory_part(seat-scene.inventory_parts.begin())!=2)
         throw std::runtime_error("The pond did not accept its fabricated valve card");
     scene.move_doors(1./120.);
-    const auto overridden=map->pond_card_output(board,std::array{.5,pond.angle});
-    if (!overridden || std::abs(*overridden-.5)>1e-7 || !map->save_socketed_cards(scene.folder))
+    // The fitted card is asked each step and its answer replaces the factory aperture law on the next.
+    scene.advance_pond(.5);
+    const auto& fountain=*pond.state;
+    if (!fountain.card_used[0] || std::abs(fountain.answered_aperture-fountain.answered_question[0])>1e-7 ||
+        !map->save_socketed_cards(scene.folder))
         throw std::runtime_error("The fabricated valve card did not replace the factory aperture law");
     std::ofstream report(receipt);
     report << "The pond filled from its direct city branch, stopped at its shutoff, and ran a fabricated "
@@ -15311,6 +15320,7 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             // the house power machine has applied the order. Play never does this.
             scene.house_power.fixture_settle=[&scene] { scene.settle_house_power(); };
             scene.irrigation_fixture_settle=[&scene] { scene.settle_irrigation(); };
+            scene.pond_fixture_settle=[&scene] { scene.settle_pond(); };
             if (std::getenv("NODUS_VERIFY_PAPER_PRINTER")) {
                 studio::verify_office_paper_printer(*window,scene,receipt);
                 return 0;

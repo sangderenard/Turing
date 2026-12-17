@@ -7321,7 +7321,8 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         // off its output contacts.
         board.cabled=(!heavens_.clouds_file.empty() && identity==heavens_.cloud_card) ||
             (irrigation_seed_ && std::ranges::find(irrigation_seed_->soil_cards,identity,
-                &studio::machines::IrrigationModel::SoilCard::board)!=irrigation_seed_->soil_cards.end());
+                &studio::machines::IrrigationModel::SoilCard::board)!=irrigation_seed_->soil_cards.end()) ||
+            (pond_seed_ && std::ranges::find(pond_seed_->board,identity)!=pond_seed_->board.end());
         if (!nodus::machine::read_machine_table(packaged_file(folder,board.product).string(),board.design,&error) ||
             (board.table = board.cabled ? nodus::machine::add_cabled_machine_socket(graph,board.design,identity,&error)
                                         : nodus::machine::add_socketed_machine_table(graph,board.design,identity,&error)) < 0)
@@ -7497,22 +7498,9 @@ std::optional<double> MapMachine::pond_clock_hz(const std::string& source) {
     if (!tones.contains(source) || !tone_powered(source) || !tone_panel_connected(source)) return {};
     const auto frequency=tone_frequency(source);
     if (!frequency || !std::isfinite(*frequency) || *frequency<=0.) return {};
-    if (!pond_clock_wire) {
-        auto& wire=pond_clock_wires[source];
-        if (!wire) {
-            wire=add_canvas(house_canvas ? house_canvas : root.get(),"Pond clock wire "+source,empty_canvas);
-            if (!wire || !wire_signal_pair(wire,music_clock_out,pond_clock_in,
-                                           tones.at(source).board+"/clock_out",pond_clock_terminal)) {
-                wire=nullptr;
-                return {};
-            }
-        }
-        pond_clock_wire=wire;
-        pond_clock_source=source;
-    }
-    const auto sent=*frequency;
-    post_signal(pond_clock_wire,&sent,sizeof(sent),SignalKind::clock);
-    return pond_clock_delivered;   // what the wire last delivered
+    // DEFECT: the tone generators do not send their clock on a contact yet; the shell reads the patched tone's
+    // frequency here and the pond fountain takes it as an order.
+    return *frequency;
 }
 
 bool MapMachine::dimmer_control(std::string_view owner,std::string_view pin,int steps) {
@@ -8228,6 +8216,92 @@ void MapMachine::boot_irrigation(NodusHeadlessGraph* house) {
                   irrigation_table_,board_port(0,pin+1+k),slot+outputs[std::size_t(k)]);
         pin+=4;
     }
+}
+
+void MapMachine::boot_pond(NodusHeadlessGraph* house,const std::filesystem::path& folder) {
+    if (!pond_seed_) return;
+    auto& seed=*pond_seed_;
+    auto setup=seed.setup;
+    for (std::size_t k=0;k<4;++k) {
+        if (seed.library[k].empty()) continue;
+        const auto file=(folder/seed.library[k]).u8string();
+        pond_objects_[k].reset(SDL_LoadObject(reinterpret_cast<const char*>(file.c_str())));
+        if (!pond_objects_[k]) throw std::runtime_error(SDL_GetError());
+        setup.laws[k].call=reinterpret_cast<void(*)(const double*,double*)>(
+            SDL_LoadFunction(pond_objects_[k].get(),seed.entry[k].c_str()));
+        if (!setup.laws[k].call) throw std::runtime_error(SDL_GetError());
+        setup.laws[k].carded=!seed.board[k].empty();
+    }
+    // Each stage's card slot is cabled: one cable per value the stage takes, and one back for the card's answer.
+    std::array<const SocketedBoard*,4> cards{};
+    for (std::size_t k=0;k<4;++k) {
+        if (!setup.laws[k].carded) continue;
+        const auto card=socketed_boards.find(seed.board[k]);
+        if (card==socketed_boards.end() || !card->second.cabled)
+            throw std::runtime_error("The pond card is not a cabled socket: "+seed.board[k]);
+        if (card->second.design.inputs.size()!=std::size_t(setup.laws[k].columns) || card->second.design.outputs.size()!=1)
+            throw std::runtime_error("The pond card's contacts differ from its stage: "+seed.board[k]);
+        cards[k]=&card->second;
+    }
+    const std::string id="nodus.studio.pond.fountain";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id,setup] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_pond_fountain(id,setup),
+                                                      [](ITool* tool){delete tool;});
+        }}))
+        throw std::runtime_error("Cannot register the pond fountain");
+    pond_table_=add_table(house,"Pond fountain");
+    if (pond_table_<0 || nodus_headless_bind_plugin_tool(house,pond_table_,id.c_str())<0)
+        throw std::runtime_error("Cannot seat the pond fountain");
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const std::string& what) {
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),slots,latest?slots:0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error("Cannot wire the pond fountain's "+what);
+    };
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    const auto orders=nodus_headless_declare_canvas_port(house,"pond_order",1,1);
+    const auto state=nodus_headless_declare_canvas_port(house,"pond_state",0,1);
+    if (boundary<0 || orders<0 || state<0) throw std::runtime_error("Cannot expose the pond fountain's ports");
+    wire({boundary,orders,pond_table_,board_port(0,1)},sizeof(studio::machines::PondOrder),128,false,"orders");
+    wire({pond_table_,board_port(0,2),boundary,state},sizeof(studio::machines::PondState),4,true,"state");
+    if (room_timing_) subscribe_room_clock("pond/fountain",house,pond_table_,0,0);
+    const NodusHeadlessFifoConfig packets{8,8,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    const auto cable=[&](NodusHeadlessGraph* from,int from_module,int from_port,NodusHeadlessGraph* to,
+                         int to_module,int to_port,const std::string& name) {
+        char message[256]{};
+        if (from_port<0 || to_port<0 ||
+            nodus_headless_connect_across(from,from_module,from_port,to,to_module,to_port,name.c_str(),&packets,
+                                          message,sizeof(message))<0)
+            throw std::runtime_error("Cannot cable the pond card's "+name+": "+message);
+    };
+    int pin=3;
+    for (std::size_t k=0;k<4;++k) {
+        if (!cards[k]) continue;
+        const auto& board=*cards[k];
+        const auto stage="pond_stage"+std::to_string(k)+"_";
+        for (std::size_t i=0;i<board.design.inputs.size();++i)
+            cable(house,pond_table_,board_port(0,pin++),board.graph,board.table,
+                  nodus::machine::machine_contact(board.design,board.design.inputs[i].first),stage+board.design.inputs[i].first);
+        cable(board.graph,board.table,nodus::machine::machine_contact(board.design,board.design.outputs[0].first),
+              house,pond_table_,board_port(0,pin++),stage+"answer");
+    }
+}
+
+bool MapMachine::send_pond(const studio::machines::PondOrder& order) {
+    return pond_table_>=0 && house_canvas &&
+        nodus_headless_canvas_port_publish(house_canvas,"pond_order",&order,sizeof(order))!=0;
+}
+
+std::optional<studio::machines::PondState> MapMachine::take_pond() {
+    std::optional<studio::machines::PondState> newest;
+    if (pond_table_<0 || !house_canvas) return newest;
+    studio::machines::PondState state{};
+    size_t bytes{};
+    while (nodus_headless_canvas_port_consume(house_canvas,"pond_state",&state,sizeof(state),&bytes))
+        if (bytes==sizeof(state)) newest=state;
+    return newest;
 }
 
 bool MapMachine::send_irrigation(const studio::machines::IrrigationOrder& order) {
@@ -9003,6 +9077,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_energy_controller(house,folder);
     boot_heavens(house,folder);
     boot_irrigation(house);
+    boot_pond(house,folder);
     if (blueprint_machine) {
         BlueprintMachine::Endpoint video;
         if (!blueprint_video_board.empty())

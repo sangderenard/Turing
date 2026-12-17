@@ -8,6 +8,7 @@
 
 #include "studio_house_power.h"
 #include "machines/garden_irrigation.h"
+#include "machines/pond_fountain.h"
 
 #include <SDL3/SDL.h>
 
@@ -513,8 +514,6 @@ struct Scene {
         struct Kernel {
             std::string library, entry, board;
             std::array<int,4> inputs{};
-            std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> object{nullptr,SDL_UnloadObject};
-            PhysicsLaw law{};
         };
         std::array<Kernel,4> kernels;
         int water_pose{}, jet_pose{}, float_pose{};
@@ -526,8 +525,22 @@ struct Scene {
         double liters{}, flow{}, phase{}, elapsed{}, save_elapsed{};
         double fill_length{}, fill_low{}, fill_high{}, fill_flow{};
         bool supply{true}, float_contact{};
+        // The fountain is a machine on the house canvas: what was last sent to it, and the newest state it sent.
+        std::uint64_t ticket{};
+        std::array<int,4> fitted_sent{-1,-1,-1,-1};
+        int tone_mode_sent{-1};
+        double tone_hz_sent{};
+        std::optional<studio::machines::PondState> state;
     };
     std::optional<Pond> pond;
+    std::function<void()> pond_fixture_settle;   // verification only
+    bool send_pond(studio::machines::PondOrder order);
+    void send_pond_restore();
+    void draw_pond(double litres);
+    void settle_pond();
+    void advance_pond(double seconds);
+    void set_pond_level(double litres);
+    bool set_pond_supply(bool open);
     bool aimed_pond_clock() const;
     bool use_pond_control();
     bool step_pond(double dt);

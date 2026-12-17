@@ -15,6 +15,7 @@
 #include "machines/heavens_atmosphere.h"
 #include "machines/heavens_clouds.h"
 #include "machines/garden_irrigation.h"
+#include "machines/pond_fountain.h"
 
 #include <cstdint>
 #include <atomic>
@@ -207,6 +208,16 @@ public:
     void set_irrigation(const studio::machines::IrrigationModel& model) { irrigation_seed_ = model; }
     bool send_irrigation(const studio::machines::IrrigationOrder& order);
     std::unique_ptr<studio::machines::IrrigationModel> take_irrigation();
+    // The pond's fountain runs as a machine on the house canvas: its laws' files and card slots are handed over
+    // before the house boots it; the shell sends its hands' orders and takes its newest state off its port.
+    struct PondSeed {
+        std::array<std::string,4> library, entry, board;
+        studio::machines::PondSetup setup;
+    };
+    void set_pond(PondSeed seed) { pond_seed_ = std::move(seed); }
+    bool pond_fill_wired() const { return !pond_float_endpoints[0].empty() && !pond_float_endpoints[1].empty(); }
+    bool send_pond(const studio::machines::PondOrder& order);
+    std::optional<studio::machines::PondState> take_pond();
     void sample_house_power();
     // The house power machine's newest state, off its port, into the shell's view. True when the view changed.
     bool take_house_power();
@@ -859,6 +870,11 @@ private:
     std::optional<studio::machines::IrrigationModel> irrigation_seed_;
     int irrigation_table_{-1};
     void boot_irrigation(NodusHeadlessGraph* house);
+    std::optional<PondSeed> pond_seed_;
+    int pond_table_{-1};
+    std::array<std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)>,4> pond_objects_{{
+        {nullptr,SDL_UnloadObject},{nullptr,SDL_UnloadObject},{nullptr,SDL_UnloadObject},{nullptr,SDL_UnloadObject}}};
+    void boot_pond(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
     void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);
