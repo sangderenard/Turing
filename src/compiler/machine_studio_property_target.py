@@ -611,15 +611,21 @@ def _package_room_timing(data, source, out, add, quoted):
 
 
 def _package_heavens(heavens, out, add, quoted):
-    """The heavens' ephemeris law table, and its starting place on Earth."""
+    """The heavens' ephemeris and atmosphere law tables, and the property's starting place on Earth."""
     from tempfile import TemporaryDirectory
+    import atmosphere
     import heavens as heavens_law
 
     with TemporaryDirectory(dir=out) as staging:
         product = heavens_law.build(heavens_law.machine(), staging)
         destination = _stage_law_table(Path(product["table"]), out / "heavens")
+        air = atmosphere.build(Path(staging) / "atmosphere")
+        sky = _stage_law_table(Path(air["sky"]["table"]), out / "heavens-sky")
+        sunlight = _stage_law_table(Path(air["sunlight"]["table"]), out / "heavens-sunlight")
     add("map_heavens", quoted(destination.relative_to(out).as_posix()), heavens["heading_deg"],
         heavens["latitude_deg"], heavens["longitude_deg"], heavens["rated_sun_sine"])
+    add("map_heavens_atmosphere", quoted(sky.relative_to(out).as_posix()),
+        quoted(sunlight.relative_to(out).as_posix()), atmosphere.VIEW_STEPS)
     if face := heavens.get("vane_face"):
         add("weather_vane", *face, heavens["heading_deg"], heavens["latitude_deg"], heavens["longitude_deg"])
 

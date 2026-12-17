@@ -673,6 +673,9 @@ struct Renderer {
               bool filter_view = true, bool camera_blur = true,
               const ViewRack::StillCamera* video_camera = nullptr);
     void draw_recovery(int width, int height, bool changed, double exposure);
+    // The heavens' sky behind the scene: the atmosphere board's texture, as the map machine last took it off its
+    // port. Without one the frame keeps its clear colour.
+    void draw_sky(const PhongView& camera, bool linear);
     CaptureTimings hdr(const StudioHdrCapture& request, CapturePath path = CapturePath::configured,
                        CaptureReference* reference = nullptr);
 
@@ -688,6 +691,9 @@ struct Renderer {
     std::string vertex;
     Program phong, shadow;
     std::unique_ptr<Program> accumulate;
+    std::unique_ptr<Program> sky_program;
+    GLuint sky_texture{};
+    double sky_revision{-1.};
     Mat sun;
     Vec shadow_sun_direction{};
     std::optional<Mat> wall;
@@ -1890,6 +1896,85 @@ void Renderer::draw_recovery(int width, int height, bool changed, double exposur
     if (gpu_profile && scene.map_machine) scene.map_machine->phong_profile(profile_sample);
 }
 
+void Renderer::draw_sky(const PhongView& camera, bool linear) {
+    const auto* texture = scene.map_machine ? scene.map_machine->sky_texture() : nullptr;
+    const auto* sky = scene.map_machine ? scene.map_machine->sky() : nullptr;
+    if (!texture || !sky) return;
+    if (!sky_program) {
+        // One triangle over the screen; each pixel looks up its view direction's radiance in the texture, which
+        // is in the sun's frame: rows by the elevation sine (mu = sign(t) t^2), columns by the azimuth from the
+        // sun, 0 to 180 degrees. The display transform is the Phong shader's (exposure, ACES, sRGB).
+        sky_program = std::make_unique<Program>(gl, R"(#version 430 core
+out vec2 vNdc;
+void main() {
+    vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    vNdc = corner * 2.0 - 1.0;
+    gl_Position = vec4(vNdc, 1.0, 1.0);
+})", R"(#version 430 core
+in vec2 vNdc;
+out vec4 FragColor;
+uniform sampler2D uSky;
+uniform vec3 uRight, uUp, uForward, uSun, uSunDisk;
+uniform float uExposure, uSunCos;
+uniform bool uLinearOutput;
+vec3 display(vec3 c) {
+    vec3 lin = max(c, vec3(0.0)) * max(uExposure, 0.0);
+    lin = clamp((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14), 0.0, 1.0);
+    vec3 s1 = lin * 12.92;
+    vec3 s2 = 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055;
+    return mix(s1, s2, step(vec3(0.0031308), lin));
+}
+void main() {
+    vec3 d = normalize(uForward + vNdc.x * uRight + vNdc.y * uUp);
+    float mu = clamp(d.y, -1.0, 1.0);
+    float t = sign(mu) * sqrt(abs(mu));
+    vec2 h = d.xz, s = uSun.xz;
+    float hl = length(h), sl = length(s);
+    float c = (hl > 1e-5 && sl > 1e-5) ? dot(h / hl, s / sl) : 1.0;
+    vec3 radiance = texture(uSky, vec2(acos(clamp(c, -1.0, 1.0)) / 3.14159265, 0.5 * (t + 1.0))).rgb;
+    radiance += uSunDisk * smoothstep(uSunCos - 2e-6, uSunCos + 2e-6, dot(d, uSun));
+    FragColor = uLinearOutput ? vec4(radiance, 1.0) : vec4(display(radiance), 1.0);
+})");
+        glGenTextures(1, &sky_texture);
+        gl.ActiveTexture(GL_TEXTURE25);
+        glBindTexture(GL_TEXTURE_2D, sky_texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    gl.ActiveTexture(GL_TEXTURE25);
+    glBindTexture(GL_TEXTURE_2D, sky_texture);
+    if (texture->revision != sky_revision) {
+        using Texture = studio::machines::SkyTexture;
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, Texture::width, Texture::height, 0, GL_RGB, GL_FLOAT, texture->rgb);
+        sky_revision = texture->revision;
+    }
+    // The camera's basis, as eye_view builds it, scaled to the frustum (the field of view is vertical).
+    const Vec forward = unit(camera.direction), z = forward * -1.;
+    const Vec right = unit(cross(Vec{0,1,0}, z)), up = cross(z, right);
+    const double tangent = std::tan(camera.fov * std::numbers::pi / 360.);
+    const auto& p = *sky_program;
+    gl.UseProgram(p.id);
+    p.integer("uSky", 25);
+    const auto vec3 = [&](const char* name, const Vec& v) {
+        gl.Uniform3f(p.location(name), float(v[0]), float(v[1]), float(v[2]));
+    };
+    vec3("uRight", right * (tangent * camera.aspect));
+    vec3("uUp", up * tangent);
+    vec3("uForward", forward);
+    vec3("uSun", unit(Vec{sky->sun[0], sky->sun[1], sky->sun[2]}));
+    gl.Uniform3f(p.location("uSunDisk"), texture->sun_disk[0], texture->sun_disk[1], texture->sun_disk[2]);
+    p.scalar("uSunCos", float(std::cos(.2667 * std::numbers::pi / 180.)));
+    p.scalar("uExposure", float(std::exp2(camera.exposure)));
+    p.integer("uLinearOutput", linear);
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
+}
+
 void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLuint output, const ViewRack::Plan* plan,
                           const PhongView& camera, bool camera_blur, bool use_filter) {
     const auto timing = gpu_profile ? gpu_profile->begin() : std::array<double,2>{-1.,-1.};
@@ -1919,6 +2004,7 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
     glViewport(0, 0, width, height);
     glClearColor(.035f, .075f, .12f, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    draw_sky(camera,optical);
     gl.UseProgram(phong.id);
     phong.integer("uLinearOutput",optical);
     phong.scalar("uExposure", float(std::exp2(camera.exposure)));

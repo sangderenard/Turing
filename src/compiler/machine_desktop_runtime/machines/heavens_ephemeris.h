@@ -27,6 +27,8 @@ struct SkyState {
     double local_sidereal_deg{};
     double light[3]{};                      // the outdoor light's direction of travel (from the body toward the ground)
     double light_intensity{};               // the sun by day, the moon by night, zero below both horizons
+    double light_color[3]{1., 1., 1.};      // the light's colour after the air, relative to the zenith sun's
+                                            // (the atmosphere board sets it; white straight off the ephemeris)
     double sunlight_fraction{};             // the solar array's share of its rated sun
     double cloud_cover{}, rain_mm_h{};
     double revision{};

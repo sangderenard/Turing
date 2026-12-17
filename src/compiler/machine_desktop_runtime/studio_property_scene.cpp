@@ -3699,8 +3699,15 @@ bool Scene::step_weather(double elapsed) {
     if (!map_machine->take_sky()) return false;
     const auto& sky=*map_machine->sky();
     const Vec direction{sky.light[0],sky.light[1],sky.light[2]};
-    const bool changed=direction!=sun_direction || lights.front().intensity!=sky.light_intensity;
+    if (!sun_base_color) sun_base_color=lights.front().color;
+    const Vec color{(*sun_base_color)[0]*sky.light_color[0],(*sun_base_color)[1]*sky.light_color[1],
+                    (*sun_base_color)[2]*sky.light_color[2]};
+    const bool changed=direction!=sun_direction || lights.front().intensity!=sky.light_intensity ||
+                       lights.front().color!=color;
+    map_machine->take_sky_texture();
     sun_direction=direction;
+    lights.front().color=color;
+    if (!grouped_lights.empty()) grouped_lights.front().color=color;
     lights.front().intensity=sky.light_intensity;
     if (!grouped_lights.empty()) grouped_lights.front().intensity=sky.light_intensity;
     weather.rain_mm_h=sky.rain_mm_h;

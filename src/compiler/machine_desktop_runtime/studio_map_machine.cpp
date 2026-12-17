@@ -5176,6 +5176,11 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (!h.table_file.empty() || !(row >> std::quoted(h.table_file) >> h.vane.heading_deg >> h.vane.latitude_deg
                   >> h.vane.longitude_deg >> h.rated_sun_sine) || h.table_file.empty())
             throw std::runtime_error("Invalid heavens");
+    } else if (key == "map_heavens_atmosphere") {
+        auto& h=heavens_;
+        if (!h.sky_file.empty() || !(row >> std::quoted(h.sky_file) >> std::quoted(h.sunlight_file) >> h.view_steps) ||
+            h.sky_file.empty() || h.sunlight_file.empty() || h.view_steps<1)
+            throw std::runtime_error("Invalid heavens atmosphere");
     } else if (key == "map_energy_controller") {
         auto& e=energy_;
         if (!e.board.empty() || !(row >> std::quoted(e.board) >> std::quoted(e.schema) >> std::quoted(e.descriptor)
@@ -8011,7 +8016,78 @@ void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::
     wire({boundary,weather,h.table,board_port(0,5)},sizeof(studio::machines::SkyWeather),2,true,"weather");
     wire({boundary,vane,h.table,board_port(0,1)},sizeof(studio::machines::VaneSettings),2,true,"vane");
     wire({boundary,epoch,h.table,board_port(0,2)},sizeof(double),2,true,"epoch");
-    wire({h.table,board_port(0,3),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
+    if (h.sky_file.empty()) wire({h.table,board_port(0,3),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
+    else {
+        // The atmosphere board sits between the ephemeris and the sky port: it gives the light its colour after
+        // the air and fills the sky texture.
+        studio::machines::AtmosphereLayout atmosphere;
+        const auto load=[&](const std::string& file,auto& library,const char* what,std::vector<int>& buffer_slot,
+                            int& slots) {
+            nodus::machine::MachineTable table;
+            if (!nodus::machine::read_machine_table(packaged_file(folder,file).string(),table,&error) ||
+                table.stages.size()!=1)
+                throw std::runtime_error(std::string("Cannot read the heavens' ")+what+" law: "+error);
+            const auto& law=table.stages.front();
+            library.reset(SDL_LoadObject(law.dll.c_str()));
+            const auto entry=library ? reinterpret_cast<studio::machines::AtmosphereLayout::Law>(
+                SDL_LoadFunction(library.get(),law.entry.c_str())) : nullptr;
+            if (!entry || law.batch!=1) throw std::runtime_error(std::string("Cannot load the heavens' ")+what+" law");
+            std::vector<std::string> columns;
+            buffer_slot.assign(law.inputs.size()+law.outputs.size(),-1);
+            for (const auto* items:{&law.inputs,&law.outputs})
+                for (const auto& item:*items) {
+                    buffer_slot.at(item.buffer)=int(columns.size());
+                    columns.push_back(item.name);
+                }
+            if (std::ranges::find(buffer_slot,-1)!=buffer_slot.end())
+                throw std::runtime_error(std::string("The heavens' ")+what+" law has an unbound column");
+            slots=int(columns.size());
+            return std::pair{entry,columns};
+        };
+        const auto column=[](const std::vector<std::string>& columns,const char* name) {
+            const auto at=std::ranges::find(columns,name);
+            if (at==columns.end()) throw std::runtime_error(std::string("The heavens' atmosphere has no column ")+name);
+            return int(at-columns.begin());
+        };
+        const auto [sky_law,sky_columns]=load(h.sky_file,h.sky_library,"sky",atmosphere.sky_buffer_slot,
+                                              atmosphere.sky_slots);
+        const auto [sun_law,sun_columns]=load(h.sunlight_file,h.sunlight_library,"sunlight",
+                                              atmosphere.sun_buffer_slot,atmosphere.sun_slots);
+        atmosphere.sky=sky_law;
+        atmosphere.sun=sun_law;
+        atmosphere.mu=column(sky_columns,"mu"); atmosphere.mu_s=column(sky_columns,"mu_s");
+        atmosphere.nu=column(sky_columns,"nu"); atmosphere.aerosol=column(sky_columns,"aerosol");
+        atmosphere.fraction=column(sky_columns,"s"); atmosphere.ray=column(sky_columns,"ray_m");
+        for (int c=0; c<3; ++c) {
+            const std::string channel(1,"rgb"[c]);
+            atmosphere.scatter[c]=column(sky_columns,("scatter_"+channel).c_str());
+            atmosphere.extinction[c]=column(sky_columns,("extinction_"+channel).c_str());
+            atmosphere.ground[c]=column(sky_columns,("ground_"+channel).c_str());
+        }
+        atmosphere.sun_mu_s=column(sun_columns,"mu_s"); atmosphere.sun_aerosol=column(sun_columns,"aerosol");
+        atmosphere.sun_r=column(sun_columns,"sun_r"); atmosphere.sun_g=column(sun_columns,"sun_g");
+        atmosphere.sun_b=column(sun_columns,"sun_b");
+        const auto atmosphere_id="nodus.studio.heavens.atmosphere";
+        registry.unregister_tool(atmosphere_id);
+        studio::machines::AtmosphereSetup setup;
+        setup.view_steps=h.view_steps;
+        if (!registry.register_tool({atmosphere_id,atmosphere_id,ToolCaps::None,{},
+                                     [id=std::string(atmosphere_id),atmosphere,setup] {
+            return ToolRegistry::Factory::result_type(
+                studio::machines::make_heavens_atmosphere(id,atmosphere,setup),
+                [](ITool* tool){delete tool;});
+        }})) throw std::runtime_error("Cannot register the heavens' atmosphere board");
+        h.atmosphere_table=add_table(house,"Heavens atmosphere");
+        if (h.atmosphere_table<0 || nodus_headless_bind_plugin_tool(house,h.atmosphere_table,atmosphere_id)<0)
+            throw std::runtime_error("Cannot seat the heavens' atmosphere board");
+        const auto texture=nodus_headless_declare_canvas_port(house,"heavens_sky",0,1);
+        if (texture<0) throw std::runtime_error("Cannot expose the heavens' sky texture");
+        wire({h.table,board_port(0,3),h.atmosphere_table,board_port(0,0)},sizeof(studio::machines::SkyState),2,true,
+             "sky to the atmosphere");
+        wire({h.atmosphere_table,board_port(0,1),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
+        wire({h.atmosphere_table,board_port(0,2),boundary,texture},sizeof(studio::machines::SkyTexture),2,true,
+             "sky texture");
+    }
     if (house_power_table_>=0)
         wire({h.table,board_port(0,4),house_power_table_,board_port(0,5)},sizeof(double),2,true,"sunlight");
     // Game second 0 is the real moment the house boots (a system call): days since J2000.0, 2000-01-01 12:00 UT.
@@ -8033,6 +8109,20 @@ void MapMachine::set_weather_vane(const studio::machines::VaneSettings& vane) {
 void MapMachine::set_heavens_weather(const studio::machines::SkyWeather& weather) {
     if (heavens_.table<0 || !house_canvas) return;
     nodus_headless_canvas_port_publish(house_canvas,"heavens_weather",&weather,sizeof(weather));
+}
+
+bool MapMachine::take_sky_texture() {
+    if (heavens_.atmosphere_table<0 || !house_canvas) return false;
+    auto texture=std::make_unique<studio::machines::SkyTexture>();
+    size_t bytes{};
+    bool taken=false;
+    while (nodus_headless_canvas_port_consume(house_canvas,"heavens_sky",texture.get(),sizeof(*texture),&bytes))
+        if (bytes==sizeof(*texture)) {
+            sky_texture_=std::move(texture);
+            texture=std::make_unique<studio::machines::SkyTexture>();
+            taken=true;
+        }
+    return taken;
 }
 
 bool MapMachine::take_sky() {

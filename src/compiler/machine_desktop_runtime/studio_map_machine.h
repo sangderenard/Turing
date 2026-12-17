@@ -12,6 +12,7 @@
 #include "machines/machine_signals.h"
 #include "machines/energy_link.h"
 #include "machines/heavens_ephemeris.h"
+#include "machines/heavens_atmosphere.h"
 
 #include <cstdint>
 #include <atomic>
@@ -207,6 +208,9 @@ public:
     // The heavens' latest sky, taken off its port; and the real moment game time began, put on the epoch port.
     bool take_sky();
     const studio::machines::SkyState* sky() const { return sky_ ? &*sky_ : nullptr; }
+    // The atmosphere's sky texture, as it last left the house canvas's heavens_sky port (null until the first).
+    bool take_sky_texture();
+    const studio::machines::SkyTexture* sky_texture() const { return sky_texture_.get(); }
     bool has_heavens() const { return heavens_.table>=0; }
     void set_heavens_epoch(double days_since_j2000);
     void set_weather_vane(const studio::machines::VaneSettings& vane);
@@ -825,8 +829,15 @@ private:
         double rated_sun_sine{1.};
         std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
         int table{-1};
+        // The atmosphere board's two laws (the sky's radiance, the sunlight's transmittance) and its table.
+        std::string sky_file, sunlight_file;
+        int view_steps{};
+        std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> sky_library{nullptr,SDL_UnloadObject};
+        std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> sunlight_library{nullptr,SDL_UnloadObject};
+        int atmosphere_table{-1};
     } heavens_;
     std::optional<studio::machines::SkyState> sky_;
+    std::unique_ptr<studio::machines::SkyTexture> sky_texture_;
     int house_power_table_{-1};
     void boot_heavens(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,

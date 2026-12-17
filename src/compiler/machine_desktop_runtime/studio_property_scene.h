@@ -891,6 +891,8 @@ struct Scene {
     void retry_machine_walk();
 
     Vec sun_direction;
+    // The house's own colour for the outdoor light, before the heavens' atmosphere tints it.
+    std::optional<Vec> sun_base_color;
     Vec light_mesh_center{};
     double light_mesh_radius{.070};
     double fov{};
