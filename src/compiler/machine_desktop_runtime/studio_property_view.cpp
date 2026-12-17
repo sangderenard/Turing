@@ -1922,8 +1922,43 @@ in vec2 vNdc;
 out vec4 FragColor;
 uniform sampler2D uSky, uClouds;
 uniform vec3 uRight, uUp, uForward, uSun, uSunDisk, uCloudSun, uCloudSky;
-uniform float uExposure, uSunCos;
+uniform vec3 uMoon, uMoonLight, uPole, uMeridian, uWest;
+uniform float uExposure, uSunCos, uMoonSin, uSidereal, uPixel;
 uniform bool uLinearOutput, uHasClouds;
+uint hash(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v.x ^ v.y ^ v.z;
+}
+float unit_hash(uvec3 v, uint salt) { return float(hash(v + uvec3(salt, 2u * salt, 3u * salt)) >> 8u) / 16777216.0; }
+// The stars: fixed on the celestial sphere (right ascension, declination), turned by the local sidereal angle.
+// One possible star per cell of a 60-per-unit grid over the sphere (about 5400 stars), their magnitudes drawn so
+// that the counts grow by about three times per magnitude down to 6.5, the eye's limit; each star's irradiance is
+// the moon's light scaled by the magnitude difference (Sirius, -1.46, against the full moon's 0.25 lux, a factor
+// of 4e-5), spread over the pixel by a Gaussian a pixel wide. Not a catalogue: these are not the real stars.
+vec3 stars(vec3 d) {
+    float dec = asin(clamp(dot(d, uPole), -1.0, 1.0));
+    float hour = atan(dot(d, uWest), dot(d, uMeridian));
+    float ra = uSidereal - hour;
+    vec3 c = vec3(cos(dec) * cos(ra), cos(dec) * sin(ra), sin(dec));
+    const float K = 60.0;
+    vec3 cell = floor(c * K);
+    vec3 total = vec3(0.0);
+    for (int i = -1; i <= 1; ++i) for (int j = -1; j <= 1; ++j) for (int k = -1; k <= 1; ++k) {
+        uvec3 id = uvec3(ivec3(cell) + ivec3(i, j, k) + ivec3(4096));
+        if (unit_hash(id, 1u) > 0.12) continue;
+        vec3 s = normalize((cell + vec3(i, j, k) + vec3(unit_hash(id, 2u), unit_hash(id, 3u), unit_hash(id, 4u))) / K);
+        float magnitude = max(-1.46, 6.5 + log(max(unit_hash(id, 5u), 1e-6)) / (0.48 * 2.302585));
+        float irradiance = 0.08 * 4e-5 * pow(10.0, -0.4 * (magnitude + 1.46));
+        float t = unit_hash(id, 6u);
+        vec3 tint = mix(vec3(0.75, 0.85, 1.15), vec3(1.15, 0.9, 0.7), t);
+        float theta2 = dot(c - s, c - s);
+        total += tint * irradiance * exp(-0.5 * theta2 / (uPixel * uPixel)) / (6.2831853 * uPixel * uPixel);
+    }
+    return total;
+}
 vec3 display(vec3 c) {
     vec3 lin = max(c, vec3(0.0)) * max(uExposure, 0.0);
     lin = clamp((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14), 0.0, 1.0);
@@ -1940,6 +1975,18 @@ void main() {
     float c = (hl > 1e-5 && sl > 1e-5) ? dot(h / hl, s / sl) : 1.0;
     vec3 radiance = texture(uSky, vec2(acos(clamp(c, -1.0, 1.0)) / 3.14159265, 0.5 * (t + 1.0))).rgb;
     radiance += uSunDisk * smoothstep(uSunCos - 2e-6, uSunCos + 2e-6, dot(d, uSun));
+    if (mu > 0.0) {
+        // Night: the stars (faded into the horizon's haze), and the moon's disc lit from the sun's side. The disc's
+        // radiance spreads the moon's light (uMoonLight, a full moon's) over its solid angle, Lambertian: a full disc
+        // averages it.
+        radiance += stars(d) * smoothstep(0.0, 0.08, mu);
+        vec3 off = d - uMoon * dot(d, uMoon);
+        float r = length(off) / uMoonSin;
+        if (dot(d, uMoon) > 0.0 && r < 1.0) {
+            vec3 normal = (r > 0.0 ? off / length(off) * r : vec3(0.0)) - uMoon * sqrt(1.0 - r * r);
+            radiance += uMoonLight * 1.5 * max(dot(normal, uSun), 0.0) * smoothstep(1.0, 0.97, r);
+        }
+    }
     if (uHasClouds && mu > 0.0) {
         // The cloud layer: rows by sqrt(mu), columns by the house-frame azimuth. It lets through its share of the
         // sky and the sun behind it, and adds the sun's and the sky's light it scatters toward the eye.
@@ -1985,6 +2032,9 @@ void main() {
     const double tangent = std::tan(camera.fov * std::numbers::pi / 360.);
     const auto& p = *sky_program;
     gl.UseProgram(p.id);
+    const auto vec3 = [&](const char* name, const Vec& v) {
+        gl.Uniform3f(p.location(name), float(v[0]), float(v[1]), float(v[2]));
+    };
     p.integer("uSky", sky_unit);
     p.integer("uClouds", cloud_unit);
     p.integer("uHasClouds", clouds != nullptr);
@@ -1993,9 +2043,27 @@ void main() {
     gl.Uniform3f(p.location("uCloudSun"), float(sky->light_color[0] * sun_up), float(sky->light_color[1] * sun_up),
                  float(sky->light_color[2] * sun_up));
     gl.Uniform3f(p.location("uCloudSky"), texture->irradiance_up[0], texture->irradiance_up[1], texture->irradiance_up[2]);
-    const auto vec3 = [&](const char* name, const Vec& v) {
-        gl.Uniform3f(p.location(name), float(v[0]), float(v[1]), float(v[2]));
-    };
+    // The moon: a full moon's light is the ephemeris's 0.08 (its moonlight on the ground), spread over the disc's
+    // solid angle; through the air like the light when it is the lighting body (the sun down).
+    constexpr double moon_radius = .259 * std::numbers::pi / 180.;
+    const double moon_solid_angle = 2. * std::numbers::pi * (1. - std::cos(moon_radius));
+    const bool moonlit = sky->sun[1] <= 0. && sky->moon[1] > 0.;
+    gl.Uniform3f(p.location("uMoon"), float(sky->moon[0]), float(sky->moon[1]), float(sky->moon[2]));
+    gl.Uniform3f(p.location("uMoonLight"), float(.08 / moon_solid_angle * (moonlit ? sky->light_color[0] : 1.)),
+                 float(.08 / moon_solid_angle * (moonlit ? sky->light_color[1] : 1.)),
+                 float(.08 / moon_solid_angle * (moonlit ? sky->light_color[2] : 1.)));
+    p.scalar("uMoonSin", float(std::sin(moon_radius)));
+    // The celestial frame in the house frame: north (bearing 0) is (sin h, 0, cos h) for the house's heading h; the
+    // pole stands the latitude above it, the meridian's equator point 90 degrees below the pole, west to its right.
+    const double h = sky->heading_deg * std::numbers::pi / 180., phi = sky->latitude_deg * std::numbers::pi / 180.;
+    const Vec north{std::sin(h), 0., std::cos(h)}, zenith{0., 1., 0.}, west{std::cos(h), 0., -std::sin(h)};
+    vec3("uPole", north * std::cos(phi) + zenith * std::sin(phi));
+    vec3("uMeridian", north * -std::sin(phi) + zenith * std::cos(phi));
+    vec3("uWest", west);
+    p.scalar("uSidereal", float(sky->local_sidereal_deg * std::numbers::pi / 180.));
+    GLint viewport[4]{};
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    p.scalar("uPixel", float(2. * tangent / std::max(1, viewport[3])));
     vec3("uRight", right * (tangent * camera.aspect));
     vec3("uUp", up * tangent);
     vec3("uForward", forward);

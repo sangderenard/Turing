@@ -25,6 +25,7 @@ struct SkyState {
     double sun[3]{}, sun_elevation_deg{}, sun_azimuth_deg{}, sun_declination_deg{};
     double moon[3]{}, moon_elevation_deg{}, moon_azimuth_deg{}, moon_illuminated{};
     double local_sidereal_deg{};
+    double latitude_deg{}, heading_deg{};   // the place the sky was worked out for (the vane's settings), for the stars
     double light[3]{};                      // the outdoor light's direction of travel (from the body toward the ground)
     double light_intensity{};               // the sun by day, the moon by night, zero below both horizons
     double light_color[3]{1., 1., 1.};      // the light's colour after the air, relative to the zenith sun's

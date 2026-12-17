@@ -84,6 +84,8 @@ private:
         sky.moon_azimuth_deg = field(layout_.moon_azimuth);
         sky.moon_illuminated = field(layout_.moon_illuminated);
         sky.local_sidereal_deg = field(layout_.sidereal);
+        sky.latitude_deg = vane_.latitude_deg;
+        sky.heading_deg = vane_.heading_deg;
         // The outdoor light: the sun while it is up, with a short ramp through the last degrees above the horizon;
         // the moon, at its lit fraction of a full moon's share, while the sun is down and the moon is up.
         const double sun_up = std::clamp(sky.sun_elevation_deg / 3., 0., 1.);
