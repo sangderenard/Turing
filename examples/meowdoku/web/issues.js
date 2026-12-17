@@ -225,11 +225,15 @@ byId("create-form").onsubmit = async event => {
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
   finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
   // A new report can start while the submitted ticket is still loading.
-  await load();
+  const previousList = listGeneration;
+  const refreshedList = await load();
   if (submission !== submissionGeneration) return;
   // A later ticket selection may already contain an unsaved note.
   if (detailGeneration === detailAtSubmit) await show(result.id);
-  if (submission === submissionGeneration) status(`Ticket ${result.id} submitted.`);
+  if (submission !== submissionGeneration) return;
+  // A superseded load also returns undefined. Only warn for our own failed read.
+  const stale = listGeneration === previousList + 1 && refreshedList === undefined;
+  status(`Ticket ${result.id} submitted.` + (stale ? " The ticket list could not reload. Use Refresh to update it." : ""));
 };
 // Cancel and ticket selection change the URL before a session can expire.
 function showSignIn() {
