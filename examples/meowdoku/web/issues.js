@@ -42,6 +42,7 @@ async function load(append = false) {
     if (!append && !result.tickets.length) byId("list").append(el("p", "No matching tickets."));
     nextOffset = result.next_offset; byId("more").hidden = nextOffset === null;
     status("Tickets are up to date.");
+    return generation;
   } catch (error) { if (generation === listGeneration) status(error.message); }
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
@@ -236,7 +237,8 @@ byId("new-ticket").onclick = openForm;
 byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
 byId("refresh").onclick = async () => {
   const detailAtRefresh = detailGeneration;
-  await load();
+  const refreshedList = await load();
+  if (refreshedList !== listGeneration) return;
   // A later selection may already have an unsaved note, even for the same ID.
   if (selected && detailGeneration === detailAtRefresh) await show(selected);
 };
