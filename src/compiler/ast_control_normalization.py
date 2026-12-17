@@ -1628,6 +1628,181 @@ _MAPPING_ANNOTATIONS = frozenset({
 })
 
 
+def _normalize_stored_callable_defaults(
+    tree: ast.Module,
+) -> tuple[dict[str, Any], ...]:
+    """Call a never-rebound callable field's default function directly.
+
+    Program: ``EngineCycleSim.step`` calls ``self.ignition_timing_policy(...)``
+    with the dataclass field ``ignition_timing_policy: Callable[...] =
+    mbt_ignition_timing_policy``.  Wrong record: a call through a field is a
+    callable handed in at run time, so under a full-native contract it was
+    refused as a host callback although the function it calls is source in
+    the same module.  Rule: in a ``@dataclass`` (whose ``__init__`` copies
+    the default onto the instance, so ``self.f(...)`` passes no ``self``; on
+    a plain class the same attribute is a bound method), a class-level
+    ``f: Callable[...] = g``, with
+    ``g`` a function defined once at module level, no store, delete or
+    ``setattr(self, ...)`` of ``self.f`` in its class and no other class in
+    the module declaring ``f``, has ``g`` as its value in this program; each
+    ``self.f(...)`` in the class's methods is spelled ``g(...)``, unless the
+    method binds the name ``g`` itself.  Every rewrite leaves a receipt.
+    """
+
+    receipts: list[dict[str, Any]] = []
+
+    def callable_annotation(annotation: ast.AST | None) -> bool:
+        base = (
+            annotation.value if isinstance(annotation, ast.Subscript)
+            else annotation
+        )
+        if isinstance(base, ast.Attribute):
+            return base.attr == "Callable"
+        return isinstance(base, ast.Name) and base.id == "Callable"
+
+    module_bindings: dict[str, int] = {}
+    module_functions: set[str] = set()
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            module_functions.add(statement.name)
+            module_bindings[statement.name] = (
+                module_bindings.get(statement.name, 0) + 1
+            )
+        for node in ast.walk(statement) if not isinstance(
+            statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ) else ():
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                module_bindings[node.id] = module_bindings.get(node.id, 0) + 1
+    single_functions = {
+        name for name in module_functions if module_bindings.get(name) == 1
+    }
+
+    classes = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
+    declared_by: dict[str, int] = {}
+    for cls in classes:
+        for member in cls.body:
+            if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                declared_by[member.target.id] = declared_by.get(member.target.id, 0) + 1
+            elif isinstance(member, ast.Assign):
+                for target in member.targets:
+                    if isinstance(target, ast.Name):
+                        declared_by[target.id] = declared_by.get(target.id, 0) + 1
+
+    def rebound_fields(cls: ast.ClassDef) -> set[str] | None:
+        fields: set[str] = set()
+        for node in ast.walk(cls):
+            targets: list[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+                targets = [node.target]
+            elif isinstance(node, ast.Delete):
+                targets = list(node.targets)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in {"setattr", "delattr"}
+                and (not node.args or (
+                    isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "self"
+                ))
+            ):
+                return None
+            for target in targets:
+                for inner in ast.walk(target):
+                    if (
+                        isinstance(inner, ast.Attribute)
+                        and isinstance(inner.value, ast.Name)
+                        and inner.value.id == "self"
+                    ):
+                        fields.add(inner.attr)
+        return fields
+
+    def binds_name(function: ast.AST, name: str) -> bool:
+        arguments = function.args
+        formals = [
+            *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+            *([arguments.vararg] if arguments.vararg else []),
+            *([arguments.kwarg] if arguments.kwarg else []),
+        ]
+        if any(argument.arg == name for argument in formals):
+            return True
+        return any(
+            (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+             and node.id == name)
+            or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                  ast.ClassDef)) and node.name == name)
+            or (isinstance(node, (ast.Global, ast.Nonlocal))
+                and name in node.names)
+            for node in ast.walk(function)
+        )
+
+    def is_dataclass(cls: ast.ClassDef) -> bool:
+        for decorator in cls.decorator_list:
+            target = (
+                decorator.func if isinstance(decorator, ast.Call) else decorator
+            )
+            if (
+                isinstance(target, ast.Name) and target.id == "dataclass"
+            ) or (
+                isinstance(target, ast.Attribute)
+                and target.attr == "dataclass"
+            ):
+                return True
+        return False
+
+    for cls in classes:
+        if not is_dataclass(cls):
+            continue
+        defaults: dict[str, str] = {}
+        for member in cls.body:
+            if (
+                isinstance(member, ast.AnnAssign)
+                and isinstance(member.target, ast.Name)
+                and callable_annotation(member.annotation)
+                and isinstance(member.value, ast.Name)
+                and member.value.id in single_functions
+                and declared_by.get(member.target.id) == 1
+            ):
+                defaults[member.target.id] = member.value.id
+        if not defaults:
+            continue
+        rebound = rebound_fields(cls)
+        if rebound is None:
+            continue
+        defaults = {
+            field: function for field, function in defaults.items()
+            if field not in rebound
+        }
+        if not defaults:
+            continue
+        for method in cls.body:
+            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(method):
+                if not (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "self"
+                    and node.func.attr in defaults
+                ):
+                    continue
+                function = defaults[node.func.attr]
+                if binds_name(method, function):
+                    continue
+                receipts.append({
+                    "line": int(getattr(node, "lineno", -1)),
+                    "column": int(getattr(node, "col_offset", -1)),
+                    "receiver": f"{cls.name}.{node.func.attr}",
+                    "function": function,
+                })
+                replacement = ast.Name(id=function, ctx=ast.Load())
+                ast.copy_location(replacement, node.func)
+                node.func = replacement
+    return tuple(receipts)
+
+
 def _normalize_field_mapping_setdefault(
     tree: ast.Module,
 ) -> tuple[dict[str, Any], ...]:

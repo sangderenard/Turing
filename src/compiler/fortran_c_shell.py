@@ -95,6 +95,7 @@ from .ast_control_normalization import (
     _normalize_builtin_divmod as _normalize_builtin_divmod,
     _normalize_mapping_get as _normalize_mapping_get,
     _normalize_field_mapping_setdefault as _normalize_field_mapping_setdefault,
+    _normalize_stored_callable_defaults as _normalize_stored_callable_defaults,
     _normalize_set_constructor as _normalize_set_constructor,
     _normalize_direct_tail_recursion as _normalize_direct_tail_recursion,
     _normalize_none_default_assignments as _normalize_none_default_assignments,
@@ -69973,6 +69974,7 @@ def _lower_ast_source_to_ssa_impl(
     )
     chained_comparison_receipts.extend(_normalize_builtin_divmod(tree))
     chained_comparison_receipts.extend(_normalize_field_mapping_setdefault(tree))
+    chained_comparison_receipts.extend(_normalize_stored_callable_defaults(tree))
     chained_comparison_receipts.extend(_normalize_mapping_get(tree))
     chained_comparison_receipts.extend(_normalize_set_constructor(tree))
     # Exception conversion runs after source pursuit has resolved native call
@@ -70449,6 +70451,9 @@ def _lower_ast_source_to_ssa_impl(
         )
         chained_comparison_receipts.extend(
             _normalize_field_mapping_setdefault(discovered_tree)
+        )
+        chained_comparison_receipts.extend(
+            _normalize_stored_callable_defaults(discovered_tree)
         )
         chained_comparison_receipts.extend(
             _normalize_mapping_get(discovered_tree)
