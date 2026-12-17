@@ -32,6 +32,48 @@ def _replace(source: str, anchor: str, replacement: str) -> str:
     return source.replace(anchor, replacement)
 
 
+_ROWS_OUTSIDE = Path(__file__).resolve().parent / "machine_desktop_runtime" / "machines" / "ROWS_OUTSIDE.txt"
+
+
+def _outdated_firmware():
+    """The Nodus tools still run by rows outside the machine barrier: in the house, outdated, unsupported firmware.
+    A tool id ending in "." names its family."""
+    tools = set()
+    for line in _ROWS_OUTSIDE.read_text(encoding="utf-8").splitlines():
+        if line[:1].isalpha():
+            field = next((word for word in line.split() if word.startswith("tools=")), None)
+            if field is None:
+                raise ValueError(f"{_ROWS_OUTSIDE.name}: no tools= field in {line.split()[0]}")
+            tools.update(tool for tool in field.removeprefix("tools=").split(",") if tool != "-")
+    return tools
+
+
+def _machine_faults(health):
+    """Each faulted machine's findings, firmware first, and every part of a faulted machine."""
+    outdated = _outdated_firmware()
+    faults, parts = {}, set()
+    for machine in health:
+        stale = [source for source in machine["firmware"]
+                 if source in outdated or any(tool.endswith(".") and source.startswith(tool) for tool in outdated)]
+        findings = [{"part": source, "issue": "Firmware outdated, unsupported"} for source in stale]
+        findings += machine["findings"]
+        if findings:
+            faults[machine["machine"]] = findings
+            parts.update(machine["parts"])
+    return faults, parts
+
+
+def _fault_tint(records, base, stride, table):
+    """A faulted machine's material record: its colour pulled to red by its own brightness."""
+    record = list(records[base:base+stride])
+    offset = {"pbr": 0, "phong": 4}.get(table)
+    if offset is not None:
+        r, g, b = record[offset:offset+3]
+        light = .2126*r + .7152*g + .0722*b
+        record[offset:offset+3] = [min(1., .4*r + .6*max(light, .35)), .3*g, .3*b]
+    return record
+
+
 def _package_emissive_lights(placements, coordinates, assets, add):
     """Run Marble Studio's mesh-light registration on the placed triangles."""
     import numpy as np
@@ -685,6 +727,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
 
     manifest, assets_dir, out = (path.resolve() for path in (manifest, assets_dir, out))
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    machine_faults, fault_parts = _machine_faults(data.get("machine_health", ()))
     if tone_table is None and data.get("tone_table"):
         tone_table=manifest.parent/data["tone_table"]
     shop = data.get("property_services", {}).get("engine_shop")
@@ -1577,6 +1620,12 @@ void main() {""")
             add("rack_manual_machine",quoted(machine["identity"]),quoted(machine["label"]))
         for finding in binder.get("inspection", ()):
             add("rack_inspection", quoted(finding["owner"]), quoted(finding["part"]), quoted(finding["issue"]))
+        for machine, findings in machine_faults.items():
+            if machine.startswith(binder["rack"] + "/"):
+                for finding in findings:
+                    if finding["issue"].startswith("Firmware"):
+                        add("rack_inspection", quoted(machine[len(binder["rack"])+1:]), quoted(finding["part"]),
+                            quoted(finding["issue"]))
     if monitor := data.get("map_display"):
         if parts := monitor.get("knob_parts"):
             for part in parts:
@@ -2089,6 +2138,16 @@ void main() {""")
                 for i,colour in enumerate(("red","green","blue")):
                     template=material_ids["rack_led_"+colour]*stride
                     records[slot*stride+8+i]=records[template+8+i]
+    # A faulted machine is a broken system: every one of its parts draws in a red-tinted copy of its material.
+    fault_slots={}
+    for _,_,name,part,*_ in data["placements"]:
+        if part in fault_parts and (material := material_ids[name]) not in fault_slots:
+            for table_name,table in assets["materials"].items():
+                stride=table["floats_per_record"]
+                slot=len(table["data"])//stride
+                if fault_slots.setdefault(material,slot)!=slot:
+                    raise ValueError("Inconsistent Studio fault material slots")
+                table["data"].extend(_fault_tint(table["data"],material*stride,stride,table_name))
     for name, table in assets["materials"].items():
         np.asarray(table["data"], dtype="<f4").tofile(out / f"{name}.f32")
         add("material", name, len(table["data"]))
@@ -2156,6 +2215,8 @@ void main() {""")
                 mesh_first,*_ = mesh_range(mesh_offset,mesh_count)
                 print_catalogue.append([print_parts[str(placed)],mesh_first,mesh_count//3,axes])
             material = material_ids[name]
+            if part in fault_parts:
+                material = fault_slots[material]
             base = material * pbr["floats_per_record"]
             transmission, opacity = pbr["data"][base + 5], pbr["data"][base + 7]
             opaque = opacity >= .999 and transmission <= 0

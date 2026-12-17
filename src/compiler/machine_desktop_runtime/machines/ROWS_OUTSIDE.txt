@@ -1,29 +1,33 @@
-# Machine rows still built outside machines/, each with what it reaches beyond its pins and its own table.
-# machines/check_rows.cmake refuses any new row outside machines/ and any name listed here that has left: the
-# list only shrinks. A row moves into machines/ once it reads only its pins, its table and its system calls.
-InventoryTool        uses the scene's mount type and a revision string shared with the shell
-WalkCollideTool      holds the walker's world by pointer; calls into the map machine for Resident orders, AI control and player control
-AvatarProjectorTool  calls into the map machine to project each walk receipt
-MapConsoleTool       built in the shell file; not yet audited
-PhongChip            holds the Phong circuit the map machine also reads and writes
-GameEventTool        calls a signal sink the map machine gives it
-TerrainGeometryTool  calls a receive function the map machine gives it
-SpeakToMeBridgeIo    built in the shell file; not yet audited
-EthernetOrders       built in the shell file; reads the shell's RestOrder format
-RestDispatch         calls the shell's route and action lookups
-LightChip            holds the light circuit the map machine also reads and writes
-LightPanelChip       holds the light panel the map machine also reads and writes
-StillExecPort        built in the shell file; not yet audited
-HdrChip              holds the HDR circuit the map machine also reads and writes
-SlimeRow             runs whatever function the map machine gives it
-StructureWorkGate    holds references to the map machine's request flag and counter
-HalFrameTool         runs whatever function the map machine gives it
-PhongShaderJob       holds the window's GL worker graphics
-BoardRow             runs a step the view rack gives it over the rack's shared circuit
-CameraHeadRow        built in the shell file; not yet audited
-FiberTool                                   base of the Blueprint machine's fiber rows; built in the shell file
-VideoMatrix::Switch                         reads and writes the video matrix the shell also holds
-BlueprintMachine::Transport::Publisher      sends from the Blueprint transport the shell also holds
-BlueprintMachine::Transport::Receiver       delivers into the Blueprint transport the shell also holds
-BlueprintMachine::Transport::VideoOut       sends from the Blueprint transport the shell also holds
-BlueprintMachine::Transport::VideoIn        delivers into the Blueprint transport the shell also holds
+# Machine rows still built outside machines/, each with the firmware (Nodus tool ids) it runs and what it reaches
+# beyond its pins and its own table. machines/check_rows.cmake refuses any new row outside machines/ and any name
+# listed here that has left: the list only shrinks. A row moves into machines/ once it reads only its pins, its table
+# and its system calls.
+#
+# In the house these are machines with outdated, unsupported firmware: the packager marks every machine whose chip
+# runs one of these tools as faulted (machine_studio_property_target.py). A tool id ending in "." names its family.
+InventoryTool                               tools=nodus.studio.inventory  uses the scene's mount type and a revision string shared with the shell
+WalkCollideTool                             tools=nodus.studio.walk_collide  holds the walker's world by pointer; calls into the map machine for Resident orders, AI control and player control
+AvatarProjectorTool                         tools=nodus.studio.avatar_projector  calls into the map machine to project each walk receipt
+MapConsoleTool                              tools=nodus.studio.map_console  built in the shell file; not yet audited
+PhongChip                                   tools=nodus.studio.phong.scene,nodus.studio.phong.raster,nodus.studio.phong.exposure,nodus.studio.phong.panel  holds the Phong circuit the map machine also reads and writes
+GameEventTool                               tools=nodus.studio.game.events,nodus.studio.game.ai_receiver,nodus.studio.ai.control,nodus.studio.pond.  calls a signal sink the map machine gives it
+TerrainGeometryTool                         tools=nodus.studio.terrain.  calls a receive function the map machine gives it
+SpeakToMeBridgeIo                           tools=nodus.studio.speaktome_bridge.fiber  built in the shell file; not yet audited
+EthernetOrders                              tools=nodus.studio.ethernet.route_orders  built in the shell file; reads the shell's RestOrder format
+RestDispatch                                tools=nodus.studio.rest_route.dispatch  calls the shell's route and action lookups
+LightChip                                   tools=nodus.studio.light  holds the light circuit the map machine also reads and writes
+LightPanelChip                              tools=nodus.studio.light.panel  holds the light panel the map machine also reads and writes
+StillExecPort                               tools=nodus.studio.still.order,nodus.studio.still.receipt  built in the shell file; not yet audited
+HdrChip                                     tools=nodus.studio.hdr,nodus.studio.hdr.  holds the HDR circuit the map machine also reads and writes
+SlimeRow                                    tools=nodus.studio.slime.,nodus.studio.dt.system,nodus.studio.dt.video,nodus.studio.render_timing_card,nodus.studio.room_timing_card,nodus.studio.house_clock,nodus.studio.map.clock_location,nodus.studio.structure.timer,nodus.studio.breakage.timer  runs whatever function the map machine gives it
+StructureWorkGate                           tools=-  holds references to the map machine's request flag and counter (its ids are nodus.studio.<machine>.work)
+HalFrameTool                                tools=nodus.studio.hal.frame,nodus.studio.hal.receiver  runs whatever function the map machine gives it
+PhongShaderJob                              tools=nodus.studio.phong.opengl  holds the window's GL worker graphics
+BoardRow                                    tools=nodus.studio.geometry.  runs a step the view rack gives it over the rack's shared circuit
+CameraHeadRow                               tools=nodus.studio.camera.head  built in the shell file; not yet audited
+FiberTool                                   tools=-  base of the Blueprint machine's fiber rows; built in the shell file
+VideoMatrix::Switch                         tools=nodus.studio.video.matrix,nodus.studio.video.dt_matrix  reads and writes the video matrix the shell also holds
+BlueprintMachine::Transport::Publisher      tools=nodus.studio.blueprint.publish  sends from the Blueprint transport the shell also holds
+BlueprintMachine::Transport::Receiver       tools=nodus.studio.blueprint.receive  delivers into the Blueprint transport the shell also holds
+BlueprintMachine::Transport::VideoOut       tools=nodus.studio.blueprint.video_tx  sends from the Blueprint transport the shell also holds
+BlueprintMachine::Transport::VideoIn        tools=nodus.studio.blueprint.video_rx  delivers into the Blueprint transport the shell also holds
