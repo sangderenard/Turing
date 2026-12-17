@@ -93,6 +93,9 @@ struct HousePowerModel {
     double grid_voltage{120.};
     double authored_pv_amps{};
     bool utility_closed{true}, transfer_closed{true};
+    // A building under its own can on the estate backbone (the barn, the woodshop): its panel takes the can's
+    // secondary straight through its cable. No house service: no meter, transfer switch, inverter or generator.
+    bool building{};
     // the utility side's reactive draw at the last step (var), which the backbone's Norton carries
     double utility_var{};
     // where the game's meter is held (a breaker or its outlet, and the pickup's offset) and what it reads there

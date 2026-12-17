@@ -57,14 +57,19 @@ public:
     // Loads the kernels and the save: the model the machine starts from.
     void boot(const std::filesystem::path& folder);
     bool booted() const { return booted_; }
-    machines::HousePowerCore machine() const { return machines::HousePowerCore(model_); }
-    // The machine's order port; set by the map machine when it seats the machine.
-    void connect(std::function<bool(const Order&)> send) { send_ = std::move(send); }
-    // A state off the machine's port (owned; this takes it). True when it changed what is shown.
-    bool take(Model* state);
-    std::uint64_t revision() const { return model_.revision; }
-    // Every order sent has been applied by the machine.
-    bool settled() const { return model_.answered>=ticket_; }
+    // Each building under its own can on the estate backbone (named by the feeder that serves its panel) gets its
+    // own power machine; the house keeps the rest. Building 0 is the house.
+    void partition(const std::vector<std::string>& own_cans);
+    std::size_t building_count() const { return buildings_.size(); }
+    const std::string& building(std::size_t index) const { return buildings_.at(index).id; }
+    machines::HousePowerCore machine(std::size_t building) const;
+    // A building machine's order port; set by the map machine when it seats the machine.
+    void connect(std::size_t building,std::function<bool(const Order&)> send) { buildings_.at(building).send=std::move(send); }
+    // A state off a building machine's port (owned; this takes it). True when it changed what is shown.
+    bool take(std::size_t building,Model* state);
+    std::uint64_t revision() const { return buildings_.front().revision; }
+    // Every order sent has been applied by its machine.
+    bool settled() const;
     // Verification fixtures only: runs the house until an order is applied, so a check reads its result.
     std::function<void()> fixture_settle;
 
@@ -105,8 +110,8 @@ public:
     void sample_transformer(std::string_view room,double work_fraction,double field_bytes);
     void transformer_card(Transformer& unit);
     void transformer_timing(Transformer& unit);
-    // The machine has sent its first state.
-    bool ready() const { return received_; }
+    // Every building's machine has sent its first state.
+    bool ready() const;
     double read(std::string_view column) const { return model_.read(column); }
     bool utility_closed() const { return model_.utility_closed; }
     bool generator_available() const { return !engine_id_.empty(); }
@@ -118,17 +123,30 @@ private:
         void operator()(SDL_SharedObject* object) const { SDL_UnloadObject(object); }
     };
     struct Library { std::string library, entry; };
-    void send(Order order);
-    int index_of(const Breaker& branch) const;
+    // A building's share of the house's records: the whole-house indices of its own, in its machine's order.
+    struct Building {
+        std::string id;
+        std::vector<int> branches, feeders, transformers, racks;
+        std::vector<std::string> panels;
+        std::function<bool(const Order&)> send;
+        std::uint64_t ticket{}, answered{}, revision{};
+        Model::Probe probe{};
+        Reading probe_reading{};
+        bool received{};
+    };
+    struct Seat { std::size_t building{}; int local{-1}; };
+    void send(std::size_t building,Order order);
+    Seat branch_seat(const Breaker& branch) const;
     Model model_;
+    std::vector<Building> buildings_;
+    std::vector<Seat> branch_seats_, feeder_seats_, transformer_seats_, rack_seats_;
+    std::map<std::string,Seat,std::less<>> panel_seats_;
     std::map<std::string,Library,std::less<>> libraries_;
     std::vector<std::unique_ptr<SDL_SharedObject,Unload>> objects_;
     std::vector<Control> controls_;
     std::filesystem::path save_path_;
     std::string engine_id_;
-    std::function<bool(const Order&)> send_;
-    std::uint64_t ticket_{};
     double sunlight_{-1.};
-    bool booted_{}, received_{};
+    bool booted_{};
 };
 }

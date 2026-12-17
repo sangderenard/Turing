@@ -59,6 +59,8 @@ void HousePowerCore::step(double seconds) {
     auto& feeders_=m.feeders;
     auto& kernels_=m.kernels;
     s["dt"]=seconds;
+    if (m.building) s["mains_v"]=m.utility_closed?m.grid_voltage:0.;
+    else {
     s["utility_v"]=m.utility_closed?m.grid_voltage:0.;
     s["load_w"]=s["utility_load_w"]=0.;
     for (const auto& branch:branches_) {
@@ -94,6 +96,7 @@ void HousePowerCore::step(double seconds) {
         unit.secondary_a=s.at("secondary_a");
         unit.load_ohm=s.at("secondary_load_ohm");
         unit.primary_w=s.at("primary_w");
+    }
     }
 
     std::map<std::string,double> panel_amps, panel_quadrature;
@@ -157,6 +160,12 @@ void HousePowerCore::step(double seconds) {
         const bool backed=m.supply(branch.feeder)==Model::Supply::battery;
         (backed?transfer_w:utility_w)+=branch.volts*branch.active_a;
         if (!backed) utility_var+=branch.volts*branch.reactive_a;
+    }
+    if (m.building) {
+        s["utility_w"]=utility_w;
+        m.utility_var=utility_var;
+        ++m.revision;
+        return;
     }
     // Meter final outlet deliveries after room and panel trips. Preserve the compiled charger draw.
     const double nominal_transfer_w=s.at("panel_v")*s.at("load_a");
@@ -396,9 +405,7 @@ public:
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
         auto& m = core_.m;
-        bool changed = !started_;
-        if (!started_) core_.step(0.);
-        started_ = true;
+        bool changed = false;
         std::size_t used{};
         // the utility supply: the backbone's volts at the house transformer's 240 V secondary, 120 V a leg
         for (BoundaryVolts volts{}; ports.consume(ports.host, 1, &volts, sizeof(volts), &used);) {
@@ -418,6 +425,11 @@ public:
             if (have_clock_) pending_ += std::max(0., sample.seconds - last_clock_);
             last_clock_ = sample.seconds;
             have_clock_ = true;
+        }
+        // Its first step, once it has its supply: the state everything starts from.
+        if (!started_) {
+            core_.step(0.);
+            started_ = changed = true;
         }
         if (pending_ >= .25) {
             core_.step(pending_);

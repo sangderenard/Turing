@@ -783,6 +783,8 @@ private:
     std::shared_ptr<void> mv_solve_library_;
     int mv_backbone_table_{-1};
     std::vector<std::string> mv_boundaries_;
+    // Which building each backbone transformer serves (the export's declaration), by transformer id.
+    std::map<std::string,std::string,std::less<>> mv_serves_;
     void boot_estate_backbone(NodusHeadlessGraph* house,const std::filesystem::path& folder);
     // The house power machine below the house transformer: its clock, its volts and Norton on the backbone, its
     // orders in and its state out on the house canvas's ports.

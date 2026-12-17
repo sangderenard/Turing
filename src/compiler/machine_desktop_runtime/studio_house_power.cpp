@@ -145,54 +145,124 @@ void HousePower::boot(const std::filesystem::path& folder) {
     std::ostringstream text;
     text << in.rdbuf();
     m.restore(text.str());
+    partition({});
     booted_=true;
 }
 
-bool HousePower::take(Model* state) {
+void HousePower::partition(const std::vector<std::string>& own_cans) {
+    auto& m=model_;
+    buildings_.assign(1,Building{"house"});
+    for (const auto& id:own_cans) {
+        const auto feeder=std::ranges::find(m.feeders,id,&Feeder::id);
+        if (feeder==m.feeders.end() || feeder->switched || feeder->panel.empty())
+            throw std::runtime_error("No panel fed from its own can: "+id);
+        buildings_.push_back(Building{id});
+    }
+    const auto owner=[&](const std::string& panel) {
+        for (std::size_t k=1;k<buildings_.size();++k)
+            if (std::ranges::find(m.feeders,buildings_[k].id,&Feeder::id)->panel==panel) return k;
+        return std::size_t{0};
+    };
+    const auto branch_owner=[&](const std::string& id) {
+        const auto branch=std::ranges::find(m.branches,id,&Breaker::id);
+        return branch==m.branches.end()?std::size_t{0}:owner(branch->panel);
+    };
+    const auto seat=[](std::vector<int>& list,std::size_t k,int whole) { list.push_back(whole); return Seat{k,int(list.size())-1}; };
+    branch_seats_.clear(); feeder_seats_.clear(); transformer_seats_.clear(); rack_seats_.clear(); panel_seats_.clear();
+    for (std::size_t i=0;i<m.branches.size();++i) {
+        const auto k=owner(m.branches[i].panel);
+        branch_seats_.push_back(seat(buildings_[k].branches,k,int(i)));
+    }
+    for (std::size_t i=0;i<m.feeders.size();++i) {
+        const auto k=m.feeders[i].panel.empty()?std::size_t{0}:owner(m.feeders[i].panel);
+        feeder_seats_.push_back(seat(buildings_[k].feeders,k,int(i)));
+    }
+    for (std::size_t i=0;i<m.transformers.size();++i) {
+        const auto k=branch_owner(m.transformers[i].branch);
+        transformer_seats_.push_back(seat(buildings_[k].transformers,k,int(i)));
+    }
+    for (std::size_t i=0;i<m.racks.size();++i) {
+        const auto k=branch_owner(m.racks[i].branch);
+        rack_seats_.push_back(seat(buildings_[k].racks,k,int(i)));
+    }
+    // A machine's panels are its map's order: by id.
+    for (const auto& [id,_]:m.panels) {
+        const auto k=owner(id);
+        buildings_[k].panels.push_back(id);
+        panel_seats_[id]={k,int(buildings_[k].panels.size())-1};
+    }
+}
+
+machines::HousePowerCore HousePower::machine(std::size_t index) const {
+    const auto& b=buildings_.at(index);
+    Model part=model_;
+    part.building=index!=0;
+    part.branches.clear(); part.feeders.clear(); part.transformers.clear(); part.racks.clear(); part.panels.clear();
+    for (const auto i:b.branches) part.branches.push_back(model_.branches[std::size_t(i)]);
+    for (const auto i:b.feeders) part.feeders.push_back(model_.feeders[std::size_t(i)]);
+    for (const auto i:b.transformers) part.transformers.push_back(model_.transformers[std::size_t(i)]);
+    for (const auto i:b.racks) part.racks.push_back(model_.racks[std::size_t(i)]);
+    for (const auto& id:b.panels) part.panels.emplace(id,model_.panels.at(id));
+    return machines::HousePowerCore(std::move(part));
+}
+
+bool HousePower::take(std::size_t index,Model* state) {
     std::unique_ptr<Model> owned(state);
     if (!owned) return false;
+    auto& b=buildings_.at(index);
     auto& m=model_;
-    // The machine's model has the same structure as the one it was given: copy into it in place, so the breakers,
-    // feeders and transformers the game's pages hold stay where they are.
-    if (owned->branches.size()!=m.branches.size() || owned->feeders.size()!=m.feeders.size() ||
-        owned->transformers.size()!=m.transformers.size() || owned->racks.size()!=m.racks.size() ||
-        owned->panels.size()!=m.panels.size())
-        throw std::runtime_error("The house power machine's state differs from its model");
-    const bool changed=!received_ || owned->revision!=m.revision || owned->answered!=m.answered ||
-                       owned->probe_reading.amps!=m.probe_reading.amps || owned->probe_reading.watts!=m.probe_reading.watts;
-    std::ranges::copy(owned->branches,m.branches.begin());
-    std::ranges::copy(owned->feeders,m.feeders.begin());
-    std::ranges::copy(owned->transformers,m.transformers.begin());
-    std::ranges::copy(owned->racks,m.racks.begin());
-    for (auto& [id,panel]:m.panels) panel=owned->panels.at(id);
-    m.state=std::move(owned->state);
-    m.crank_angle=owned->crank_angle;
-    m.engine_ready=owned->engine_ready;
-    m.grid_voltage=owned->grid_voltage;
-    m.utility_closed=owned->utility_closed;
-    m.transfer_closed=owned->transfer_closed;
-    m.utility_var=owned->utility_var;
-    m.probe=owned->probe;
-    m.probe_reading=owned->probe_reading;
-    m.revision=owned->revision;
-    m.answered=owned->answered;
-    received_=true;
+    // A machine's model has the structure it was given: copy each record back to its whole-house place, so the
+    // breakers, feeders and transformers the game's pages hold stay where they are.
+    if (owned->branches.size()!=b.branches.size() || owned->feeders.size()!=b.feeders.size() ||
+        owned->transformers.size()!=b.transformers.size() || owned->racks.size()!=b.racks.size() ||
+        owned->panels.size()!=b.panels.size())
+        throw std::runtime_error("The "+b.id+" power machine's state differs from its model");
+    const bool changed=!b.received || owned->revision!=b.revision || owned->answered!=b.answered ||
+                       owned->probe_reading.amps!=b.probe_reading.amps || owned->probe_reading.watts!=b.probe_reading.watts;
+    for (std::size_t i=0;i<b.branches.size();++i) m.branches[std::size_t(b.branches[i])]=owned->branches[i];
+    for (std::size_t i=0;i<b.feeders.size();++i) m.feeders[std::size_t(b.feeders[i])]=owned->feeders[i];
+    for (std::size_t i=0;i<b.transformers.size();++i) m.transformers[std::size_t(b.transformers[i])]=owned->transformers[i];
+    for (std::size_t i=0;i<b.racks.size();++i) m.racks[std::size_t(b.racks[i])]=owned->racks[i];
+    for (const auto& id:b.panels) m.panels.at(id)=owned->panels.at(id);
+    b.revision=owned->revision;
+    b.answered=owned->answered;
+    b.probe=owned->probe;
+    b.probe_reading=owned->probe_reading;
+    b.received=true;
+    if (index==0) {
+        m.state=std::move(owned->state);
+        m.crank_angle=owned->crank_angle;
+        m.engine_ready=owned->engine_ready;
+        m.grid_voltage=owned->grid_voltage;
+        m.utility_closed=owned->utility_closed;
+        m.transfer_closed=owned->transfer_closed;
+        m.utility_var=owned->utility_var;
+    }
     if (owned->save_due) save();
     return changed;
 }
 
-void HousePower::send(Order order) {
-    if (!send_) return;
-    order.ticket=++ticket_;
-    if (!send_(order)) { --ticket_; return; }
+bool HousePower::ready() const {
+    return !buildings_.empty() && std::ranges::all_of(buildings_,&Building::received);
+}
+
+bool HousePower::settled() const {
+    return std::ranges::all_of(buildings_,[](const Building& b) { return b.answered>=b.ticket; });
+}
+
+void HousePower::send(std::size_t index,Order order) {
+    auto& b=buildings_.at(index);
+    if (!b.send) return;
+    order.ticket=++b.ticket;
+    if (!b.send(order)) { --b.ticket; return; }
     if (fixture_settle) fixture_settle();
 }
 
-int HousePower::index_of(const Breaker& branch) const {
+HousePower::Seat HousePower::branch_seat(const Breaker& branch) const {
     const auto& rows=model_.branches;
     const auto* first=rows.data();
     if (&branch<first || &branch>=first+rows.size()) throw std::runtime_error("Breaker is not this house's");
-    return int(&branch-first);
+    return branch_seats_.at(std::size_t(&branch-first));
 }
 
 void HousePower::install_generator(std::string engine) {
@@ -210,7 +280,7 @@ void HousePower::take_generator(const GeneratorReading& reading) {
     order.value[5]=reading.output_w;
     order.value[6]=reading.fuel_frac;
     order.value[7]=reading.running?1.:0.;
-    if (send_) send_(order);
+    if (const auto& send=buildings_.front().send) send(order);
 }
 
 const HousePower::Control* HousePower::aimed(const Position& eye,const Position& direction) const {
@@ -267,9 +337,10 @@ void HousePower::sample_rack_connections(const std::function<bool(std::string_vi
         for (std::size_t o=0;o<outlets.size();++o) {
             const bool now=connected(outlets[o].owner);
             if (now==outlets[o].connected) continue;
-            Order order{Order::rack_connected,int(r),int(o)};
+            const auto at=rack_seats_.at(r);
+            Order order{Order::rack_connected,at.local,int(o)};
             order.value[0]=now?1.:0.;
-            send(order);
+            send(at.building,order);
         }
     }
 }
@@ -285,37 +356,43 @@ void HousePower::set_sunlight_fraction(double fraction) {
     sunlight_=fraction;
     Order order{Order::sunlight};
     order.value[0]=fraction;
-    if (send_) send_(order);
+    if (const auto& send=buildings_.front().send) send(order);
 }
 
 HousePower::Reading HousePower::measure(const Breaker& b,bool outlet,double offset) {
-    const auto& probe=model_.probe;
-    const int index=index_of(b);
-    if (probe.index!=index || probe.outlet!=outlet || probe.offset!=offset) {
-        Order order{Order::meter_probe,index};
+    const auto at=branch_seat(b);
+    const auto& building=buildings_[at.building];
+    const auto& probe=building.probe;
+    if (probe.index!=at.local || probe.outlet!=outlet || probe.offset!=offset) {
+        Order order{Order::meter_probe,at.local};
         order.value[0]=outlet?1.:0.;
         order.value[1]=offset;
-        send(order);
+        send(at.building,order);
     }
-    return model_.probe_reading;
+    return buildings_[at.building].probe_reading;
 }
 
 void HousePower::set_leakage(Breaker& b,double amps) {
-    Order order{Order::set_leakage,index_of(b)};
+    const auto at=branch_seat(b);
+    Order order{Order::set_leakage,at.local};
     order.value[0]=amps;
-    send(order);
+    send(at.building,order);
 }
 
-void HousePower::test_ground(Breaker& b) { send({Order::test_ground,index_of(b)}); }
-void HousePower::reset_ground(Breaker& b) { send({Order::reset_ground,index_of(b)}); }
+void HousePower::test_ground(Breaker& b) { const auto at=branch_seat(b); send(at.building,{Order::test_ground,at.local}); }
+void HousePower::reset_ground(Breaker& b) { const auto at=branch_seat(b); send(at.building,{Order::reset_ground,at.local}); }
 
 void HousePower::adjust_reactive(Breaker& b,double delta) {
-    Order order{Order::adjust_reactive,index_of(b)};
+    const auto at=branch_seat(b);
+    Order order{Order::adjust_reactive,at.local};
     order.value[0]=delta;
-    send(order);
+    send(at.building,order);
 }
 
-void HousePower::switch_branch(Breaker& branch) { send({Order::switch_branch,index_of(branch)}); }
+void HousePower::switch_branch(Breaker& branch) {
+    const auto at=branch_seat(branch);
+    send(at.building,{Order::switch_branch,at.local});
+}
 
 std::string HousePower::supply_label(const std::string& id) const {
     switch (supply(id)) {
@@ -328,36 +405,38 @@ std::string HousePower::supply_label(const std::string& id) const {
 void HousePower::select_supply(const std::string& id,Supply source) {
     const auto it=std::ranges::find(model_.feeders,id,&Feeder::id);
     if (it==model_.feeders.end() || !it->switched) return;
-    Order order{Order::select_supply,int(it-model_.feeders.begin())};
+    const auto at=feeder_seats_.at(std::size_t(it-model_.feeders.begin()));
+    Order order{Order::select_supply,at.local};
     order.value[0]=double(int(source));
-    send(order);
+    send(at.building,order);
 }
 
-void HousePower::switch_transfer() { send({Order::switch_transfer}); }
+void HousePower::switch_transfer() { send(0,{Order::switch_transfer}); }
 
 void HousePower::switch_panel(std::string_view id) {
-    const auto at=model_.panels.find(std::string(id));
-    if (at==model_.panels.end()) return;
-    send({Order::switch_panel,int(std::distance(model_.panels.begin(),at))});
+    const auto at=panel_seats_.find(id);
+    if (at==panel_seats_.end()) return;
+    send(at->second.building,{Order::switch_panel,at->second.local});
 }
 
-void HousePower::swap_card(Breaker& branch) { send({Order::swap_card,index_of(branch)}); }
+void HousePower::swap_card(Breaker& branch) { const auto at=branch_seat(branch); send(at.building,{Order::swap_card,at.local}); }
 
 void HousePower::adjust_card(Breaker& branch,double delta) {
-    Order order{Order::adjust_card,index_of(branch)};
+    const auto at=branch_seat(branch);
+    Order order{Order::adjust_card,at.local};
     order.value[0]=delta;
-    send(order);
+    send(at.building,order);
 }
 
 void HousePower::export_contract(bool enabled,double rate) {
     Order order{Order::export_contract};
     order.value[0]=enabled?1.:0.;
     order.value[1]=rate;
-    send(order);
+    send(0,order);
 }
 
-void HousePower::switch_utility() { send({Order::switch_utility}); }
-void HousePower::cycle_generator() { send({Order::cycle_generator}); }
+void HousePower::switch_utility() { send(0,{Order::switch_utility}); }
+void HousePower::cycle_generator() { send(0,{Order::cycle_generator}); }
 
 double HousePower::light_level(std::string_view scope) const {
     const auto route=model_.light_branches.find(scope);
@@ -394,19 +473,22 @@ void HousePower::sample_transformer(std::string_view room,double work_fraction,d
         if (unit.room!=room) continue;
         const auto fraction=std::clamp(work_fraction,0.,1.);
         if (unit.work_fraction==fraction && unit.field_bytes==field_bytes) continue;
-        Order order{Order::sample_transformer,int(i)};
+        const auto at=transformer_seats_.at(i);
+        Order order{Order::sample_transformer,at.local};
         order.value[0]=fraction;
         order.value[1]=field_bytes;
-        if (send_) send_(order);
+        if (const auto& send=buildings_.at(at.building).send) send(order);
     }
 }
 
 void HousePower::transformer_card(Transformer& unit) {
-    send({Order::transformer_card,int(&unit-model_.transformers.data())});
+    const auto at=transformer_seats_.at(std::size_t(&unit-model_.transformers.data()));
+    send(at.building,{Order::transformer_card,at.local});
 }
 
 void HousePower::transformer_timing(Transformer& unit) {
-    send({Order::transformer_timing,int(&unit-model_.transformers.data())});
+    const auto at=transformer_seats_.at(std::size_t(&unit-model_.transformers.data()));
+    send(at.building,{Order::transformer_timing,at.local});
 }
 
 void HousePower::save() const {

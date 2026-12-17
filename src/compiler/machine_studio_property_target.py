@@ -714,6 +714,11 @@ def _package_mv_backbone(data, out, add, quoted):
     finally:
         sys.path.pop(0)
     add("map_mv_backbone", quoted(package.relative_to(out).as_posix()))
+    # Which building each transformer serves: the shell gives each building under its own can its own power
+    # machine below it.
+    for transformer in record.get("transformers", ()):
+        if transformer.get("serves"):
+            add("map_mv_serves", quoted(transformer["id"]), quoted(transformer["serves"]))
     city = record.get("city", {})
     add("map_mv_city", float(record["line_kv"]), float(city.get("short_circuit_mva", 100.)),
         float(city.get("x_over_r", 10.)))

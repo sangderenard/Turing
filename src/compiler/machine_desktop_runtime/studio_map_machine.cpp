@@ -4460,58 +4460,81 @@ void MapMachine::boot_estate_backbone(NodusHeadlessGraph* house,const std::files
 
 void MapMachine::boot_house_power(NodusHeadlessGraph* house) {
     if (!house_power_ || !house_power_->booted()) return;
-    const std::string id="nodus.studio.house_power";
+    // A transformer is the boundary of every building's power: each building with its own can on the backbone
+    // gets its own power machine below it; the house keeps the rest of the records.
+    std::map<std::string,std::string,std::less<>> can_of;
+    if (mv_backbone_table_>=0)
+        for (const auto& [transformer,building]:mv_serves_)
+            if (std::ranges::find(mv_boundaries_,transformer)!=mv_boundaries_.end()) can_of[building]=transformer;
+    std::vector<std::string> own;
+    for (const auto& feeder:house_power_->feeders())
+        if (!feeder.switched && !feeder.panel.empty() && can_of.contains(feeder.id)) own.push_back(feeder.id);
+    house_power_->partition(own);
     auto& registry=tool_registry_global();
-    registry.unregister_tool(id);
-    if (!registry.register_tool({id,id,ToolCaps::None,{},[id,core=house_power_->machine()] {
-            return ToolRegistry::Factory::result_type(studio::machines::make_house_power(id,core),
-                                                      [](ITool* tool){delete tool;});
-        }}))
-        throw std::runtime_error("Cannot register the house power machine");
-    const auto table=add_table(house,"House power");
-    if (table<0 || nodus_headless_bind_plugin_tool(house,table,id.c_str())<0)
-        throw std::runtime_error("Cannot seat the house power machine");
-    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const char* what) {
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const std::string& what) {
         const auto edge=nodus_headless_add_edge(house,&ends,0);
         const NodusHeadlessFifoConfig fifo{int32_t(bytes),slots,latest?slots:0,-1,2,0,0};
         if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
-            throw std::runtime_error(std::string("Cannot wire the house power machine's ")+what);
+            throw std::runtime_error("Cannot wire the "+what);
     };
-    // Its time: the generator room's clock, on a wire from the house clock.
-    if (room_timing_) subscribe_room_clock("generator/house_power",house,table,0,0);
-    // Its supply: the house pad-mount's secondary on the estate backbone, and what it draws there back as a Norton.
-    if (mv_backbone_table_>=0) {
-        const auto transformer=std::ranges::find(mv_boundaries_,std::string("house-padmount"));
-        if (transformer==mv_boundaries_.end()) throw std::runtime_error("The estate backbone has no house pad-mount");
-        const auto at=int(transformer-mv_boundaries_.begin());
-        // The backbone's pins: a Norton input per boundary but the recloser (second in its order), the recloser's
-        // command, then a volts output per boundary.
-        const int norton_in=at-1;
-        const int volts_out=int(mv_boundaries_.size())-1+1+at;
-        wire({mv_backbone_table_,board_port(0,volts_out),table,board_port(0,1)},
-             sizeof(studio::machines::BoundaryVolts),2,true,"service volts");
-        wire({table,board_port(0,3),mv_backbone_table_,board_port(0,norton_in)},
-             sizeof(studio::machines::BoundaryNorton),2,true,"service Norton");
-    }
-    // The game's hands in, and its state out: the house canvas's own ports, which the shell uses.
-    const auto orders=nodus_headless_declare_canvas_port(house,"house_power_order",1,1);
-    const auto state=nodus_headless_declare_canvas_port(house,"house_power_state",0,1);
     const auto boundary=nodus_headless_canvas_root_module(house);
-    if (orders<0 || state<0 || boundary<0) throw std::runtime_error("Cannot expose the house power machine's ports");
-    wire({boundary,orders,table,board_port(0,2)},sizeof(studio::machines::HousePowerOrder),64,false,"orders");
-    wire({table,board_port(0,4),boundary,state},sizeof(studio::machines::HousePowerModel*),4,false,"state");
-    house_power_->connect([house](const studio::machines::HousePowerOrder& order) {
-        return nodus_headless_canvas_port_publish(house,"house_power_order",&order,sizeof(order))!=0;
-    });
+    if (boundary<0) throw std::runtime_error("The house canvas has no boundary for its power machines");
+    for (std::size_t k=0;k<house_power_->building_count();++k) {
+        const auto& building=house_power_->building(k);
+        const auto id="nodus.studio.power."+building;
+        registry.unregister_tool(id);
+        if (!registry.register_tool({id,id,ToolCaps::None,{},[id,core=house_power_->machine(k)] {
+                return ToolRegistry::Factory::result_type(studio::machines::make_house_power(id,core),
+                                                          [](ITool* tool){delete tool;});
+            }}))
+            throw std::runtime_error("Cannot register the "+building+" power machine");
+        auto title=building+" power";
+        if (title[0]>='a' && title[0]<='z') title[0]=char(title[0]-'a'+'A');
+        const auto table=add_table(house,title);
+        if (table<0 || nodus_headless_bind_plugin_tool(house,table,id.c_str())<0)
+            throw std::runtime_error("Cannot seat the "+building+" power machine");
+        // Its time: its building's clock (the house's power sits in the generator room), on a wire from the house clock.
+        if (room_timing_) subscribe_room_clock((k==0?std::string("generator"):building)+"/power",house,table,0,0);
+        // Its supply: its transformer's secondary on the estate backbone, and what it draws there back as a Norton.
+        const std::string transformer=k==0?"house-padmount":can_of.at(building);
+        if (mv_backbone_table_>=0) {
+            const auto found=std::ranges::find(mv_boundaries_,transformer);
+            if (found==mv_boundaries_.end()) throw std::runtime_error("The estate backbone has no "+transformer);
+            const auto at=int(found-mv_boundaries_.begin());
+            // The backbone's pins: a Norton input per boundary but the recloser (second in its order), the
+            // recloser's command, then a volts output per boundary.
+            const int norton_in=at-1;
+            const int volts_out=int(mv_boundaries_.size())-1+1+at;
+            wire({mv_backbone_table_,board_port(0,volts_out),table,board_port(0,1)},
+                 sizeof(studio::machines::BoundaryVolts),2,true,building+" power service volts");
+            wire({table,board_port(0,3),mv_backbone_table_,board_port(0,norton_in)},
+                 sizeof(studio::machines::BoundaryNorton),2,true,building+" power service Norton");
+        }
+        // The game's hands in, and its state out: the house canvas's own ports, which the shell uses.
+        const auto order_port=building+"_power_order",state_port=building+"_power_state";
+        const auto orders=nodus_headless_declare_canvas_port(house,order_port.c_str(),1,1);
+        const auto state=nodus_headless_declare_canvas_port(house,state_port.c_str(),0,1);
+        if (orders<0 || state<0) throw std::runtime_error("Cannot expose the "+building+" power machine's ports");
+        wire({boundary,orders,table,board_port(0,2)},sizeof(studio::machines::HousePowerOrder),64,false,
+             building+" power orders");
+        wire({table,board_port(0,4),boundary,state},sizeof(studio::machines::HousePowerModel*),4,false,
+             building+" power state");
+        house_power_->connect(k,[house,order_port](const studio::machines::HousePowerOrder& order) {
+            return nodus_headless_canvas_port_publish(house,order_port.c_str(),&order,sizeof(order))!=0;
+        });
+    }
 }
 
 bool MapMachine::take_house_power() {
     if (!house_power_ || !house_canvas) return false;
     bool changed=false;
-    studio::machines::HousePowerModel* state{};
-    size_t bytes{};
-    while (nodus_headless_canvas_port_consume(house_canvas,"house_power_state",&state,sizeof(state),&bytes))
-        if (bytes==sizeof(state)) changed=house_power_->take(state) || changed;
+    for (std::size_t k=0;k<house_power_->building_count();++k) {
+        const auto port=house_power_->building(k)+"_power_state";
+        studio::machines::HousePowerModel* state{};
+        size_t bytes{};
+        while (nodus_headless_canvas_port_consume(house_canvas,port.c_str(),&state,sizeof(state),&bytes))
+            if (bytes==sizeof(state)) changed=house_power_->take(k,state) || changed;
+    }
     return changed;
 }
 
@@ -5120,6 +5143,11 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key == "map_mv_backbone") {
         if (!(row >> std::quoted(mv_backbone_package_)))
             throw std::runtime_error("Invalid estate backbone package");
+    } else if (key == "map_mv_serves") {
+        std::string transformer,building;
+        if (!(row >> std::quoted(transformer) >> std::quoted(building)) || transformer.empty() || building.empty())
+            throw std::runtime_error("Invalid estate transformer service");
+        mv_serves_[transformer]=building;
     } else if (key == "map_mv_city") {
         if (!(row >> mv_line_kv_ >> mv_short_circuit_mva_ >> mv_x_over_r_) || !(mv_line_kv_ > 0.) ||
             !(mv_short_circuit_mva_ > 0.))
