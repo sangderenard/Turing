@@ -863,6 +863,29 @@ void main() {""")
     # The property sun uses the same directional adaptation as
     # studioPhongDirectionalSource() in studio_phong_lights.js.
     frag = _replace(frag, "void main() {", "uniform int uStudioSunIndex;\nuniform vec3 uStudioSunDirection;\nvoid main() {")
+    # The heavens' sky light: the atmosphere board's irradiance from above and below, mixed by the normal, times the
+    # open sky above the surface (a top-down depth map of the house: under a roof it is dark).
+    frag = _replace(frag, "void main() {", """uniform bool uSkyLight;
+uniform sampler2DArray uSkyShadow;
+uniform mat4 uSkyShadowMatrix;
+uniform vec3 uSkyUpView, uSkyIrradianceUp, uSkyIrradianceDown;
+uniform vec2 uSkyShadowTexel;
+float skyOpenness() {
+    vec4 c = uSkyShadowMatrix * vec4(vPosObj, 1.0);
+    vec3 p = c.xyz / max(c.w, 1e-6) * 0.5 + 0.5;
+    if (p.x <= 0.0 || p.x >= 1.0 || p.y <= 0.0 || p.y >= 1.0) return 1.0;
+    float open = 0.0;
+    for (int y = -2; y <= 2; ++y)
+        for (int x = -2; x <= 2; ++x) {
+            float depth = texture(uSkyShadow, vec3(p.xy + vec2(float(x), float(y)) * uSkyShadowTexel * 3.0, 0.0)).r;
+            open += p.z - 0.002 <= depth ? 1.0 : 0.0;
+        }
+    return open / 25.0;
+}
+void main() {""")
+    anchor = "    float diffuse_weight = 1.0;"
+    frag = _replace(frag, anchor, "    if (uSkyLight) col += base * mix(uSkyIrradianceDown, uSkyIrradianceUp, "
+                    "0.5 + 0.5 * dot(N, uSkyUpView)) * skyOpenness();\n" + anchor)
     anchor = "        // Spot cone: a light with a direction"
     frag = _replace(frag, anchor, "        if(i==uStudioSunIndex){L=uStudioSunDirection;"
                     "Lcol=uLightColor[i]*uLightIntensity[i]*uLightCalibration;}\n" + anchor)

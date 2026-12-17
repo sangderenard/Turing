@@ -231,8 +231,10 @@ Mat wall_projection(const WallProjection& wall) {
     return multiply(projection, eye_view(wall.lens, {0,0,1}));
 }
 
-Mat sunlight_projection(const Scene& scene) {
-    const Vec z = scene.sun_direction * -1;
+// An orthographic light view over the whole walkable property, looking along `travel` (the light's direction of
+// travel): the sun's shadow map, and the sky's top-down map.
+Mat orthographic_light(const Scene& scene, const Vec& travel) {
+    const Vec z = travel * -1;
     const Vec x = unit(cross(std::abs(z[1]) > .98 ? Vec{0, 0, 1} : Vec{0, 1, 0}, z)), y = cross(z, x);
     Mat result = identity;
     for (int row = 0; row < 3; ++row) {
@@ -248,6 +250,8 @@ Mat sunlight_projection(const Scene& scene) {
     }
     return result;
 }
+
+Mat sunlight_projection(const Scene& scene) { return orthographic_light(scene, scene.sun_direction); }
 
 // GL_DRAW_INDIRECT_BUFFER record layout, followed by per-instance material and pose indices.
 struct Draw { GLuint count, instances, first, instance; };
@@ -692,8 +696,10 @@ struct Renderer {
     Program phong, shadow;
     std::unique_ptr<Program> accumulate;
     std::unique_ptr<Program> sky_program;
-    GLuint sky_texture{};
+    GLuint sky_texture{}, sky_shadow{};
     double sky_revision{-1.};
+    Mat sky_matrix{};
+    bool sky_shadow_ready{};
     Mat sun;
     Vec shadow_sun_direction{};
     std::optional<Mat> wall;
@@ -811,6 +817,7 @@ constexpr int studio_light_slots = 100;
 constexpr int live_shadow_unit = 18;
 constexpr int light_profile_unit = 25;
 constexpr int lab_tv_unit = 26;
+constexpr int sky_unit = 27, sky_shadow_unit = 28, sky_shadow_size = 1024;
 constexpr double point_near = .02;
 
 void shadow_atlas(const Gl& gl, GLuint texture, int unit, int size, int layers) {
@@ -1936,14 +1943,14 @@ void main() {
     FragColor = uLinearOutput ? vec4(radiance, 1.0) : vec4(display(radiance), 1.0);
 })");
         glGenTextures(1, &sky_texture);
-        gl.ActiveTexture(GL_TEXTURE25);
+        gl.ActiveTexture(GL_TEXTURE0 + sky_unit);
         glBindTexture(GL_TEXTURE_2D, sky_texture);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
-    gl.ActiveTexture(GL_TEXTURE25);
+    gl.ActiveTexture(GL_TEXTURE0 + sky_unit);
     glBindTexture(GL_TEXTURE_2D, sky_texture);
     if (texture->revision != sky_revision) {
         using Texture = studio::machines::SkyTexture;
@@ -1956,7 +1963,7 @@ void main() {
     const double tangent = std::tan(camera.fov * std::numbers::pi / 360.);
     const auto& p = *sky_program;
     gl.UseProgram(p.id);
-    p.integer("uSky", 25);
+    p.integer("uSky", sky_unit);
     const auto vec3 = [&](const char* name, const Vec& v) {
         gl.Uniform3f(p.location(name), float(v[0]), float(v[1]), float(v[2]));
     };
@@ -1983,6 +1990,19 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
     const bool project_wall = shadows.projector;
     last_seek = shadows.seek;
     std::size_t view_index{};
+    const auto* sky_light = scene.map_machine ? scene.map_machine->sky_texture() : nullptr;
+    if (sky_light && (shadows.sun || !sky_shadow_ready)) {
+        // The sky's top-down map: what has open sky above it. Redrawn with the sun's map (when the geometry or
+        // the sun moved).
+        if (!shadows.sun) upload_poses(shadows.seek);
+        if (!sky_shadow) {
+            glGenTextures(1,&sky_shadow);
+            shadow_atlas(gl,sky_shadow,sky_shadow_unit,sky_shadow_size,1);
+        }
+        sky_matrix = orthographic_light(scene,{0.,-1.,0.});
+        shadow_pass(sky_matrix,0,{},sky_shadow,sky_shadow_size);
+        sky_shadow_ready = true;
+    }
     if (shadows.sun) {
         upload_poses(shadows.seek);
         shadow_pass(sun,0,caster_mask(shadows.masks,view_index++));
@@ -2017,7 +2037,22 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
     phong.matrix("uMVP", multiply(camera_projection(camera.aspect,camera.fov),view));
     const auto active_lights = upload_lights(view,project_wall,std::span(live_lights).first(fixed),
                                              std::span(live_lights).subspan(fixed));
+    if (sky_light && sky_shadow_ready) {
+        gl.ActiveTexture(GL_TEXTURE0+sky_shadow_unit);
+        glBindTexture(GL_TEXTURE_2D_ARRAY,sky_shadow);
+        phong.integer("uSkyLight",1);
+        phong.integer("uSkyShadow",sky_shadow_unit);
+        phong.matrix("uSkyShadowMatrix",sky_matrix);
+        // World up in the view frame: the view matrix's second column.
+        gl.Uniform3f(phong.location("uSkyUpView"),view[4],view[5],view[6]);
+        gl.Uniform3f(phong.location("uSkyIrradianceUp"),sky_light->irradiance_up[0],sky_light->irradiance_up[1],
+                     sky_light->irradiance_up[2]);
+        gl.Uniform3f(phong.location("uSkyIrradianceDown"),sky_light->irradiance_down[0],
+                     sky_light->irradiance_down[1],sky_light->irradiance_down[2]);
+        gl.Uniform2f(phong.location("uSkyShadowTexel"),1.f/sky_shadow_size,1.f/sky_shadow_size);
+    }
     draw_materials(plan,prepare_glass(plan,camera.eye,camera.direction,{},use_filter));
+    phong.integer("uSkyLight",0);
     preview_msaa.resolve(color_target,width,height,optical);
     if (optical) {
         lens_pass->expose(output,*plan->optics,camera.fov,camera.exposure,camera_blur);

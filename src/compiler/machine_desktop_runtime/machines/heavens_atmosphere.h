@@ -27,6 +27,10 @@ struct SkyTexture {
     double revision{};
     double body_sine{};                      // the sine of the elevation of the body the texture was filled for
     float sun_disk[3]{};                     // the sun disk's radiance, scene units (zero with the sun down)
+    // The sky's irradiance (the sun's disc excluded) on a surface facing straight up and straight down, in the
+    // scene's light units: what an unshadowed white surface facing that way reflects. The renderer lights a
+    // surface by the mix of the two for its normal, times how much open sky is above it.
+    float irradiance_up[3]{}, irradiance_down[3]{};
     float rgb[height][width][3]{};
 };
 struct AtmosphereLayout {

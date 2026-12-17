@@ -119,6 +119,19 @@ private:
                 }
             }
         }
+        // The sky's irradiance up and down: sum L |mu| d omega over each hemisphere, d omega = d mu d phi with
+        // d mu = 2 |s| ds; the texture's 0 to 180 degrees is half the circle. Over pi: the scene's diffuse term
+        // has no 1/pi, so this is what a white surface reflects (a uniform sky of radiance L gives L).
+        double up[3]{}, down[3]{};
+        const double ds = 2. / SkyTexture::height, dphi = std::numbers::pi / SkyTexture::width;
+        for (int row = 0; row < SkyTexture::height; ++row) {
+            const double s = -1. + 2. * (row + .5) / SkyTexture::height;
+            const double mu = std::copysign(s * s, s);
+            const double weight = std::abs(mu) * 2. * std::abs(s) * ds * dphi * 2. / std::numbers::pi;
+            for (int column = 0; column < SkyTexture::width; ++column)
+                for (int c = 0; c < 3; ++c) (mu > 0. ? up : down)[c] += weight * t.rgb[row][column][c];
+        }
+        for (int c = 0; c < 3; ++c) { t.irradiance_up[c] = float(up[c]); t.irradiance_down[c] = float(down[c]); }
         // The sun's disk: its transmitted irradiance spread over its solid angle, in the same units.
         const auto through = transmittance(mu_s);
         for (int c = 0; c < 3; ++c)
