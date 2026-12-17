@@ -797,6 +797,8 @@ private:
             GP_CanvasEdgeDesc contacts{};
             int32_t bytes{};
             bool tensor{};
+            int wire{-1};       // a direct wire into the walk canvas (studio_direct_wire.h), else the house edge
+            bool seated{true};
         };
         std::string resident_board, projector_board, bridge_card;
         std::string service_board, service_schema, service_descriptor, service_tool;
@@ -804,7 +806,7 @@ private:
         int bridge_port{}, avatar_pose{};
         NodusHeadlessGraph* graph{};
         NodusHeadlessGraph* housing{};
-        std::array<int,3> map_ports{};
+        int resident_holder{-1}, resident_row{-1}, projector_holder{-1}, projector_row{-1};
         std::map<std::string,Cable,std::less<>> cables;
         std::map<std::size_t,std::string> plugs;
         WalkActor actor;

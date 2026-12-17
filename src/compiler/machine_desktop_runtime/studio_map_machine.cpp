@@ -2,6 +2,7 @@
 #include "table_abi.h"
 #include "studio_blueprint_machine.h"
 #include "studio_view_rack.h"
+#include "studio_direct_wire.h"
 #include "machines/game_io_rows.h"
 
 #include "canvas_row_tool.h"
@@ -1611,6 +1612,18 @@ public:
         }
     }
 
+    // A board inside another machine wired straight to its card's order and reply ports on the RestRoute.
+    void connect_board(NodusHeadlessGraph* parent, NodusHeadlessGraph* board_canvas, int table, int order_contact,
+                       int reply_contact, const std::string& identity) const {
+        const auto& card = cards.at(identity);
+        if (!nodus_headless_row_canvas(parent,endpoint.holder,endpoint.row))
+            throw std::runtime_error("Cannot reach the RestRoute card ports");
+        direct_wire(board_canvas,table,order_contact,parent,endpoint.holder,board_port(endpoint.row,card.order_contact),
+                    {int32_t(sizeof(RestOrder)),card.request_slots,0,-1,2,0,0},identity+" orders");
+        direct_wire(parent,endpoint.holder,board_port(endpoint.row,card.reply_contact),board_canvas,table,reply_contact,
+                    {int32_t(sizeof(RestOrder)),card.reply_slots,0,-1,2,0,0},identity+" replies");
+    }
+
     void connect_card(NodusHeadlessGraph* parent, const BlueprintMachine::Endpoint& device,
                        const std::string& identity, int order, int reply) const {
         const auto& card = cards.at(identity);
@@ -1752,7 +1765,6 @@ struct LightCircuit {
     std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
     LightFirmware thermal{};
     std::array<std::size_t,7> input_slots{};
-    int route_out{-1}, route_in{-1};
     std::optional<RestOrder> order, reply;
     int64_t route_sequence{}, ethernet_address{};
     std::optional<LightControls> panel_sample;
@@ -2793,25 +2805,13 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             }});
             light.row = nodus_headless_bind_plugin_tool(canvas,table,light_tool);
             const auto input = nodus_headless_declare_canvas_port(canvas,"light_ray_in",1,1);
-            light.route_out = nodus_headless_canvas_port_count(canvas);
-            const auto route_out = nodus_headless_declare_canvas_port(canvas,"light_route_order",0,1);
-            light.route_in = nodus_headless_canvas_port_count(canvas);
-            const auto route_in = nodus_headless_declare_canvas_port(canvas,"light_route_reply",1,1);
-            if (!light.registered || light.row < 0 || input < 0 || route_out < 0 || route_in < 0)
+            if (!light.registered || light.row < 0 || input < 0)
                 throw std::runtime_error("Cannot install Light");
             wire_control_input(canvas,table,light.row,5,"light_rate",sizeof(double));
             wire_control_input(canvas,table,light.row,6,"light_hold",sizeof(uint8_t));
             wire_control_input(canvas,table,light.row,7,"light_link",sizeof(uint8_t));
             const auto rack_root = nodus_headless_canvas_root_module(canvas);
             compute_wire(canvas,rack_root,input,table,board_port(light.row),4);
-            const auto bridge = [&](const GP_CanvasEdgeDesc& desc) {
-                const auto edge = nodus_headless_add_edge(canvas,&desc,0);
-                const NodusHeadlessFifoConfig fifo{sizeof(RestOrder),4,0,-1,2,0,0};
-                if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifo))
-                    throw std::runtime_error("Cannot install the Light-to-NIC board traces");
-            };
-            bridge({table,board_port(light.row,2),rack_root,route_out});
-            bridge({rack_root,route_in,table,board_port(light.row,3)});
             contacts.emplace(board,std::pair{table,0});
             continue;
         }
@@ -4291,54 +4291,16 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
         core.seat_fiber(fiber,true);
     }
     slime_wire(rack,{boundary,frames,geometry_board,board_port(video_row)},sizeof(VideoFrame),true);
-    const int output_contact=nodus_headless_canvas_port_count(rack);
-    const auto output=nodus_headless_declare_canvas_port(rack,"dt_mixed_video",GP_CANVAS_PORT_OUT,1);
     auto* house_video=compute_rack.canvas;
-    const int input_contact=nodus_headless_canvas_port_count(house_video);
-    const auto input=nodus_headless_declare_canvas_port(house_video,"dt_rack_video",GP_CANVAS_PORT_IN,1);
-    if (output<0 || input<0) throw std::runtime_error("Cannot expose the rack video link");
-    slime_wire(rack,{local_mixer.holder,board_port(local_mixer.row,dt_video_matrix_->output_contact(0)),
-                    boundary,output},sizeof(VideoFrame),false,2);
-    slime_wire(house_video,{nodus_headless_canvas_root_module(house_video),input,phong->table,board_port(dvi_row)},
-               sizeof(VideoFrame),false,2);
     slime_wire(house_video,{phong->table,board_port(dvi_row,1),matrix.holder,
                             board_port(matrix.row,video_matrix_->slime_input_contact())},sizeof(VideoFrame),false,2);
-    auto output_holder=placed_rack;
-    int room_output_contact=output_contact;
-    if (room_timing_) {
-        output_holder=room_timing_->room_canvas;
-        room_output_contact=nodus_headless_canvas_port_count(rack_parent);
-        const auto room_video=nodus_headless_declare_canvas_port(rack_parent,"dt_rack_video",GP_CANVAS_PORT_OUT,1);
-        if (room_video<0) throw std::runtime_error("Cannot expose laboratory DVI");
-        slime_wire(rack_parent,{placed_rack.holder,board_port(placed_rack.row,output_contact),
-            nodus_headless_canvas_root_module(rack_parent),room_video},sizeof(VideoFrame),false,2);
-    }
-    video_matrix_->attach_slime_dvi(house,{output_holder.holder,board_port(output_holder.row,room_output_contact),
-        compute_rack.holder,board_port(compute_rack.row,input_contact)},rack,*dt_video_matrix_);
-    {
-        // The slime scene fiber to the Phong board's auxiliary input, along the rack video's canvas chain.
-        const auto expose=[](NodusHeadlessGraph* graph,const char* name,int direction) {
-            const auto outer=nodus_headless_canvas_port_count(graph);
-            const auto inner=nodus_headless_declare_canvas_port(graph,name,direction,1);
-            if (inner<0) throw std::runtime_error(std::string("Cannot expose ")+name);
-            return std::pair{inner,outer};
-        };
-        const auto bytes=sizeof(std::uint64_t);
-        const auto [rack_inner,rack_outer]=expose(rack,"slime_scene",GP_CANVAS_PORT_OUT);
-        slime_wire(rack,{geometry_board,board_port(scene_row,1),boundary,rack_inner},bytes,true,2);
-        auto outer=rack_outer;
-        if (room_timing_) {
-            const auto [room_inner,room_outer]=expose(rack_parent,"slime_scene",GP_CANVAS_PORT_OUT);
-            slime_wire(rack_parent,{placed_rack.holder,board_port(placed_rack.row,rack_outer),
-                nodus_headless_canvas_root_module(rack_parent),room_inner},bytes,true,2);
-            outer=room_outer;
-        }
-        const auto [compute_inner,compute_outer]=expose(house_video,"slime_scene",GP_CANVAS_PORT_IN);
-        slime_wire(house,{output_holder.holder,board_port(output_holder.row,outer),
-            compute_rack.holder,board_port(compute_rack.row,compute_outer)},bytes,true,2);
-        slime_wire(house_video,{nodus_headless_canvas_root_module(house_video),compute_inner,
-            phong->table,board_port(phong->work_row,4)},bytes,true,2);
-    }
+    // The DT mixer's video straight to the Phong board's DVI receiver, the slime DVI cable the matrix seats and pulls.
+    const auto rack_video=direct_wire(rack,local_mixer.holder,board_port(local_mixer.row,dt_video_matrix_->output_contact(0)),
+        house_video,phong->table,board_port(dvi_row),{int32_t(sizeof(VideoFrame)),2,0,-1,2,0,0},"slime DVI");
+    video_matrix_->attach_slime_dvi(house,rack_video,rack,*dt_video_matrix_);
+    // The slime scene fiber straight to the Phong board's auxiliary input.
+    direct_wire(rack,geometry_board,board_port(scene_row,1),house_video,phong->table,board_port(phong->work_row,4),
+                {int32_t(sizeof(std::uint64_t)),2,2,-1,2,0,0},"slime_scene");
     if (!lab_vcr_board_.empty()) {
         BlueprintMachine::Endpoint receiver;
         add_canvas(house_video,lab_vcr_board_,empty_canvas,&receiver);
@@ -4420,25 +4382,9 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
                 previous=*at;
             }
         });
-    struct Boundary { int inner{},outer{}; };
-    const auto expose=[](NodusHeadlessGraph* graph,const char* name,int direction) {
-        const auto outer=nodus_headless_canvas_port_count(graph);
-        const auto inner=nodus_headless_declare_canvas_port(graph,name,direction,1);
-        if (inner<0) throw std::runtime_error(std::string("Cannot expose ")+name);
-        return Boundary{inner,outer};
-    };
-    const auto root=[](NodusHeadlessGraph* graph){return nodus_headless_canvas_root_module(graph);};
-    const auto region=expose(map.canvas,"clock_player_place",GP_CANVAS_PORT_OUT);
-    slime_wire(map.canvas,{table,board_port(location),root(map.canvas),region.inner},sizeof(int64_t),false,4);
-    slime_wire(house,{map.holder,board_port(map.row,region.outer),owner,board_port(clock)},sizeof(int64_t),false,4);
-    const auto& room=timing.room_canvas;
+    direct_wire(map.canvas,table,board_port(location),house,owner,board_port(clock),
+                {int32_t(sizeof(int64_t)),4,0,-1,2,0,0},"clock_player_place");
     const auto& rack=timing.rack;
-    const auto local_clock=expose(room.canvas,"room_realtime",GP_CANVAS_PORT_IN);
-    const auto timing_clock=expose(rack.canvas,"room_realtime",GP_CANVAS_PORT_IN);
-    slime_wire(house,{owner,board_port(clock,1),room.holder,board_port(room.row,local_clock.outer)},
-               sizeof(RoomClockSample),false,4);
-    slime_wire(room.canvas,{root(room.canvas),local_clock.inner,rack.holder,board_port(rack.row,timing_clock.outer)},
-               sizeof(RoomClockSample),false,4);
 
     std::string error;
     if (!nodus::machine::read_machine_table(packaged_file(folder,timing.product).string(),timing.design,&error) ||
@@ -4455,7 +4401,8 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
     const auto gate=mount(rack.canvas,card,"nodus.studio.room_timing_card",
         {{"room_realtime",input,sizeof(RoomClockSample)},{"turn",output,sizeof(RoomTurn)}},
         [&timing](auto& context){timing.tick_card(context);});
-    slime_wire(rack.canvas,{root(rack.canvas),timing_clock.inner,card,board_port(gate)},sizeof(RoomClockSample),false,4);
+    direct_wire(house,owner,board_port(clock,1),rack.canvas,card,board_port(gate),
+                {int32_t(sizeof(RoomClockSample)),4,0,-1,2,0,0},"room_realtime");
     auto& controller=*slime_->timing;
     slime_wire(rack.canvas,{card,board_port(gate,1),controller.module,board_port(timing.dt_row,3)},sizeof(RoomTurn),false,4);
     controller.room_wired=true;
@@ -4482,13 +4429,9 @@ void MapMachine::boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachi
         }})) throw std::runtime_error(std::string("Cannot register ")+id);
         timing.registered.emplace_back(id);
         const auto row=nodus_headless_bind_plugin_tool(desk.canvas,table,id);
-        const auto outer=nodus_headless_canvas_port_count(desk.canvas);
-        const auto inner=nodus_headless_declare_canvas_port(desk.canvas,names[index],GP_CANVAS_PORT_IN,1);
-        if (row<0 || inner<0) throw std::runtime_error("Cannot connect a Blueprint Desk timer");
-        slime_wire(desk.canvas,{nodus_headless_canvas_root_module(desk.canvas),inner,table,board_port(row)},
-                   sizeof(RoomClockSample),false,4);
-        slime_wire(house,{timing.clock_owner,board_port(timing.clock_row,3+int(index)),
-            desk.holder,board_port(desk.row,outer)},sizeof(RoomClockSample),false,4);
+        if (row<0) throw std::runtime_error("Cannot connect a Blueprint Desk timer");
+        direct_wire(house,timing.clock_owner,board_port(timing.clock_row,3+int(index)),desk.canvas,table,board_port(row),
+                    {int32_t(sizeof(RoomClockSample)),4,0,-1,2,0,0},names[index]);
     }
 }
 
@@ -8248,7 +8191,8 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     if (compute && compute->light()) {
         if (!rest_route) throw std::runtime_error("Light's Ethernet board needs the placed RestRoute service");
         const auto* light = compute->light();
-        rest_route->connect_card(house,compute_endpoint,compute->light_ethernet,light->route_out,light->route_in);
+        rest_route->connect_board(house,compute_endpoint.canvas,light->table,board_port(light->row,2),
+                                  board_port(light->row,3),compute->light_ethernet);
     }
     canvas = add_canvas(house, machine, compiled, &walk_endpoint);
     if (!canvas || nodus_headless_get_module_count(canvas) != static_cast<int>(places.size()) ||
@@ -8300,16 +8244,11 @@ void MapMachine::boot(const std::filesystem::path& folder) {
                 BlueprintMachine::wire_live_projector(house,compute_endpoint,matrix_endpoint,video,*video_matrix_);
             // The projector's frames on a wire across the house to the Phong board's projector input.
             const auto* phong = compute ? compute->phong() : nullptr;
-            const auto outer = phong ? nodus_headless_canvas_port_count(compute_endpoint.canvas) : -1;
-            const auto inner = phong ? nodus_headless_declare_canvas_port(compute_endpoint.canvas,"projector_screen",
-                                                                          GP_CANVAS_PORT_IN,1) : -1;
-            if (phong && (phong->canvas != compute_endpoint.canvas || phong->work_row < 0 || inner < 0 ||
-                !nodus_headless_row_canvas(house,compute_endpoint.holder,compute_endpoint.row)))
+            if (phong && (phong->canvas != compute_endpoint.canvas || phong->work_row < 0))
                 throw std::runtime_error("Cannot wire the projector to the Phong board");
-            if (phong) slime_wire(house,{video.holder,board_port(video.row,projector_out),
-                compute_endpoint.holder,board_port(compute_endpoint.row,outer)},sizeof(VideoFrame),true,2);
-            if (phong) slime_wire(compute_endpoint.canvas,{nodus_headless_canvas_root_module(compute_endpoint.canvas),inner,
-                phong->table,board_port(phong->work_row,6+MapMachine::projector_screen)},sizeof(VideoFrame),true,2);
+            if (phong) direct_wire(house,video.holder,board_port(video.row,projector_out),compute_endpoint.canvas,
+                phong->table,board_port(phong->work_row,6+MapMachine::projector_screen),
+                {int32_t(sizeof(VideoFrame)),2,2,-1,2,0,0},"projector_screen");
         }
         if (!filter_board.empty()) {
             BlueprintMachine::Endpoint camera, filter;
@@ -8748,19 +8687,15 @@ void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, i
     const auto boundary = nodus_headless_canvas_root_module(rack.graph);
     resident_wire(rack.graph,{boundary,local_order,boundary,order},sizeof(WalkCollideTool::Order));
     resident_wire(rack.graph,{boundary,reply,boundary,local_reply},sizeof(WalkCollideTool::Receipt));
-    const auto map_contact = nodus_headless_canvas_port_count(canvas);
-    rack.map_ports = {resident_contact(canvas,"resident_order",true),resident_contact(canvas,"resident_receipt",false),
-                      resident_contact(canvas,"avatar_pose",false)};
     if (!nodus_headless_row_canvas(house,map_holder,map_row) ||
         !nodus_headless_row_canvas(house,resident.holder,resident.row) ||
         !nodus_headless_row_canvas(house,projector.holder,projector.row))
         throw std::runtime_error("Cannot expose the Resident rack contacts");
-    cable("resident_order",{resident.holder,board_port(resident.row,1),map_holder,board_port(map_row,map_contact)},
-                  sizeof(WalkCollideTool::Order));
-    cable("resident_receipt",{map_holder,board_port(map_row,map_contact+1),resident.holder,board_port(resident.row,2)},
-                  sizeof(WalkCollideTool::Receipt));
-    cable("resident_avatar",{map_holder,board_port(map_row,map_contact+2),projector.holder,board_port(projector.row,0)},
-                  sizeof(WalkCollideTool::Receipt));
+    // The order, receipt and avatar cables go straight to Walk / Collide once its board is mounted (wire_resident_walk).
+    rack.resident_holder = resident.holder;
+    rack.resident_row = resident.row;
+    rack.projector_holder = projector.holder;
+    rack.projector_row = projector.row;
     if (rack.service_board.empty()) return;
     if (!rest_route) throw std::runtime_error("The SpeakToMe Bridge needs its RestRoute card");
 
@@ -8820,8 +8755,13 @@ void MapMachine::seat_resident_cable(std::string_view name, bool seated) {
         hal.dirty=true;
         if (!seated) hal.enabled=false;
     }
-    const auto& cable = resident_rack.cables.find(name)->second;
+    auto& cable = resident_rack.cables.find(name)->second;
     auto* graph = resident_rack.housing;
+    cable.seated = seated;
+    if (cable.wire >= 0) {
+        if (direct_wire_seated(graph,cable.wire) != seated) seat_direct_wire(graph,cable.wire,seated,std::string(name));
+        return;
+    }
     const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(graph),&cable.contacts);
     if (seated && edge < 0) resident_wire(graph,cable.contacts,cable.bytes,cable.tensor);
     if (seated || edge < 0) return;
@@ -8835,11 +8775,23 @@ void MapMachine::seat_resident_cable(std::string_view name, bool seated) {
 }
 
 void MapMachine::wire_resident_walk(int row) {
-    const auto& port = resident_rack.map_ports;
-    const auto boundary = nodus_headless_canvas_root_module(canvas);
-    resident_wire(canvas,{boundary,port[0],walk_table,board_port(row,0)},sizeof(WalkCollideTool::Order));
-    resident_wire(canvas,{walk_table,board_port(row,1),boundary,port[1]},sizeof(WalkCollideTool::Receipt));
-    resident_wire(canvas,{walk_table,board_port(row,2),boundary,port[2]},sizeof(WalkCollideTool::Receipt));
+    auto& rack = resident_rack;
+    auto* house = rack.housing;
+    const auto lay = [&](const std::string& name,NodusHeadlessGraph* from,int from_module,int from_contact,
+                         NodusHeadlessGraph* to,int to_module,int to_contact,int32_t bytes) {
+        const auto wire = direct_wire(from,from_module,from_contact,to,to_module,to_contact,{bytes,4,0,-1,2,0,0},name);
+        const auto found = rack.cables.find(name);
+        if (found == rack.cables.end()) return;
+        found->second.wire = wire;
+        found->second.bytes = bytes;
+        if (!found->second.seated) seat_direct_wire(house,wire,false,name);
+    };
+    lay("resident_order",house,rack.resident_holder,board_port(rack.resident_row,1),canvas,walk_table,board_port(row,0),
+        sizeof(WalkCollideTool::Order));
+    lay("resident_receipt",canvas,walk_table,board_port(row,1),house,rack.resident_holder,board_port(rack.resident_row,2),
+        sizeof(WalkCollideTool::Receipt));
+    lay("resident_avatar",canvas,walk_table,board_port(row,2),house,rack.projector_holder,
+        board_port(rack.projector_row,0),sizeof(WalkCollideTool::Receipt));
 }
 
 bool MapMachine::resident_submit(const WalkCommand& command) {
@@ -9059,12 +9011,13 @@ void MapMachine::verify_resident_bridge(std::ostream& report) {
         const auto plug = std::find_if(resident_rack.plugs.begin(),resident_rack.plugs.end(),
                                        [&](const auto& entry) { return entry.second == cable->first; });
         const auto edge = [&] {
+            if (cable->second.wire >= 0) return direct_wire_seated(resident_rack.housing,cable->second.wire) ? 0 : -1;
             return gp_canvas_find_edge(nodus_headless_canvas_context(resident_rack.housing),&cable->second.contacts);
         };
         if (plug == resident_rack.plugs.end() || edge() < 0 || use_inventory_part(plug->first) != 1 ||
             edge() >= 0 || use_inventory_part(plug->first) != 2 || edge() < 0)
-            throw std::runtime_error("The Resident plug did not remove and restore its Nodus FIFO");
-        report << "Unplugging and reseating the Resident order fiber removed and restored its Nodus FIFO.\n";
+            throw std::runtime_error("The Resident plug did not unplug and reseat its wire");
+        report << "Unplugging and reseating the Resident order fiber unplugged and reseated its wire.\n";
     }
     const auto reply = rest_route->query(resident_rack.bridge_card,resident_rack.bridge_ip,80);
     if (!reply || (*reply)[1] != resident_rack.bridge_port)

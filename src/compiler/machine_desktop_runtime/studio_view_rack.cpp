@@ -1,5 +1,6 @@
 #include "studio_view_rack.h"
 #include "studio_map_machine.h"
+#include "studio_direct_wire.h"
 
 #include "tool_registry.h"
 #include "python_row_tool.h"
@@ -80,17 +81,19 @@ int connect(NodusHeadlessGraph* canvas, int from, int output, int to, int input,
 struct Port {
     BlueprintMachine::Endpoint endpoint;
     int table, row, pin;
-    int expose(const char* name, bool input, const ViewRack::Fiber& policy, bool on_change = false) const {
-        auto* graph = endpoint.canvas;
-        const auto ordinal = nodus_headless_canvas_port_count(graph);
-        const auto link = nodus_headless_declare_canvas_port(graph, name, input ? 1 : 0, 1);
-        const auto root = nodus_headless_canvas_root_module(graph);
-        if (link < 0) throw std::runtime_error("Cannot expose a view rack optical port");
-        if (input) connect(graph, root, link, table, contact(row,pin),policy,on_change);
-        else connect(graph, table, contact(row,pin), root, link,policy,on_change);
-        return contact(endpoint.row, ordinal);
-    }
 };
+
+NodusHeadlessFifoConfig optical_fifo(const ViewRack::Fiber& policy) {
+    return {8,policy.slots,policy.keep,nodus_headless_abstract_tensor_type_id(),2,16,0};
+}
+
+// One optical fiber straight from a board's output to another board's input, wherever their canvases sit in the house.
+int optical_fiber(NodusHeadlessGraph* house, const Port& tx, const Port& rx, const ViewRack::Fiber& policy,
+                  const std::string& name, bool on_change = false) {
+    for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(house,lane.holder,lane.row);
+    return direct_wire(tx.endpoint.canvas,tx.table,contact(tx.row,tx.pin),rx.endpoint.canvas,rx.table,
+                       contact(rx.row,rx.pin),optical_fifo(policy),name,on_change);
+}
 
 struct Tensor {
     uint64_t id{};
@@ -404,7 +407,7 @@ std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std:
 struct ViewRack::Circuit {
     NodusHeadlessGraph* root{};
     NodusHeadlessGraph* house{};
-    struct Link { GP_CanvasEdgeDesc ends; Fiber policy; bool seated{}; };
+    struct Link { int wire{-1}; Fiber policy; bool seated{}; };
     std::map<std::string,Link> links;
     bool guidance_connected() const {
         for (const auto* name : {"geometry_bounds","geometry_pose","camera_view","camera_groups","camera_plan"})
@@ -1199,11 +1202,7 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     c.load_heads(folder/"camera-heads.txt",rows[2]);
     const auto patch = [&](Port tx, Port rx, const char* name) {
         const auto& policy = fibers.at(name);
-        const auto output = tx.expose(name,false,policy);
-        const auto input = rx.expose(name,true,policy);
-        for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(house,lane.holder,lane.row);
-        connect(house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy);
-        c.links.emplace(name,Circuit::Link{{tx.endpoint.holder,output,rx.endpoint.holder,input},policy,true});
+        c.links.emplace(name,Circuit::Link{optical_fiber(house,tx,rx,policy,name),policy,true});
     };
     const auto wire = [&](int source, int out, int sink, int in, const char* name) {
         patch({endpoints[source],tables[source],rows[source],out},
@@ -1223,9 +1222,7 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
         // Camera geometry_pose -> Walk / Collide pose output camera_pose: the poses the filter answers.
         const ViewRack::Fiber policy{"camera_pose",8,0};
         const Port tx{endpoints[2],tables[2],rows[2],12}, rx{endpoints[1],tables[1],rows[1],2};
-        const auto output = tx.expose("camera_pose",false,policy), input = rx.expose("camera_pose",true,policy);
-        for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(house,lane.holder,lane.row);
-        connect(house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy);
+        optical_fiber(house,tx,rx,policy,"camera_pose");
     }
     if (c.visibility_chip && !nodus_headless_set_module_exec_mode(filter.canvas,tables[3],3))
         throw std::runtime_error("Cannot set the placed Geometry Filter table to Free");
@@ -1254,15 +1251,8 @@ bool ViewRack::connected(const std::string& name) const {
 void ViewRack::seat_fiber(const std::string& name, bool seated) {
     auto& c = *circuit_;
     auto& link = c.links.at(name);
-    const auto& e = link.ends;
-    auto* canvas = nodus_headless_canvas_context(c.house);
-    const int edge = gp_canvas_find_edge(canvas,&e);
-    if ((edge >= 0) == seated) return;
-    if (seated) connect(c.house,e.a_module,e.a_contact_idx,e.b_module,e.b_contact_idx,link.policy);
-    else if (!nodus_headless_remove_edge(c.house,edge))
-        throw std::runtime_error("Cannot unplug " + name);
-    if ((gp_canvas_find_edge(canvas,&e) >= 0) != seated)
-        throw std::runtime_error("Camera fiber state disagrees with its canvas edge");
+    if (direct_wire_seated(c.house,link.wire) == seated) return;
+    seat_direct_wire(c.house,link.wire,seated,name);
     link.seated = seated;
     if (name == "walk_override" && !seated) c.clear_override = true;   // the pose board clears the walker
     if (name == "shadow_views" || name == "shadow_masks" || name == "camera_groups" ||
@@ -1308,8 +1298,9 @@ void ViewRack::wire_room_proximity(int clock_table,int clock_contact,std::span<c
         if (room!=rooms.end()) c.group_rooms[index]=int(room-rooms.begin());
     }
     const Fiber policy{"",4,0};
-    const auto input=Port{c.filter_endpoint,c.filter_table,c.filter_row,11}.expose("room_proximity",true,policy);
-    connect(c.house,clock_table,clock_contact,c.filter_endpoint.holder,input,policy);
+    nodus_headless_row_canvas(c.house,c.filter_endpoint.holder,c.filter_endpoint.row);
+    direct_wire(c.house,clock_table,clock_contact,c.filter_endpoint.canvas,c.filter_table,contact(c.filter_row,11),
+                optical_fifo(policy),"room_proximity");
 }
 
 bool ViewRack::room_proximity_received() const { return !circuit_->room_proximity.empty(); }
@@ -1650,13 +1641,10 @@ void ViewRack::wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int 
     const ViewRack::Fiber policy{"walker",4,0};
     const Port tx{walk,walk_table,walk_row,7}, rx{c.camera_endpoint,c.camera_table,c.camera_row,11};
     // Walk / Collide sends its walker every tick; the wire advances only when the walker moved.
-    const auto output = tx.expose("walker",false,policy,true);
-    const auto input = rx.expose("walker",true,policy,true);
-    for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(c.house,lane.holder,lane.row);
-    connect(c.house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy,true);
+    const auto wire = optical_fiber(c.house,tx,rx,policy,"walker",true);
     // Walk / Collide pose output walker_override -> Walk / Collide geometry override, on the walker's canvas.
     connect(walk.canvas,c.pose_table,contact(c.pose_row,3),walk_table,contact(walk_row,8),ViewRack::Fiber{"walker_override",4,0});
-    c.links.emplace("walker",Circuit::Link{{tx.endpoint.holder,output,rx.endpoint.holder,input},policy,true});
+    c.links.emplace("walker",Circuit::Link{wire,policy,true});
 }
 
 

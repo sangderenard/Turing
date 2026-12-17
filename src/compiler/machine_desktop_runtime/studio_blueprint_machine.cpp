@@ -1,4 +1,5 @@
 #include "studio_blueprint_machine.h"
+#include "studio_direct_wire.h"
 
 #include "tool_registry.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -45,8 +46,12 @@ int connect_fifo(NodusHeadlessGraph* graph,int from,int output,int to,int input,
     return i;
 }
 
+NodusHeadlessFifoConfig signal_fifo(int slots = 4) {
+    return {8,slots,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+}
+
 int join(NodusHeadlessGraph* graph,int from,int output,int to,int input,int slots = 4) {
-    return connect_fifo(graph,from,output,to,input,{8,slots,0,nodus_headless_abstract_tensor_type_id(),2,16,0});
+    return connect_fifo(graph,from,output,to,input,signal_fifo(slots));
 }
 
 int port(int row, int index = 0) {
@@ -373,68 +378,55 @@ bool VideoMatrix::publish(VideoFrame frame) {
 void BlueprintMachine::wire_map_console(NodusHeadlessGraph* house,Endpoint map,Endpoint compute,Endpoint matrix,
                                        VideoMatrix& router) {
     const auto map_pin = nodus_headless_canvas_port_count(map.canvas)+1;
-    const auto rack_pin = nodus_headless_canvas_port_count(compute.canvas);
     const auto generated = nodus_headless_declare_canvas_port(map.canvas,"console_frame",1,1);
     const auto dvi = nodus_headless_declare_canvas_port(map.canvas,"console_dvi",0,1);
-    const auto receive = nodus_headless_declare_canvas_port(compute.canvas,"map_dvi",1,1);
-    if (generated < 0 || dvi < 0 || receive < 0 ||
+    if (generated < 0 || dvi < 0 ||
         !nodus_headless_row_canvas(house,map.holder,map.row) ||
         !nodus_headless_row_canvas(house,compute.holder,compute.row) ||
         !nodus_headless_row_canvas(compute.canvas,matrix.holder,matrix.row))
         throw std::runtime_error("Cannot expose the Map Console DVI contacts");
     const auto map_boundary = nodus_headless_canvas_root_module(map.canvas);
     connect_fifo(map.canvas,map_boundary,generated,map_boundary,dvi,video_fifo);
+    // The Map Console's DVI cable straight into the matrix's map input.
     router.map_link_ = house;
-    router.map_edge_ = {map.holder,port(map.row,map_pin),compute.holder,port(compute.row,rack_pin)};
-    connect_fifo(house,map.holder,port(map.row,map_pin),compute.holder,port(compute.row,rack_pin),video_fifo);
-    connect_fifo(compute.canvas,nodus_headless_canvas_root_module(compute.canvas),receive,
-                 matrix.holder,port(matrix.row,router.map_input_contact()),video_fifo);
+    router.map_wire_ = direct_wire(house,map.holder,port(map.row,map_pin),compute.canvas,matrix.holder,
+                                   port(matrix.row,router.map_input_contact()),video_fifo,"map console DVI");
     router.attach_map_console(map.canvas);
 }
 
-bool VideoMatrix::map_dvi_seated() const {
-    return map_link_ && gp_canvas_find_edge(nodus_headless_canvas_context(map_link_),&map_edge_) >= 0;
-}
+bool VideoMatrix::map_dvi_seated() const { return direct_wire_seated(map_link_,map_wire_); }
 
 bool VideoMatrix::seat_map_dvi(bool seated) {
     if (!map_link_) return false;
-    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(map_link_),&map_edge_);
-    if (seated && edge < 0)
-        connect_fifo(map_link_,map_edge_.a_module,map_edge_.a_contact_idx,
-                     map_edge_.b_module,map_edge_.b_contact_idx,video_fifo);
-    if (!seated && edge >= 0) {
-        inputs_[map_console_feed] = {};
-        return nodus_headless_remove_edge(map_link_,edge) != 0;
-    }
+    if (seated == map_dvi_seated()) return true;
+    if (!seated) inputs_[map_console_feed] = {};
+    seat_direct_wire(map_link_,map_wire_,seated,"the Map Console DVI cable");
     return true;
 }
-void VideoMatrix::attach_slime_dvi(NodusHeadlessGraph* graph,GP_CanvasEdgeDesc edge,
-                                    NodusHeadlessGraph* producer,const VideoMatrix& relay) {
-    slime_rack_ = graph;
+
+void VideoMatrix::attach_slime_dvi(NodusHeadlessGraph* tree,int wire,NodusHeadlessGraph* producer,
+                                    const VideoMatrix& relay) {
+    slime_rack_ = tree;
     slime_producer_ = producer;
     slime_relay_ = &relay;
-    slime_edge_ = edge;
+    slime_wire_ = wire;
     seat_slime_dvi(true);
 }
 
-bool VideoMatrix::slime_dvi_seated() const {
-    return slime_rack_ && gp_canvas_find_edge(nodus_headless_canvas_context(slime_rack_),&slime_edge_) >= 0;
-}
+bool VideoMatrix::slime_dvi_seated() const { return direct_wire_seated(slime_rack_,slime_wire_); }
 
 bool VideoMatrix::seat_slime_dvi(bool seated) {
     if (!slime_rack_) return false;
-    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(slime_rack_),&slime_edge_);
-    if (seated && edge < 0) {
-        connect_fifo(slime_rack_,slime_edge_.a_module,slime_edge_.a_contact_idx,
-                     slime_edge_.b_module,slime_edge_.b_contact_idx,video_fifo);
-        // The replacement FIFO only owes the texture producer new frames.
+    if (seated == slime_dvi_seated()) return true;
+    if (seated) {
+        seat_direct_wire(slime_rack_,slime_wire_,true,"the slime DVI cable");
+        // The reseated wire starts empty: it only owes the texture producer new frames.
         // Earlier packets may still reach the VCR on its separate link.
         slime_mixer_connected_after_=slime_published_;
+        return true;
     }
-    if (!seated && edge >= 0) {
-        inputs_[slime_feed] = {};
-        return nodus_headless_remove_edge(slime_rack_,edge) != 0;
-    }
+    inputs_[slime_feed] = {};
+    seat_direct_wire(slime_rack_,slime_wire_,false,"the slime DVI cable");
     return true;
 }
 
@@ -541,21 +533,18 @@ bool VideoMatrix::retains(VideoFrame frame) const {
 
 int BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,
                                            Endpoint projector,VideoMatrix& router) {
-    const auto compute_pin = nodus_headless_canvas_port_count(compute.canvas);
     const auto projector_pin = nodus_headless_canvas_port_count(projector.canvas);
-    const auto transmit = nodus_headless_declare_canvas_port(compute.canvas,"live_projector",0,1);
     const auto input = nodus_headless_declare_canvas_port(projector.canvas,"live_video",1,1);
     const auto output = nodus_headless_declare_canvas_port(projector.canvas,"live_frame",0,1);
-    if (transmit < 0 || input < 0 || output < 0 ||
+    if (input < 0 || output < 0 ||
         !nodus_headless_row_canvas(compute.canvas,matrix.holder,matrix.row) ||
         !nodus_headless_row_canvas(house,compute.holder,compute.row) ||
         !nodus_headless_row_canvas(house,projector.holder,projector.row))
         throw std::runtime_error("Cannot wire the matrix to the projector video input board");
     const auto lens = nodus_headless_canvas_root_module(projector.canvas);
-    connect_fifo(compute.canvas,matrix.holder,port(matrix.row,router.output_contacts_[VideoMatrix::projector_sink]),
-                 nodus_headless_canvas_root_module(compute.canvas),transmit,video_fifo);
-    connect_fifo(house,compute.holder,port(compute.row,compute_pin),
-                 projector.holder,port(projector.row,projector_pin),video_fifo);
+    // The matrix's projector output straight to the projector's video input.
+    direct_wire(compute.canvas,matrix.holder,port(matrix.row,router.output_contacts_[VideoMatrix::projector_sink]),
+                house,projector.holder,port(projector.row,projector_pin),video_fifo,"projector video");
     connect_fifo(projector.canvas,lens,input,lens,output,video_fifo);
     router.attach_projector(projector.canvas);
     return projector_pin+1;
@@ -823,11 +812,11 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
         throw std::runtime_error("Cannot mount Blueprint circuits");
     const int tx = nodus_headless_bind_plugin_tool(canvas_, table_, publish_id);
     const int rx = nodus_headless_bind_plugin_tool(sink.canvas, receiver, receive_id);
-    const int output = nodus_headless_declare_canvas_port(canvas_, "fiber", 0, 1);
-    const int input = nodus_headless_declare_canvas_port(sink.canvas, "blueprint", 1, 1);
-    if (tx < 0 || rx < 0 || output < 0 || input < 0) throw std::runtime_error("Cannot wire Blueprint ports");
-    join(canvas_, table_, port(tx), nodus_headless_canvas_root_module(canvas_), output);
-    join(sink.canvas, nodus_headless_canvas_root_module(sink.canvas), input, receiver, port(rx));
+    if (tx < 0 || rx < 0) throw std::runtime_error("Cannot wire Blueprint ports");
+    nodus_headless_row_canvas(house, source.holder, source.row);
+    nodus_headless_row_canvas(house, sink.holder, sink.row);
+    // The Blueprint fiber straight from the publisher to the Walk / Collide LC receiver.
+    direct_wire(canvas_, table_, port(tx), sink.canvas, receiver, port(rx), signal_fifo(), "Blueprint fiber");
     if (video.canvas) {
         video_tx_registered_ = registry.register_tool({video_tx_id, "Blueprint DVI-D output", ToolCaps::None, {},
             [this] { return row(new Transport::VideoOut(*packet_)); }});
@@ -838,12 +827,8 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
         if (projector < 0) throw std::runtime_error("Cannot mount ceiling projector input board");
         const int video_tx = nodus_headless_bind_plugin_tool(canvas_, table_, video_tx_id);
         const int video_rx = nodus_headless_bind_plugin_tool(video.canvas, projector, video_rx_id);
-        const int dvi_out = nodus_headless_declare_canvas_port(canvas_, "dvi", 0, 1);
-        const int dvi_in = nodus_headless_declare_canvas_port(video.canvas, "dvi", 1, 1);
-        if (video_tx < 0 || video_rx < 0 || dvi_out < 0 || dvi_in < 0)
-            throw std::runtime_error("Cannot wire DVI-D ports");
-        join(canvas_, table_, port(video_tx), nodus_headless_canvas_root_module(canvas_), dvi_out);
-        const int video_root = nodus_headless_canvas_root_module(video.canvas);
+        if (video_tx < 0 || video_rx < 0) throw std::runtime_error("Cannot wire DVI-D ports");
+        nodus_headless_row_canvas(house, video.holder, video.row);
         if (buffer.canvas) {
             const auto frame_in = nodus_headless_declare_canvas_port(buffer.canvas,"frame_in",1,1);
             const auto frame_out = nodus_headless_declare_canvas_port(buffer.canvas,"frame_out",0,1);
@@ -852,17 +837,15 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
                 throw std::runtime_error("Cannot mount the projector's video buffer board");
             video_buffer_edge_ = join(buffer.canvas,root_port,frame_in,root_port,frame_out,buffer_slots);
             video_buffer_ = buffer.canvas;
-            join(video.canvas,video_root,dvi_in,buffer.holder,port(buffer.row));
+            // The DVI-D cable straight into the projector's video buffer.
+            direct_wire(canvas_, table_, port(video_tx), video.canvas, buffer.holder, port(buffer.row), signal_fifo(),
+                        "Blueprint DVI-D");
             join(video.canvas,buffer.holder,port(buffer.row,1),projector,port(video_rx));
         } else {
-            join(video.canvas,video_root,dvi_in,projector,port(video_rx));
+            direct_wire(canvas_, table_, port(video_tx), video.canvas, projector, port(video_rx), signal_fifo(),
+                        "Blueprint DVI-D");
         }
-        nodus_headless_row_canvas(house, video.holder, video.row);
-        join(house, source.holder, port(source.row, 1), video.holder, port(video.row));
     }
-    nodus_headless_row_canvas(house, source.holder, source.row);
-    nodus_headless_row_canvas(house, sink.holder, sink.row);
-    join(house, source.holder, port(source.row), sink.holder, port(sink.row));
     field("cards") = cards_.size();
     field("revision") = 1;
     // Boot only wires. The map, the geometry and the slide cross the fiber on

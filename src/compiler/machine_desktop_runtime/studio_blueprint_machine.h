@@ -66,8 +66,8 @@ public:
     void attach_map_console(NodusHeadlessGraph* map_console) { map_console_ = map_console; }
     bool map_dvi_seated() const;
     bool seat_map_dvi(bool seated);
-    void attach_slime_dvi(NodusHeadlessGraph* graph, GP_CanvasEdgeDesc edge, NodusHeadlessGraph* producer,
-                          const VideoMatrix& relay);
+    // The slime DVI cable: a direct wire from the DT mixer to the Phong board's DVI receiver.
+    void attach_slime_dvi(NodusHeadlessGraph* tree, int wire, NodusHeadlessGraph* producer, const VideoMatrix& relay);
     int slime_input_contact() const { return slime_input_contact_; }
     int output_contact(int sink) const { return output_contacts_.at(sink); }
     // The Lab TV receiver board's pin its frames leave on, for the wire to the Phong board's Lab TV input.
@@ -110,13 +110,13 @@ private:
     int tv_output_contact_{-1};
     NodusHeadlessGraph* map_console_{};
     NodusHeadlessGraph* map_link_{};
-    GP_CanvasEdgeDesc map_edge_{};
+    int map_wire_{-1};
     int sources_{2};
     int slime_input_contact_{-1};
     NodusHeadlessGraph* slime_rack_{};
     NodusHeadlessGraph* slime_producer_{};
     const VideoMatrix* slime_relay_{};
-    GP_CanvasEdgeDesc slime_edge_{};
+    int slime_wire_{-1};
     int map_input_contact_{-1};
     NodusHeadlessGraph* tv_rack_{}, *tv_{};
     GP_CanvasEdgeDesc tv_edge_{};
