@@ -4497,6 +4497,7 @@ void MapMachine::boot_house_power(NodusHeadlessGraph* house) {
         const auto table=add_table(house,title);
         if (table<0 || nodus_headless_bind_plugin_tool(house,table,id.c_str())<0)
             throw std::runtime_error("Cannot seat the "+building+" power machine");
+        if (k==0) house_power_table_=table;
         // Its time: its building's clock (the house's power sits in the generator room), on a wire from the house clock.
         if (room_timing_) subscribe_room_clock((k==0?std::string("generator"):building)+"/power",house,table,0,0);
         // Its supply: its transformer's secondary on the estate backbone, and what it draws there back as a Norton.
@@ -5163,6 +5164,11 @@ void MapMachine::record(const std::string& key, std::istream& row) {
                   >> std::quoted(plant_.room) >> std::quoted(plant_.transformer) >> plant_.rated_w >> plant_.rated_hz
                   >> plant_.rated_phase_v) || plant_.board.empty() || !(plant_.rated_w > 0.) || !(plant_.rated_phase_v > 0.))
             throw std::runtime_error("Invalid estate plant");
+    } else if (key == "map_heavens") {
+        auto& h=heavens_;
+        if (!h.table_file.empty() || !(row >> std::quoted(h.table_file) >> h.vane.heading_deg >> h.vane.latitude_deg
+                  >> h.vane.longitude_deg >> h.rated_sun_sine) || h.table_file.empty())
+            throw std::runtime_error("Invalid heavens");
     } else if (key == "map_energy_controller") {
         auto& e=energy_;
         if (!e.board.empty() || !(row >> std::quoted(e.board) >> std::quoted(e.schema) >> std::quoted(e.descriptor)
@@ -7927,6 +7933,111 @@ void MapMachine::boot_plant(NodusHeadlessGraph* house, const std::filesystem::pa
          sizeof(studio::machines::BoundaryNorton),2,true,"Norton");
 }
 
+// The heavens' ephemeris board on the house canvas: game time on a wire from the house clock, the vane's settings and
+// the real moment game time began on the canvas's ports, the sky out on a port and the sun to the house's solar array.
+void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
+    auto& h=heavens_;
+    if (h.table_file.empty()) return;
+    std::string error;
+    nodus::machine::MachineTable design;
+    if (!nodus::machine::read_machine_table(packaged_file(folder,h.table_file).string(),design,&error) ||
+        design.stages.size()!=1)
+        throw std::runtime_error("Cannot read the heavens' ephemeris law: "+error);
+    const auto& stage=design.stages.front();
+    h.library.reset(SDL_LoadObject(stage.dll.c_str()));
+    studio::machines::EphemerisLayout layout;
+    if (h.library)
+        layout.law=reinterpret_cast<studio::machines::EphemerisLayout::Law>(SDL_LoadFunction(h.library.get(),
+                                                                                             stage.entry.c_str()));
+    if (!layout.law || stage.batch!=1) throw std::runtime_error("Cannot load the heavens' ephemeris law");
+    std::vector<std::string> names;
+    layout.buffer_slot.assign(stage.inputs.size()+stage.outputs.size(),-1);
+    for (const auto* columns:{&stage.inputs,&stage.outputs})
+        for (const auto& item:*columns) {
+            layout.buffer_slot.at(item.buffer)=int(names.size());
+            names.push_back(item.name);
+        }
+    if (std::ranges::find(layout.buffer_slot,-1)!=layout.buffer_slot.end())
+        throw std::runtime_error("The heavens' ephemeris law has an unbound column");
+    layout.slots=int(names.size());
+    const auto slot=[&](const char* name) {
+        const auto at=std::ranges::find(names,name);
+        if (at==names.end()) throw std::runtime_error(std::string("The heavens' ephemeris law has no column ")+name);
+        return int(at-names.begin());
+    };
+    layout.latitude=slot("latitude_deg"); layout.longitude=slot("longitude_deg");
+    layout.heading=slot("heading_deg"); layout.days=slot("days");
+    layout.sun_x=slot("sun_x"); layout.sun_y=slot("sun_y"); layout.sun_z=slot("sun_z");
+    layout.sun_elevation=slot("sun_elevation_deg"); layout.sun_azimuth=slot("sun_azimuth_deg");
+    layout.sun_declination=slot("sun_declination_deg");
+    layout.moon_x=slot("moon_x"); layout.moon_y=slot("moon_y"); layout.moon_z=slot("moon_z");
+    layout.moon_elevation=slot("moon_elevation_deg"); layout.moon_azimuth=slot("moon_azimuth_deg");
+    layout.moon_illuminated=slot("moon_illuminated"); layout.sidereal=slot("local_sidereal_deg");
+    const auto id="nodus.studio.heavens.ephemeris";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    studio::machines::EphemerisSetup setup{h.vane,0.,.25,h.rated_sun_sine};
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id=std::string(id),layout,setup] {
+        return ToolRegistry::Factory::result_type(studio::machines::make_heavens_ephemeris(id,layout,setup),
+                                                  [](ITool* tool){delete tool;});
+    }})) throw std::runtime_error("Cannot register the heavens' ephemeris board");
+    h.table=add_table(house,"Heavens");
+    if (h.table<0 || nodus_headless_bind_plugin_tool(house,h.table,id)<0)
+        throw std::runtime_error("Cannot seat the heavens' ephemeris board");
+    // Game time, not a room's: the sky is the same over the whole map.
+    if (room_timing_) {
+        subscribe_room_clock("heavens/ephemeris",house,h.table,0,0);
+        room_timing_->board_clocks["heavens/ephemeris"].room=-1;
+    }
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const char* what) {
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),slots,latest?slots:0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error(std::string("Cannot wire the heavens' ")+what);
+    };
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    const auto vane=nodus_headless_declare_canvas_port(house,"weather_vane",1,1);
+    const auto epoch=nodus_headless_declare_canvas_port(house,"heavens_epoch",1,1);
+    const auto weather=nodus_headless_declare_canvas_port(house,"heavens_weather",1,1);
+    const auto sky=nodus_headless_declare_canvas_port(house,"heavens_state",0,1);
+    if (boundary<0 || vane<0 || epoch<0 || weather<0 || sky<0) throw std::runtime_error("Cannot expose the heavens' ports");
+    wire({boundary,weather,h.table,board_port(0,5)},sizeof(studio::machines::SkyWeather),2,true,"weather");
+    wire({boundary,vane,h.table,board_port(0,1)},sizeof(studio::machines::VaneSettings),2,true,"vane");
+    wire({boundary,epoch,h.table,board_port(0,2)},sizeof(double),2,true,"epoch");
+    wire({h.table,board_port(0,3),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
+    if (house_power_table_>=0)
+        wire({h.table,board_port(0,4),house_power_table_,board_port(0,5)},sizeof(double),2,true,"sunlight");
+    // Game second 0 is the real moment the house boots (a system call): days since J2000.0, 2000-01-01 12:00 UT.
+    const double unix_seconds=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const double days=(unix_seconds-946728000.)/86400.;
+    nodus_headless_canvas_port_publish(house,"heavens_epoch",&days,sizeof(days));
+}
+
+void MapMachine::set_heavens_epoch(double days_since_j2000) {
+    if (heavens_.table<0 || !house_canvas) return;
+    nodus_headless_canvas_port_publish(house_canvas,"heavens_epoch",&days_since_j2000,sizeof(days_since_j2000));
+}
+
+void MapMachine::set_weather_vane(const studio::machines::VaneSettings& vane) {
+    if (heavens_.table<0 || !house_canvas) return;
+    nodus_headless_canvas_port_publish(house_canvas,"weather_vane",&vane,sizeof(vane));
+}
+
+void MapMachine::set_heavens_weather(const studio::machines::SkyWeather& weather) {
+    if (heavens_.table<0 || !house_canvas) return;
+    nodus_headless_canvas_port_publish(house_canvas,"heavens_weather",&weather,sizeof(weather));
+}
+
+bool MapMachine::take_sky() {
+    if (heavens_.table<0 || !house_canvas) return false;
+    studio::machines::SkyState sky;
+    size_t bytes{};
+    bool taken=false;
+    while (nodus_headless_canvas_port_consume(house_canvas,"heavens_state",&sky,sizeof(sky),&bytes))
+        if (bytes==sizeof(sky)) sky_=sky, taken=true;
+    return taken;
+}
+
 void MapMachine::boot_energy_controller(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
     if (energy_.board.empty()) return;
     if (plant_.table<0) throw std::runtime_error("The energy controller needs the estate plant");
@@ -8635,6 +8746,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_house_power(house);
     boot_plant(house,folder);
     boot_energy_controller(house,folder);
+    boot_heavens(house,folder);
     if (blueprint_machine) {
         BlueprintMachine::Endpoint video;
         if (!blueprint_video_board.empty())

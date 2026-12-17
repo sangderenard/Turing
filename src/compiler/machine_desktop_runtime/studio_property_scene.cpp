@@ -3633,32 +3633,24 @@ bool Scene::step_weather(double elapsed) {
     if (!roof_weather || !map_machine || lights.empty()) return false;
     auto& weather=*roof_weather;
     weather.elapsed+=elapsed;
-    if (weather.elapsed<.25) return false;
-    weather.elapsed=0.;
-    const std::array enabled{1.};
-    std::array<double,2> cloud{}, day{}, season{0.,1.};
-    std::array<double,3> moon{};
-    map_machine->socket_card_outputs(weather.boards[0],enabled,cloud);
-    const bool has_sun=map_machine->socket_card_outputs(weather.boards[1],enabled,day);
-    map_machine->socket_card_outputs(weather.boards[2],enabled,season);
-    const bool has_moon=map_machine->socket_card_outputs(weather.boards[3],enabled,moon) && moon[2]>0.;
-    constexpr double rad=std::numbers::pi/180.;
-    const auto incoming=weather.daylight_direction;
-    const auto elevation=std::clamp(has_moon?moon[0]*rad:
-        (has_sun?day[0]*rad:std::asin(-incoming[1]))+season[0]*rad, -std::numbers::pi/2,std::numbers::pi/2);
-    const auto azimuth=has_moon?moon[1]*rad:has_sun?day[1]*rad:std::atan2(-incoming[2],-incoming[0]);
-    const auto direction=(has_moon || has_sun || season[0]!=0.) ?
-        Vec{-std::cos(elevation)*std::cos(azimuth),-std::sin(elevation),-std::cos(elevation)*std::sin(azimuth)} :
-        incoming;
-    const double luminance=has_moon?std::clamp(moon[2],0.,1.):std::clamp(season[1],0.,2.);
-    const double intensity=elevation>0.?std::clamp(1.-cloud[0],0.,1.)*luminance:0.;
-    const bool changed=direction!=sun_direction || lights.front().intensity!=intensity;
+    if (weather.elapsed>=.25) {
+        weather.elapsed=0.;
+        // DEFECT, until the heavens' cloud board: the shell reads the cloud card's outputs and puts them on the
+        // heavens' weather port. The sun, the moon, the season and the solar array's sun are the heavens' own.
+        const std::array enabled{1.};
+        std::array<double,2> cloud{};
+        if (map_machine->socket_card_outputs(weather.boards[0],enabled,cloud))
+            map_machine->set_heavens_weather({cloud[0],cloud[1]});
+    }
+    // The heavens' sky, off its port: the outdoor light's direction and strength, and the rain.
+    if (!map_machine->take_sky()) return false;
+    const auto& sky=*map_machine->sky();
+    const Vec direction{sky.light[0],sky.light[1],sky.light[2]};
+    const bool changed=direction!=sun_direction || lights.front().intensity!=sky.light_intensity;
     sun_direction=direction;
-    lights.front().intensity=intensity;
-    if (!grouped_lights.empty()) grouped_lights.front().intensity=intensity;
-    const double baseline=std::max(.01,-incoming[1]);
-    house_power.set_sunlight_fraction(has_moon?0.:intensity*std::max(0.,-direction[1])/baseline);
-    weather.rain_mm_h=std::clamp(cloud[1],0.,100.);
+    lights.front().intensity=sky.light_intensity;
+    if (!grouped_lights.empty()) grouped_lights.front().intensity=sky.light_intensity;
+    weather.rain_mm_h=sky.rain_mm_h;
     return changed;
 }
 

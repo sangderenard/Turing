@@ -390,14 +390,15 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 5; }
+    int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .25f, "room clock", std::uint32_t(sizeof(ClockSample))};
         case 1: return {ToolPortKind::Argument, 0.f, .5f, "service volts", std::uint32_t(sizeof(BoundaryVolts))};
         case 2: return {ToolPortKind::Argument, 0.f, .75f, "orders", std::uint32_t(sizeof(HousePowerOrder))};
         case 3: return {ToolPortKind::Return, 1.f, .33f, "service norton", std::uint32_t(sizeof(BoundaryNorton))};
-        default: return {ToolPortKind::Return, 1.f, .67f, "state", std::uint32_t(sizeof(HousePowerModel*))};
+        case 4: return {ToolPortKind::Return, 1.f, .67f, "state", std::uint32_t(sizeof(HousePowerModel*))};
+        default: return {ToolPortKind::Argument, 0.f, .9f, "sunlight", std::uint32_t(sizeof(double))};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -418,6 +419,12 @@ public:
             if (used == sizeof(order)) {
                 obey(order);
                 m.answered = std::max(m.answered, order.ticket);
+                changed = true;
+            }
+        // the sun on the solar array, from the heavens
+        for (double sunlight{}; ports.consume(ports.host, 5, &sunlight, sizeof(sunlight), &used);)
+            if (used == sizeof(sunlight) && std::isfinite(sunlight)) {
+                core_.set_sunlight_fraction(sunlight);
                 changed = true;
             }
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);) {

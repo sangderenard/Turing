@@ -12789,10 +12789,28 @@ void verify_weather(Scene& scene,const std::filesystem::path& receipt,bool resto
     if (!scene.roof_weather || !scene.map_machine) throw std::runtime_error("The roof weather station did not load");
     auto& weather=*scene.roof_weather;
     auto& map=*scene.map_machine;
+    // The sky is the heavens': run the house until its sky is taken, then the outdoor light must be its light.
+    const auto settle=[&] {
+        // A sky evaluated after the weather now on the port: two newer revisions than the one before.
+        const double before=map.sky()?map.sky()->revision:0.;
+        for (int turn=0;turn<64 && (!map.sky() || map.sky()->revision<before+2.);++turn) {
+            scene.step_weather(.25);
+            scene.move_doors(.25);
+            scene.step_weather(0.);
+        }
+        const auto* sky=map.sky();
+        if (!sky) throw std::runtime_error("The heavens gave no sky");
+        for (int k=0;k<3;++k)
+            if (std::abs(scene.sun_direction[k]-sky->light[k])>1e-9)
+                throw std::runtime_error("The outdoor light is not the heavens' light");
+        if (std::abs(std::hypot(sky->sun[0],sky->sun[1],sky->sun[2])-1.)>1e-9)
+            throw std::runtime_error("The heavens' sun is not a direction");
+        return sky;
+    };
     if (restored) {
+        settle();
         if (!std::ranges::all_of(weather.boards,[&](const auto& board) { return map.socket_card_active(board); }) ||
-            weather.rain_mm_h<8.99 ||
-            std::abs(scene.sun_direction[1]+std::sin(37.*std::numbers::pi/180.))>.001)
+            weather.rain_mm_h<8.99)
             throw std::runtime_error("The roof conditions did not restore from installed cards");
         std::ofstream(receipt,std::ios::app) << "Reopened the property with all four installed roof cards and restored the sky.\n";
         return;
@@ -12823,10 +12841,10 @@ void verify_weather(Scene& scene,const std::filesystem::path& receipt,bool resto
             throw std::runtime_error("Cannot install a fabricated weather card on the roof: "+scene.inventory_feedback);
         scene.move_doors(0.);
         if (!map.socket_card_active(board)) throw std::runtime_error("The roof socket did not run its installed card");
-        scene.step_weather(.25);
+        return settle();
     };
-    mount("Roof cloud card",0);
-    if (weather.rain_mm_h<8.99 || scene.lights.front().intensity>=.1)
+    const auto* clouded=mount("Roof cloud card",0);
+    if (weather.rain_mm_h<8.99 || clouded->cloud_cover<.9 || scene.lights.front().intensity>=.1)
         throw std::runtime_error("The cloud card did not dim sunlight and start rainfall");
     if (scene.irrigation && !scene.irrigation->regions.empty()) {
         auto& irrigation=*scene.irrigation;
@@ -12838,21 +12856,17 @@ void verify_weather(Scene& scene,const std::filesystem::path& receipt,bool resto
         if (region.soil+region.surface<=before || irrigation.flow!=0.)
             throw std::runtime_error("Rain did not reach the beds independently of sprinkler flow");
     }
+    // The sun, season and moon cards are fitted and run; the sky itself is the heavens' ephemeris.
     mount("Roof sun card",1);
-    if (std::abs(scene.sun_direction[1]+std::sin(12.*std::numbers::pi/180.))>.001)
-        throw std::runtime_error("The sun card did not set the solar angle");
     mount("Roof season card",2);
-    if (std::abs(scene.sun_direction[1]-std::sin(10.*std::numbers::pi/180.))>.001)
-        throw std::runtime_error("The season card did not shift solar elevation");
-    mount("Roof moon card",3);
-    if (std::abs(scene.sun_direction[1]+std::sin(37.*std::numbers::pi/180.))>.001 ||
-        scene.lights.front().intensity>=.01 || scene.house_power.read("pv_available_a")!=0.)
-        throw std::runtime_error("The moon card did not switch to moonlight and stop solar charging");
+    const auto* sky=mount("Roof moon card",3);
+    if (sky->sun_elevation_deg<=0. && scene.house_power.read("pv_available_a")!=0.)
+        throw std::runtime_error("The solar array charged with the sun below the horizon");
     aim(weather.top);
     if (!scene.use_weather_control() || std::abs(scene.walking().eye()[1]-weather.ground_eye[1])>.1)
         throw std::runtime_error("Cannot descend from the weather landing");
-    std::ofstream(receipt) << "Climbed the roof ladder and installed four Fabricator cards. "
-                             "Rain, sunlight, season and moonlight drove the live property.\n";
+    std::ofstream(receipt) << "Climbed the roof ladder and installed four Fabricator cards. Rain and cloud drove "
+                             "the live property under the heavens' sun and moon.\n";
 }
 
 void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bool reopen) {

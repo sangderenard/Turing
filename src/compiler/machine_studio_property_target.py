@@ -610,6 +610,18 @@ def _package_room_timing(data, source, out, add, quoted):
                     quoted((target / "nodus-row-tool-product.receipt").as_posix()))
 
 
+def _package_heavens(heavens, out, add, quoted):
+    """The heavens' ephemeris law table, and its starting place on Earth."""
+    from tempfile import TemporaryDirectory
+    import heavens as heavens_law
+
+    with TemporaryDirectory(dir=out) as staging:
+        product = heavens_law.build(heavens_law.machine(), staging)
+        destination = _stage_law_table(Path(product["table"]), out / "heavens")
+    add("map_heavens", quoted(destination.relative_to(out).as_posix()), heavens["heading_deg"],
+        heavens["latitude_deg"], heavens["longitude_deg"], heavens["rated_sun_sine"])
+
+
 def _package_render_timing(data, out, add, quoted):
     if not (timing := data.get("render_timing")):
         return
@@ -1922,6 +1934,8 @@ void main() {""")
             access=weather["access"]
             add("roof_weather", *access["bottom"], *access["top"], *access["from"], *access["to"],
                 *(quoted(boards[stage]) for stage in ("cloud","sun","season","moon")))
+            if heavens := weather.get("heavens"):
+                _package_heavens(heavens, out, add, quoted)
     if data.get("map_machine") and not standalone_walk:
         terrain_links = [fiber for fiber in data.get("fiber_backbone", ()) if fiber.get("updates")]
         if terrain_links:

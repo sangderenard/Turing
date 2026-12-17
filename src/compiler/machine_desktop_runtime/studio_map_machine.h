@@ -11,6 +11,7 @@
 #include "machine_table.h"
 #include "machines/machine_signals.h"
 #include "machines/energy_link.h"
+#include "machines/heavens_ephemeris.h"
 
 #include <cstdint>
 #include <atomic>
@@ -203,6 +204,13 @@ public:
     bool take_house_power();
     // The energy controller's reading, as it last left the house canvas's energy_state port.
     bool take_energy();
+    // The heavens' latest sky, taken off its port; and the real moment game time began, put on the epoch port.
+    bool take_sky();
+    const studio::machines::SkyState* sky() const { return sky_ ? &*sky_ : nullptr; }
+    bool has_heavens() const { return heavens_.table>=0; }
+    void set_heavens_epoch(double days_since_j2000);
+    void set_weather_vane(const studio::machines::VaneSettings& vane);
+    void set_heavens_weather(const studio::machines::SkyWeather& weather);
     const studio::machines::EnergyReading* energy_reading() const { return energy_reading_ ? &*energy_reading_ : nullptr; }
     void observe_office_timing(NodusHeadlessGraph* graph);
     std::optional<std::size_t> table_field_bytes(NodusHeadlessGraph* graph, int module) const;
@@ -811,6 +819,16 @@ private:
     } energy_;
     std::optional<studio::machines::EnergyReading> energy_reading_;
     void boot_energy_controller(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    struct Heavens {
+        std::string table_file;
+        studio::machines::VaneSettings vane{};
+        double rated_sun_sine{1.};
+        std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
+        int table{-1};
+    } heavens_;
+    std::optional<studio::machines::SkyState> sky_;
+    int house_power_table_{-1};
+    void boot_heavens(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
     void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);
