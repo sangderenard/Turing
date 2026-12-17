@@ -224,8 +224,9 @@ try {
     byId("account-content").hidden = false;
     byId("ticket-team-room").hidden = !["operator", "admin"].includes(who.role);
     const detailAtStartup = detailGeneration;
-    await load();
+    // Apply the one-time request before the visitor can cancel or move focus.
     if (params.get("new") === "1") openForm();
+    await load();
     // A faster filtered list may already have let the visitor open another ticket.
     const id = params.get("id");
     if (detailGeneration === detailAtStartup && id && /^[a-f0-9]{32}$/.test(id)) await show(id);
