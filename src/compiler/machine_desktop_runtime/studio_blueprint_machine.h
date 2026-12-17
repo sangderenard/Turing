@@ -4,8 +4,10 @@
 #include "studio_property_scene.h"
 #include "nodus_headless_abi.h"
 
+#include <atomic>
 #include <cstdint>
 #include <fstream>
+#include <mutex>
 #include <span>
 
 namespace studio {
@@ -14,24 +16,26 @@ struct VideoFrame {
     std::uint32_t texture{}, width{}, height{}, feed{};
 };
 
+// The Phong worker appends frames on its own thread; the panel, the house tick and the shell read and control it.
 class VideoRecorder {
 public:
     static constexpr int frame_rate = 25;
     explicit VideoRecorder(std::filesystem::path directory);
     ~VideoRecorder();
     bool control(std::string_view action,int steps);
-    bool active() const { return raw_.is_open(); }
-    bool encoding() const { return encoder_ != nullptr; }
-    bool due() const { return active() && elapsed_*frame_rate+1.e-8>=frames_; }
-    void advance(double dt) { if (active()) elapsed_+=dt; }
+    bool active() const { std::lock_guard hold(lock_); return raw_.is_open(); }
+    bool encoding() const { std::lock_guard hold(lock_); return encoder_ != nullptr; }
+    bool due() const { std::lock_guard hold(lock_); return active() && elapsed_*frame_rate+1.e-8>=frames_; }
+    void advance(double dt) { std::lock_guard hold(lock_); if (active()) elapsed_+=dt; }
     void append(VideoFrame frame,std::span<const std::byte> rgba);
     void poll();
-    const std::filesystem::path& output() const { return output_; }
-    std::size_t frames() const { return frames_; }
-    double codec_position() const { return mjpeg_ ? 1. : 0.; }
+    std::filesystem::path output() const { std::lock_guard hold(lock_); return output_; }
+    std::size_t frames() const { std::lock_guard hold(lock_); return frames_; }
+    double codec_position() const { std::lock_guard hold(lock_); return mjpeg_ ? 1. : 0.; }
     std::string status() const;
 
 private:
+    mutable std::recursive_mutex lock_;
     bool start();
     bool stop();
     void finish(bool wait);
@@ -69,7 +73,8 @@ public:
                     int holder,int row,std::filesystem::path directory);
     bool seat_vcr_dvi(bool seated);
     VideoRecorder* recorder() const { return vcr_.get(); }
-    VideoFrame take_vcr_frame();
+    // The VCR's DVI is plugged in and it is recording: the Phong worker reads back the slime frames it draws for it.
+    bool vcr_recording() const { return vcr_ && vcr_connected_ && vcr_->active(); }
     bool seat_slime_dvi(bool seated);
     int selected(int sink) const { return int(*selection_.at(sink)); }
     int sources() const { return sources_; }
@@ -104,9 +109,8 @@ private:
     bool tv_connected_{};
     NodusHeadlessGraph* vcr_rack_{}, *vcr_receiver_{};
     GP_CanvasEdgeDesc vcr_edge_{};
-    bool vcr_connected_{};
+    std::atomic<bool> vcr_connected_{};
     std::unique_ptr<VideoRecorder> vcr_;
-    VideoFrame vcr_frame_{};
     std::uint64_t vcr_seen_{};
     bool registered_{}, dt_relay_{};
     int sink_count_{2};

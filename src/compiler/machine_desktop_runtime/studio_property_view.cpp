@@ -3015,14 +3015,6 @@ struct PhongWorkerGraphics {
     void poll_video(VideoMatrix& matrix) {
         const Gl gl;
         matrix.receive();
-        if (const auto frame=matrix.take_vcr_frame(); frame.texture) {
-            if (!read_target) gl.GenFramebuffers(1,&read_target);
-            gl.BindFramebuffer(GL_READ_FRAMEBUFFER,read_target);
-            gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,frame.texture,0);
-            const auto pixels=read_camera(frame.width,frame.height,{});
-            gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
-            matrix.recorder()->append(frame,std::as_bytes(std::span(pixels)));
-        }
         if (!matrix.map_dvi_seated()) {
             sent_console = 0;
             for (auto& slot : live_slots[VideoMatrix::map_console_feed])
@@ -3409,6 +3401,14 @@ private:
                 }
                 slime_mesh_->draw(*renderer_,*geometry,slot->target);
                 graphics_.sent_slime=geometry->revision;
+                // The VCR records the slime at its own pace: the frame is read back here, in the work that drew
+                // it, and written on this thread; the main thread neither reads pixels nor writes the take.
+                if (auto* vcr = matrix.recorder(); vcr && matrix.vcr_recording() && vcr->due()) {
+                    gl.BindFramebuffer(GL_READ_FRAMEBUFFER,slot->target);
+                    const auto pixels = read_camera(width,height,{});
+                    gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+                    vcr->append(slot->frame,std::as_bytes(std::span(pixels)));
+                }
             } else {
                 renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,&*camera);
                 graphics_.live_keys[feed] = std::move(key);

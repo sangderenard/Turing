@@ -83,11 +83,13 @@ struct FiberTool : ITool {
 VideoRecorder::VideoRecorder(std::filesystem::path directory) : directory_(std::move(directory)) {}
 
 VideoRecorder::~VideoRecorder() {
+    std::lock_guard hold(lock_);
     if (active()) stop();
     finish(true);
 }
 
 std::string VideoRecorder::status() const {
+    std::lock_guard hold(lock_);
     const auto format=mjpeg_ ? "MJPEG" : "APNG";
     if (active()) return std::string(format)+" · Recording "+std::to_string(frames_)+" frames";
     if (encoding()) return std::string(format)+" · Encoding "+std::to_string(frames_)+" frames";
@@ -96,6 +98,7 @@ std::string VideoRecorder::status() const {
 }
 
 bool VideoRecorder::control(std::string_view action,int steps) {
+    std::lock_guard hold(lock_);
     poll();
     if (action=="codec") {
         if (!active() && !encoding() && (steps==0 || steps%2!=0)) {
@@ -135,6 +138,7 @@ bool VideoRecorder::start() {
 }
 
 void VideoRecorder::append(VideoFrame frame,std::span<const std::byte> rgba) {
+    std::lock_guard hold(lock_);
     if (!active()) return;
     if (!frames_) {
         width_=frame.width;
@@ -183,6 +187,7 @@ bool VideoRecorder::stop() {
 }
 
 void VideoRecorder::poll() {
+    std::lock_guard hold(lock_);
     finish(false);
 }
 
@@ -501,15 +506,9 @@ bool VideoMatrix::seat_vcr_dvi(bool seated) {
         const auto edge=gp_canvas_find_edge(nodus_headless_canvas_context(vcr_rack_),&vcr_edge_);
         if (edge<0 || !nodus_headless_remove_edge(vcr_rack_,edge)) return false;
         receive();
-        vcr_frame_={};
     }
     vcr_connected_=seated;
     return true;
-}
-
-VideoFrame VideoMatrix::take_vcr_frame() {
-    if (vcr_connected_ && vcr_->due()) return std::exchange(vcr_frame_,{});
-    return {};
 }
 
 void VideoMatrix::receive() {
@@ -521,9 +520,7 @@ void VideoMatrix::receive() {
             if (size!=sizeof(frame) || frame.feed!=slime_feed)
                 throw std::runtime_error("Invalid Lab VCR DVI frame");
             vcr_seen_=frame.sequence;
-            if (vcr_connected_ && vcr_->active()) vcr_frame_=frame;
         }
-        if (!vcr_->active()) vcr_frame_={};
     }
     for (int sink=0; sink<sink_count_; ++sink) {
         VideoFrame frame{};
@@ -554,7 +551,7 @@ bool VideoMatrix::retains(VideoFrame frame) const {
     const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && slime_dvi_seated() &&
         (!slime_relay_ || slime_relay_->selected(shell_sink)==0) && vcr_seen_<frame.sequence;
     return frame.sequence && (mixer_pending || vcr_pending ||
-        same(vcr_frame_) || std::any_of(outputs_.begin(),outputs_.end(),same) ||
+        std::any_of(outputs_.begin(),outputs_.end(),same) ||
         std::find(delivered_.begin(),delivered_.end(),frame.sequence) != delivered_.end());
 }
 
