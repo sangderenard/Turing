@@ -705,6 +705,9 @@ struct Renderer {
     int still_shadow_waits_{};   // captures turned back while a still waited for its shadow masks
     bool hold_profile_digits{};
     bool sample_geometry = true;
+    // The video feed being drawn (0 the walker's eye, 1 the selected head), or -1 for the direct view: the
+    // Player Camera's own plan for it is used once its tick has built one.
+    int live_feed = -1;
     std::vector<std::pair<Draw, const Placement*>> glass;
     std::vector<std::pair<Draw, const Placement*>> alternate_glass;
     bool high_detail{}, mesh_changed{};
@@ -1567,8 +1570,11 @@ const ViewRack::Plan* Renderer::update_view(int width, int height, double exposu
                                            std::span<const Mat> poses, const ViewRack::StillCamera* still) {
     auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
     if (!rack) return nullptr;
-    const auto& plan = rack->update(scene.view_pose(), scene.fov, double(width)/height, exposure, lights,
-                                    poses,width,height,still);
+    // Live views come from the Player Camera's tick; only offline stills (no feed) still ask it here.
+    const auto* live = !inputs ? nullptr : still ? (live_feed >= 0 ? rack->live_plan(live_feed) : nullptr)
+                                                 : rack->live_plan(-1);
+    const auto& plan = live ? *live : rack->update(scene.view_pose(), scene.fov, double(width)/height, exposure,
+                                                  lights,poses,width,height,still);
     select_mesh_detail(plan.high_detail);
     if (plan.visible.size() != scene.placements.size())
         throw std::runtime_error("Geometry Filter plan does not match the current house");
@@ -3083,6 +3089,9 @@ struct PhongWorkerGraphics {
     // Publish a live order without waiting; false while the last one is unfinished.
     bool submit_live(const std::array<double,4>& frame) {
         failure = {};
+        // The Player Camera serves this display: it builds its views from it on the house's next tick.
+        if (auto* views = scene->map_machine->views())
+            views->publish_display(int(frame[0]),int(frame[1]),frame[3],buffered,scene->fov,scene->lights.size());
         const bool published = scene->map_machine->submit_phong(adapter,frame,access,finished,false);
         if (failure) std::rethrow_exception(failure);
         return published;
@@ -3408,8 +3417,8 @@ private:
             }
             const int width = slime ? SlimeGeometry::width : console ? scene.monitor->width : int(frame[0]);
             const int height = slime ? SlimeGeometry::height : console ? scene.monitor->height : int(frame[1]);
-            const auto camera = (console || slime) ? std::nullopt :
-                views->video_camera(scene.view_pose(),scene.fov,double(width)/height,feed);
+            auto camera = (console || slime) ? std::nullopt : views->live_camera(feed);
+            if (!console && !slime && !views->live_plan(feed)) camera.reset();   // the camera has not planned it yet
             if (!console && !slime && !camera) continue;
             std::vector<double> key;
             if (!console && !slime) {
@@ -3455,7 +3464,9 @@ private:
                     vcr->append(slot->frame,std::as_bytes(std::span(pixels)));
                 }
             } else {
+                renderer_->live_feed = feed;
                 renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,&*camera);
+                renderer_->live_feed = -1;
                 graphics_.live_keys[feed] = std::move(key);
             }
             slot->ready = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);

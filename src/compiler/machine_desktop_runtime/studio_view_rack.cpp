@@ -23,7 +23,9 @@ namespace {
 constexpr const char* names[]{"nodus.studio.geometry.bounds", "nodus.studio.geometry.pose",
                              "nodus.studio.geometry.camera", "nodus.studio.geometry.filter",
                              "nodus.studio.geometry.emissive_input", "nodus.studio.geometry.emissive_output"};
-constexpr std::array<int,6> board_ports{2,2,10,12,1,1};
+constexpr std::array<int,6> board_ports{2,2,11,12,1,1};
+// The Player Camera's display input: width, height, exposure, buffered, field of view, lamps.
+using CameraDisplay = std::array<double,6>;
 constexpr std::size_t emissive_batch = 512;
 constexpr std::array<const char*,6> importance_fields{
     "delta_x","delta_y","delta_z","light_radius","viewer_radius","overlap_margin_m2"};
@@ -133,10 +135,12 @@ public:
     int32_t row_port_count() const override { return board_ports[kind_]; }
     ToolRowPort row_port(int32_t pin) const override {
         static constexpr const char* ports[][12]{{"bounds","backup"},{"pose","override"},
-            {"view","plan","backup","phong","head_pose","groups","shadow_views","shadow_masks","importance","phong_importance"},
+            {"view","plan","backup","phong","head_pose","groups","shadow_views","shadow_masks","importance","phong_importance",
+             "display"},
             {"bounds","pose","view","plan","override","emissive_result","emissive_view",
              "group_mask","shadow_views","shadow_masks","importance","room_proximity"},
             {"emissive_view"},{"emissive_result"}};
+        if (kind_ == 2 && pin == 10) return {ToolPortKind::Argument,0.f,.95f,"display",sizeof(CameraDisplay)};
         const bool input = (kind_ == 1 && pin == 1) || (kind_ == 2 && (pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8)) ||
                            (kind_ == 3 && (pin < 3 || pin == 5 || pin == 7 || pin == 8 || pin == 11)) || kind_ == 4;
         return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .1f+.8f*pin/board_ports[kind_],
@@ -438,6 +442,14 @@ struct ViewRack::Circuit {
     std::int64_t* sampled_visibility{};
     std::uint64_t group_revision{}, last_group_revision{};
     std::vector<double> phong_view;
+    // The camera's own views: the direct view and the two video feeds (the walker's eye, the selected head),
+    // built in its tick from the display input and the walker's world; one filter request a tick, in turn.
+    CameraDisplay display{};
+    bool display_live{};
+    std::optional<Plan> direct_plan;
+    std::array<std::optional<StillCamera>,2> feed_views;
+    std::array<std::optional<Plan>,2> feed_plans;
+    int next_feed{};
     std::vector<double> importance_view, importance_result, importance_relay, importance_phong;
     std::array<double*,importance_fields.size()> importance_columns{};
     std::filesystem::path importance_receipt;
@@ -1024,7 +1036,31 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
                 }
             }
         },
-        [&c](const ToolRowPortAccess& p) { c.collect(p); },
+        [this,&c](const ToolRowPortAccess& p) {
+            CameraDisplay shown{};
+            std::size_t used{};
+            while (p.consume(p.host,10,&shown,sizeof(shown),&used))
+                if (used == sizeof(shown) && shown[0] > 0 && shown[1] > 0 && shown[4] > 0) {
+                    c.display = shown;
+                    c.display_live = true;
+                }
+            if (const auto world = c.display_live ? c.walk_world.lock() : nullptr) {
+                const ViewPose walk{world->eye(),world->heading()};
+                const auto [width,height,exposure,buffered,fov,lamps] = c.display;
+                const double aspect = width/height;
+                const auto poses = sampled_visibility_enabled() ? std::span<const Mat>(world->poses) : std::span<const Mat>{};
+                const auto lights = static_cast<std::size_t>(lamps);
+                if (buffered == 0.) c.direct_plan = update(walk,fov,aspect,exposure,lights,poses,int(width),int(height));
+                else {
+                    for (int feed = 0; feed < 2; ++feed) c.feed_views[feed] = video_camera(walk,fov,aspect,feed);
+                    const int feed = c.feed_views[c.next_feed] ? c.next_feed : 0;
+                    c.next_feed = c.feed_views[1] ? 1-feed : 0;
+                    c.feed_plans[feed] = update(walk,fov,aspect,exposure,lights,poses,int(width),int(height),
+                                                &*c.feed_views[feed]);
+                }
+            }
+            c.collect(p);
+        },
         [&c](const ToolRowPortAccess& p) { c.filter(p); }
     };
     int tables[4], rows[4];
@@ -1138,6 +1174,14 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     wire(3,10,2,8,"emissive_importance");
     if (c.visibility_chip && !nodus_headless_set_module_exec_mode(filter.canvas,tables[3],3))
         throw std::runtime_error("Cannot set the placed Geometry Filter table to Free");
+    {
+        const auto link = nodus_headless_declare_canvas_port(camera.canvas,"camera_display",1,1);
+        const GP_CanvasEdgeDesc edge{nodus_headless_canvas_root_module(camera.canvas),link,tables[2],contact(rows[2],10)};
+        const NodusHeadlessFifoConfig fifo{int32_t(sizeof(CameraDisplay)),1,1,-1,2,0,0};
+        const auto display = link < 0 ? -1 : nodus_headless_add_edge(camera.canvas,&edge,0);
+        if (display < 0 || !nodus_headless_configure_edge_fifo(camera.canvas,display,&fifo))
+            throw std::runtime_error("Cannot wire the Player Camera's display input");
+    }
     if (phong.canvas && scene_row >= 0) {
         patch({camera,tables[2],rows[2],3},{phong,phong_table,scene_row,0},"phong_view");
         patch({camera,tables[2],rows[2],9},{phong,phong_table,scene_row,1},"phong_importance");
@@ -1537,6 +1581,25 @@ std::optional<double> ViewRack::camera_position(std::string_view action) const {
 }
 
 void ViewRack::attach_walk(const std::shared_ptr<WalkWorld>& world) { circuit_->walk_world = world; }
+
+bool ViewRack::publish_display(int width, int height, double exposure, bool buffered, double fov, std::size_t lights) {
+    const CameraDisplay display{double(width),double(height),exposure,buffered ? 1. : 0.,fov,double(lights)};
+    return circuit_->camera &&
+        nodus_headless_canvas_port_publish(circuit_->camera,"camera_display",&display,sizeof(display));
+}
+
+const ViewRack::Plan* ViewRack::live_plan(int feed) const {
+    const auto& c = *circuit_;
+    if (feed < 0) return c.direct_plan ? &*c.direct_plan : nullptr;
+    if (feed > 1) return nullptr;
+    const auto& plan = c.feed_plans[std::size_t(feed)];
+    return plan ? &*plan : nullptr;
+}
+
+std::optional<ViewRack::StillCamera> ViewRack::live_camera(int feed) const {
+    const auto& c = *circuit_;
+    return c.display_live && feed >= 0 && feed < 2 ? c.feed_views[std::size_t(feed)] : std::nullopt;
+}
 
 void ViewRack::enable_guidance(bool enabled) {
     circuit_->guidance_enabled = enabled;

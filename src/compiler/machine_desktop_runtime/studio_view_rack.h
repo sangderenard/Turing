@@ -58,6 +58,14 @@ public:
                        std::span<const Mat> poses = {}, int width = 0, int height = 0,
                        const StillCamera* still = nullptr);
     StillCamera still_camera(const ViewPose& walk, double fov, double aspect) const;
+    // The display the camera serves, put on the Player Camera's display input once a frame: window size,
+    // exposure, whether the video matrix carries the feeds, the field of view and the lamp count. The camera
+    // builds its views and filter requests from it and the walker's world in its own tick.
+    bool publish_display(int width, int height, double exposure, bool buffered, double fov, std::size_t lights);
+    // What the camera's tick last built: the direct view (feed < 0) or a video feed's view and plan; null and
+    // empty until the camera has had a display and a walker.
+    const Plan* live_plan(int feed) const;
+    std::optional<StillCamera> live_camera(int feed) const;
     std::optional<StillCamera> video_camera(const ViewPose& walk,double fov,double aspect,int feed) const;
     bool has_sampled_visibility() const;
     bool sampled_visibility_enabled() const;
