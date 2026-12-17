@@ -166,6 +166,20 @@ private:
                 texel[3] = 0.f;
             }
         }
+        // What reaches a surface facing up: each texel's share weighted by mu d omega, d omega = d mu d phi with
+        // d mu = 2 s ds (rows are s = sqrt(mu)); normalised so a uniform value gives itself.
+        double through = 0., scattered = 0., weights = 0.;
+        for (int row = 0; row < CloudTexture::height; ++row) {
+            const double s = (row + .5) / CloudTexture::height, weight = s * s * 2. * s;
+            for (int column = 0; column < CloudTexture::width; ++column) {
+                const auto* texel = t.texel[row][column];
+                through += weight * (double(texel[2]) + texel[1]);
+                scattered += weight * texel[0];
+                weights += weight;
+            }
+        }
+        t.sky_through = float(through / weights);
+        t.sun_scattered = float(scattered / weights);
         // The sun's beam over the house (straight up when the sun is low: a low sun's beam crosses the layer far
         // away, where the texture has faded it).
         const double rise = std::max(sun[1], .05);

@@ -2142,10 +2142,25 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
         phong.matrix("uSkyShadowMatrix",sky_matrix);
         // World up in the view frame: the view matrix's second column.
         gl.Uniform3f(phong.location("uSkyUpView"),view[4],view[5],view[6]);
-        gl.Uniform3f(phong.location("uSkyIrradianceUp"),sky_light->irradiance_up[0],sky_light->irradiance_up[1],
-                     sky_light->irradiance_up[2]);
-        gl.Uniform3f(phong.location("uSkyIrradianceDown"),sky_light->irradiance_down[0],
-                     sky_light->irradiance_down[1],sky_light->irradiance_down[2]);
+        // Under clouds: the sky's light that gets through, plus the sun's light the clouds scatter down (a thin
+        // cloud across the sun keeps the outdoors bright and soft; a deep overcast dims it). The ground's light
+        // from below follows the ground's own light: the direct sun through the clouds plus the light from above.
+        std::array<double,3> up{},down{};
+        const auto* clouds=scene.map_machine->cloud_texture();
+        const auto* sky_state=scene.map_machine->sky();
+        for (int c=0;c<3;++c) {
+            up[c]=sky_light->irradiance_up[c];
+            down[c]=sky_light->irradiance_down[c];
+            if (!clouds || !sky_state) continue;
+            const double sun_color=sky_state->sun[1]>0.?sky_state->light_color[c]:0.;
+            const double cloudy=up[c]*clouds->sky_through+sun_color*clouds->sun_scattered;
+            const double direct=sun_color*std::max(0.,sky_state->sun[1]);
+            const double clear_ground=direct+up[c];
+            if (clear_ground>0.) down[c]*=(direct*(1.-sky_state->cloud_cover)+cloudy)/clear_ground;
+            up[c]=cloudy;
+        }
+        gl.Uniform3f(phong.location("uSkyIrradianceUp"),float(up[0]),float(up[1]),float(up[2]));
+        gl.Uniform3f(phong.location("uSkyIrradianceDown"),float(down[0]),float(down[1]),float(down[2]));
         gl.Uniform2f(phong.location("uSkyShadowTexel"),1.f/sky_shadow_size,1.f/sky_shadow_size);
     }
     draw_materials(plan,prepare_glass(plan,camera.eye,camera.direction,{},use_filter));

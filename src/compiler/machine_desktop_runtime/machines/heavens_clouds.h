@@ -33,6 +33,11 @@ struct CloudTexture {
     // layer (multiplied by the sky's irradiance up), and what it lets through of the sky behind it.
     static constexpr int width = 128, height = 32;
     double revision{};
+    // What the clouds pass down to a surface facing up, averaged over the sky by the cosine (a uniform texel
+    // value x gives x): the share of the sky's light that gets through or is passed on (transmittance plus
+    // ambient), and the sun's light the clouds scatter down (per unit of the sun's light, by the light's colour).
+    // The outdoor sky light is the sky's irradiance up times the first, plus the light's colour times the second.
+    float sky_through{1.f}, sun_scattered{};
     float texel[height][width][4]{};          // lit, ambient, transmittance, 0
 };
 struct CloudLayout {
