@@ -34,6 +34,8 @@ struct PondSetup {
     bool float_switch{}, fill_wired{};
 };
 
+struct PondLevel { double liters{}, drawn{}; };   // the pond's level and the draws applied in total
+
 struct PondState {
     double clock{}, liters{}, flow{}, fill_flow{}, phase{}, gate{}, aperture{};
     std::array<double,4> asked{};        // what the aperture card was last asked
@@ -54,7 +56,8 @@ struct PondOrder {
     std::uint64_t ticket{};
 };
 
-// Its pins: 0 room clock, 1 orders, 2 state (PondState), then for each carded stage, in stage order, one output per
+// Its pins: 0 room clock, 1 orders, 2 state (PondState), 3 level out (PondLevel, to the ground under it), 4 draws in
+// (double litres the ground takes, negative, or returns), then for each carded stage, in stage order, one output per
 // value it takes and one input for the card's answer (one-value f64 tensors).
 ITool* make_pond_fountain(std::string id, PondSetup setup);
 

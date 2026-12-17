@@ -1246,6 +1246,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         setup.fill_wired=map_machine->pond_fill_wired();
         map_machine->set_pond(std::move(seed));
     }
+    if (pond_terrain && map_machine) map_machine->set_ground({pond_structure_cards,WalkWorld::radius});
     if (map_machine) {
         if (configure) configure(*map_machine);
         auto sources = lamps;
@@ -1339,6 +1340,7 @@ void Scene::complete_load(PendingLoad& load) {
     restore_pond(state);
     load_pond_terrain(state);
     send_pond_restore();   // the saved level and settings, with the terrain's, to the fountain
+    restore_ground();      // and the saved ground to the machine that runs it
     if (irrigation) {
         auto& water=*irrigation;
         std::set<int> planted;
@@ -3794,11 +3796,11 @@ bool Scene::use_pond_control() {
     if (pond_terrain && pond_terrain->spill_control && hits(*pond_terrain->spill_control,.082)) {
         auto& terrain=*pond_terrain;
         const int previous=terrain.spill_steps;
-        terrain.spill_steps=previous==0?8:previous<=8?16:0;
-        if (!save_pond_terrain()) {
-            terrain.spill_steps=previous;
-            inventory_feedback="Could not save the spill selector";
-        } else inventory_feedback=terrain.spill_steps==0?"Pond spill held":
+        studio::machines::GroundOrder order{};
+        order.kind=studio::machines::GroundOrder::spill;
+        order.steps=previous==0?8:previous<=8?16:0;
+        if (!send_ground(order)) inventory_feedback="Could not reach the pond ground";
+        else terrain.spill_steps=order.steps, inventory_feedback=terrain.spill_steps==0?"Pond spill held":
                                   terrain.spill_steps<=8?"Pond spill limited":"Pond spill open";
         return true;
     }
@@ -3836,17 +3838,6 @@ void Scene::send_pond_restore() {
     order.kind=studio::machines::PondOrder::restore;
     order.value={pond->liters,pond->supply?1.:0.,pond->phase,pond->float_contact?1.:0.};
     send_pond(order);
-}
-
-void Scene::draw_pond(double litres) {
-    // Water the other pond systems take from the fountain's pond (or return): shown at once, sent as an order.
-    if (!pond || litres==0.) return;
-    pond->liters=std::clamp(pond->liters+litres,0.,pond->capacity);
-    studio::machines::PondOrder order{};
-    order.kind=studio::machines::PondOrder::draw;
-    order.value[0]=litres;
-    order.ticket=++pond->ticket;
-    if (!map_machine || !map_machine->send_pond(order)) --pond->ticket;
 }
 
 void Scene::set_pond_level(double litres) {
@@ -4686,14 +4677,14 @@ bool Scene::dig_pond_terrain() {
         const auto delta=eye+ray*distance-terrain.center;
         if (distance>.02 && distance<=2.7 && dot(delta,delta)<=terrain.intake_radius*terrain.intake_radius &&
             !inventory_ray_blocked(walking(),eye,ray,distance-.02,terrain.floor_pose)) {
-            terrain.open=true;
-            if (!save_pond_terrain()) {
-                terrain.open=false;
-                inventory_feedback="Could not save the pond opening";
+            studio::machines::GroundOrder order{};
+            order.kind=studio::machines::GroundOrder::open_liner;
+            if (!send_ground(order)) {
+                inventory_feedback="Could not reach the pond ground";
                 return true;
             }
+            terrain.open=true;
             map_machine->set_inventory_pose(terrain.floor_pose,buried_pose());
-            terrain.pending=true;
             inventory_feedback="Pond liner opened";
             return true;
         }
@@ -4716,22 +4707,11 @@ bool Scene::dig_pond_terrain() {
     for (const auto i:terrain.displayed) test_cell(i);
     if (selected==terrain.cells.size() || inventory_ray_blocked(walking(),eye,ray,reach-.02,terrain.cells[selected].soil_pose))
         return false;
-    auto& cell=terrain.cells[selected];
-    const auto previous=cell;
-    terrain.spoil+=cell.mass;
-    cell.standing+=std::exchange(cell.pore,0.);
-    cell.mass=cell.height=0.;
-    if (!save_pond_terrain()) {
-        cell=previous;
-        terrain.spoil-=previous.mass;
-        inventory_feedback="Could not save the pond excavation";
-        return true;
-    }
-    terrain.regions[cell.region].dirty=true;
-    terrain.expose(selected);
-    refresh_terrain();
-    update_pond_cell(selected);
-    inventory_feedback="Dug a soil cell";
+    // The dig is the ground's: it empties the cell when it takes the order, and its state redraws it.
+    studio::machines::GroundOrder order{};
+    order.kind=studio::machines::GroundOrder::dig;
+    order.cell=selected;
+    inventory_feedback=send_ground(order)?"Dug a soil cell":"Could not reach the pond ground";
     return true;
 }
 
@@ -4772,16 +4752,17 @@ bool Scene::build_pond_aquarium(const std::filesystem::path& editions) {
         inventory_feedback="The surrounding region has no room for displaced water";
         return true;
     }
+    // Structural Integrity is asked through the ground's cable; the build goes ahead when it answers.
     const auto head=terrain.center[1]+pond->liters/(1000.*pond->area)-aquarium.clearance[0][0][1];
-    std::array<double,3> integrity{};
-    if (!map_machine->socket_card_outputs(pond_structure_cards[0],
-            std::array{0.,std::max(0.,head)*9810.,0.,aquarium.allowable,1.},integrity) || integrity[2]>1.) {
-        inventory_feedback="Structural Integrity denied the aquarium under its current water load";
+    studio::machines::GroundOrder order{};
+    order.kind=studio::machines::GroundOrder::aquarium_check;
+    order.value={0.,std::max(0.,head)*9810.,0.,aquarium.allowable,1.};
+    if (!send_ground(order)) {
+        inventory_feedback="Could not reach the pond ground";
         return true;
     }
-    queue_property_edit(nullptr,"aquarium {\"site\":"+std::to_string(terrain.geometry.site)+
-                        (aquarium.stack?",\"stack\":true}\n":"}\n"),
-                        "Installing the first aquarium section and rebuilding the property",editions);
+    pond_terrain->aquarium_ask={pond_terrain->ticket,editions};
+    inventory_feedback="Structural Integrity is checking the aquarium's water load";
     return true;
 }
 
@@ -4796,9 +4777,10 @@ bool Scene::use_pond_timing() {
             const double t=dot(delta,ray);
             const auto miss=delta-ray*t;
             if (t<.02 || t>1.9 || dot(miss,miss)>.0081 || inventory_ray_blocked(walking(),eye,ray,t-.06)) continue;
-            const auto previous=stack.target;
-            stack.target=std::clamp(stack.target+(i?-1.:1.),0.,stack.stroke);
-            if (!save_pond_terrain()) stack.target=previous;
+            studio::machines::GroundOrder order{};
+            order.kind=studio::machines::GroundOrder::piston;
+            order.value[0]=std::clamp(stack.target+(i?-1.:1.),0.,stack.stroke);
+            if (send_ground(order)) stack.target=order.value[0];
             inventory_feedback="Displacer target "+std::to_string(int(stack.target))+" m";
             return true;
         }
@@ -4815,12 +4797,16 @@ bool Scene::use_pond_timing() {
         const std::array<TerrainClock,3> presets{{{.125,.125},{.25,.125},{.5,.25}}};
         const auto preset=std::ranges::find(presets,clock.interval,&TerrainClock::interval);
         const auto next=preset==presets.end()?0:(preset-presets.begin()+1)%presets.size();
-        clock=presets[next];
-        clock.elapsed=previous.elapsed*clock.interval/previous.interval;
-        if (!save_pond_terrain()) {
-            clock=previous;
-            inventory_feedback="Could not save the terrain DT policy";
+        studio::machines::GroundOrder order{};
+        order.kind=studio::machines::GroundOrder::clock;
+        order.which=int(i);
+        order.value[0]=presets[next].interval;
+        order.value[1]=presets[next].step;
+        if (!send_ground(order)) {
+            inventory_feedback="Could not reach the pond ground";
         } else {
+            clock=presets[next];
+            clock.elapsed=previous.elapsed*clock.interval/previous.interval;
             std::ostringstream label;
             label<<(i?"Soil":"Water")<<" advances "<<clock.step<<" s every "<<clock.interval<<" s";
             inventory_feedback=label.str();
@@ -4853,313 +4839,194 @@ void Scene::update_airlock(WalkWorld* initial) {
     install(s.poses[4],rod);
 }
 
-bool Scene::step_airlock(double dt) {
-    if (!(dt>0.) || !pond_terrain || !pond_terrain->aquarium) return false;
+studio::machines::GroundModel Scene::ground_model() const {
+    const auto& t=*pond_terrain;
+    studio::machines::GroundModel m;
+    m.geometry=t.geometry;
+    m.leaf_side=t.quadrants.empty()?0:int(t.quadrants.front().size);
+    m.cells.reserve(t.cells.size());
+    for (const auto& c:t.cells) m.cells.push_back({c.mass,c.height,c.pore,c.standing,c.at,c.region});
+    for (const auto& r:t.regions) m.regions.push_back({r.base,r.first,r.packet,r.dirty});
+    m.leaves=t.leaves;
+    m.frontier=t.frontier;
+    m.publish_cursor=t.publish_cursor; m.water_cursor=t.water_cursor; m.soil_cursor=t.soil_cursor;
+    for (std::size_t k=0;k<3;++k) {
+        m.laws[k].run=t.laws[k].run;
+        m.laws[k].inputs=t.laws[k].inputs;
+        m.laws[k].outputs=t.laws[k].outputs;
+    }
+    m.spill_steps=t.spill_steps;
+    m.center={t.center[0],t.center[1],t.center[2]};
+    m.clocks=t.clocks;
+    const auto door=[&](int pose) {
+        const auto& doors=walking().doors;
+        const auto found=std::ranges::find(doors,pose,&Door::pose);
+        return found==doors.end()?-1:int(found-doors.begin());
+    };
+    if (t.aquarium) {
+        const auto& a=*t.aquarium;
+        auto& g=m.aquarium.emplace();
+        g.installed=a.installed;
+        g.allowable=a.allowable;
+        g.clearance_y=a.clearance[0][0][1];
+        g.anchor={a.anchor[0],a.anchor[1],a.anchor[2]};
+        g.hatch_door=door(a.hatch_pose);
+        if (a.stack) {
+            const auto& s=*a.stack;
+            auto& gs=g.stack.emplace();
+            gs.radius=s.radius; gs.height=s.height; gs.tank=s.tank; gs.depth=s.depth; gs.collar=s.collar;
+            gs.piston=s.piston; gs.stroke=s.stroke; gs.aperture=s.aperture; gs.seal=s.seal; gs.grate=s.grate;
+            gs.doors={door(s.poses[0]),door(s.poses[1])};
+            gs.lock_l=s.lock_l; gs.tank_l=s.tank_l; gs.extension=s.extension; gs.target=s.target;
+        }
+    }
+    for (const auto& frame:t.shores) m.shores.push_back({frame.foot,frame.span});
+    m.intake_radius=t.intake_radius; m.porosity=t.porosity; m.strength=t.strength; m.spoil=t.spoil;
+    m.damage=t.damage; m.shell_damage=t.shell_damage; m.structural_elapsed=t.structural_elapsed;
+    m.pond_area=pond?pond->area:1.;
+    m.ground_utilization=t.ground_utilization; m.shell_utilization=t.shell_utilization;
+    m.open=t.open; m.pending=t.pending; m.cut=!t.cuts.empty();
+    return m;
+}
+
+void Scene::apply_ground(const studio::machines::GroundModel& m) {
+    // The machine's ground into the shell's picture of it: the cells' render poses stay the shell's.
     auto& t=*pond_terrain;
-    auto& a=*t.aquarium;
-    if (!a.installed || !a.stack) return false;
-    auto& s=*a.stack;
-    const auto& doors=walking().doors;
-    const auto opening=[&](int pose) {
-        const auto d=std::ranges::find(doors,pose,&Door::pose);
-        if (d==doors.end() || d->open==d->initial) return 0.;
-        return std::clamp((d->value-d->initial)/(d->open-d->initial),0.,1.);
-    };
-    const auto before=std::array{s.tank_l,s.lock_l,s.extension};
-    const double pi=std::numbers::pi, area=pi*s.aperture*s.aperture;
-    const double lock_area=pi*s.radius*s.radius, capacity=1000.*lock_area*s.height;
-    const auto flow=[&](double source,double space,double head,double aperture,double fraction,double backing) {
-        std::array<double,2> out{};
-        t.laws[2].evaluate(std::array{source,std::max(0.,space),std::max(0.,head),aperture,dt,fraction,s.seal,backing},out);
-        return out[0];
-    };
-    const auto fill=flow(pond->liters,capacity-s.lock_l,pond->liters/(1000.*pond->area),area,opening(s.poses[0]),1.);
-    draw_pond(-fill);
-    s.lock_l+=fill;
-    // The piston enters from the sump. A shut outlet hydraulically limits its travel.
-    const auto available=s.capacity()-s.tank_l-1000.*s.displacement();
-    const auto bottom=opening(s.poses[1]);
-    const double stroke_l=1000.*pi*s.piston*s.piston;
-    if (s.target<s.extension) s.extension=std::max(s.target,s.extension-dt*.4);
-    else if (s.extension<s.target) {
-        const auto wanted=std::min(s.target-s.extension,dt*.4)*stroke_l;
-        const auto excess=std::max(0.,wanted-available);
-        const auto lift=flow(std::min(excess,s.tank_l),capacity-s.lock_l,excess/(1000.*s.area()),area,bottom,s.grate);
-        s.tank_l-=lift;
-        s.lock_l+=lift;
-        s.extension+=std::min(wanted,std::max(0.,available+lift))/stroke_l;
+    t.geometry=m.geometry;
+    if (t.cells.size()<m.cells.size()) t.cells.resize(m.cells.size());
+    for (std::size_t i=0;i<m.cells.size();++i) {
+        auto& c=t.cells[i];
+        const auto& g=m.cells[i];
+        c.mass=g.mass; c.height=g.height; c.pore=g.pore; c.standing=g.standing; c.at=g.at; c.region=g.region;
     }
-    const auto down=flow(s.lock_l,s.capacity()-s.tank_l-1000.*s.displacement(),
-                         s.lock_l/(1000.*lock_area),area,bottom,s.grate);
-    s.tank_l+=down;
-    s.lock_l-=down;
-    // The lateral bulkhead opens onto the excavated landing. Exchange with its free water.
-    const auto lateral=opening(a.hatch_pose);
-    if (lateral>0. || s.seal>0.) {
-        const auto side=t.geometry.spacing;
-        const auto target=a.anchor+Vec{0.,side*.5,s.radius+side};
-        double nearest=side*side*2.;
-        std::size_t seat=t.cells.size();
-        for (std::size_t i=0;i<t.cells.size();++i) {
-            const auto delta=t.cell_center(i)-target;
-            if (t.cells[i].height>1e-6 || dot(delta,delta)>=nearest) continue;
-            nearest=dot(delta,delta);
-            seat=i;
-        }
-        if (seat<t.cells.size()) {
-            auto& cell=t.cells[seat];
-            const double head=s.lock_l/(1000.*lock_area)-cell.standing/(1000.*side*side);
-            const auto spill=head>0.?flow(s.lock_l,1000.*side*side*side-cell.standing,head,side*side,lateral,1.):
-                -flow(cell.standing,capacity-s.lock_l,-head,side*side,lateral,1.);
-            cell.standing+=spill;
-            s.lock_l-=spill;
-            if (spill!=0.) update_pond_cell(seat);
+    t.regions.resize(m.regions.size());
+    for (std::size_t r=0;r<m.regions.size();++r)
+        t.regions[r]={m.regions[r].base,m.regions[r].first,m.regions[r].packet,m.regions[r].dirty};
+    t.leaves=m.leaves;
+    t.frontier=m.frontier;
+    t.publish_cursor=m.publish_cursor; t.water_cursor=m.water_cursor; t.soil_cursor=m.soil_cursor;
+    t.spill_steps=m.spill_steps;
+    t.clocks=m.clocks;
+    if (t.aquarium && m.aquarium) {
+        t.aquarium->installed=m.aquarium->installed;
+        if (t.aquarium->stack && m.aquarium->stack) {
+            auto& s=*t.aquarium->stack;
+            const auto& g=*m.aquarium->stack;
+            s.lock_l=g.lock_l; s.tank_l=g.tank_l; s.extension=g.extension; s.target=g.target;
         }
     }
-    if (before==std::array{s.tank_l,s.lock_l,s.extension}) return false;
-    update_airlock();
+    for (std::size_t k=0;k<t.shores.size() && k<m.shores.size();++k) {
+        t.shores[k].foot=m.shores[k].foot;
+        t.shores[k].span=m.shores[k].span;
+    }
+    t.spoil=m.spoil; t.damage=m.damage; t.shell_damage=m.shell_damage; t.structural_elapsed=m.structural_elapsed;
+    t.ground_utilization=m.ground_utilization; t.shell_utilization=m.shell_utilization;
+    t.open=m.open; t.pending=m.pending;
+}
+
+bool Scene::send_ground(studio::machines::GroundOrder order) {
+    if (!pond_terrain || !map_machine) return false;
+    order.ticket=++pond_terrain->ticket;
+    if (!map_machine->send_ground(order)) {
+        --pond_terrain->ticket;
+        if (order.model) delete order.model;
+        return false;
+    }
+    if (ground_fixture_settle && !pond_terrain->settling) ground_fixture_settle();
     return true;
 }
 
-// The placed fibers are latest-only, one record deep. Send at most one
-// complete region per pass, retrying unacknowledged revisions in rotation.
-// A late region only holds exchanges involving its own cells.
-bool Scene::publish_regions() {
-    auto& t=*pond_terrain;
-    if (t.pending) { t.regions[0].dirty=true; t.pending=false; }
-    for (std::size_t n=0;n<t.regions.size();++n) {
-        const auto page=t.publish_cursor++%t.regions.size();
-        auto& region=t.regions[page];
-        auto& packet=region.packet;
-        if (region.dirty) {
-            packet.revision=++t.geometry.revision;
-            packet.solid={};
-            packet.flags=t.open?1:0;
-            for (std::size_t k=0;k<packet.cells();++k)
-                if (t.cells[region.first+k].mass>1e-6) TerrainGeometry::set(packet.solid,k);
-            if (!page) { t.geometry.solid=packet.solid; t.geometry.flags=packet.flags; }
-            region.dirty=false;
-        } else {
-            const auto* water=map_machine->terrain_geometry(TerrainReceiver::pond,packet.origin);
-            const auto* soil=map_machine->terrain_geometry(TerrainReceiver::soil,packet.origin);
-            if (water && soil && water->revision==packet.revision && soil->revision==packet.revision) continue;
-        }
-        if (map_machine->publish_terrain_geometry(packet)) map_machine->idle(0.);
-        return true;
-    }
-    return false;
+void Scene::restore_ground() {
+    if (!pond_terrain) return;
+    studio::machines::GroundOrder order{};
+    order.kind=studio::machines::GroundOrder::restore;
+    order.model=new studio::machines::GroundModel(ground_model());
+    send_ground(order);
 }
 
-bool Scene::step_pond_terrain(double elapsed) {
+void Scene::settle_ground() {
+    if (!map_machine || !pond_terrain) return;
+    pond_terrain->settling=true;
+    for (int turn=0;turn<2400 && pond_terrain->answered<pond_terrain->ticket;++turn) {
+        map_machine->idle(1./120.);
+        take_ground();
+    }
+    pond_terrain->settling=false;
+    if (pond_terrain->answered<pond_terrain->ticket) throw std::runtime_error("The pond ground did not apply its orders");
+}
+
+void Scene::advance_ground(double seconds) {
+    // Verification only: run the house for the given time of the ground's room clock.
+    if (!map_machine || !pond_terrain) return;
+    const auto room=map_machine->room_seconds("pond");
+    const auto start=room.value_or(0.);
+    pond_terrain->settling=true;
+    for (int turn=0,after=-1;turn<20000 && after!=0;++turn) {
+        map_machine->idle(1./120.);
+        step_pond(0.);   // takes the fountain's and the ground's newest states
+        const auto now=map_machine->room_seconds("pond");
+        if (after<0 && (!now || *now>=start+seconds-1e-9)) after=3;   // and the states of the last steps
+        else if (after>0) --after;
+    }
+    pond_terrain->settling=false;
+}
+
+bool Scene::take_ground() {
+    if (!pond_terrain || !map_machine) return false;
+    auto& t=*pond_terrain;
+    // The structure cards fitted or pulled, and the grade cut, as orders.
+    for (std::size_t c=0;c<pond_structure_cards.size();++c) {
+        if (pond_structure_cards[c].empty()) continue;
+        const int fitted=map_machine->socket_card_active(pond_structure_cards[c]);
+        if (fitted==t.fitted_sent[c]) continue;
+        studio::machines::GroundOrder order{};
+        order.kind=studio::machines::GroundOrder::fitted;
+        order.which=int(c);
+        order.steps=fitted;
+        const auto previous=std::exchange(t.fitted_sent[c],fitted);
+        if (!send_ground(order)) t.fitted_sent[c]=previous;
+    }
+    if (const bool cut=!t.cuts.empty(); cut!=t.cut_sent) {
+        studio::machines::GroundOrder order{};
+        order.kind=studio::machines::GroundOrder::cut;
+        order.steps=cut;
+        t.cut_sent=cut;
+        if (!send_ground(order)) t.cut_sent=!cut;
+    }
+    auto state=map_machine->take_ground();
+    if (!state) return false;
+    t.answered=std::max(t.answered,state->answered);
+    apply_ground(state->model);
+    if (state->visibility) refresh_terrain();
+    for (const auto i:state->changed) update_pond_cell(i);
+    if (state->airlock) update_airlock();
+    if (state->caved) inventory_feedback="Ground caved in";
+    if (state->hatch_failed) inventory_feedback="The aquarium pressure hatch failed under load";
+    if (state->aquarium_check && t.aquarium_ask && state->aquarium_check==t.aquarium_ask->ticket) {
+        const auto ask=*std::exchange(t.aquarium_ask,std::nullopt);
+        if (!(state->aquarium_utilization<=1.))
+            inventory_feedback="Structural Integrity denied the aquarium under its current water load";
+        else queue_property_edit(nullptr,"aquarium {\"site\":"+std::to_string(t.geometry.site)+
+                                 (t.aquarium && t.aquarium->stack?",\"stack\":true}\n":"}\n"),
+                                 "Installing the first aquarium section and rebuilding the property",ask.editions);
+    }
+    if (state->save_due) save_pond_terrain();
+    return true;
+}
+
+bool Scene::step_pond_terrain(double) {
+    // The ground runs as a machine on the house's own ticks. Here the shell keeps its picture of it in view (the
+    // cells nearest the walker) and takes the machine's newest state.
     if (!pond_terrain || !map_machine) return false;
     auto& terrain=*pond_terrain;
-    auto& frame=terrain.geometry;
+    const auto& frame=terrain.geometry;
     if (terrain.grade_clipped) {
         const auto delta=walking().position-terrain.grade_focus;
         if (delta[0]*delta[0]+delta[2]*delta[2]>frame.spacing*frame.spacing) layout_grade();
     }
     const auto travel=walking().position-terrain.last_focus;
     if (terrain.clipped && dot(travel,travel)>frame.spacing*frame.spacing) refresh_terrain();
-    publish_regions();
-    if (!terrain.open && terrain.cuts.empty() && !terrain.spoil && terrain.frontier.empty()) return false;
-    const auto water_dt=terrain.clocks[0].advance(elapsed);
-    const auto soil_dt=terrain.clocks[1].advance(elapsed);
-    if (water_dt==0. && soil_dt==0.) return false;
-    const auto [nx,ny,nz]=frame.dimensions;
-    const auto side=frame.spacing;
-    const auto volume=1000.*side*side*side;
-    std::vector<const TerrainGeometry*> water,soil;
-    for (const auto& region:terrain.regions) {
-        const auto delivered=[&](TerrainReceiver role)->const TerrainGeometry* {
-            if (region.dirty) return nullptr;
-            const auto* packet=map_machine->terrain_geometry(role,region.packet.origin);
-            return packet && packet->revision==region.packet.revision?packet:nullptr;
-        };
-        water.push_back(delivered(TerrainReceiver::pond));
-        soil.push_back(delivered(TerrainReceiver::soil));
-    }
-    const auto accessible=[&](const auto& received,std::size_t i) {
-        if (i==terrain.absent) return false;
-        const auto page=terrain.cells[i].region;
-        return received[page] && !TerrainGeometry::contains(received[page]->sealed,i-terrain.regions[page].first);
-    };
-    const auto order=[&](std::size_t a,std::size_t b) {
-        const auto& x=terrain.cells[a].at;
-        const auto& y=terrain.cells[b].at;
-        return std::tie(x[1],x[0],x[2])<std::tie(y[1],y[0],y[2]);
-    };
-    std::set<std::size_t> changed;
-    const auto finish=[&]{
-        bool visibility=false;
-        for (auto i:changed) {
-            const bool before=terrain.frontier.contains(i);
-            terrain.expose(i);
-            visibility|=before!=terrain.frontier.contains(i) || !terrain.cells[i].soil_pose;
-        }
-        if (visibility) refresh_terrain();
-        for (auto i:changed) update_pond_cell(i);
-    };
-    const auto accept=[&](std::size_t i,double incoming) {
-        auto& cell=terrain.cells[i];
-        std::array<double,4> result{};
-        terrain.laws[0].evaluate(std::array{cell.pore,cell.standing,cell.mass*terrain.porosity*volume,
-            incoming,water_dt*8.,0.,(1.-cell.height)*volume},result);
-        if (cell.pore!=result[0] || cell.standing!=result[1]) changed.insert(i);
-        cell.pore=result[0];
-        cell.standing=result[1];
-        return result[2]+result[3];
-    };
-    // The pond's water is the fountain's: what the spill takes from it goes back to it as an order.
-    double reservoir=pond->liters;
-    const bool active_stack=terrain.aquarium && terrain.aquarium->installed && terrain.aquarium->stack;
-    const bool chamber_changed=step_airlock(water_dt);
-    if (water_dt>0. && terrain.spill_steps) {
-        for (std::size_t x=0;x<nx;++x) for (std::size_t z=0;z<nz;++z) {
-            if (!terrain.open || !water[0] || (active_stack && terrain.shell_damage<1.)) continue;
-            const auto i=terrain.index(x,ny-1,z);
-            const auto offset=terrain.cell_center(i)-terrain.center;
-            if (offset[0]*offset[0]+offset[2]*offset[2]>terrain.intake_radius*terrain.intake_radius ||
-                !accessible(water,i)) continue;
-            const auto inlet=TerrainGeometry::contains(water[0]->solid,i)?.35:55.;
-            const auto offered=std::min(reservoir,water_dt*inlet);
-            if (offered>0.) reservoir+=accept(i,offered)-offered;
-        }
-        int steps{};
-        const auto transfer=[&](std::size_t from,std::size_t to,bool downward) {
-            if (steps>=terrain.spill_steps || !accessible(water,to)) return;
-            auto& source=terrain.cells[from];
-            if (!downward && source.standing<=terrain.cells[to].standing+1e-6) return;
-            const auto offered=std::min(source.standing,water_dt*(downward?55.:18.));
-            if (offered<=1e-6) return;
-            const auto accepted=offered-accept(to,offered);
-            if (std::abs(accepted)>1e-6) {
-                source.standing-=accepted;
-                changed.insert(from);
-                ++steps;
-            }
-        };
-        std::vector<std::size_t> sources;
-        for (const auto i:terrain.frontier)
-            if (terrain.cells[i].standing>1e-6 && accessible(water,i)) sources.push_back(i);
-        // Include water just admitted through the liner in this solve.
-        for (auto i:changed) if (!terrain.frontier.contains(i) && terrain.cells[i].standing>1e-6)
-            sources.push_back(i);
-        std::ranges::sort(sources,order);
-        for (std::size_t n=0;n<sources.size() && steps<terrain.spill_steps;++n) {
-            const auto i=sources[terrain.water_cursor++%sources.size()];
-            for (int face=0;face<5;++face) transfer(i,terrain.neighbor(i,face),face==0);
-        }
-    }
-    if (reservoir!=pond->liters) draw_pond(reservoir-pond->liters);
-    if (soil_dt==0.) {
-        finish();
-        return chamber_changed || !changed.empty();
-    }
-    double head{}, overburden{};
-    const auto surface=terrain.center[1]+reservoir/(1000.*pond->area);
-    for (auto i:terrain.frontier) {
-        const auto& cell=terrain.cells[i];
-        if (cell.standing<=1e-5) continue;
-        const auto center=terrain.cell_center(i);
-        head=std::max(head,surface-center[1]);
-        double column_load{};
-        auto at=cell.at;
-        while (++at[1]<int(ny)) {
-            const auto above=terrain.find(at);
-            if (above==terrain.absent) {
-                column_load+=1600.*side*9.81;
-                continue;
-            }
-            const auto& layer=terrain.cells[above];
-            column_load+=(layer.mass*1600.*side*side*side+layer.pore+layer.standing)*9.81/(side*side);
-        }
-        overburden=std::max(overburden,column_load);
-    }
-    double utilization=(head*9810.+overburden)/terrain.strength;
-    std::array<double,3> integrity{};
-    const bool analyze=map_machine->take_desk_structure_turn(false);
-    const bool evaluate_breakage=map_machine->take_desk_structure_turn(true);
-    if (!map_machine->socket_card_active(pond_structure_cards[0])) {
-        terrain.ground_utilization.reset();
-        terrain.shell_utilization.reset();
-    } else if (analyze && map_machine->socket_card_outputs(pond_structure_cards[0],
-               std::array{0.,head*9810.,overburden,terrain.strength,1.-terrain.damage},integrity)) {
-        terrain.ground_utilization=integrity[2];
-    }
-    utilization=terrain.ground_utilization.value_or(utilization);
-    if (map_machine->socket_card_active(pond_structure_cards[1])) terrain.structural_elapsed+=soil_dt;
-    else terrain.structural_elapsed=0.;
-    const auto damage_window=evaluate_breakage ? std::exchange(terrain.structural_elapsed,0.) : 0.;
-    std::array<double,2> breakage{};
-    if (damage_window>0. && map_machine->socket_card_outputs(pond_structure_cards[1],
-          std::array{utilization,terrain.damage,damage_window,6.},breakage))
-        terrain.damage=std::clamp(breakage[0],terrain.damage,1.);
-
-    if (terrain.aquarium && terrain.aquarium->installed && terrain.shell_damage<1.) {
-        const auto& aquarium=*terrain.aquarium;
-        const auto load=std::max(0.,surface-aquarium.clearance[0][0][1])*9810.;
-        if (analyze && map_machine->socket_card_outputs(pond_structure_cards[0],
-              std::array{0.,load,overburden,aquarium.allowable,1.-terrain.shell_damage},integrity))
-            terrain.shell_utilization=integrity[2];
-        if (terrain.shell_utilization && damage_window>0. && map_machine->socket_card_outputs(pond_structure_cards[1],
-              std::array{*terrain.shell_utilization,terrain.shell_damage,damage_window,8.},breakage)) {
-            terrain.shell_damage=std::clamp(breakage[0],terrain.shell_damage,1.);
-            if (terrain.shell_damage>=1.) {
-                frame.sealed={};
-                for (auto& r:terrain.regions) { r.packet.sealed={}; r.dirty=true; }
-                const auto& doors=walking().doors;
-                const auto hatch=std::ranges::find(doors,aquarium.hatch_pose,&Door::pose);
-                if (hatch!=doors.end()) send({WalkOperation::open_door,{double(hatch-doors.begin())}});
-                inventory_feedback="The aquarium pressure hatch failed under load";
-            }
-        }
-    }
-
-    const auto collapse=[&](std::size_t from,std::size_t to,bool vertical) {
-        if (!accessible(soil,from) || !accessible(soil,to)) return false;
-        const auto page=terrain.cells[from].region;
-        if (!TerrainGeometry::contains(soil[page]->solid,from-terrain.regions[page].first)) return false;
-        auto& donor=terrain.cells[from];
-        auto& receiver=terrain.cells[to];
-        if (receiver.mass>=1.-1e-6 || (vertical && receiver.mass>1e-6) || donor.mass<=1e-6) return false;
-        const auto delta=walking().position-terrain.cell_center(to);
-        if (std::abs(delta[0])<side*.5+WalkWorld::radius && std::abs(delta[2])<side*.5+WalkWorld::radius &&
-            delta[1]>-side*.5 && delta[1]<side*.5+walking().height()) return false;
-        std::array<double,3> result{};
-        // The cap carries only this overhead face. Horizontal wet slumps
-        // and water exchange retain their ordinary paths through the bay.
-        const bool braced=vertical && terrain.supported(receiver.at);
-        terrain.laws[1].evaluate(std::array{donor.mass,donor.pore,donor.mass*terrain.porosity*volume,
-            receiver.mass,double(vertical && !braced),double(!braced),.70-.32*terrain.damage,(.52+terrain.damage*.80)*soil_dt,.18},result);
-        if (result[0]<=1e-6) return false;
-        donor.height*=(donor.mass-result[0])/donor.mass;
-        donor.mass-=result[0];
-        donor.pore=std::max(0.,donor.pore-result[1]);
-        receiver.mass+=result[0];
-        receiver.height+=result[2];
-        receiver.pore+=result[1];
-        receiver.standing+=accept(to,0.);
-        changed.insert(from);
-        changed.insert(to);
-        terrain.regions[donor.region].dirty=true;
-        terrain.regions[receiver.region].dirty=true;
-        inventory_feedback="Ground caved in";
-        return true;
-    };
-    // Visit exposed receivers instead of sweeping every untouched rock column.
-    std::vector<std::size_t> sinks;
-    for (auto i:terrain.frontier) if (terrain.cells[i].mass<1.-1e-6) sinks.push_back(i);
-    std::ranges::sort(sinks,order);
-    bool moved=false;
-    for (std::size_t n=0;n<sinks.size() && !moved;++n) {
-        const auto to=sinks[terrain.soil_cursor++%sinks.size()];
-        for (int face:{5,1,2,3,4}) if (collapse(terrain.neighbor(to,face),to,face==5)) {
-            moved=true;
-            break;
-        }
-    }
-    finish();
-    return chamber_changed || !changed.empty();
+    return take_ground();
 }
 
 bool Scene::step_excavation(double dt) {
@@ -5650,6 +5517,15 @@ bool Scene::use_shoring() {
             inventory_feedback="Unable to save tunnel support";
             return true;
         }
+        {
+            // The frame bears on the ground the machine runs: it learns where it stands.
+            studio::machines::GroundOrder order{};
+            order.kind=studio::machines::GroundOrder::shore;
+            order.which=int(&frame-t.shores.data());
+            order.foot=frame.foot;
+            order.steps=frame.span;
+            send_ground(order);
+        }
         sync_shoring();
         sync_inventory_poses();
         inventory_feedback=removing?"Tunnel support removed. Pine returned.":"Pine frame installed. Two roof cells supported.";
@@ -5699,8 +5575,9 @@ bool Scene::use_shoring() {
     }
     for (auto at:{next.foot,next.other()}) {
         for (int y=0;y<=5;++y,++at[1]) {
-            const auto i=t.ensure(at);
-            if (t.sealed(i) || (y==5 && t.cells[i].mass<1e-6)) {
+            // Ground the machine has not opened yet is whole soil.
+            const auto i=t.find(at);
+            if (i!=t.absent && (t.sealed(i) || (y==5 && t.cells[i].mass<1e-6))) {
                 inventory_feedback="A frame needs a soil roof over both posts";
                 return true;
             }

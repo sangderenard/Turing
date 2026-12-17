@@ -12459,10 +12459,11 @@ void verify_airlock(Scene& scene,const std::filesystem::path& receipt) {
     auto& tank=*scene.pond_terrain->aquarium->stack;
     const auto total=[&]{return scene.pond->liters+tank.lock_l+tank.tank_l;};
     const double initial=total(), pond=scene.pond->liters;
+    // The pond ground runs the airlock on its own clock; the pond's level reaches it, and its draws reach the
+    // fountain, on wires one step apart, so the balance is checked when the water is still.
     const auto tick=[&]{
-        scene.step_airlock(.125);
-        if (std::abs(total()-initial)>1.e-6 || tank.tank_l<0 || tank.lock_l<0 ||
-            tank.tank_l+1000.*tank.displacement()>tank.capacity()+1.e-6)
+        scene.advance_ground(.125);
+        if (tank.tank_l<0 || tank.lock_l<0 || tank.tank_l+1000.*tank.displacement()>tank.capacity()+1.e-6)
             throw std::runtime_error("Airlock volume balance failed");
     };
     const auto open=[&](int pose) {
@@ -12513,6 +12514,7 @@ void verify_airlock(Scene& scene,const std::filesystem::path& receipt) {
     for (int n=0;n<6;++n) button(1);
     traverse();
     for (int n=0;n<30;++n) tick();
+    if (std::abs(total()-initial)>1.e-6) throw std::runtime_error("Airlock volume balance failed");
     if (tank.extension!=0. || tank.lock_l>=lifted) throw std::runtime_error("Displacer did not lower water");
     report<<"Retracted to zero, lock "<<tank.lock_l<<" L, conservation error "<<total()-initial<<" L"<<std::endl;
 }
@@ -13212,16 +13214,27 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
         if (i==t.absent) throw std::runtime_error("Unmaterialized terrain neighbor");
         return i;
     };
-    const auto settle=[&] {
-        for (std::size_t n=0;n<t.regions.size()*6+8 && scene.publish_regions();++n) map.idle(0.);
+    // The pond ground sends one region a tick to the Geometry board; run the house until every receiver has them all.
+    const auto delivered=[&] {
         for (const auto& r:t.regions) for (const auto role:
             {TerrainReceiver::pond,TerrainReceiver::soil,TerrainReceiver::irrigation}) {
             const auto* packet=map.terrain_geometry(role,r.packet.origin);
             if (!packet || packet->revision!=r.packet.revision || packet->solid!=r.packet.solid ||
-                packet->sealed!=r.packet.sealed || packet->dimensions!=r.packet.dimensions)
-                throw std::runtime_error("A region snapshot was lost on its Geometry fiber");
+                packet->sealed!=r.packet.sealed || packet->dimensions!=r.packet.dimensions) return false;
         }
+        return true;
     };
+    const auto settle=[&] {
+        for (std::size_t n=0;n<t.regions.size()*12+240 && !(std::ranges::none_of(t.regions,&Scene::PondTerrain::Region::dirty)
+                                                           && delivered());++n) {
+            map.idle(1./120.);
+            scene.take_ground();
+        }
+        if (!delivered()) throw std::runtime_error("A region snapshot was lost on its Geometry fiber");
+    };
+    // A changed fixture (doses, clocks) goes to the machine whole, as a restore.
+    const auto push=[&] { scene.restore_ground(); scene.settle_ground(); };
+    const auto step=[&] { scene.advance_ground(.125); };
     const auto balance=[&] {
         double water=pond.liters,dry=t.spoil;
         for (const auto& c:t.cells) { water+=c.pore+c.standing; dry+=c.mass; }
@@ -13249,7 +13262,8 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
                 throw std::runtime_error("Cannot reclaim installed pine: "+scene.inventory_feedback);
             scene.resume_after_wall_press(t.center+Vec{-2.6,1.65,0.},{1.,0.,0.});
             t.clocks[0].step=0.;
-            for (int n=0;n<16 && t.cells[cell(-12,2,-9)].mass==0.;++n) scene.step_pond_terrain(.125);
+            push();
+            for (int n=0;n<16 && t.cells[cell(-12,2,-9)].mass==0.;++n) step();
             if (t.cells[cell(-12,2,-9)].mass==0.) throw std::runtime_error("Unbraced roof stayed suspended");
             report<<"Reopened frame, reclaimed the same bundle, then observed the roof fall."<<std::endl;
             balance();
@@ -13274,9 +13288,10 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
     // Apply measured test volumes from the reservoir; only the compiled laws
     // transfer them across a face or entrain pores in a collapsing donor.
     const auto dose=[&](std::size_t i,double liters,bool pore) {
-        pond.liters-=liters;
+        scene.set_pond_level(pond.liters-liters);
         (pore?t.cells[i].pore:t.cells[i].standing)+=liters;
         t.expose(i);
+        push();
         scene.refresh_terrain();
     };
     cut(10,12,0);
@@ -13288,12 +13303,13 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
     const auto clocks=t.clocks;
     t.clocks[0]={.125,.125,0.}; t.clocks[1]={.125,0.,0.};
     dose(source,30.,false);
-    scene.step_pond_terrain(.125);
+    step();
     if (!(t.cells[donor].pore>0.)) throw std::runtime_error("No flow across the negative Z seam");
     report<<"Across Z into virgin soil: "<<t.cells[donor].pore<<" L"<<std::endl;
     dose(donor,88.,true);
     t.clocks[0].step=0.; t.clocks[1].step=.125;
-    scene.step_pond_terrain(.125);
+    push();
+    step();
     if (t.cells[donor].mass>=1. || t.cells[source].mass<=0. || t.cells[source].pore<=0.)
         throw std::runtime_error("Wet soil did not cross back into the excavation");
     report<<"Wet slump across Z: "<<t.cells[source].mass<<" cell, "<<t.cells[source].pore<<" L entrained"<<std::endl;
@@ -13302,9 +13318,9 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
     settle();
     const auto above=cell(-12,0,-8), below=cell(-12,-1,-8);
     if (t.cells[above].region==t.cells[below].region) throw std::runtime_error("Missing depth seam");
-    dose(above,30.,false);
     t.clocks[0].step=.125; t.clocks[1].step=0.;
-    scene.step_pond_terrain(.125);
+    dose(above,30.,false);
+    step();
     if (!(t.cells[below].standing>0.)) throw std::runtime_error("No flow into next depth band");
     report<<"Across Y into a new depth band: "<<t.cells[below].standing<<" L"<<std::endl;
     const auto west=cell(-13,0,-8);
@@ -13333,12 +13349,14 @@ void verify_terrain_regions(Scene& scene,const std::filesystem::path& receipt,bo
         settle();
         t.clocks[0].step=0.;
         t.clocks[1].step=.125;
-        for (int n=0;n<8;++n) scene.step_pond_terrain(.125);
+        push();
+        for (int n=0;n<8;++n) step();
         if (t.cells[roof].mass!=1. || t.cells[cavity].mass!=0.)
             throw std::runtime_error("The installed frame failed to carry its roof");
         report<<"Woodshop pickup and hotbar placement passed. Cross-region frame held for eight soil steps."<<std::endl;
     }
     t.clocks=clocks;
+    push();
     settle();
     balance();
     if (!scene.save_pond()) throw std::runtime_error("Cannot save underground regions");
@@ -13361,17 +13379,14 @@ void verify_pond_terrain(Scene& scene,const std::filesystem::path& receipt,bool 
                               <<scene.pond->liters<<" L remaining in the pond.\n";
         return;
     }
-    auto packet=terrain.geometry;
-    packet.revision=1;
-    if (!map.publish_terrain_geometry(packet)) throw std::runtime_error("The Geometry ingress rejected its first frame");
-    packet.revision=2;
-    if (!map.publish_terrain_geometry(packet)) throw std::runtime_error("The full Geometry ingress did not evict its old frame");
-    for (int tick=0;tick<4;++tick) map.idle(0.);
-    for (const auto role:{TerrainReceiver::pond,TerrainReceiver::soil,TerrainReceiver::irrigation}) {
-        const auto* delivered=map.terrain_geometry(role);
-        if (!delivered || delivered->revision!=2) throw std::runtime_error("A placed terrain receiver did not use the newest frame");
-    }
-    terrain.geometry.revision=packet.revision;
+    // The pond ground sends its regions to the Geometry board, which passes them to the three placed receivers.
+    const auto received=[&] {
+        for (const auto role:{TerrainReceiver::pond,TerrainReceiver::soil,TerrainReceiver::irrigation})
+            if (!map.terrain_geometry(role)) return false;
+        return true;
+    };
+    for (int tick=0;tick<1200 && !received();++tick) { map.idle(1./120.); scene.take_ground(); }
+    if (!received()) throw std::runtime_error("A placed terrain receiver got no frame from the pond ground");
     const auto shovel=std::ranges::find(scene.inventory_parts,scene.garden_shovel,&InventoryPart::identity);
     if (shovel==scene.inventory_parts.end()) throw std::runtime_error("The shed shovel is missing");
     const auto item=std::size_t(shovel-scene.inventory_parts.begin());
@@ -13394,12 +13409,19 @@ void verify_pond_terrain(Scene& scene,const std::filesystem::path& receipt,bool 
     const auto water_before=scene.pond->liters;
     double peak_standing{}, slump{};
     for (int i=0;i<240;++i) {
-        scene.step_pond(.125);
+        scene.advance_ground(.125);
         peak_standing=std::max(peak_standing,std::accumulate(terrain.cells.begin(),terrain.cells.end(),0.,
             [](double sum,const auto& cell) { return sum+cell.standing; }));
         slump=std::max(slump,terrain.cells[top].mass);
     }
-    scene.settle_pond();   // the fountain has applied every draw of the spill
+    // Hold the spill so no water is between the ground and the fountain, then let both settle.
+    {
+        studio::machines::GroundOrder hold{};
+        hold.kind=studio::machines::GroundOrder::spill;
+        if (!scene.send_ground(hold)) throw std::runtime_error("The pond ground did not take the spill hold");
+        scene.advance_ground(.5);
+        scene.settle_pond();
+    }
     double pore{}, standing{}, soil=terrain.spoil;
     std::size_t wet{};
     for (std::size_t i=0;i<terrain.cells.size();++i) {
@@ -13594,7 +13616,9 @@ void verify_aquarium_commission(Scene& scene,const std::filesystem::path& receip
     }
     equip(std::ranges::find(scene.inventory_parts,"room",&InventoryPart::interaction_tool));
     aim(terrain.center);
-    if (!scene.build_pond_aquarium(editions) || !scene.wall_press.process)
+    if (!scene.build_pond_aquarium(editions)) throw std::runtime_error("Room tool rejected the aquarium: "+scene.inventory_feedback);
+    for (int tick=0;tick<2400 && terrain.aquarium_ask;++tick) { map.idle(1./120.); scene.take_ground(); }
+    if (!scene.wall_press.process)
         throw std::runtime_error("Room tool rejected the aquarium: "+scene.inventory_feedback+" "+scene.wall_press.feedback);
     report<<"Room tool accepted the clearances and structural load."<<std::endl;
     const auto start=SDL_GetTicks();
@@ -15321,6 +15345,7 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             scene.house_power.fixture_settle=[&scene] { scene.settle_house_power(); };
             scene.irrigation_fixture_settle=[&scene] { scene.settle_irrigation(); };
             scene.pond_fixture_settle=[&scene] { scene.settle_pond(); };
+            scene.ground_fixture_settle=[&scene] { scene.settle_ground(); };
             if (std::getenv("NODUS_VERIFY_PAPER_PRINTER")) {
                 studio::verify_office_paper_printer(*window,scene,receipt);
                 return 0;

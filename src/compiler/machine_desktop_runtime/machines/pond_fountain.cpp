@@ -20,7 +20,7 @@ class PondFountain final : public ITool {
 public:
     PondFountain(std::string id, PondSetup setup) : id_(std::move(id)), setup_(setup) {
         s_.liters = setup_.initial;
-        int pin = 3;
+        int pin = 5;
         for (std::size_t k = 0; k < setup_.laws.size(); ++k) {
             first_pin_[k] = -1;
             if (!setup_.laws[k].carded) continue;
@@ -42,6 +42,8 @@ public:
         case 0: return {ToolPortKind::Argument, 0.f, y, "room clock", std::uint32_t(sizeof(ClockSample))};
         case 1: return {ToolPortKind::Argument, 0.f, y, "orders", std::uint32_t(sizeof(PondOrder))};
         case 2: return {ToolPortKind::Return, 1.f, y, "state", std::uint32_t(sizeof(PondState))};
+        case 3: return {ToolPortKind::Return, 1.f, y, "level", std::uint32_t(sizeof(PondLevel))};
+        case 4: return {ToolPortKind::Argument, 0.f, y, "draws", std::uint32_t(sizeof(double))};
         default: break;
         }
         for (std::size_t k = 0; k < setup_.laws.size(); ++k) {
@@ -64,6 +66,13 @@ public:
                 obey(order);
                 s_.answered = std::max(s_.answered, order.ticket);
                 changed = true;
+            }
+        // What the ground under the pond took or returned.
+        for (double draw{}; ports.consume(ports.host, 4, &draw, sizeof(draw), &used);)
+            if (used == sizeof(draw) && std::isfinite(draw)) {
+                s_.liters = std::clamp(s_.liters + draw, 0., setup_.capacity);
+                drawn_ += draw;
+                changed = level_due_ = true;
             }
         // The cards' answers, in the order they were asked.
         for (std::size_t k = 0; k < setup_.laws.size(); ++k) {
@@ -106,6 +115,11 @@ public:
             pending_state_ = true;
             outbox_ = s_;
             s_.save_due = false;
+        }
+        if (changed) level_due_ = true;
+        if (level_due_ && ports.can_publish(ports.host, 3, 1)) {
+            const PondLevel level{s_.liters, drawn_};
+            if (ports.publish(ports.host, 3, &level, sizeof(level))) level_due_ = false;
         }
         if (pending_state_ && ports.can_publish(ports.host, 2, 1)) {
             ports.publish(ports.host, 2, &outbox_, sizeof(outbox_));
@@ -211,7 +225,9 @@ private:
     PondSetup setup_;
     PondState s_, outbox_;
     std::array<int,4> first_pin_{};
-    int pins_{3};
+    int pins_{5};
+    double drawn_{};
+    bool level_due_{true};
     std::array<bool,4> fitted_{};
     std::array<std::vector<double>,4> received_, answers_;
     std::array<std::size_t,4> uses_{};

@@ -9,6 +9,7 @@
 #include "studio_house_power.h"
 #include "machines/garden_irrigation.h"
 #include "machines/pond_fountain.h"
+#include "machines/pond_ground.h"
 
 #include <SDL3/SDL.h>
 
@@ -536,7 +537,6 @@ struct Scene {
     std::function<void()> pond_fixture_settle;   // verification only
     bool send_pond(studio::machines::PondOrder order);
     void send_pond_restore();
-    void draw_pond(double litres);
     void settle_pond();
     void advance_pond(double seconds);
     void set_pond_level(double litres);
@@ -637,6 +637,12 @@ struct Scene {
         double structural_elapsed{};
         std::optional<double> ground_utilization,shell_utilization;
         bool open{}, pending{true};
+        // The ground runs as a machine on the house canvas: what was last sent to it, and what it has applied.
+        std::uint64_t ticket{}, answered{};
+        std::array<int,2> fitted_sent{-1,-1};
+        bool cut_sent{}, settling{};
+        struct AquariumAsk { std::uint64_t ticket{}; std::filesystem::path editions; };
+        std::optional<AquariumAsk> aquarium_ask;
         std::size_t index(std::size_t x,std::size_t y,std::size_t z) const;
         Vec cell_center(std::size_t index) const;
     };
@@ -663,7 +669,6 @@ struct Scene {
     bool dig_pond_terrain();
     bool dig_grade();
     void refresh_terrain(WalkWorld* initial=nullptr);
-    bool publish_regions();
     bool layout_grade(WalkWorld* initial=nullptr,bool validate=false);
     bool build_pond_aquarium(const std::filesystem::path& editions);
     std::map<std::string,Vec> learning_controls;
@@ -678,7 +683,14 @@ struct Scene {
     void load_pond_terrain(WalkWorld& world);
     bool save_pond_terrain() const;
     bool step_pond_terrain(double elapsed);
-    bool step_airlock(double dt);
+    std::function<void()> ground_fixture_settle;   // verification only
+    studio::machines::GroundModel ground_model() const;
+    void apply_ground(const studio::machines::GroundModel& model);
+    bool send_ground(studio::machines::GroundOrder order);
+    void restore_ground();
+    void settle_ground();
+    void advance_ground(double seconds);
+    bool take_ground();
     void update_airlock(WalkWorld* initial=nullptr);
     void update_pond_cell(std::size_t index,WalkWorld* initial=nullptr);
     struct Excavation {

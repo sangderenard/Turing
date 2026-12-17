@@ -16,6 +16,7 @@
 #include "machines/heavens_clouds.h"
 #include "machines/garden_irrigation.h"
 #include "machines/pond_fountain.h"
+#include "machines/pond_ground.h"
 
 #include <cstdint>
 #include <atomic>
@@ -215,6 +216,12 @@ public:
         studio::machines::PondSetup setup;
     };
     void set_pond(PondSeed seed) { pond_seed_ = std::move(seed); }
+    // The ground under the pond runs as a machine on the house canvas, beside the fountain: its structure cards are
+    // named before the house boots it; the shell sends its hands' orders and takes its states off its port.
+    struct GroundSeed { std::array<std::string,2> cards; double walker_radius{}; };
+    void set_ground(GroundSeed seed) { ground_seed_ = std::move(seed); }
+    bool send_ground(const studio::machines::GroundOrder& order);
+    std::unique_ptr<studio::machines::GroundState> take_ground();
     bool pond_fill_wired() const { return !pond_float_endpoints[0].empty() && !pond_float_endpoints[1].empty(); }
     bool send_pond(const studio::machines::PondOrder& order);
     std::optional<studio::machines::PondState> take_pond();
@@ -276,7 +283,6 @@ public:
     std::string next_pond_clock_source(const std::string& current) const;
     std::optional<double> pond_clock_hz(const std::string& source);
     bool pond_fill_contact(bool closed);
-    bool publish_terrain_geometry(const TerrainGeometry& geometry);
     const TerrainGeometry* terrain_geometry(TerrainReceiver receiver) const;
     const TerrainGeometry* terrain_geometry(TerrainReceiver receiver,const Vec& origin) const;
     void extend_terrain_depth(double bottom);
@@ -505,7 +511,6 @@ public:
     int room_gate_ratio() const;
     bool adjust_room_gate(int steps);
     std::uint64_t scheduled_toy_steps() const;
-    bool take_desk_structure_turn(bool breakage);
     void verify_room_timing(std::ostream& report);
     std::optional<double> slime_position(std::string_view action) const;
     const SlimeGeometry* slime_geometry() const;
@@ -875,6 +880,13 @@ private:
     std::array<std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)>,4> pond_objects_{{
         {nullptr,SDL_UnloadObject},{nullptr,SDL_UnloadObject},{nullptr,SDL_UnloadObject},{nullptr,SDL_UnloadObject}}};
     void boot_pond(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    std::optional<GroundSeed> ground_seed_;
+    int ground_table_{-1};
+    void boot_ground(NodusHeadlessGraph* house);
+    struct DeskTurn { NodusHeadlessGraph* canvas{}; int table{-1}, row{-1}; };
+    std::array<DeskTurn,2> desk_turns_{};
+    std::optional<std::pair<int,int>> terrain_geometry_;
+    std::array<std::optional<std::pair<int,int>>,std::size_t(TerrainReceiver::count)> terrain_receivers_{};
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
     void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);

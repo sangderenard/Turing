@@ -631,13 +631,17 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 11+2*int32_t(drives_.size()); }
+    static constexpr int32_t first_drive=14;
+    int32_t row_port_count() const override { return first_drive+2*int32_t(drives_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
-        if (pin>=11) {
-            const bool answer=(pin-11)%2==1;
+        if (pin>=first_drive) {
+            const bool answer=(pin-first_drive)%2==1;
             return {answer?ToolPortKind::Argument:ToolPortKind::Return,answer?0.f:1.f,.95f,
                     answer?"curtain answer":"curtain command",sizeof(uint64_t)};
         }
+        if (pin==13) return {ToolPortKind::Return,1.f,.02f,"door openings",sizeof(uint64_t)};
+        if (pin==12) return {ToolPortKind::Return,1.f,.03f,"walker place",sizeof(studio::machines::WalkerPlace)};
+        if (pin==11) return {ToolPortKind::Argument,0.f,.03f,"door to open",sizeof(int32_t)};
         if (pin==10) return {ToolPortKind::Argument,0.f,.02f,"curtain seat",sizeof(CurtainSeat)};
         if (pin==9) return {ToolPortKind::Argument,0.f,.05f,"vane heading",sizeof(double)};
         if (pin==8) return {ToolPortKind::Argument,0.f,.1f,"geometry override",sizeof(uint64_t)};
@@ -692,7 +696,26 @@ public:
         }
         // The doors and curtains move in the walker's own tick, by the time it is given.
         if (context.dt>0.) world->move_doors(context.dt);
-        if (const auto* ports=context.row_ports) drive_curtains(*world,*ports,context.dt);
+        if (const auto* ports=context.row_ports) {
+            drive_curtains(*world,*ports,context.dt);
+            // A door another machine opens (the pond ground's failed aquarium hatch).
+            std::size_t used{};
+            for (int32_t door{};ports->consume(ports->host,11,&door,sizeof(door),&used);)
+                if (used==sizeof(door) && door>=0) world->apply({WalkOperation::open_door,{double(door)}});
+            // The walker's place and the doors' openings, when they change, to the machines that need them.
+            const studio::machines::WalkerPlace place{world->position[0],world->position[1],world->position[2],
+                                                      world->height()};
+            if (std::memcmp(&place,&place_,sizeof(place)) && ports->can_publish(ports->host,12,1) &&
+                ports->publish(ports->host,12,&place,sizeof(place))) place_=place;
+            std::vector<double> openings;
+            for (const auto& door:world->doors)
+                openings.push_back(door.open==door.initial?0.:std::clamp((door.value-door.initial)/(door.open-door.initial),0.,1.));
+            if (openings!=openings_ && ports->can_publish(ports->host,13,1)) {
+                auto signal=tensor(NODUS_DTYPE_F64,openings);
+                if (ports->publish(ports->host,13,&signal,sizeof(signal))) openings_=std::move(openings);
+                else nodus_tensor_destroy(signal);
+            }
+        }
         // The weather vane turns to the heading the heavens send.
         if (const auto* ports=context.row_ports) {
             std::size_t used{};
@@ -768,7 +791,7 @@ private:
         for (std::size_t k=0;k<drives_.size();++k) {
             auto& drive=drives_[k];
             auto& motion=world.curtains[drive.curtain];
-            const int out=11+2*int(k), in=out+1;
+            const int out=first_drive+2*int(k), in=out+1;
             for (uint64_t reply{}; drive.pending && ports.consume(ports.host,in,&reply,sizeof(reply),&used);) {
                 nodus_tensor_destroy(std::exchange(drive.pending,0));
                 std::vector<double> positions(kFabricBatch);
@@ -854,6 +877,8 @@ private:
     Resident controller_;
     Player player_;
     std::vector<CurtainDrive> drives_;
+    studio::machines::WalkerPlace place_{std::nan(""),0.,0.,0.};
+    std::vector<double> openings_;
 };
 
 constexpr char avatar_projector_tool[] = "nodus.studio.avatar_projector";
@@ -1369,15 +1394,17 @@ private:
 class TerrainGeometryTool final : public ITool {
 public:
     using Receive=std::function<void(const TerrainGeometry&)>;
-    TerrainGeometryTool(const char* name,Receive receive):name_(name),receive_(std::move(receive)) {}
+    TerrainGeometryTool(const char* name,Receive receive,bool forward=false)
+        :name_(name),receive_(std::move(receive)),forward_(forward) {}
     const char* id_cstr() const noexcept override { return name_; }
     const char* name_cstr() const noexcept override { return "Terrain geometry"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return receive_?1:4; }
+    int32_t row_port_count() const override { return receive_?(forward_?2:1):4; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (receive_ && pin==1) return {ToolPortKind::Return,1.f,.5f,"Ground",sizeof(TerrainGeometry)};
         constexpr const char* names[]{"Topology in","Pond","Irrigation","Soil"};
         return {pin?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,
                 names[pin],sizeof(TerrainGeometry)};
@@ -1392,8 +1419,11 @@ public:
             if (packet.revision>newest.revision) newest=packet;
         }
         if (newest.revision) {
-            if (receive_) receive_(newest);
-            else for (int pin=1;pin<row_port_count();++pin) {
+            if (receive_) {
+                receive_(newest);
+                // A receiver forwards each delivery to the machine it serves (the pond ground).
+                if (forward_ && ports.can_publish(ports.host,1,1)) ports.publish(ports.host,1,&newest,sizeof(newest));
+            } else for (int pin=1;pin<row_port_count();++pin) {
                 if (!ports.publish(ports.host,pin,&newest,sizeof(newest)))
                     throw std::runtime_error("The terrain fiber rejected its latest geometry frame");
             }
@@ -1403,6 +1433,7 @@ public:
 private:
     const char* name_;
     Receive receive_;
+    bool forward_{};
 };
 
 bool wire_signal_pair(NodusHeadlessGraph* graph,
@@ -4793,23 +4824,26 @@ void MapMachine::boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachi
         const auto step=[&timing,&gate](ToolStackContext& context) {
             RoomClockSample sample;
             while (slime_receive(context,sample)) gate.evaluate(timing.law,sample);
+            // A granted turn goes on the timer's wire to the machine it paces (the pond ground).
+            const auto& ports=*context.row_ports;
+            const std::uint8_t pulse=1;
+            if (gate.ready && ports.can_publish(ports.host,1,1) && ports.publish(ports.host,1,&pulse,sizeof(pulse)))
+                gate.ready=false;
         };
         if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},[id,step] {
             return ToolRegistry::Factory::result_type(new SlimeRow(id,
-                {{"room_realtime",ToolPortKind::Argument,sizeof(RoomClockSample)}},step),[](ITool* tool){delete tool;});
+                {{"room_realtime",ToolPortKind::Argument,sizeof(RoomClockSample)},
+                 {"turn",ToolPortKind::Return,1}},step),[](ITool* tool){delete tool;});
         }})) throw std::runtime_error(std::string("Cannot register ")+id);
         timing.registered.emplace_back(id);
         const auto row=nodus_headless_bind_plugin_tool(desk.canvas,table,id);
         if (row<0) throw std::runtime_error("Cannot connect a Blueprint Desk timer");
+        desk_turns_[index]={desk.canvas,table,row};
         direct_wire(house,timing.clock_owner,board_port(timing.clock_row,3+int(index)),desk.canvas,table,board_port(row),
                     {int32_t(sizeof(RoomClockSample)),4,0,-1,2,0,0},names[index]);
     }
 }
 
-bool MapMachine::take_desk_structure_turn(bool breakage) {
-    if (!room_timing_ || room_timing_->desk_room<0) return true;
-    return std::exchange(room_timing_->desk_gates[std::size_t(breakage)].ready,false);
-}
 
 std::vector<MapMachine::RoomClockReading> MapMachine::room_clocks() const {
     std::vector<RoomClockReading> clocks;
@@ -4938,8 +4972,7 @@ void MapMachine::verify_room_timing(std::ostream& report) {
             throw std::runtime_error("Blueprint Desk timers did not each offer two turns in twenty room seconds");
         std::array<double,3> load{};
         std::array<double,2> damage{};
-        if (!take_desk_structure_turn(false) || !take_desk_structure_turn(true) ||
-            !socket_card_outputs(integrity_id,std::array{20.,60.,40.,100.,1.},load) ||
+        if (!socket_card_outputs(integrity_id,std::array{20.,60.,40.,100.,1.},load) ||
             !socket_card_outputs(breakage_id,std::array{load[2],0.,1.,1.},damage) ||
             std::abs(load[2]-1.2)>1e-9 || std::abs(damage[0]-.2)>1e-9 ||
             integrity_board.evaluations!=integrity_work+1 || breakage_board.evaluations!=breakage_work+1)
@@ -7445,6 +7478,7 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         board.cabled=(!heavens_.clouds_file.empty() && identity==heavens_.cloud_card) ||
             (irrigation_seed_ && std::ranges::find(irrigation_seed_->soil_cards,identity,
                 &studio::machines::IrrigationModel::SoilCard::board)!=irrigation_seed_->soil_cards.end()) ||
+            (ground_seed_ && std::ranges::find(ground_seed_->cards,identity)!=ground_seed_->cards.end()) ||
             (pond_seed_ && std::ranges::find(pond_seed_->board,identity)!=pond_seed_->board.end());
         if (!nodus::machine::read_machine_table(packaged_file(folder,board.product).string(),board.design,&error) ||
             (board.table = board.cabled ? nodus::machine::add_cabled_machine_socket(graph,board.design,identity,&error)
@@ -8399,7 +8433,7 @@ void MapMachine::boot_pond(NodusHeadlessGraph* house,const std::filesystem::path
                                           message,sizeof(message))<0)
             throw std::runtime_error("Cannot cable the pond card's "+name+": "+message);
     };
-    int pin=3;
+    int pin=5;
     for (std::size_t k=0;k<4;++k) {
         if (!cards[k]) continue;
         const auto& board=*cards[k];
@@ -8410,6 +8444,120 @@ void MapMachine::boot_pond(NodusHeadlessGraph* house,const std::filesystem::path
         cable(board.graph,board.table,nodus::machine::machine_contact(board.design,board.design.outputs[0].first),
               house,pond_table_,board_port(0,pin++),stage+"answer");
     }
+}
+
+void MapMachine::boot_ground(NodusHeadlessGraph* house) {
+    if (!ground_seed_ || pond_table_<0) return;
+    auto& seed=*ground_seed_;
+    studio::machines::GroundSetup setup;
+    setup.walker_radius=seed.walker_radius;
+    std::array<const SocketedBoard*,2> cards{};
+    for (std::size_t c=0;c<2;++c) {
+        if (seed.cards[c].empty()) continue;
+        const auto card=socketed_boards.find(seed.cards[c]);
+        if (card==socketed_boards.end() || !card->second.cabled)
+            throw std::runtime_error("The pond structure card is not a cabled socket: "+seed.cards[c]);
+        cards[c]=&card->second;
+        setup.card_inputs[c]=int(card->second.design.inputs.size());
+        setup.card_outputs[c]=int(card->second.design.outputs.size());
+    }
+    setup.gated_turns=desk_turns_[0].canvas && desk_turns_[1].canvas;
+    const std::string id="nodus.studio.pond.ground";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id,setup] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_pond_ground(id,setup),
+                                                      [](ITool* tool){delete tool;});
+        }}))
+        throw std::runtime_error("Cannot register the pond ground");
+    ground_table_=add_table(house,"Pond ground");
+    if (ground_table_<0 || nodus_headless_bind_plugin_tool(house,ground_table_,id.c_str())<0)
+        throw std::runtime_error("Cannot seat the pond ground");
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const std::string& what) {
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),slots,latest?slots:0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error("Cannot wire the pond ground's "+what);
+    };
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    const auto orders=nodus_headless_declare_canvas_port(house,"ground_order",1,1);
+    const auto state=nodus_headless_declare_canvas_port(house,"ground_state",0,1);
+    if (boundary<0 || orders<0 || state<0) throw std::runtime_error("Cannot expose the pond ground's ports");
+    wire({boundary,orders,ground_table_,board_port(0,1)},sizeof(studio::machines::GroundOrder),256,false,"orders");
+    wire({ground_table_,board_port(0,2),boundary,state},sizeof(studio::machines::GroundState*),64,false,"state");
+    // The pond's water: the fountain's level to the ground, and what the ground takes or returns back to it.
+    wire({pond_table_,board_port(0,3),ground_table_,board_port(0,3)},sizeof(studio::machines::PondLevel),2,true,"pond level");
+    wire({ground_table_,board_port(0,4),pond_table_,board_port(0,4)},sizeof(double),64,false,"pond draws");
+    if (room_timing_) subscribe_room_clock("pond/ground",house,ground_table_,0,0);
+    char error[256]{};
+    const auto across=[&](NodusHeadlessGraph* from,int from_module,int from_port,NodusHeadlessGraph* to,int to_module,
+                          int to_port,const NodusHeadlessFifoConfig& fifo,const std::string& name) {
+        if (nodus_headless_connect_across(from,from_module,from_port,to,to_module,to_port,name.c_str(),&fifo,
+                                          error,sizeof(error))<0)
+            throw std::runtime_error("Cannot wire the pond ground's "+name+": "+error);
+    };
+    // Its geometry to the Geometry board, and the pond and soil receivers' deliveries back.
+    if (terrain_canvas && terrain_geometry_) {
+        const NodusHeadlessFifoConfig frames{int32_t(sizeof(TerrainGeometry)),1,1,-1,2,0,0};
+        across(house,ground_table_,board_port(0,7),terrain_canvas,terrain_geometry_->first,
+               board_port(terrain_geometry_->second,0),frames,"geometry");
+        const std::array<std::size_t,2> roles{std::size_t(TerrainReceiver::pond),std::size_t(TerrainReceiver::soil)};
+        const NodusHeadlessFifoConfig deliveries{int32_t(sizeof(TerrainGeometry)),8,8,-1,2,0,0};
+        for (std::size_t r=0;r<2;++r) if (const auto& receiver=terrain_receivers_[roles[r]])
+            across(terrain_canvas,receiver->first,board_port(receiver->second,1),house,ground_table_,
+                   board_port(0,8+int(r)),deliveries,r?"soil_delivery":"pond_delivery");
+    }
+    // The desk's structural and breakage timers' turns.
+    if (setup.gated_turns) {
+        const NodusHeadlessFifoConfig turns{1,8,0,-1,2,0,0};
+        for (std::size_t t=0;t<2;++t)
+            across(desk_turns_[t].canvas,desk_turns_[t].table,board_port(desk_turns_[t].row,1),house,ground_table_,
+                   board_port(0,10+int(t)),turns,t?"breakage_turn":"integrity_turn");
+    }
+    // The structure cards' cables: one per value asked, one per result answered.
+    const NodusHeadlessFifoConfig packets{8,8,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    int pin=13;
+    for (std::size_t c=0;c<2;++c) {
+        if (!cards[c]) continue;
+        const auto& board=*cards[c];
+        const auto prefix="ground_card"+std::to_string(c)+"_";
+        for (const auto& [name,_]:board.design.inputs)
+            across(house,ground_table_,board_port(0,pin++),board.graph,board.table,
+                   nodus::machine::machine_contact(board.design,name),packets,prefix+name);
+        for (const auto& [name,_]:board.design.outputs)
+            across(board.graph,board.table,nodus::machine::machine_contact(board.design,name),house,ground_table_,
+                   board_port(0,pin++),packets,prefix+name);
+    }
+}
+
+bool MapMachine::send_ground(const studio::machines::GroundOrder& order) {
+    return ground_table_>=0 && house_canvas &&
+        nodus_headless_canvas_port_publish(house_canvas,"ground_order",&order,sizeof(order))!=0;
+}
+
+std::unique_ptr<studio::machines::GroundState> MapMachine::take_ground() {
+    std::unique_ptr<studio::machines::GroundState> newest;
+    if (ground_table_<0 || !house_canvas) return newest;
+    studio::machines::GroundState* state{};
+    size_t bytes{};
+    while (nodus_headless_canvas_port_consume(house_canvas,"ground_state",&state,sizeof(state),&bytes))
+        if (bytes==sizeof(state) && state) {
+            // Each state names the cells changed since the one before: carry the older ones' forward.
+            if (newest) {
+                state->changed.insert(state->changed.end(),newest->changed.begin(),newest->changed.end());
+                state->visibility|=newest->visibility;
+                state->airlock|=newest->airlock;
+                state->caved|=newest->caved;
+                state->hatch_failed|=newest->hatch_failed;
+                state->save_due|=newest->save_due;
+                if (!state->aquarium_check && newest->aquarium_check) {
+                    state->aquarium_check=newest->aquarium_check;
+                    state->aquarium_utilization=newest->aquarium_utilization;
+                }
+            }
+            newest.reset(state);
+        }
+    return newest;
 }
 
 bool MapMachine::send_pond(const studio::machines::PondOrder& order) {
@@ -9017,9 +9165,10 @@ void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
     terrain_canvas=add_canvas(house,"Terrain Geometry fibers",empty_canvas);
     if (!nodus_headless_set_scheduler_mode(terrain_canvas,1))
         throw std::runtime_error("Cannot schedule the terrain fibers");
-    const auto board=[&](const char* name,const std::string& placement,TerrainGeometryTool::Receive receive={}) {
-        if (!tool_registry_global().register_tool({name,name,ToolCaps::None,{},[name,receive=std::move(receive)] {
-            return ToolRegistry::Factory::result_type(new TerrainGeometryTool(name,receive),[](ITool* tool) { delete tool; });
+    const auto board=[&](const char* name,const std::string& placement,TerrainGeometryTool::Receive receive={},
+                         bool forward=false) {
+        if (!tool_registry_global().register_tool({name,name,ToolCaps::None,{},[name,receive=std::move(receive),forward] {
+            return ToolRegistry::Factory::result_type(new TerrainGeometryTool(name,receive,forward),[](ITool* tool) { delete tool; });
         }})) throw std::runtime_error("Cannot register the terrain geometry row");
         terrain_tools.push_back(name);
         const auto module=add_table(terrain_canvas,placement);
@@ -9034,10 +9183,7 @@ void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
             throw std::runtime_error("Cannot configure the terrain geometry FIFO");
     };
     const auto [geometry,source]=board(sender,terrain_geometry_board);
-    const auto ingress=nodus_headless_declare_canvas_port(terrain_canvas,"geometry-snapshot",1,1);
-    const auto root_module=nodus_headless_canvas_root_module(terrain_canvas);
-    if (ingress<0) throw std::runtime_error("Cannot expose the Geometry terrain output");
-    wire({root_module,ingress,geometry,board_port(source,0)},1);
+    terrain_geometry_=std::pair{geometry,source};
     for (std::size_t i=0;i<terrain_fibers.size();++i) {
         auto& fiber=terrain_fibers[i];
         if (fiber.receiver.empty()) continue;
@@ -9046,15 +9192,10 @@ void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
             auto& region=link.regions[frame.origin];
             if (region.revision<frame.revision) region=frame;
             if (!link.latest || link.latest->revision<frame.revision) link.latest=frame;
-        });
+        },i!=std::size_t(TerrainReceiver::irrigation));
+        terrain_receivers_[i]=std::pair{receiver,row};
         wire({geometry,board_port(source,int(i)+1),receiver,board_port(row,0)},fiber.slots);
     }
-}
-
-bool MapMachine::publish_terrain_geometry(const TerrainGeometry& geometry) {
-    return terrain_canvas && geometry.revision && geometry.spacing>0. && geometry.cells()>0 &&
-        geometry.cells()<=TerrainGeometry::max_cells &&
-        nodus_headless_canvas_port_publish(terrain_canvas,"geometry-snapshot",&geometry,sizeof(geometry));
 }
 
 const TerrainGeometry* MapMachine::terrain_geometry(TerrainReceiver receiver) const {
@@ -9251,6 +9392,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     if (!hal.board.empty()) boot_hal(house);
     if (video_matrix_ && video_matrix_->sources() > VideoMatrix::map_console_feed)
         BlueprintMachine::wire_map_console(house,walk_endpoint,compute_endpoint,matrix_endpoint,*video_matrix_);
+    boot_ground(house);
     reset();
     if (!blueprint_machine) seed_occupants();
 }
@@ -10120,12 +10262,27 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
             const auto& card=curtain_cards[driven[k]];
             char error[256]{};
             const auto name="curtain"+std::to_string(driven[k]);
-            if (nodus_headless_connect_across(canvas,walk_table,board_port(walk_row,11+2*int(k)),card.graph,
+            const int pin=WalkCollideTool::first_drive+2*int(k);
+            if (nodus_headless_connect_across(canvas,walk_table,board_port(walk_row,pin),card.graph,
                                               card.table,0,(name+"_command").c_str(),&packets,error,sizeof(error))<0 ||
-                nodus_headless_connect_across(card.graph,card.table,1,canvas,walk_table,board_port(walk_row,12+2*int(k)),
+                nodus_headless_connect_across(card.graph,card.table,1,canvas,walk_table,board_port(walk_row,pin+1),
                                               (name+"_answer").c_str(),&packets,error,sizeof(error))<0)
                 throw std::runtime_error(std::string("Cannot cable the curtain card: ")+error);
         }
+    }
+    // The pond ground: the walker's place and the doors' openings to it, and the hatch it opens back.
+    if (ground_table_>=0 && house_canvas) {
+        char error[256]{};
+        const NodusHeadlessFifoConfig place{int32_t(sizeof(studio::machines::WalkerPlace)),2,2,-1,2,0,0};
+        const NodusHeadlessFifoConfig doors{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+        const NodusHeadlessFifoConfig hatch{int32_t(sizeof(int32_t)),4,0,-1,2,0,0};
+        if (nodus_headless_connect_across(canvas,walk_table,board_port(walk_row,12),house_canvas,ground_table_,
+                                          board_port(0,5),"ground_walker",&place,error,sizeof(error))<0 ||
+            nodus_headless_connect_across(canvas,walk_table,board_port(walk_row,13),house_canvas,ground_table_,
+                                          board_port(0,6),"ground_doors",&doors,error,sizeof(error))<0 ||
+            nodus_headless_connect_across(house_canvas,ground_table_,board_port(0,12),canvas,walk_table,
+                                          board_port(walk_row,11),"ground_hatch",&hatch,error,sizeof(error))<0)
+            throw std::runtime_error(std::string("Cannot wire the walker to the pond ground: ")+error);
     }
     // The heavens' heading to the weather vane: one direct wire from the house canvas to Walk / Collide.
     if (heavens_.table>=0 && house_canvas) {
