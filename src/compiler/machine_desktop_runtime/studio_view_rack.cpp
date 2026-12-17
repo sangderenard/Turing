@@ -1058,7 +1058,6 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
                 const auto& sent = planned < 0 ? *c.direct_plan : *c.feed_plans[planned];
                 if (c.has_phong) c.phong_view = encode_phong_view(planned,sent,c.rendered_revision,++c.phong_sequence);
             }
-            }
             c.collect(p);
         },
         [&c](const ToolRowPortAccess& p) { c.filter(p); }
