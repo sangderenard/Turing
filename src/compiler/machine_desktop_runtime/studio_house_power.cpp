@@ -60,13 +60,15 @@ void HousePower::record(std::string_view key,std::istream& row) {
         double loop{};
         if (!(row>>std::quoted(id)>>std::quoted(label)>>std::quoted(panel)>>feed>>loop) ||
             (panel.empty() ? (feed!="off" || loop!=0.) :
-                (!panels_.contains(panel) || panels_.at(panel).service_only || (feed!="utility" && feed!="transfer"))) ||
+                (!panels_.contains(panel) || panels_.at(panel).service_only ||
+                 (feed!="utility" && feed!="transfer" && feed!="service"))) ||
             !(loop>=0.) || id.empty() ||
             std::ranges::find(feeders_,panel,&Feeder::panel)!=feeders_.end() ||
             std::ranges::find(feeders_,id,&Feeder::id)!=feeders_.end())
             throw std::runtime_error("Invalid generator room feeder "+id);
         feeders_.push_back({id,label,panel,panel.empty()?Supply::off:feed=="transfer"?Supply::battery:Supply::utility,loop});
         auto& f=feeders_.back();
+        f.switched=feed!="service";
         row>>std::quoted(f.gauge)>>std::quoted(f.insulation)>>f.length_m;
     } else if (key=="house_power_branch") {
         Breaker branch;
@@ -435,7 +437,7 @@ std::string HousePower::supply_label(const std::string& id) const {
 
 void HousePower::select_supply(const std::string& id,Supply source) {
     auto it=std::ranges::find(feeders_,id,&Feeder::id);
-    if (it==feeders_.end()) return;
+    if (it==feeders_.end() || !it->switched) return;
     auto& feed=it->source;
     if (feed==source) return;
     // Open both poles before engaging the opposite bus. Downstream

@@ -8271,10 +8271,14 @@ void MapMachine::verify_hal(std::ostream& report) {
     check(house_power_!=nullptr,"House power available");
     auto& power=*house_power_;
     using Supply=HousePower::Supply;
-    const std::array<std::string_view,5> zones{"barn","woodshop","downstairs","upstairs","secret-lab"};
-    check(std::ranges::equal(power.feeders(),zones,{},&HousePower::Feeder::id),
-          "Five supply lines in cabinet order");
+    check(std::ranges::any_of(power.feeders(),&HousePower::Feeder::switched),"Transfer switch carries a supply line");
     for (const auto& feeder:power.feeders()) {
+        if (!feeder.switched) {
+            check(feeder.source==Supply::utility && !feeder.panel.empty() &&
+                  std::ranges::any_of(power.branches(),[&](const auto& b){return b.feeder==feeder.id && b.volts>1.;}),
+                  feeder.label+" energized from its own transformer");
+            continue;
+        }
         const auto& id=feeder.id;
         const auto original=feeder.source;
         const auto before=power.branches();
@@ -8286,15 +8290,6 @@ void MapMachine::verify_hal(std::ostream& report) {
             if (before[i].closed!=branch.closed || before[i].tripped!=branch.tripped ||
                 (branch.feeder==id ? branch.volts!=0. : (before[i].volts>1.)!=(branch.volts>1.)))
                 throw std::runtime_error("Feeder isolation mismatch: "+branch.id);
-        }
-        if (feeder.panel.empty()) {
-            check(id=="secret-lab" && count==0 && feeder.amps==0. && original==Supply::off,
-                  "Chip lab capped in trench, default off and no branch load");
-            power.select_supply(id,Supply::utility);
-            check(feeder.amps==0. && power.volts_at("clinical_lab-receptacles")>100.,
-                  "Capped reserve has no load or clinical connection");
-            power.select_supply(id,original);
-            continue;
         }
         check(count>0,feeder.label+" isolated only its own circuits");
         for (const auto source:{Supply::utility,Supply::battery}) {

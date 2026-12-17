@@ -26,6 +26,9 @@ public:
     struct Feeder {
         std::string id, label, panel;
         Supply source;
+        // false: the panel has its own transformer on the estate backbone and
+        // no blade on the house transfer switch; its source stays utility.
+        bool switched{true};
         double loop_ohm{}, amps{}, drop_v{};
         std::string gauge, insulation;
         double length_m{};

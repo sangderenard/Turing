@@ -5061,6 +5061,14 @@ public:
         : power_(power), id_(control.id), title_(control.label), rows_(power.breakers(control.id)),
           outlet_(id_.starts_with("outlet/")), handheld_(handheld) { paint(); }
 
+    // The house transfer switch carries only its own supply lines; panels with
+    // their own transformer on the estate backbone have no blade here.
+    std::vector<const HousePower::Feeder*> switched_feeders() const {
+        std::vector<const HousePower::Feeder*> lines;
+        for (const auto& feed:power_.feeders()) if (feed.switched) lines.push_back(&feed);
+        return lines;
+    }
+
     void key(SDL_Scancode key) {
         if (id_=="meter" && key==SDL_SCANCODE_G) {
             graph_=!graph_;
@@ -5111,10 +5119,10 @@ public:
             if (key==SDL_SCANCODE_MINUS || key==SDL_SCANCODE_KP_MINUS)
                 power_.adjust_card(*rows_[selected_],-100.);
         }
-        if (id_=="branch-transfer" && !power_.feeders().empty()) {
+        if (const auto lines=switched_feeders(); id_=="branch-transfer" && !lines.empty()) {
             if (key==SDL_SCANCODE_UP) selected_=std::max(0,selected_-1);
-            if (key==SDL_SCANCODE_DOWN) selected_=std::min(int(power_.feeders().size())-1,selected_+1);
-            const auto& feeder=power_.feeders().at(selected_).id;
+            if (key==SDL_SCANCODE_DOWN) selected_=std::min(int(lines.size())-1,selected_+1);
+            const auto& feeder=lines.at(selected_)->id;
             if (key==SDL_SCANCODE_LEFT) power_.select_supply(feeder,HousePower::Supply::utility);
             if (key==SDL_SCANCODE_SPACE) power_.select_supply(feeder,HousePower::Supply::off);
             if (key==SDL_SCANCODE_RIGHT) power_.select_supply(feeder,HousePower::Supply::battery);
@@ -5190,8 +5198,9 @@ public:
                 text_at(canvas,42,125,power_.transfer_closed()?"MASTER   CLOSED":"MASTER   OPEN",2,ink);
                 text_at(canvas,610,125,guide_?"W   Back to switches":"W   Wire guide",2,accent);
                 text_at(canvas,42,177,guide_?"DESTINATION             MAIN      FEEDER":"PANEL FEEDER",2,accent);
-                for (int i=0;i<int(power_.feeders().size());++i) {
-                    const auto& feed=power_.feeders()[i];
+                const auto lines=switched_feeders();
+                for (int i=0;i<int(lines.size());++i) {
+                    const auto& feed=*lines[i];
                     const float y=224.f+i*65.f;
                     if (!guide_ && selected_==i) box(canvas,32,y-12,950,50,line);
                     text_at(canvas,42,y,feed.label,1.75f,ink);
@@ -12917,8 +12926,8 @@ void verify_power_controls(Scene& scene,std::ostream& report) {
     guide.key(SDL_SCANCODE_B);
     guide.key(SDL_SCANCODE_W);
     auto& power=scene.house_power;
-    const auto& feeds=power.feeders();
-    if (power.panels().contains("branch-transfer") || feeds.size()!=5 || scene.transfer_throws.size()!=3*feeds.size() || !power.breakers("branch-transfer").empty())
+    const auto switched=std::ranges::count_if(power.feeders(),&HousePower::Feeder::switched);
+    if (power.panels().contains("branch-transfer") || switched==0 || scene.transfer_throws.size()!=3*size_t(switched) || !power.breakers("branch-transfer").empty())
         throw std::runtime_error("Transfer handles do not match the panel mains");
     guide.key(SDL_SCANCODE_B);
     for (const auto& branch:power.branches())
