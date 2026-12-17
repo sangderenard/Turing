@@ -198,6 +198,8 @@ public:
     bool tone_powered(const std::string& owner) const;
     void set_house_power(HousePower* power) { house_power_ = power; }
     void sample_house_power();
+    // The house power machine's newest state, off its port, into the shell's view. True when the view changed.
+    bool take_house_power();
     void observe_office_timing(NodusHeadlessGraph* graph);
     std::optional<std::size_t> table_field_bytes(NodusHeadlessGraph* graph, int module) const;
     bool tone_panel_connected(const std::string& owner) const;
@@ -779,7 +781,12 @@ private:
     std::string mv_backbone_package_;
     double mv_line_kv_{},mv_short_circuit_mva_{},mv_x_over_r_{};
     std::shared_ptr<void> mv_solve_library_;
+    int mv_backbone_table_{-1};
+    std::vector<std::string> mv_boundaries_;
     void boot_estate_backbone(NodusHeadlessGraph* house,const std::filesystem::path& folder);
+    // The house power machine below the house transformer: its clock, its volts and Norton on the backbone, its
+    // orders in and its state out on the house canvas's ports.
+    void boot_house_power(NodusHeadlessGraph* house);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
     void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);

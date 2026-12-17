@@ -11300,7 +11300,7 @@ void verify_house_clock(Scene& scene, const std::filesystem::path& receipt) {
             throw std::runtime_error("The clock did not restore Slime's execution mode");
     }
     const auto* meter=scene.house_power.control("meter");
-    if (!meter || !scene.house_power.ready()) throw std::runtime_error("Missing the house utility meter");
+    if (!meter || !scene.house_power.booted()) throw std::runtime_error("Missing the house utility meter");
     HousePowerPage meter_page(scene.house_power,*meter);
     meter_page.key(SDL_SCANCODE_G);
     meter_page.key(SDL_SCANCODE_DOWN);
@@ -11476,7 +11476,14 @@ void verify_rack_power(Scene& scene, const std::filesystem::path& receipt) {
         power.rack_volts(tone).value_or(0.)<100. || power.rack_volts(neighbor).value_or(0.)<100.)
         throw std::runtime_error("The scope rack needs both supplied tone-generator cords");
     const auto piece=static_cast<std::size_t>(cord-scene.inventory_parts.begin());
-    const auto settle=[&] { for (int tick=0;tick<6;++tick) scene.step_house_power(.25); };
+    // Six of the house power machine's .25 s steps on its room's clock.
+    const auto settle=[&] {
+        const auto from=power.revision();
+        for (int turn=0;turn<2400 && power.revision()<from+6;++turn) {
+            map->idle(1./120.);
+            scene.step_house_power(0.);
+        }
+    };
     settle();
     const auto loaded=power.read("utility_w");
     if (map->use_inventory_part(piece)!=1) throw std::runtime_error("Cannot disconnect the placed power cord");
@@ -14859,6 +14866,9 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             return 0;
         }
         if (!receipt.empty()) {
+            // The verifications check each power action's result right after it: the fixture runs the house until
+            // the house power machine has applied the order. Play never does this.
+            scene.house_power.fixture_settle=[&scene] { scene.settle_house_power(); };
             if (std::getenv("NODUS_VERIFY_PAPER_PRINTER")) {
                 studio::verify_office_paper_printer(*window,scene,receipt);
                 return 0;

@@ -1210,6 +1210,9 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
             sources.push_back(std::move(projector));
         }
         map_machine->set_light_catalog(sources);
+        // The house power runs as a machine on the house canvas: its model is ready before the house boots it.
+        house_power.boot(folder);
+        if (house_power.booted()) map_machine->set_house_power(&house_power);
         map_machine->boot(folder);
         if (map_machine->blueprint() &&
             (!projection || projection->width < 1 || projection->height < 1 || projection->controls.size() < 4))
@@ -1387,9 +1390,7 @@ void Scene::complete_load(PendingLoad& load) {
     if (!grouped_lights.empty()) grouped_lights.insert(grouped_lights.begin(),lights.begin(),lights.end());
     lights.insert(lights.end(), lamps.begin(), lamps.end());
     if (auto* rack = map_machine ? map_machine->views() : nullptr) rack->attach_lens(fov,lights.size());
-    house_power.boot(folder);
     if (generator_pose && !valid_pose(generator_pose->pose)) throw std::runtime_error("Invalid generator shaft pose");
-    if (house_power.ready()) step_house_power(0.);
     state.start_direction = target-eye;
     authored_eye_height = authored_eye;
     state.spawn = safe_spawn(state, eye, authored_eye_height);
@@ -1404,7 +1405,6 @@ void Scene::complete_load(PendingLoad& load) {
     (void)state.physics_out.at("velocity_y_next");
     state.load_physics(folder / std::filesystem::u8path(dll), entry);
     if (map_machine) {
-        if (house_power.ready()) map_machine->set_house_power(&house_power);
         if (!valid_pose(avatar_pose)) throw std::runtime_error("Invalid Resident avatar pose");
         if (map_machine->boot_walk(local_walk, avatar_pose)) local_walk.reset();
         map_machine->sync_player(walking().position, WalkWorld::eye_height);
@@ -1476,22 +1476,29 @@ const std::vector<Light>& Scene::light_sources(std::size_t limit) const {
         std::to_string(limit));
 }
 
-bool Scene::step_house_power(double elapsed) {
-    if (!house_power.ready()) return false;
-    bool dirty=false;
-    house_power_sample+=elapsed;
-    if (house_power_sample>=.25) {
-        if (map_machine) map_machine->sample_house_power();
-        house_power_sample=0.;
+void Scene::settle_house_power() {
+    if (!map_machine) return;
+    for (int turn=0;turn<600 && !house_power.settled();++turn) {
+        map_machine->idle(1./120.);
+        map_machine->take_house_power();
     }
-    if (map_machine && map_machine->has_generator_card()) {
+    if (!house_power.settled()) throw std::runtime_error("The house power machine did not apply its orders");
+}
+
+bool Scene::step_house_power(double) {
+    // The house power machine runs on the house's own ticks. Here the shell only hands it what it samples (rack
+    // cords, transformer work, the generator card) and takes its newest state off its port to show.
+    if (!house_power.booted() || !map_machine) return false;
+    bool dirty=false;
+    map_machine->sample_house_power();
+    if (map_machine->has_generator_card()) {
         // Request now, read later: the card ran on the house's last tick; this frame's request rides the next.
         const auto card=map_machine->generator_reading();
         house_power.take_generator({card.rpm,card.crank_angle_deg,card.phase_v,card.line_v,card.frequency_hz,
                                     card.output_w,card.fuel_frac,card.running});
         map_machine->request_generator(house_power.generator_start(),house_power.read("gen_demand_w"));
     }
-    const bool power_tick=elapsed<=0. || house_power.advance(elapsed);
+    const bool power_tick=map_machine->take_house_power();
     if (generator_pose && generator_pose->angle!=house_power.crank_angle()) {
         auto& engine=*generator_pose;
         engine.angle=house_power.crank_angle();

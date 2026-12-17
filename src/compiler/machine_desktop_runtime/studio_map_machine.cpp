@@ -6,6 +6,7 @@
 #include "machines/board_timing_card.h"
 #include "machines/tone_sample_clock.h"
 #include "machines/estate_backbone.h"
+#include "machines/house_power_core.h"
 #include "machines/game_io_rows.h"
 
 #include "canvas_row_tool.h"
@@ -4446,6 +4447,8 @@ void MapMachine::boot_estate_backbone(NodusHeadlessGraph* house,const std::files
     if (backbone<0 || city<0 || nodus_headless_bind_plugin_tool(house,backbone,backbone_id.c_str())<0 ||
         nodus_headless_bind_plugin_tool(house,city,city_id.c_str())<0)
         throw std::runtime_error("Cannot seat the estate backbone");
+    mv_backbone_table_=backbone;
+    mv_boundaries_=inputs;
     // The city's Norton on its wire into the backbone's first input. The wire keeps the newest pair: the backbone
     // holds the last one it read, so a boundary that has not spoken this turn keeps its last word (the tear's loss).
     const NodusHeadlessFifoConfig fifo{sizeof(studio::machines::BoundaryNorton),2,1,-1,2,0,0};
@@ -4453,6 +4456,63 @@ void MapMachine::boot_estate_backbone(NodusHeadlessGraph* house,const std::files
     const auto edge=nodus_headless_add_edge(house,&wire,0);
     if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
         throw std::runtime_error("Cannot wire the city to the estate backbone");
+}
+
+void MapMachine::boot_house_power(NodusHeadlessGraph* house) {
+    if (!house_power_ || !house_power_->booted()) return;
+    const std::string id="nodus.studio.house_power";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id,core=house_power_->machine()] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_house_power(id,core),
+                                                      [](ITool* tool){delete tool;});
+        }}))
+        throw std::runtime_error("Cannot register the house power machine");
+    const auto table=add_table(house,"House power");
+    if (table<0 || nodus_headless_bind_plugin_tool(house,table,id.c_str())<0)
+        throw std::runtime_error("Cannot seat the house power machine");
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const char* what) {
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),slots,latest?slots:0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error(std::string("Cannot wire the house power machine's ")+what);
+    };
+    // Its time: the generator room's clock, on a wire from the house clock.
+    if (room_timing_) subscribe_room_clock("generator/house_power",house,table,0,0);
+    // Its supply: the house pad-mount's secondary on the estate backbone, and what it draws there back as a Norton.
+    if (mv_backbone_table_>=0) {
+        const auto transformer=std::ranges::find(mv_boundaries_,std::string("house-padmount"));
+        if (transformer==mv_boundaries_.end()) throw std::runtime_error("The estate backbone has no house pad-mount");
+        const auto at=int(transformer-mv_boundaries_.begin());
+        // The backbone's pins: a Norton input per boundary but the recloser (second in its order), the recloser's
+        // command, then a volts output per boundary.
+        const int norton_in=at-1;
+        const int volts_out=int(mv_boundaries_.size())-1+1+at;
+        wire({mv_backbone_table_,board_port(0,volts_out),table,board_port(0,1)},
+             sizeof(studio::machines::BoundaryVolts),2,true,"service volts");
+        wire({table,board_port(0,3),mv_backbone_table_,board_port(0,norton_in)},
+             sizeof(studio::machines::BoundaryNorton),2,true,"service Norton");
+    }
+    // The game's hands in, and its state out: the house canvas's own ports, which the shell uses.
+    const auto orders=nodus_headless_declare_canvas_port(house,"house_power_order",1,1);
+    const auto state=nodus_headless_declare_canvas_port(house,"house_power_state",0,1);
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    if (orders<0 || state<0 || boundary<0) throw std::runtime_error("Cannot expose the house power machine's ports");
+    wire({boundary,orders,table,board_port(0,2)},sizeof(studio::machines::HousePowerOrder),64,false,"orders");
+    wire({table,board_port(0,4),boundary,state},sizeof(studio::machines::HousePowerModel*),4,false,"state");
+    house_power_->connect([house](const studio::machines::HousePowerOrder& order) {
+        return nodus_headless_canvas_port_publish(house,"house_power_order",&order,sizeof(order))!=0;
+    });
+}
+
+bool MapMachine::take_house_power() {
+    if (!house_power_ || !house_canvas) return false;
+    bool changed=false;
+    studio::machines::HousePowerModel* state{};
+    size_t bytes{};
+    while (nodus_headless_canvas_port_consume(house_canvas,"house_power_state",&state,sizeof(state),&bytes))
+        if (bytes==sizeof(state)) changed=house_power_->take(state) || changed;
+    return changed;
 }
 
 void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
@@ -7458,7 +7518,7 @@ std::optional<std::size_t> MapMachine::table_field_bytes(NodusHeadlessGraph* gra
 }
 
 void MapMachine::sample_house_power() {
-    if (!house_power_ || !house_power_->ready()) return;
+    if (!house_power_ || !house_power_->booted()) return;
     const auto owners=inventory_owners();
     house_power_->sample_rack_connections([&](std::string_view owner) {
         const auto cord=tone_power_cords.find(std::string(owner));
@@ -7466,6 +7526,7 @@ void MapMachine::sample_house_power() {
     });
     const double now=double(SDL_GetTicksNS())*1e-9;
     const double elapsed=now-power_sample_time_;
+    if (elapsed<.25) return;
     power_sample_time_=now;
     std::map<NodusHeadlessGraph*,bool> samples;
     std::map<std::string,std::array<double,2>> readings;
@@ -8428,6 +8489,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     *field("node_count") = static_cast<int64_t>(places.size());
     for (const auto& [path, column] : reads) (void)field(column.c_str());
     boot_estate_backbone(house,folder);
+    boot_house_power(house);
     if (blueprint_machine) {
         BlueprintMachine::Endpoint video;
         if (!blueprint_video_board.empty())

@@ -3,9 +3,20 @@
 #error "Machine code cannot include studio_house_power.h: a machine reads its pins, its own table and the system calls it drives, never the shell."
 #endif
 
+// The shell's side of the house power: no simulation. The house power machine (machines/house_power_core) runs
+// below the house transformer on the house's own ticks. The shell
+//   - reads the export's records and loads the compiled kernels (system calls) at load, and hands the machine its model;
+//   - takes the machine's state off its port and shows it;
+//   - turns the game's hands (breakers, switches, cards, the meter) into orders on the machine's order port;
+//   - writes the save file when the machine asks.
+// Until the machine's first state arrives, every reading is the unpowered-house default.
+
+#include "machines/house_power_core.h"
+
 #include <SDL3/SDL.h>
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <istream>
@@ -20,45 +31,20 @@ namespace studio {
 
 class HousePower {
 public:
+    using Model = machines::HousePowerModel;
+    using Order = machines::HousePowerOrder;
     using Position = std::array<double,3>;
     struct Control {
         std::string id, label;
         Position center{}, half{}, normal{};
     };
-    enum class Supply : int { utility=-1, off=0, battery=1 };
-    struct Feeder {
-        std::string id, label, panel;
-        Supply source;
-        // false: the panel has its own transformer on the estate backbone and
-        // no blade on the house transfer switch; its source stays utility.
-        bool switched{true};
-        double loop_ohm{}, amps{}, drop_v{};
-        std::string gauge, insulation;
-        double length_m{};
-    };
-    struct Panel {
-        std::string label;
-        double rating{};
-        bool closed{true}, tripped{}, service_only{};
-    };
-    enum class Protection { none, breaker, outlet };
-    struct Reading { double watts{},amps{},volts{},vars{},ohms{-1.},residual{}; bool trip{}; };
-    struct Breaker {
-        std::string id, label, panel, room, card, feeder;
-        bool closed{true}, tripped{}, card_installed{};
-        double rating{}, meter_w{}, card_w{}, volts{}, amps{};
-        Protection protection{};
-        bool ground_open{};
-        double leakage_a{}, card_var{}, active_a{}, reactive_a{};
-        double outlet_v() const { return ground_open ? 0. : volts; }
-        bool outlet_open() const { return ground_open && protection==Protection::outlet; }
-    };
-    struct Transformer {
-        std::string id, room, branch, card;
-        double rated_v{}, rated_a{}, efficiency{}, primary_v{}, primary_w{};
-        double secondary_v{}, secondary_a{}, load_ohm{}, work_fraction{}, field_bytes{};
-        bool card_installed{}, timing{};
-    };
+    using Supply = Model::Supply;
+    using Feeder = Model::Feeder;
+    using Panel = Model::Panel;
+    using Protection = Model::Protection;
+    using Reading = Model::Reading;
+    using Breaker = Model::Breaker;
+    using Transformer = Model::Transformer;
 
     void record(std::string_view key, std::istream& row);
     struct GeneratorReading {
@@ -68,8 +54,20 @@ public:
     void install_generator(std::string engine);
     void take_generator(const GeneratorReading& reading);
     bool generator_start() const { return read("gen_run")>.5; }
+    // Loads the kernels and the save: the model the machine starts from.
     void boot(const std::filesystem::path& folder);
-    bool advance(double elapsed);
+    bool booted() const { return booted_; }
+    machines::HousePowerCore machine() const { return machines::HousePowerCore(model_); }
+    // The machine's order port; set by the map machine when it seats the machine.
+    void connect(std::function<bool(const Order&)> send) { send_ = std::move(send); }
+    // A state off the machine's port (owned; this takes it). True when it changed what is shown.
+    bool take(Model* state);
+    std::uint64_t revision() const { return model_.revision; }
+    // Every order sent has been applied by the machine.
+    bool settled() const { return model_.answered>=ticket_; }
+    // Verification fixtures only: runs the house until an order is applied, so a check reads its result.
+    std::function<void()> fixture_settle;
+
     void set_sunlight_fraction(double fraction);
     const Control* aimed(const Position& eye, const Position& direction) const;
     const Control* control(std::string_view id) const;
@@ -79,15 +77,15 @@ public:
     void reset_ground(Breaker& branch);
     void set_leakage(Breaker& branch,double amps);
     void adjust_reactive(Breaker& branch,double delta);
+    // The meter held at a breaker or its outlet: the machine's last reading there (request now, read later).
     Reading measure(const Breaker& branch,bool outlet=false,double offset=0.);
-    Reading detect(double volts,double active,double reactive,double leakage,double offset=0.);
-    const auto& feeders() const { return feeders_; }
+    const auto& feeders() const { return model_.feeders; }
     void select_supply(const std::string& id,Supply source);
-    Supply supply(const std::string& id) const;
+    Supply supply(const std::string& id) const { return model_.supply(id); }
     std::string supply_label(const std::string& id) const;
-    const auto& branches() const { return branches_; }
-    bool transfer_closed() const { return transfer_closed_; }
-    void switch_transfer() { transfer_closed_=!transfer_closed_; apply(); }
+    const auto& branches() const { return model_.branches; }
+    bool transfer_closed() const { return model_.transfer_closed; }
+    void switch_transfer();
     void switch_panel(std::string_view panel);
     void swap_card(Breaker& branch);
     void adjust_card(Breaker& branch, double delta);
@@ -107,60 +105,30 @@ public:
     void sample_transformer(std::string_view room,double work_fraction,double field_bytes);
     void transformer_card(Transformer& unit);
     void transformer_timing(Transformer& unit);
-    bool ready() const { return !kernels_.empty(); }
-    double read(std::string_view column) const;
-    bool utility_closed() const { return utility_closed_; }
+    // The machine has sent its first state.
+    bool ready() const { return received_; }
+    double read(std::string_view column) const { return model_.read(column); }
+    bool utility_closed() const { return model_.utility_closed; }
     bool generator_available() const { return !engine_id_.empty(); }
-    bool generator_ready() const { return engine_ready_; }
-    double crank_angle() const { return crank_angle_; }
-    const std::map<std::string,Panel>& panels() const { return panels_; }
+    bool generator_ready() const { return model_.engine_ready; }
+    double crank_angle() const { return model_.crank_angle; }
+    const std::map<std::string,Panel>& panels() const { return model_.panels; }
 private:
-    using Columns = std::map<std::string,double,std::less<>>;
     struct Unload {
         void operator()(SDL_SharedObject* object) const { SDL_UnloadObject(object); }
     };
-    struct Kernel {
-        std::string library, entry;
-        std::unique_ptr<SDL_SharedObject,Unload> object;
-        void (*call)(const double*,double*){};
-        std::vector<std::string> inputs, outputs;
-        std::vector<double> feed, result;
-        void run(Columns& state, const Columns& override = {});
-    };
-    struct Rack {
-        struct Outlet {
-            int index{};
-            std::string owner;
-            double admittance{}, volts{};
-            bool connected{true};
-        };
-        std::string id, branch;
-        Columns columns;
-        std::vector<Outlet> outlets;
-        double wall_w{};
-    };
-    void step(double seconds);
-    void apply();
-    void restore();
-    bool panel_closed(std::string_view panel) const;
-    double branch_feed(const Breaker& branch) const;
-    std::map<std::string,Kernel,std::less<>> kernels_;
-    Columns state_;
-    std::map<std::string,Panel> panels_;
+    struct Library { std::string library, entry; };
+    void send(Order order);
+    int index_of(const Breaker& branch) const;
+    Model model_;
+    std::map<std::string,Library,std::less<>> libraries_;
+    std::vector<std::unique_ptr<SDL_SharedObject,Unload>> objects_;
     std::vector<Control> controls_;
-    std::vector<Feeder> feeders_;
-    std::vector<Breaker> branches_;
-    std::vector<Transformer> transformers_;
-    std::vector<Rack> racks_;
-    std::map<std::string,std::string,std::less<>> light_branches_;
     std::filesystem::path save_path_;
     std::string engine_id_;
-    double crank_angle_{};
-    bool engine_ready_{};
-    double pending_{};
-    double service_rating_{200.};
-    double grid_voltage_{120.};
-    double authored_pv_amps_{};
-    bool utility_closed_{true}, transfer_closed_{true};
+    std::function<bool(const Order&)> send_;
+    std::uint64_t ticket_{};
+    double sunlight_{-1.};
+    bool booted_{}, received_{};
 };
 }

@@ -386,7 +386,8 @@ struct Scene {
     bool use_face_control(int steps = 0, bool capture = false);
     bool step_house_power(double elapsed);
     HousePower house_power;
-    double house_power_sample{};
+    // Verification fixtures only: runs the house until the house power machine has applied every order sent.
+    void settle_house_power();
     struct EnginePose {
         int pose{};
         Vec origin{}, axis{};
