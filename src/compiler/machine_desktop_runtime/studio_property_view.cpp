@@ -5234,20 +5234,14 @@ public:
     void key(SDL_Scancode key) {
         auto& water=*scene_.irrigation;
         if (control_==Scene::GardenControl::meter) {
-            if (key==SDL_SCANCODE_SPACE) {
-                water.open=!water.open;
-                saved_=scene_.save_irrigation();
-            }
+            if (key==SDL_SCANCODE_SPACE) saved_=scene_.set_irrigation_open(!water.open);
         } else if (control_==Scene::GardenControl::programmer) {
             const auto slot=water.slots.at(selected_).region;
             select(key,water.slots.size());
             if (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT)
                 saved_=scene_.exchange_irrigation_card(selected_,next_region(water,slot,key));
             if (key==SDL_SCANCODE_DELETE) saved_=scene_.exchange_irrigation_card(selected_,0);
-            if (key==SDL_SCANCODE_SPACE) {
-                scene_.run_irrigation_card(selected_);
-                saved_=scene_.save_irrigation();
-            }
+            if (key==SDL_SCANCODE_SPACE) saved_=scene_.run_irrigation_card(selected_);
             if (key==SDL_SCANCODE_M) metric_=(metric_+1)%metrics.size();
         } else {
             select(key,water.soil_cards.size());
@@ -12030,8 +12024,8 @@ void verify_irrigation(Scene& scene, const std::filesystem::path& receipt) {
     auto& water=scene.irrigation.value();
     if (water.slots.size()!=20 || water.regions.size()<=water.slots.size())
         throw std::runtime_error("Irrigation verification needs the twenty-slot layout");
-    for (std::size_t i=0;i<water.controls.size();++i) {
-        const auto position=water.controls[i];
+    for (std::size_t i=0;i<scene.irrigation_controls.size();++i) {
+        const auto position=scene.irrigation_controls[i];
         bool found=false;
         for (const auto heading:std::array<Vec,4>{Vec{1,0,0},Vec{-1,0,0},Vec{0,0,1},Vec{0,0,-1}}) {
             scene.place_for_verification(position-heading*.95);
@@ -12045,16 +12039,17 @@ void verify_irrigation(Scene& scene, const std::filesystem::path& receipt) {
     for (std::size_t i=0;i<water.slots.size();++i)
         if (!scene.exchange_irrigation_card(i,static_cast<int>(i)+1))
             throw std::runtime_error("Could not install an authorized sprinkler card");
-    scene.step_irrigation(.25);
+    scene.advance_irrigation(.25);
     if (!water.waiting || !(water.flow>0. && water.flow<=water.rating+1e-9))
         throw std::runtime_error("The irrigation meter did not limit the overloaded header");
     double applied{};
     for (const auto& [id,region]:water.regions) applied+=region.applied;
     if (std::abs(applied-water.total)>1e-8)
         throw std::runtime_error("Meter volume differed from delivered zone volume");
-    const auto soil=water.regions.at(1).soil;
+    // The machine keeps running while the swap is applied: the bed's state carries on rather than resetting.
+    const auto watered=water.regions.at(1).applied;
     if (!scene.exchange_irrigation_card(1,1) || water.slots[0].region!=2 || water.slots[1].region!=1 ||
-        water.regions.at(1).soil!=soil)
+        water.regions.at(1).applied<watered)
         throw std::runtime_error("Swapping cards failed to preserve the beds' state");
     if (!scene.exchange_irrigation_card(2,0) || !scene.set_soil_card(0,1,"sand") ||
         scene.set_soil_card(1,1,"clay"))
@@ -12062,7 +12057,7 @@ void verify_irrigation(Scene& scene, const std::filesystem::path& receipt) {
     const bool fabricated=!water.soil_cards[0].board.empty();
     if (fabricated) {
         const auto original=water.profile(2).capacity;
-        scene.update_soil_cards();
+        scene.advance_irrigation(.5);
         if (water.profile(1).capacity!=original)
             throw std::runtime_error("The wheelbarrow changed soil without a fabricated card");
         const auto [card,board]=verify_fabricate_card(scene,"Soil profile card 1");
@@ -12081,11 +12076,11 @@ void verify_irrigation(Scene& scene, const std::filesystem::path& receipt) {
             throw std::runtime_error("Could not fit the fabricated card into the wheelbarrow");
         scene.move_doors(1./120.);
         if (!scene.set_soil_card(0,1,"clay")) throw std::runtime_error("The soil selector did not save");
-        scene.update_soil_cards();
+        scene.advance_irrigation(.5);
         if (std::abs(water.profile(1).capacity-17.)>1e-8 || water.profile(2).capacity!=original)
             throw std::runtime_error("The fabricated clay profile affected an unassigned bed");
         if (!scene.set_soil_card(0,1,"sand")) throw std::runtime_error("The soil selector did not save");
-        scene.update_soil_cards();
+        scene.advance_irrigation(.5);
         if (std::abs(water.profile(1).capacity-6.)>1e-8 ||
             std::abs(water.profile(1).infiltration-.072)>1e-8 || std::abs(water.profile(1).drain-.041)>1e-8)
             throw std::runtime_error("The fabricated sand profile did not report its soil coefficients");
@@ -12093,15 +12088,16 @@ void verify_irrigation(Scene& scene, const std::filesystem::path& receipt) {
     if (water.profile(1).capacity==water.profile(2).capacity)
         throw std::runtime_error("The wheelbarrow did not override the selected bed");
     const auto waiting=water.waiting;
-    water.open=false;
-    scene.step_irrigation(.25);
-    if (water.flow!=0. || std::abs(water.total-applied)>1e-8 || !scene.save_irrigation())
+    if (!scene.set_irrigation_open(false)) throw std::runtime_error("Could not close the irrigation meter");
+    const auto closed_total=water.total;
+    scene.advance_irrigation(.25);
+    if (water.flow!=0. || std::abs(water.total-closed_total)>1e-8 || !scene.save_irrigation())
         throw std::runtime_error("The closed meter allowed flow or failed to save");
+    const auto running=*scene.irrigation;
     scene.restore_irrigation();
-    scene.update_soil_cards();
     const auto& restored=*scene.irrigation;
     if (restored.open || restored.slots[0].region!=2 || restored.slots[2].region ||
-        restored.soil_cards[0].region!=1 || restored.profile(1).capacity==restored.profile(2).capacity)
+        restored.soil_cards[0].region!=1 || running.profile(1).capacity==running.profile(2).capacity)
         throw std::runtime_error("Irrigation settings failed to restore");
     std::ofstream report(receipt);
     report << "Reached the sprinkler programmer, water meter, and soil wheelbarrow in the full property.\n"
@@ -13160,13 +13156,16 @@ void verify_weather(Scene& scene,const std::filesystem::path& receipt,bool resto
     if (weather.rain_mm_h<8.99 || clouded->cloud_cover<.9 || scene.lights.front().intensity>=.1)
         throw std::runtime_error("The cloud card did not dim sunlight and start rainfall");
     if (scene.irrigation && !scene.irrigation->regions.empty()) {
-        auto& irrigation=*scene.irrigation;
-        const auto was_open=std::exchange(irrigation.open,false);
-        const auto& region=irrigation.regions.begin()->second;
-        const double before=region.soil+region.surface;
-        scene.step_irrigation(.25);
-        irrigation.open=was_open;
-        if (region.soil+region.surface<=before || irrigation.flow!=0.)
+        const auto was_open=scene.irrigation->open;
+        const auto number=scene.irrigation->regions.begin()->first;
+        scene.set_irrigation_open(false);
+        scene.advance_irrigation(.5);
+        const auto water_in=[&] { const auto& r=scene.irrigation->regions.at(number); return r.soil+r.surface; };
+        const double before=water_in();
+        scene.advance_irrigation(.25);
+        const bool rained=water_in()>before && scene.irrigation->flow==0.;
+        scene.set_irrigation_open(was_open);
+        if (!rained)
             throw std::runtime_error("Rain did not reach the beds independently of sprinkler flow");
     }
     // The sun, season and moon cards are fitted and run; the sky itself is the heavens' ephemeris.
@@ -14733,7 +14732,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             dirty = scene.move_doors(dt) || dirty;
             dirty = scene.step_weather(dt) || dirty;
             dirty = scene.step_house_power(dt) || dirty;
-            scene.step_irrigation(dt);
+            scene.take_irrigation();
             dirty=scene.step_pond(dt) || dirty;
             if (scene.card_pending()) {   // an action that asked the Room edit card reads its answer
                 const bool placing=bool(scene.placement_tool.item);
@@ -15311,6 +15310,7 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
             // The verifications check each power action's result right after it: the fixture runs the house until
             // the house power machine has applied the order. Play never does this.
             scene.house_power.fixture_settle=[&scene] { scene.settle_house_power(); };
+            scene.irrigation_fixture_settle=[&scene] { scene.settle_irrigation(); };
             if (std::getenv("NODUS_VERIFY_PAPER_PRINTER")) {
                 studio::verify_office_paper_printer(*window,scene,receipt);
                 return 0;

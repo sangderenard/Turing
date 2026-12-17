@@ -58,7 +58,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 8; }
+    int32_t row_port_count() const override { return 9; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
@@ -68,7 +68,8 @@ public:
         case 4: return {ToolPortKind::Return, 1.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
         case 5: return {ToolPortKind::Return, 1.f, .4f, "enable", std::uint32_t(sizeof(std::uint64_t))};
         case 6: return {ToolPortKind::Return, 1.f, .6f, "weather", std::uint32_t(sizeof(SkyWeather))};
-        default: return {ToolPortKind::Return, 1.f, .8f, "texture", std::uint32_t(sizeof(CloudTexture))};
+        case 7: return {ToolPortKind::Return, 1.f, .8f, "texture", std::uint32_t(sizeof(CloudTexture))};
+        default: return {ToolPortKind::Return, 1.f, .9f, "garden weather", std::uint32_t(sizeof(SkyWeather))};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -111,7 +112,7 @@ public:
             filled_ = true;
             filled_at_ = now_;
             filled_sun_ = sky_.sun[1];
-            pending_texture_ = pending_weather_ = true;
+            pending_texture_ = pending_weather_ = pending_garden_ = true;
         }
         if (pending_sky_ && ports.can_publish(ports.host, 4, 1)) {
             ports.publish(ports.host, 4, &sky_, sizeof(sky_));
@@ -120,6 +121,10 @@ public:
         if (pending_weather_ && ports.can_publish(ports.host, 6, 1)) {
             ports.publish(ports.host, 6, &weather_, sizeof(weather_));
             pending_weather_ = false;
+        }
+        if (pending_garden_ && ports.can_publish(ports.host, 8, 1)) {
+            ports.publish(ports.host, 8, &weather_, sizeof(weather_));
+            pending_garden_ = false;
         }
         if (pending_texture_ && ports.can_publish(ports.host, 7, 1)) {
             ports.publish(ports.host, 7, texture_.get(), sizeof(CloudTexture));
@@ -201,7 +206,7 @@ private:
     SkyWeather weather_{};
     std::optional<double> cover_, rain_;
     double now_{}, asked_at_{}, filled_at_{}, filled_sun_{};
-    bool have_sky_{}, asked_{}, filled_{}, pending_sky_{}, pending_weather_{}, pending_texture_{};
+    bool have_sky_{}, asked_{}, filled_{}, pending_sky_{}, pending_weather_{}, pending_texture_{}, pending_garden_{};
 };
 }
 

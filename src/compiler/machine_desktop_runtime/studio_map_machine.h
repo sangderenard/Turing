@@ -14,6 +14,7 @@
 #include "machines/heavens_ephemeris.h"
 #include "machines/heavens_atmosphere.h"
 #include "machines/heavens_clouds.h"
+#include "machines/garden_irrigation.h"
 
 #include <cstdint>
 #include <atomic>
@@ -201,6 +202,11 @@ public:
     bool tone_control(const std::string& owner, const std::string& pin, int steps);
     bool tone_powered(const std::string& owner) const;
     void set_house_power(HousePower* power) { house_power_ = power; }
+    // The garden's irrigation runs as a machine on the house canvas: its starting state is handed over before the
+    // house boots it; the shell sends its hands' orders and takes its newest state off its port.
+    void set_irrigation(const studio::machines::IrrigationModel& model) { irrigation_seed_ = model; }
+    bool send_irrigation(const studio::machines::IrrigationOrder& order);
+    std::unique_ptr<studio::machines::IrrigationModel> take_irrigation();
     void sample_house_power();
     // The house power machine's newest state, off its port, into the shell's view. True when the view changed.
     bool take_house_power();
@@ -850,6 +856,9 @@ private:
     std::unique_ptr<studio::machines::CloudTexture> cloud_texture_;
     int house_power_table_{-1};
     void boot_heavens(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    std::optional<studio::machines::IrrigationModel> irrigation_seed_;
+    int irrigation_table_{-1};
+    void boot_irrigation(NodusHeadlessGraph* house);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
     void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);

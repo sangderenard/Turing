@@ -7319,7 +7319,9 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         std::string error;
         // The heavens' cloud card is cabled: the cloud board asks it on its enable contact and takes its answer
         // off its output contacts.
-        board.cabled=!heavens_.clouds_file.empty() && identity==heavens_.cloud_card;
+        board.cabled=(!heavens_.clouds_file.empty() && identity==heavens_.cloud_card) ||
+            (irrigation_seed_ && std::ranges::find(irrigation_seed_->soil_cards,identity,
+                &studio::machines::IrrigationModel::SoilCard::board)!=irrigation_seed_->soil_cards.end());
         if (!nodus::machine::read_machine_table(packaged_file(folder,board.product).string(),board.design,&error) ||
             (board.table = board.cabled ? nodus::machine::add_cabled_machine_socket(graph,board.design,identity,&error)
                                         : nodus::machine::add_socketed_machine_table(graph,board.design,identity,&error)) < 0)
@@ -8164,6 +8166,85 @@ void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::
     nodus_headless_canvas_port_publish(house,"heavens_epoch",&days,sizeof(days));
 }
 
+void MapMachine::boot_irrigation(NodusHeadlessGraph* house) {
+    if (!irrigation_seed_) return;
+    const auto& seed=*irrigation_seed_;
+    const std::string id="nodus.studio.garden.irrigation";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id,seed] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_garden_irrigation(id,seed),
+                                                      [](ITool* tool){delete tool;});
+        }}))
+        throw std::runtime_error("Cannot register the garden irrigation machine");
+    irrigation_table_=add_table(house,"Garden irrigation");
+    if (irrigation_table_<0 || nodus_headless_bind_plugin_tool(house,irrigation_table_,id.c_str())<0)
+        throw std::runtime_error("Cannot seat the garden irrigation machine");
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const std::string& what) {
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),slots,latest?slots:0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error("Cannot wire the garden irrigation's "+what);
+    };
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    const auto orders=nodus_headless_declare_canvas_port(house,"irrigation_order",1,1);
+    const auto state=nodus_headless_declare_canvas_port(house,"irrigation_state",0,1);
+    if (boundary<0 || orders<0 || state<0) throw std::runtime_error("Cannot expose the garden irrigation's ports");
+    wire({boundary,orders,irrigation_table_,board_port(0,1)},sizeof(studio::machines::IrrigationOrder),128,false,"orders");
+    wire({irrigation_table_,board_port(0,3),boundary,state},sizeof(studio::machines::IrrigationModel*),4,false,"state");
+    // The rain: the clouds' weather, on its own pin of the cloud board.
+    if (heavens_.clouds_table>=0)
+        wire({heavens_.clouds_table,board_port(0,8),irrigation_table_,board_port(0,2)},
+             sizeof(studio::machines::SkyWeather),2,true,"weather");
+    // Its time: the wheelbarrow's room's clock (the garden's), on a wire from the house clock.
+    std::string owner="garden";
+    for (const auto& card:seed.soil_cards)
+        if (!card.board.empty()) { owner=card.board.substr(0,card.board.rfind('/')); break; }
+    if (room_timing_) subscribe_room_clock(owner+"/irrigation",house,irrigation_table_,0,0);
+    // The soil cards' cables: the bed's soil selector to the card, the card's profile back on three cables.
+    const NodusHeadlessFifoConfig packets{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    const auto cable=[&](NodusHeadlessGraph* from,int from_module,int from_port,NodusHeadlessGraph* to,
+                         int to_module,int to_port,const std::string& name) {
+        char message[256]{};
+        if (from_port<0 || to_port<0 ||
+            nodus_headless_connect_across(from,from_module,from_port,to,to_module,to_port,name.c_str(),&packets,
+                                          message,sizeof(message))<0)
+            throw std::runtime_error("Cannot cable the soil card's "+name+": "+message);
+    };
+    int pin=4;
+    for (std::size_t i=0;i<seed.soil_cards.size();++i) {
+        const auto& identity=seed.soil_cards[i].board;
+        if (identity.empty()) continue;
+        const auto card=socketed_boards.find(identity);
+        if (card==socketed_boards.end() || !card->second.cabled)
+            throw std::runtime_error("The soil card is not a cabled socket: "+identity);
+        const auto& board=card->second;
+        const auto slot="soil"+std::to_string(i+1)+"_";
+        cable(house,irrigation_table_,board_port(0,pin),board.graph,board.table,
+              nodus::machine::machine_contact(board.design,"soil_selector"),slot+"selector");
+        constexpr std::array<const char*,3> outputs{"capacity","infiltration","drain"};
+        for (int k=0;k<3;++k)
+            cable(board.graph,board.table,nodus::machine::machine_contact(board.design,outputs[std::size_t(k)]),house,
+                  irrigation_table_,board_port(0,pin+1+k),slot+outputs[std::size_t(k)]);
+        pin+=4;
+    }
+}
+
+bool MapMachine::send_irrigation(const studio::machines::IrrigationOrder& order) {
+    return irrigation_table_>=0 && house_canvas &&
+        nodus_headless_canvas_port_publish(house_canvas,"irrigation_order",&order,sizeof(order))!=0;
+}
+
+std::unique_ptr<studio::machines::IrrigationModel> MapMachine::take_irrigation() {
+    std::unique_ptr<studio::machines::IrrigationModel> newest;
+    if (irrigation_table_<0 || !house_canvas) return newest;
+    studio::machines::IrrigationModel* state{};
+    size_t bytes{};
+    while (nodus_headless_canvas_port_consume(house_canvas,"irrigation_state",&state,sizeof(state),&bytes))
+        if (bytes==sizeof(state) && state) newest.reset(state);
+    return newest;
+}
+
 void MapMachine::set_heavens_epoch(double days_since_j2000) {
     if (heavens_.table<0 || !house_canvas) return;
     nodus_headless_canvas_port_publish(house_canvas,"heavens_epoch",&days_since_j2000,sizeof(days_since_j2000));
@@ -8921,6 +9002,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_plant(house,folder);
     boot_energy_controller(house,folder);
     boot_heavens(house,folder);
+    boot_irrigation(house);
     if (blueprint_machine) {
         BlueprintMachine::Endpoint video;
         if (!blueprint_video_board.empty())

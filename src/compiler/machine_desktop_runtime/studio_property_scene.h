@@ -7,6 +7,7 @@
 #include "studio_terrain.h"
 
 #include "studio_house_power.h"
+#include "machines/garden_irrigation.h"
 
 #include <SDL3/SDL.h>
 
@@ -422,39 +423,26 @@ struct Scene {
     void erode_garden(int zone);
     void update_garden_block(const GardenBlock& block);
     enum class GardenControl { programmer, meter, wheelbarrow };
-    struct Irrigation {
-        struct Slot { int pose{}, region{}; };
-        struct Profile { double capacity{}, infiltration{}, drain{}; };
-        struct SoilCard {
-            int region{};
-            std::string profile{"loam"}, board;
-            std::optional<Profile> programmed;
-        };
-        struct Region {
-            double nozzle{}, area{}, phase{}, soil{}, surface{}, applied{}, runoff{}, flow{}, pressure{};
-            bool waiting{};
-        };
-        std::array<Vec,3> controls{};
-        std::vector<Slot> slots;
-        std::vector<SoilCard> soil_cards;
-        std::map<std::string,Profile> profiles;
-        std::map<int,Region> regions;
-        double regulated{}, minimum{}, rating{}, coefficient{};
-        double clock{}, remainder{}, flow{}, pressure{}, total{};
-        int waiting{};
-        bool open{true};
-        const Profile& profile(int region) const;
-    };
+    // The garden's irrigation is a machine on the house canvas: this is the newest state it sent, to show and save.
+    using Irrigation = studio::machines::IrrigationModel;
     std::optional<Irrigation> irrigation;
+    std::array<Vec,3> irrigation_controls{};
+    std::uint64_t irrigation_ticket{};
+    std::map<int,double> irrigation_rim_sent;
+    // Verification only: run the house until the irrigation machine has applied what was sent.
+    std::function<void()> irrigation_fixture_settle;
+    bool send_irrigation(studio::machines::IrrigationOrder order);
+    bool set_irrigation_open(bool open);
+    void settle_irrigation();
+    void advance_irrigation(double seconds);
+    bool take_irrigation();
     std::optional<GardenControl> aimed_garden_control() const;
     void update_irrigation_cards(WalkWorld& world) const;
     void restore_irrigation();
     bool save_irrigation() const;
     bool exchange_irrigation_card(std::size_t slot, int region);
-    void run_irrigation_card(std::size_t slot);
+    bool run_irrigation_card(std::size_t slot);
     bool set_soil_card(std::size_t slot, int region, const std::string& profile);
-    void update_soil_cards();
-    void step_irrigation(double elapsed);
     struct WallPress {
         struct Member { int pose{}, mode{}; double anchor{}; };
         struct Target {

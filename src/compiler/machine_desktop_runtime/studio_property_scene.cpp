@@ -195,7 +195,7 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         } else if (key=="irrigation_controls") {
             auto& water=irrigation.emplace();
             std::size_t soil_slots{};
-            for (auto& position:water.controls) row >> position;
+            for (auto& position:irrigation_controls) row >> position;
             row >> water.regulated >> water.minimum >> water.rating >> water.coefficient >> soil_slots;
             if (!row || !(water.regulated>=water.minimum && water.minimum>0. &&
                           water.rating>0. && water.coefficient>0.) || soil_slots>64)
@@ -1211,6 +1211,16 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         throw std::runtime_error("Incomplete SDL Studio property");
     if (monitor && (monitor->width < 1 || monitor->height < 1 || monitor->levels.empty()))
         throw std::runtime_error("Incomplete map monitor data");
+    if (irrigation) {
+        // The irrigation's starting state, from the property and its save, before the house boots its machine.
+        auto& water=*irrigation;
+        if (!water.profiles.contains("loam") || water.slots.empty() || water.regions.empty() || water.soil_cards.empty())
+            throw std::runtime_error("Incomplete irrigation controls");
+        for (const auto& block:garden_blocks)
+            water.regions.at(block.zone).area+=(block.right-block.left)*(block.front-block.back);
+        restore_irrigation();
+        if (map_machine) map_machine->set_irrigation(*irrigation);
+    }
     if (map_machine) {
         if (configure) configure(*map_machine);
         auto sources = lamps;
@@ -1310,11 +1320,6 @@ void Scene::complete_load(PendingLoad& load) {
             if (!valid_pose(slot.pose) ||
                 (slot.region && (!water.regions.contains(slot.region) || !planted.insert(slot.region).second)))
                 throw std::runtime_error("Invalid installed sprinkler card");
-        if (!water.profiles.contains("loam") || water.slots.empty() || water.regions.empty() || water.soil_cards.empty())
-            throw std::runtime_error("Incomplete irrigation controls");
-        for (const auto& block:garden_blocks)
-            water.regions.at(block.zone).area+=(block.right-block.left)*(block.front-block.back);
-        restore_irrigation();
         update_irrigation_cards(state);
     }
     if (!shop_recipes.empty()) {
@@ -3380,13 +3385,6 @@ bool Scene::edit_garden_soil(int layers) {
     return true;
 }
 
-const Scene::Irrigation::Profile& Scene::Irrigation::profile(int region) const {
-    const auto card=std::ranges::find(soil_cards,region,&SoilCard::region);
-    if (card==soil_cards.end()) return profiles.at("loam");
-    if (card->board.empty()) return profiles.at(card->profile);
-    return card->programmed ? *card->programmed : profiles.at("loam");
-}
-
 std::optional<Scene::GardenControl> Scene::aimed_garden_control() const {
     if (!irrigation) return {};
     constexpr std::array<Vec,3> bounds{Vec{.20,.21,.10},Vec{.22,.23,.15},Vec{.46,.46,.60}};
@@ -3395,7 +3393,7 @@ std::optional<Scene::GardenControl> Scene::aimed_garden_control() const {
     double nearest=2.;
     std::optional<GardenControl> target;
     for (std::size_t i=0;i<bounds.size();++i) {
-        const auto delta=eye-irrigation->controls[i];
+        const auto delta=eye-irrigation_controls[i];
         double near=.02, far=nearest;
         for (int axis=0;axis<3 && near<far;++axis) {
             const auto speed=forward[axis], half=bounds[i][axis];
@@ -3474,120 +3472,110 @@ void Scene::restore_irrigation() {
     if (save.eof()) irrigation=std::move(next);
 }
 
+bool Scene::send_irrigation(studio::machines::IrrigationOrder order) {
+    if (!irrigation || !map_machine) return false;
+    order.ticket=++irrigation_ticket;
+    if (!map_machine->send_irrigation(order)) { --irrigation_ticket; return false; }
+    if (irrigation_fixture_settle) irrigation_fixture_settle();
+    return true;
+}
+
+bool Scene::set_irrigation_open(bool open) {
+    studio::machines::IrrigationOrder order{};
+    order.kind=studio::machines::IrrigationOrder::open;
+    order.value=open?1.:0.;
+    return send_irrigation(order);
+}
+
 bool Scene::exchange_irrigation_card(std::size_t slot, int region) {
     auto& water=*irrigation;
     if (slot>=water.slots.size() || (region && !water.regions.contains(region))) return false;
-    auto& selected=water.slots[slot];
-    if (selected.region==region) return true;
-    const auto other=std::ranges::find(water.slots,region,&Irrigation::Slot::region);
-    if (region && other!=water.slots.end()) std::swap(selected.region,other->region);
-    else {
-        selected.region=region;
-        if (region) water.regions.at(region).phase=water.clock;
-    }
-    for (const auto& card:water.slots) {
-        const auto transform=garden_block_pose(card.region?0.:1024.);
-        if (local_walk) local_walk->poses.at(card.pose)=transform;
-        else map_machine->set_inventory_pose(card.pose,transform);
-    }
-    return save_irrigation();
+    if (water.slots[slot].region==region) return true;
+    studio::machines::IrrigationOrder order{};
+    order.kind=studio::machines::IrrigationOrder::exchange;
+    order.slot=int(slot);
+    order.region=region;
+    return send_irrigation(order);
 }
 
-void Scene::run_irrigation_card(std::size_t slot) {
-    auto& water=*irrigation;
-    const auto region=water.slots.at(slot).region;
-    if (region) water.regions.at(region).phase=water.clock;
+bool Scene::run_irrigation_card(std::size_t slot) {
+    studio::machines::IrrigationOrder order{};
+    order.kind=studio::machines::IrrigationOrder::run;
+    order.slot=int(slot);
+    return send_irrigation(order);
 }
 
 bool Scene::set_soil_card(std::size_t slot, int region, const std::string& profile) {
     auto& water=*irrigation;
     if (slot>=water.soil_cards.size() || (region && !water.regions.contains(region)) ||
-        !water.profiles.contains(profile)) return false;
+        !water.profiles.contains(profile) || profile.size()>=sizeof(studio::machines::IrrigationOrder::profile)) return false;
     const auto other=std::ranges::find(water.soil_cards,region,&Irrigation::SoilCard::region);
     if (region && other!=water.soil_cards.end() && other!=water.soil_cards.begin()+slot) return false;
-    auto& card=water.soil_cards[slot];
-    const auto previous=card;
-    card.region=region;
-    card.profile=profile;
-    card.programmed.reset();
-    if (save_irrigation()) return true;
-    card=previous;
-    return false;
+    studio::machines::IrrigationOrder order{};
+    order.kind=studio::machines::IrrigationOrder::soil;
+    order.slot=int(slot);
+    order.region=region;
+    std::copy(profile.begin(),profile.end(),order.profile);
+    return send_irrigation(order);
 }
 
-void Scene::update_soil_cards() {
-    if (!map_machine) return;
-    for (auto& card:irrigation->soil_cards) {
-        card.programmed.reset();
-        if (!card.region || card.board.empty()) continue;
-        const double selector=card.profile=="sand" ? 1. : card.profile=="clay" ? 2. : 0.;
-        std::array<double,3> profile{};
-        if (map_machine->socket_card_outputs(card.board,std::array{selector},profile) &&
-            profile[0]>0. && profile[1]>=0. && profile[2]>=0.)
-            card.programmed=Irrigation::Profile{profile[0],profile[1],profile[2]};
+bool Scene::take_irrigation() {
+    // The irrigation machine runs on the house's own ticks. Here the shell only hands it the beds' rims (how much
+    // water each bed's walls hold above its soil, which the shovel changes) and takes its newest state to show.
+    if (!irrigation || !map_machine) return false;
+    std::map<int,double> rim;
+    for (const auto& block:garden_blocks) {
+        const auto area=(block.right-block.left)*(block.front-block.back);
+        rim[block.zone]+=area*(2.+1000.*std::max(0.,-block.layers*garden_block_height-block.eroded));
     }
+    for (const auto& [number,litres]:rim) {
+        const auto sent=irrigation_rim_sent.find(number);
+        if (sent!=irrigation_rim_sent.end() && sent->second==litres) continue;
+        studio::machines::IrrigationOrder order{};
+        order.kind=studio::machines::IrrigationOrder::rim;
+        order.region=number;
+        order.value=litres;
+        order.ticket=++irrigation_ticket;
+        if (map_machine->send_irrigation(order)) irrigation_rim_sent[number]=litres;
+        else --irrigation_ticket;
+    }
+    auto state=map_machine->take_irrigation();
+    if (!state) return false;
+    const auto before=irrigation->slots;
+    irrigation=std::move(*state);
+    // A card that moved shows in its new slot.
+    bool moved=before.size()!=irrigation->slots.size();
+    for (std::size_t i=0;!moved && i<before.size();++i) moved=before[i].region!=irrigation->slots[i].region;
+    if (moved)
+        for (const auto& card:irrigation->slots) {
+            const auto transform=garden_block_pose(card.region?0.:1024.);
+            if (local_walk) local_walk->poses.at(card.pose)=transform;
+            else map_machine->set_inventory_pose(card.pose,transform);
+        }
+    if (irrigation->save_due && !save_irrigation()) inventory_feedback="Could not save irrigation state";
+    return true;
 }
 
-void Scene::step_irrigation(double elapsed) {
-    if (!irrigation) return;
-    auto& water=*irrigation;
-    water.remainder+=std::clamp(elapsed,0.,1.);
-    constexpr double dt=.25;
-    while (water.remainder+1e-9>=dt) {
-        water.remainder-=dt;
-        water.clock+=dt;
-        water.flow=water.pressure=0.;
-        water.waiting=0;
-        update_soil_cards();
-        std::vector<int> requests, admitted;
-        for (const auto& slot:water.slots)
-            if (slot.region && std::fmod(water.clock-water.regions.at(slot.region).phase,90.)<40.)
-                requests.push_back(slot.region);
-        std::ranges::sort(requests);
-        const auto pressure=[&](double demand) {
-            return std::min(water.regulated/(1.+std::pow(demand/water.coefficient,2)),
-                            std::pow(water.rating/demand,2));
-        };
-        double demand=0.;
-        if (water.open && !requests.empty()) {
-            const auto first=static_cast<std::size_t>(std::fmod(std::floor(water.clock/4.),requests.size()));
-            for (std::size_t i=0;i<requests.size();++i) {
-                const auto number=requests[(first+i)%requests.size()];
-                const auto next=demand+water.regions.at(number).nozzle/10.;
-                if (pressure(next)<water.minimum) { ++water.waiting; continue; }
-                admitted.push_back(number);
-                demand=next;
-            }
-            if (demand>0.) water.pressure=pressure(demand);
-        }
-        std::map<int,double> rim;
-        for (const auto& block:garden_blocks) {
-            const auto area=(block.right-block.left)*(block.front-block.back);
-            rim[block.zone]+=area*(2.+1000.*std::max(0.,-block.layers*garden_block_height-block.eroded));
-        }
-        for (auto& [number,region]:water.regions) {
-            const bool supplied=std::ranges::find(admitted,number)!=admitted.end();
-            region.waiting=water.open && !supplied && std::ranges::binary_search(requests,number);
-            region.pressure=supplied?water.pressure:0.;
-            region.flow=region.nozzle*std::sqrt(region.pressure/100.);
-            water.flow+=region.flow;
-            const auto delivered=region.flow*dt;
-            region.applied+=delivered;
-            const double rainfall=roof_weather?roof_weather->rain_mm_h:0.;
-            region.surface+=delivered+region.area*rainfall*(dt/3600.);
-            const auto& profile=water.profile(number);
-            const auto absorbed=std::min({region.surface,region.area*profile.infiltration*dt,
-                                         std::max(0.,region.area*profile.capacity-region.soil)});
-            region.soil=(region.soil+absorbed)*(1.-std::min(1.,profile.drain*dt/profile.capacity));
-            region.surface-=absorbed;
-            const auto overflow=std::max(0.,region.surface-rim[number]);
-            region.surface-=overflow;
-            region.runoff+=overflow;
-        }
-        water.total+=water.flow*dt;
-        if (std::fmod(water.clock,10.)==0. && !save_irrigation())
-            inventory_feedback="Could not save irrigation state";
+void Scene::settle_irrigation() {
+    if (!map_machine || !irrigation) return;
+    for (int turn=0;turn<2400 && irrigation->answered<irrigation_ticket;++turn) {
+        map_machine->idle(1./120.);
+        take_irrigation();
     }
+    if (irrigation->answered<irrigation_ticket)
+        throw std::runtime_error("The irrigation machine did not apply its orders");
+}
+
+void Scene::advance_irrigation(double seconds) {
+    // Verification only: run the house until the garden's clock has carried the irrigation the given time.
+    if (!map_machine || !irrigation) return;
+    const auto start=irrigation->clock;
+    for (int turn=0;turn<20000 && irrigation->clock<start+seconds-1e-9;++turn) {
+        map_machine->idle(1./120.);
+        take_irrigation();
+    }
+    if (irrigation->clock<start+seconds-1e-9)
+        throw std::runtime_error("The irrigation machine's clock did not advance");
 }
 
 bool Scene::aimed_game_io() const {
