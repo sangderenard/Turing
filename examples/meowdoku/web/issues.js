@@ -220,5 +220,14 @@ byId("more").onclick = () => load(true);
 try {
   const who = await request("/api/whoami");
   if (!who.signed_in) { byId("signin").hidden = false; status("Sign in to use issue tickets."); }
-  else { byId("account-content").hidden = false; byId("ticket-team-room").hidden = !["operator", "admin"].includes(who.role); await load(); if (params.get("new") === "1") openForm(); const id = params.get("id"); if (id && /^[a-f0-9]{32}$/.test(id)) await show(id); }
+  else {
+    byId("account-content").hidden = false;
+    byId("ticket-team-room").hidden = !["operator", "admin"].includes(who.role);
+    const detailAtStartup = detailGeneration;
+    await load();
+    if (params.get("new") === "1") openForm();
+    // A faster filtered list may already have let the visitor open another ticket.
+    const id = params.get("id");
+    if (detailGeneration === detailAtStartup && id && /^[a-f0-9]{32}$/.test(id)) await show(id);
+  }
 } catch (error) { status(error.message); }
