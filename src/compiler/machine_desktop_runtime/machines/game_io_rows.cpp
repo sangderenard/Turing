@@ -9,6 +9,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace studio::machines {
 namespace {
@@ -19,7 +20,7 @@ constexpr double stick_dead_zone=.12, stick_look_rate=2.4;   // look rate in rad
 class SdlInputTool final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return sdl_input_tool; }
-    const char* name_cstr() const noexcept override { return "SDL Input"; }
+    const char* name_cstr() const noexcept override { return "Antenna receiver"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
@@ -59,6 +60,38 @@ private:
     signals::KeySet keys_{};
     signals::MouseHand mouse_{};
     std::array<signals::PadState,2> pads_{};
+    bool fresh_{};
+};
+
+// The Antenna Driver's transmitter: the video mixer's window wire in, the newest frame out on the wire to SDL.
+class SdlTransmitterTool final : public ITool {
+public:
+    explicit SdlTransmitterTool(unsigned frame_bytes) : frame_(frame_bytes) {}
+    const char* id_cstr() const noexcept override { return sdl_transmitter_tool; }
+    const char* name_cstr() const noexcept override { return "Antenna transmitter"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return 2; }
+    ToolRowPort row_port(int32_t pin) const override {
+        if (pin==0) return {ToolPortKind::Argument,0.f,.5f,"video",uint32_t(frame_.size())};
+        return {ToolPortKind::Return,1.f,.5f,"sdl video",uint32_t(frame_.size())};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded=true;
+        if (!context.row_ports) return;
+        const auto& ports=*context.row_ports;
+        std::size_t used{};
+        while (ports.consume(ports.host,0,frame_.data(),frame_.size(),&used)) {
+            if (used!=frame_.size()) throw std::runtime_error("Invalid window video frame");
+            fresh_=true;
+        }
+        if (fresh_ && ports.can_publish(ports.host,1,1) && ports.publish(ports.host,1,frame_.data(),frame_.size()))
+            fresh_=false;
+    }
+private:
+    std::vector<std::byte> frame_;
     bool fresh_{};
 };
 
@@ -174,6 +207,7 @@ private:
 }
 
 ITool* make_sdl_input() { return new SdlInputTool; }
+ITool* make_sdl_transmitter(unsigned frame_bytes) { return new SdlTransmitterTool(frame_bytes); }
 ITool* make_joystick_reader() { return new JoystickReaderTool; }
 ITool* make_game_controller() { return new GameControllerTool; }
 }

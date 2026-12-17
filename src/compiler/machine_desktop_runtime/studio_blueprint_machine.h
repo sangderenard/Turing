@@ -94,14 +94,19 @@ public:
     std::string_view source_label(int sink) const;
     // The window's video leaves the house on this canvas port, a FIFO the window drains itself; the matrix never
     // collects the window's frames.
-    static constexpr char shell_port[]="shell_video";
-    NodusHeadlessGraph* shell_canvas() const { return canvas_; }
+    // Where the window drains its video: the mixer's own shell_video port, or, once the Antenna Driver carries the
+    // window wire, the transmitter's sdl_video port.
+    const char* shell_port() const { return window_port_; }
+    NodusHeadlessGraph* shell_canvas() const { return window_canvas_ ? window_canvas_ : canvas_; }
+    void route_window(NodusHeadlessGraph* canvas,const char* port) { window_canvas_ = canvas; window_port_ = port; }
     bool retains(VideoFrame frame) const;
 
 private:
     struct Switch;
     NodusHeadlessGraph* canvas_{};
     NodusHeadlessGraph* projector_{};
+    NodusHeadlessGraph* window_canvas_{};
+    const char* window_port_{"shell_video"};
     int tv_output_contact_{-1};
     NodusHeadlessGraph* map_console_{};
     NodusHeadlessGraph* map_link_{};

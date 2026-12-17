@@ -3061,7 +3061,7 @@ struct PhongWorkerGraphics {
         const Gl gl;
         matrix.receive();
         std::size_t size{};
-        for (VideoFrame frame{}; nodus_headless_canvas_port_consume(matrix.shell_canvas(),VideoMatrix::shell_port,
+        for (VideoFrame frame{}; nodus_headless_canvas_port_consume(matrix.shell_canvas(),matrix.shell_port(),
                                                                     &frame,sizeof(frame),&size);) {
             if (size != sizeof(frame)) throw std::runtime_error("Invalid window video frame");
             window_frame = frame;
@@ -11183,7 +11183,7 @@ void verify_route_trace(Scene& scene,const std::filesystem::path& receipt) {
                 map.idle(1./120.);
                 std::size_t size{};
                 for (VideoFrame frame{}; nodus_headless_canvas_port_consume(video->shell_canvas(),
-                        VideoMatrix::shell_port,&frame,sizeof(frame),&size);)
+                        video->shell_port(),&frame,sizeof(frame),&size);)
                     if (size==sizeof(frame) && frame.sequence==sequence) displayed=true;
             }
             if (!trace.sample()) throw std::runtime_error("The video trace lost an edge during verification");

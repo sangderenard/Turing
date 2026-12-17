@@ -813,6 +813,12 @@ private:
     } resident_rack;
     std::string walk_board, walk_tool, walk_ai_board, walk_ai_receiver_board;
     std::string joystick_reader_board, joystick_game_io_board;
+    // The Antenna Driver: the house's SDL crossover. Its receiver takes the SDL dump, its transmitter carries the
+    // video mixer's window wire out to SDL.
+    std::string antenna_board;
+    bool sdl_transmitter_registered{};
+    BlueprintMachine::Endpoint video_compute_, video_mixer_;   // the compute rack in the house; the mixer in it
+    void wire_antenna_transmitter();
     bool sdl_input_registered{}, joystick_registered{}, game_controller_registered{}, player_wired{};
     int game_io_table{-1};
     int64_t* joystick_select{};

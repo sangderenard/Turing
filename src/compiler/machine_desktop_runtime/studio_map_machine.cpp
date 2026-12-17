@@ -253,7 +253,7 @@ using PlayerControl = MapMachine::PlayerControl;
 using signals::MouseHand;
 using signals::merge_control;
 using signals::player_sprint, signals::player_jump, signals::player_crouch, signals::player_bend;
-using machines::sdl_input_tool, machines::joystick_reader_tool, machines::game_controller_tool, machines::joystick_schema;
+using machines::sdl_input_tool, machines::sdl_transmitter_tool, machines::joystick_reader_tool, machines::game_controller_tool, machines::joystick_schema;
 // The house's one boundary port for devices: the system-call bridge puts the SDL dump here.
 constexpr char sdl_dump_port[]="sdl_dump";
 
@@ -5052,6 +5052,8 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key == "map_joystick_reader") {
         if (!(row >> std::quoted(joystick_reader_board) >> std::quoted(joystick_game_io_board)))
             throw std::runtime_error("Invalid Joystick Reader record");
+    } else if (key == "map_antenna_driver") {
+        if (!(row >> std::quoted(antenna_board))) throw std::runtime_error("Invalid Antenna Driver record");
     } else if (key == "map_walk_ai") {
         row >> std::quoted(walk_ai_board);
         if (!row.eof()) row >> std::ws;
@@ -5282,6 +5284,7 @@ MapMachine::~MapMachine() {
     if (ai_walk_registered) tool_registry_global().unregister_tool(ai_motion_tool);
     if (ai_receiver_registered) tool_registry_global().unregister_tool(ai_receiver_tool);
     if (sdl_input_registered) tool_registry_global().unregister_tool(sdl_input_tool);
+    if (sdl_transmitter_registered) tool_registry_global().unregister_tool(sdl_transmitter_tool);
     if (joystick_registered) tool_registry_global().unregister_tool(joystick_reader_tool);
     if (game_controller_registered) tool_registry_global().unregister_tool(game_controller_tool);
     unmount_edit_card();
@@ -8223,6 +8226,8 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             rows[feed] = endpoint.row;
         }
         video_matrix_ = std::make_unique<VideoMatrix>();
+        video_compute_ = compute_endpoint;
+        video_mixer_ = matrix_endpoint;
         video_matrix_->boot(matrix,buffers,holders,rows,video_feed_slots_,!lab_tv_board_.empty());
         if (!lab_tv_board_.empty()) {
             BlueprintMachine::Endpoint tv;
@@ -9337,6 +9342,7 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
             throw std::runtime_error("Cannot connect the AI control fiber to Walk / Collide");
     }
     if (!joystick_reader_board.empty()) wire_player_controls(walk_table,walk_row);
+    wire_antenna_transmitter();
     if (walk({WalkOperation::stop})) return true;
     release_walk();
     return false;
@@ -9363,9 +9369,9 @@ void MapMachine::wire_player_controls(int walk_table,int walk_row) {
     const auto controller_row=io_table<0?-1:nodus_headless_bind_plugin_tool(canvas,io_table,game_controller_tool);
     if (reader_row<0 || controller_row<0)
         throw std::runtime_error("Cannot mount the Joystick Reader and Game I/O controller chips");
-    // SDL Input: its own table, Free, so it runs whenever a dump reaches it. Its one input is the boundary port; its
-    // four wires go to whatever plugs into them.
-    const auto sdl_table=add_table(canvas,"SDL Input");
+    // The Antenna Driver's receiver: its own table, Free, so it runs whenever a dump reaches it. Its one input is the
+    // boundary port the system-call bridge publishes on; its four wires go to whatever plugs into them.
+    const auto sdl_table=add_table(canvas,antenna_board.empty() ? std::string("SDL Input") : antenna_board+"/receiver");
     const auto sdl_row=sdl_table<0?-1:nodus_headless_bind_plugin_tool(canvas,sdl_table,sdl_input_tool);
     if (sdl_row<0) throw std::runtime_error("Cannot mount the SDL Input node");
     wire_control_input(canvas,sdl_table,sdl_row,0,sdl_dump_port,sizeof(signals::SdlDump));
@@ -9389,6 +9395,39 @@ void MapMachine::wire_player_controls(int walk_table,int walk_row) {
     if (!joystick_select) throw std::runtime_error("Cannot read the Joystick Reader's selector");
     *joystick_select=1;
     player_wired=true;
+}
+
+// The Antenna Driver's transmitter, on the walker's canvas beside its receiver. One wire from the video mixer's window
+// output leaves the compute rack, crosses the house into the walker's canvas and reaches the transmitter; the
+// transmitter's output is the sdl_video port the window drains. Nothing else carries video to SDL.
+void MapMachine::wire_antenna_transmitter() {
+    if (antenna_board.empty() || !video_matrix_ || !video_compute_.canvas || !canvas || !house_canvas) return;
+    const auto bytes=static_cast<unsigned>(sizeof(VideoFrame));
+    sdl_transmitter_registered=tool_registry_global().register_tool(
+        {sdl_transmitter_tool,"Antenna transmitter",ToolCaps::None,{},[bytes] {
+            return ToolRegistry::Factory::result_type(machines::make_sdl_transmitter(bytes),
+                                                       [](ITool* tool) { delete tool; });
+        }});
+    if (!sdl_transmitter_registered) throw std::runtime_error("Cannot register the Antenna transmitter chip");
+    const auto table=add_table(canvas,antenna_board+"/transmitter");
+    const auto row=table<0?-1:nodus_headless_bind_plugin_tool(canvas,table,sdl_transmitter_tool);
+    if (row<0) throw std::runtime_error("Cannot mount the Antenna transmitter");
+    const auto rack=video_compute_.canvas;
+    const auto rack_outer=nodus_headless_canvas_port_count(rack);
+    const auto rack_inner=nodus_headless_declare_canvas_port(rack,"antenna_video",GP_CANVAS_PORT_OUT,1);
+    const auto walk_outer=nodus_headless_canvas_port_count(canvas);
+    const auto walk_inner=nodus_headless_declare_canvas_port(canvas,"antenna_video",GP_CANVAS_PORT_IN,1);
+    const auto sdl_out=nodus_headless_declare_canvas_port(canvas,"sdl_video",GP_CANVAS_PORT_OUT,1);
+    if (rack_inner<0 || walk_inner<0 || sdl_out<0) throw std::runtime_error("Cannot expose the Antenna video wire");
+    slime_wire(rack,{video_mixer_.holder,board_port(video_mixer_.row,video_matrix_->output_contact(VideoMatrix::shell_sink)),
+        nodus_headless_canvas_root_module(rack),rack_inner},sizeof(VideoFrame),true,2);
+    slime_wire(house_canvas,{video_compute_.holder,board_port(video_compute_.row,rack_outer),
+        walk_endpoint.holder,board_port(walk_endpoint.row,walk_outer)},sizeof(VideoFrame),true,2);
+    slime_wire(canvas,{nodus_headless_canvas_root_module(canvas),walk_inner,table,board_port(row,0)},
+               sizeof(VideoFrame),true,2);
+    slime_wire(canvas,{table,board_port(row,1),nodus_headless_canvas_root_module(canvas),sdl_out},
+               sizeof(VideoFrame),true,2);
+    video_matrix_->route_window(canvas,"sdl_video");
 }
 
 // In Walk / Collide's tick: look, then walk, on the player's world. The bookkeeping that belongs to the main

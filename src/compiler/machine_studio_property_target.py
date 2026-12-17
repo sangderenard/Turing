@@ -1852,6 +1852,8 @@ void main() {""")
                     add("excavation_spoil",pose,x,z,dx,dz,min(i+1,3-i)*min(j+1,3-j))
     if (reader := data.get("joystick_reader")) and data.get("map_machine"):
         add("map_joystick_reader",quoted(reader["board"]),quoted(reader["game_io_board"]))
+    if (antenna := data.get("antenna_driver")) and data.get("map_machine"):
+        add("map_antenna_driver",quoted(antenna["board"]))
     if (game_io := data.get("game_io")) and data.get("map_machine"):
         add("map_game_io",quoted(game_io["part"]))
         for card in game_io["cards"]:
