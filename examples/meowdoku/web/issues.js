@@ -228,12 +228,13 @@ try {
   else {
     byId("account-content").hidden = false;
     byId("ticket-team-room").hidden = !["operator", "admin"].includes(who.role);
-    const detailAtStartup = detailGeneration;
+    const detailAtStartup = detailGeneration, submissionAtStartup = submissionGeneration;
     // Apply the one-time request before the visitor can cancel or move focus.
     if (params.get("new") === "1") openForm();
     await load();
-    // A faster filtered list may already have let the visitor open another ticket.
+    // A later selection or submission takes priority over the initial link.
     const id = params.get("id");
-    if (detailGeneration === detailAtStartup && id && /^[a-f0-9]{32}$/.test(id)) await show(id);
+    if (detailGeneration === detailAtStartup && submissionGeneration === submissionAtStartup &&
+        id && /^[a-f0-9]{32}$/.test(id)) await show(id);
   }
 } catch (error) { status(error.message); }
