@@ -2195,6 +2195,12 @@ public:
     }
     std::optional<HdrOutput> hdr_latest;
     std::uint64_t generation() const { return phong_board ? phong_board->generation.load(std::memory_order_acquire) : 0; }
+    bool order_in_flight() const {
+        if (!phong_board) return false;
+        const auto* finished = phong_board->finished.load(std::memory_order_acquire);
+        return finished && finished->load(std::memory_order_acquire) <
+                           phong_board->generation.load(std::memory_order_acquire);
+    }
     bool phong_ordered() const {
         return !phong_board || phong_board->issued.load(std::memory_order_acquire) >=
                                phong_board->requested.load(std::memory_order_acquire);
@@ -9352,6 +9358,8 @@ void MapMachine::verify_compute(std::ostream& receipt) {
 void MapMachine::install_phong_worker(PhongJobFactory factory) {
     if (compute) compute->phong_worker = std::move(factory);
 }
+
+bool MapMachine::phong_order_in_flight() const { return compute && compute->order_in_flight(); }
 
 bool MapMachine::phong_worker_connected() const {
     return compute && phong_render_cable_seated() && compute->phong_cable() >= 0;

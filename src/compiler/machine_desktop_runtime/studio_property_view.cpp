@@ -2953,7 +2953,15 @@ struct PhongWorkerGraphics {
     CaptureReference* reference{};
     CaptureTimings capture_timings;
 
+    // The last frame shown, kept so the window can show it again while the next is in flight.
+    GLuint held_target{}, held_color{};
+    int held_width{}, held_height{};
+    // When the current order went in flight, and when the window began waiting with no frame to show (ns).
+    std::uint64_t in_flight_since{}, waiting_since{};
+
     ~PhongWorkerGraphics() {
+        if (held_target) Gl().DeleteFramebuffers(1,&held_target);
+        if (held_color) glDeleteTextures(1,&held_color);
         if (read_target) Gl().DeleteFramebuffers(1,&read_target);
         if (context) SDL_GL_DestroyContext(context);
     }
@@ -3077,6 +3085,42 @@ struct PhongWorkerGraphics {
         const bool published = scene->map_machine->submit_phong(adapter,frame,access,finished,false);
         if (failure) std::rethrow_exception(failure);
         return published;
+    }
+
+    // Copy the frame just presented on the window's back buffer.
+    void hold(int width,int height) {
+        const Gl gl;
+        if (!held_target || held_width != width || held_height != height) {
+            GLint bound{};
+            glGetIntegerv(GL_TEXTURE_BINDING_2D,&bound);
+            if (!held_target) gl.GenFramebuffers(1,&held_target);
+            if (held_color) glDeleteTextures(1,&held_color);
+            glGenTextures(1,&held_color);
+            glBindTexture(GL_TEXTURE_2D,held_color);
+            glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            glBindTexture(GL_TEXTURE_2D,GLuint(bound));
+            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,held_target);
+            gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,held_color,0);
+            held_width = width;
+            held_height = height;
+        }
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,held_target);
+        gl.BlitFramebuffer(0,0,width,height,0,0,width,height,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
+    }
+
+    // Show the last frame again; false before any was kept.
+    bool present_held(int width,int height) {
+        if (!held_target) return false;
+        const Gl gl;
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,held_target);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
+        gl.BlitFramebuffer(0,0,held_width,held_height,0,0,width,height,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
+        return true;
     }
 
     // Show the newest finished frame, or the last one again; false before any has finished.
@@ -10321,21 +10365,43 @@ WalkFrame present_walk_frame(Window& window, Scene& scene, PhongWorkerGraphics& 
     if (!missing_fiber && !scene.safety_mode()) try {
         if (route == PhongRenderer::library) {
             if (!worker.context) worker.attach(window,scene);
+            const auto presented = [&] {
+                worker.hold(width,height);
+                worker.waiting_since = 0;
+                scene.map_machine->phong_profile(worker.renderer->profile_sample);
+                render_error.clear();
+                return WalkFrame{*worker.renderer,true,false};
+            };
+            // The game's own frames have fallen behind only when an order has stayed with the worker past the
+            // timeout, or no frame has come at all within it. Requests the timing card holds are not behind.
+            constexpr std::uint64_t backup_timeout_ns = 1'000'000'000;
+            const auto now = SDL_GetTicksNS();
+            if (!scene.map_machine->phong_order_in_flight()) worker.in_flight_since = 0;
+            else if (!worker.in_flight_since) worker.in_flight_since = now;
+            const bool stalled = worker.in_flight_since && now-worker.in_flight_since > backup_timeout_ns;
+            const auto hold_last = [&]() -> std::optional<WalkFrame> {
+                if (!stalled && worker.renderer && worker.present_held(width,height)) {
+                    render_error.clear();
+                    return WalkFrame{*worker.renderer,true,false};
+                }
+                if (worker.renderer || stalled) return std::nullopt;
+                // Before the first frame: a blank window until the timeout, then the local draw.
+                if (!worker.waiting_since) worker.waiting_since = now;
+                if (now-worker.waiting_since > backup_timeout_ns) return std::nullopt;
+                glClearColor(0.f,0.f,0.f,1.f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                render_error.clear();
+                return WalkFrame{local_renderer(),true,false};
+            };
             if (auto* matrix = scene.map_machine->video_matrix(); matrix && worker.buffered) {
                 worker.poll_video(*matrix);
-                if (worker.present_video(matrix->output(0),width,height,scene.map_machine.get())) {
-                    scene.map_machine->phong_profile(worker.renderer->profile_sample);
-                    render_error.clear();
-                    return {*worker.renderer,true,false};
-                }
+                if (worker.present_video(matrix->output(0),width,height,scene.map_machine.get())) return presented();
+                if (const auto held = hold_last()) return *held;
             } else {
                 // The order rides the house's next tick; show the newest finished frame meanwhile.
                 worker.submit_live({double(width),double(height),changed ? 1. : 0.,exposure});
-                if (worker.present_latest(width,height)) {
-                    scene.map_machine->phong_profile(worker.renderer->profile_sample);
-                    render_error.clear();
-                    return {*worker.renderer,true,false};
-                }
+                if (worker.present_latest(width,height)) return presented();
+                if (const auto held = hold_last()) return *held;
                 local_renderer().draw(width,height,changed,exposure);
                 render_error.clear();
                 return {*local,false,false};

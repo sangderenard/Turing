@@ -129,6 +129,8 @@ public:
     static constexpr std::uint64_t phong_card = 8, phong_frame = 1000;
     void install_phong_worker(PhongJobFactory factory);
     bool phong_worker_connected() const;
+    // An order the Phong board placed is still with the worker (one is in flight until it finishes).
+    bool phong_order_in_flight() const;
     bool phong_render_cable_seated() const;
     std::optional<std::size_t> phong_render_cable_part() const;
     static constexpr std::uint64_t phong_image = 1020;
