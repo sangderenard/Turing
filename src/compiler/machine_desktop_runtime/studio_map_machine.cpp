@@ -3,6 +3,7 @@
 #include "studio_blueprint_machine.h"
 #include "studio_view_rack.h"
 #include "studio_direct_wire.h"
+#include "machines/board_timing_card.h"
 #include "machines/game_io_rows.h"
 
 #include "canvas_row_tool.h"
@@ -3910,7 +3911,7 @@ struct MapMachine::RoomTiming {
     struct Gate {
         std::vector<void*> buffers;
         std::vector<std::pair<double*,const double*>> retained;
-        double *sample_time{},*opportunity{},*frequency{},*divisor{},*due{},*give_back{},*run{};
+        double *sample_time{},*opportunity{},*frequency{},*divisor{},*due{},*give_back{},*run{},*elapsed{};
         std::uint64_t grants{};
         bool ready{};
         bool evaluate(GateLaw law,const RoomClockSample& sample) {
@@ -3931,6 +3932,63 @@ struct MapMachine::RoomTiming {
     nodus::machine::MachineTable design;
     Gate slime_gate;
     std::array<Gate,2> desk_gates;
+    // A board's own timing card (its first row, machines/board_timing_card): its room's clock arrives on a wire from
+    // the house clock, and on a turn the card grants, the card writes the clock's seconds since the board last ran
+    // into the board's "dt".
+    struct BoardClock {
+        int64_t room{-1};          // the board's place; -1: unplaced, the house's own game time
+        NodusHeadlessGraph* graph{};
+        int table{-1}, pin{-1};    // the board's table and the house clock's pin that feeds it
+    };
+    // The card's compiled law, loaded once for every card in the house (the room card's, the desk timers', each
+    // board's): read from the packaged card table.
+    void load_card_law(const std::filesystem::path& folder) {
+        if (law) return;
+        std::string error;
+        if (!nodus::machine::read_machine_table(packaged_file(folder,product).string(),design,&error) ||
+            design.frame!=1 || design.stages.size()!=1)
+            throw std::runtime_error("Cannot read the placed timing card: "+error);
+        const auto& stage=design.stages.front();
+        library.reset(SDL_LoadObject(stage.dll.c_str()));
+        if (library) law=reinterpret_cast<GateLaw>(SDL_LoadFunction(library.get(),stage.entry.c_str()));
+        if (!law || stage.batch!=1 || stage.steps!=1)
+            throw std::runtime_error("Cannot load the placed timing card's scalar LLVM gate");
+    }
+    // Where a board card's law columns live in its own fields.
+    studio::machines::TimingCardLayout card_layout() const {
+        studio::machines::TimingCardLayout layout;
+        layout.law=law;
+        const auto& stage=design.stages.front();
+        std::vector<std::string> names;
+        const auto slot=[&](const std::string& name) {
+            const auto at=std::ranges::find(names,name);
+            if (at!=names.end()) return int(at-names.begin());
+            names.push_back(name);
+            return int(names.size()-1);
+        };
+        layout.buffer_slot.assign(stage.inputs.size()+stage.outputs.size(),-1);
+        for (const auto* columns:{&stage.inputs,&stage.outputs})
+            for (const auto& item:*columns) layout.buffer_slot.at(item.buffer)=slot(item.name);
+        if (std::ranges::find(layout.buffer_slot,-1)!=layout.buffer_slot.end())
+            throw std::runtime_error("The timing card has an unbound native column");
+        layout.initial.assign(names.size(),0.);
+        for (const auto& [name,value]:design.values)
+            if (const auto at=std::ranges::find(names,name);at!=names.end()) layout.initial[std::size_t(at-names.begin())]=value;
+        for (const auto& [next,state]:stage.state)
+            layout.retained.emplace_back(layout.buffer_slot.at(state),layout.buffer_slot.at(next));
+        const auto named=[&](const char* name) {
+            const auto at=std::ranges::find(names,name);
+            if (at==names.end()) throw std::runtime_error(std::string("The timing card has no column ")+name);
+            return int(at-names.begin());
+        };
+        layout.clock=named("clock_seconds");
+        layout.opportunity=named("opportunity_index");
+        layout.run=named("run");
+        layout.elapsed=named("elapsed");
+        return layout;
+    }
+    std::map<std::string,BoardClock,std::less<>> board_clocks;
+    double game_seconds{};
     std::array<std::string,2> desk_boards;
     std::array<double,2> desk_periods{};
     std::string desk_room_name;
@@ -3964,11 +4022,14 @@ struct MapMachine::RoomTiming {
     void tick_clock(ToolStackContext& context) {
         int64_t at{};
         while (slime_receive(context,at)) select_player(at);
-        using Clock=std::chrono::steady_clock;
-        const auto reference=reference_fixture.value_or(
-            std::chrono::duration<double>(Clock::now().time_since_epoch()).count());
-        const auto elapsed=last_reference ? std::max(0.,reference-*last_reference) : 0.;
-        last_reference=reference;
+        // Game time advances by the tick the house clock is given; each room's clock is game time times the room's
+        // modifier (its rate knob, halved per room between it and the player). A verification fixture replaces it.
+        double elapsed=std::max(0.,context.dt);
+        if (reference_fixture) {
+            elapsed=last_reference ? std::max(0.,*reference_fixture-*last_reference) : 0.;
+            last_reference=reference_fixture;
+        }
+        game_seconds+=elapsed;
         for (std::size_t room=0;room<seconds.size();++room) seconds[room]+=elapsed*rate(room);
         const auto& ports=*context.row_ports;
         if (ports.can_publish(ports.host,1,1))
@@ -3978,6 +4039,10 @@ struct MapMachine::RoomTiming {
                 if (ports.can_publish(ports.host,pin,1))
                     slime_send(context,RoomClockSample{seconds[desk_room],double(context.tick_id)},pin);
         }
+        for (const auto& [_,board]:board_clocks)
+            if (board.pin>=0 && ports.can_publish(ports.host,board.pin,1))
+                slime_send(context,RoomClockSample{board.room>=0 ? seconds[std::size_t(board.room)] : game_seconds,
+                                                   double(context.tick_id)},board.pin);
         if (proximity_dirty && ports.can_publish(ports.host,2,1)) {
             const std::vector<double> values(distances.begin(),distances.end());
             const auto handle=tensor(NODUS_DTYPE_F64,values);
@@ -4024,8 +4089,10 @@ struct MapMachine::RoomTiming {
         gate.due=field("due");
         gate.give_back=field("give_back");
         gate.run=field("run");
+        gate.elapsed=field("elapsed");
     }
 };
+
 
 // The standard timing card fitted on the Phong board's order outlet. It holds the newest frame request and passes it
 // to the exposure chip only on a turn its gate runs; a turn it does not run is given back and nothing is rendered.
@@ -4361,13 +4428,21 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
     timing.distances={static_cast<int64_t*>(column(house,owner,"player_distance","int64",places.size())),places.size()};
     std::ranges::fill(timing.rates,1.);
     std::ranges::fill(timing.distances,-1);
-    const auto clock=mount(house,owner,"nodus.studio.house_clock",
-        {{"player_place",input,sizeof(int64_t)},{"room_realtime",output,sizeof(RoomClockSample)},
-         {"room_proximity",output,sizeof(uint64_t)},{"structural_clock",output,sizeof(RoomClockSample)},
-         {"breakage_clock",output,sizeof(RoomClockSample)}},
+    std::vector<SlimeRow::Port> clock_ports{{"player_place",input,sizeof(int64_t)},
+        {"room_realtime",output,sizeof(RoomClockSample)},{"room_proximity",output,sizeof(uint64_t)},
+        {"structural_clock",output,sizeof(RoomClockSample)},{"breakage_clock",output,sizeof(RoomClockSample)}};
+    // One pin per board timing card: the clock of the board's room.
+    for (auto& [_,board]:timing.board_clocks) {
+        board.pin=int(clock_ports.size());
+        clock_ports.push_back({"board_clock",output,sizeof(RoomClockSample)});
+    }
+    const auto clock=mount(house,owner,"nodus.studio.house_clock",std::move(clock_ports),
         [&timing](auto& context){timing.tick_clock(context);});
     timing.clock_owner=owner;
     timing.clock_row=clock;
+    for (auto& [identity,board]:timing.board_clocks)
+        direct_wire(house,owner,board_port(clock,board.pin),board.graph,board.table,board_port(0),
+                    {int32_t(sizeof(RoomClockSample)),4,4,-1,2,0,0},("board_clock "+identity).c_str());
 
     const auto location=mount(map.canvas,table,"nodus.studio.map.clock_location",{{"player_place",output,sizeof(int64_t)}},
         [previous=int64_t{-1}](auto& context) mutable {
@@ -4386,16 +4461,7 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
                 {int32_t(sizeof(int64_t)),4,0,-1,2,0,0},"clock_player_place");
     const auto& rack=timing.rack;
 
-    std::string error;
-    if (!nodus::machine::read_machine_table(packaged_file(folder,timing.product).string(),timing.design,&error) ||
-        timing.design.frame!=1 || timing.design.stages.size()!=1)
-        throw std::runtime_error("Cannot read the placed timing card: "+error);
-    const auto& stage=timing.design.stages.front();
-    timing.library.reset(SDL_LoadObject(stage.dll.c_str()));
-    if (timing.library)
-        timing.law=reinterpret_cast<RoomTiming::GateLaw>(SDL_LoadFunction(timing.library.get(),stage.entry.c_str()));
-    if (!timing.law || stage.batch!=1 || stage.steps!=1)
-        throw std::runtime_error("Cannot load the placed timing card's scalar LLVM gate");
+    timing.load_card_law(folder);
     const auto card=add_table(rack.canvas,timing.card);
     timing.bind_gate(timing.slime_gate,rack.canvas,card);
     const auto gate=mount(rack.canvas,card,"nodus.studio.room_timing_card",
@@ -6472,7 +6538,7 @@ void MapMachine::restore_saved_card_slot(std::size_t item) {
     const auto& board=socketed_boards.at(programmer.products.at(item).board);
     inventory_field("installed",inventory_items)[*board.seat]=item+1;
     inventory_field("output_released",inventory_items)[item]=0;
-    refresh_socketed_boards(0.);
+    refresh_socketed_boards();
 }
 
 MapMachine::Card MapMachine::edit_clearance(double margin) {
@@ -7045,13 +7111,38 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
             board.work_gate=id;
         }
         board.power.field_bytes=power_field_bytes(graph,board.table,board.design.class_text);
+        // Every board with a time step has its own timing card, its first row; its room's clock is wired to it when
+        // the house clock boots (boot_room_timing).
+        if (identity!=edit_clearance_board && !board.field("dt").empty()) {
+            if (!room_timing_) throw std::runtime_error(identity+": its timing card needs the house clock");
+            auto& clock=room_timing_->board_clocks[identity];
+            clock.graph=graph;
+            clock.table=board.table;
+            const auto owner_name=std::string_view(identity).substr(0,identity.rfind('/'));
+            const auto rack_room=house_power_?house_power_->rack_room(owner_name):std::string_view{};
+            clock.room=place(std::string(rack_room.empty()?power_room(owner_name):rack_room));
+            room_timing_->load_card_law(folder);
+            const auto id="nodus.studio.board_timing."+identity;
+            if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},[id,layout=room_timing_->card_layout()] {
+                return ToolRegistry::Factory::result_type(studio::machines::make_board_timing_card(id,layout),
+                    [](ITool* tool){delete tool;});
+            }})) throw std::runtime_error(identity+": cannot register its timing card");
+            room_timing_->registered.push_back(id);
+            board.timing_card=id;
+        }
+        if (!board.timing_card.empty() || !board.work_gate.empty()) {
+            std::vector<std::string> gates;
+            for (const auto* gate:{&board.timing_card,&board.work_gate}) if (!gate->empty()) gates.push_back(*gate);
+            if (!nodus::machine::bind_machine_socket_gated(graph,board.table,board.design,{},gates,&error))
+                throw std::runtime_error(identity+": "+error);
+        }
         if (identity==edit_clearance_board || self_powered_socket(board.design.machine)) continue;
         for (const auto* field : {"dt","level","mode","reset","output_v"})
             if (board.field(field).empty()) throw std::runtime_error(identity + ": missing board field " + field);
     }
 }
 
-void MapMachine::refresh_socketed_boards(double dt) {
+void MapMachine::refresh_socketed_boards() {
     if (socketed_boards.empty() || inventory_table < 0) return;
     const auto installed = installed_panel_boards();
     const auto owners = inventory_owners();
@@ -7079,26 +7170,18 @@ void MapMachine::refresh_socketed_boards(double dt) {
                 mount_edit_card(board,product ? product->receipt : std::filesystem::path{});
             else {
                 const auto receipt=product ? product->receipt.string() : std::string{};
-                if (!nodus::machine::bind_machine_socket(board.graph,board.table,board.design,receipt,&error))
+                // The board's gates (its timing card, a structural work gate) stay first as chips come and go.
+                std::vector<std::string> gates;
+                for (const auto* gate:{&board.timing_card,&board.work_gate}) if (!gate->empty()) gates.push_back(*gate);
+                char chip[1024]{};
+                if (!receipt.empty() && !gp_turing_product_loaded_tool(receipt.c_str(),chip,sizeof(chip)))
+                    throw std::runtime_error(identity+": no adopted chip for "+receipt);
+                if (!nodus::machine::bind_machine_socket_gated(board.graph,board.table,board.design,chip,gates,&error))
                     throw std::runtime_error(identity + ": " + error);
-                if (product && !board.work_gate.empty()) {
-                    char chip[1024]{};
-                    std::size_t size{};
-                    nodus_headless_get_row_state(board.graph,board.table,0,nullptr,0,&size);
-                    std::vector<std::uint8_t> bindings(size);
-                    const auto copied=!size || nodus_headless_get_row_state(board.graph,board.table,0,
-                        bindings.data(),bindings.size(),&size);
-                    const GP_CanvasModuleRowDesc rows[]{{1,0,0,1,board.work_gate.c_str()},{1,0,0,1,chip}};
-                    if (!copied || !gp_turing_product_loaded_tool(receipt.c_str(),chip,sizeof(chip)) ||
-                        !nodus_headless_set_module_rows(board.graph,board.table,rows,2) ||
-                        (size && !nodus_headless_set_row_state(board.graph,board.table,1,bindings.data(),size)))
-                        throw std::runtime_error(identity+": cannot gate the fitted structural chip");
-                }
             }
             board.active_chip = active;
         }
         if (active && identity!=edit_clearance_board) {
-            std::ranges::fill(board.field("dt"),dt);
             if (house_power_) {
                 std::ranges::fill(board.field("mains_inlet_v"),mains);
                 const auto line=board.design.machine=="dimmer-pack" && !studio_lights?
@@ -9855,7 +9938,7 @@ void MapMachine::frame(double dt) {
     }
     feed_learning();
     feed_slime(dt);
-    refresh_socketed_boards(dt);
+    refresh_socketed_boards();
     feed_curtain_cards(dt);
     feed_tones(dt);
     feed_sheet_motion(std::exchange(sheet_advance,std::nullopt).value_or(dt));
@@ -9879,7 +9962,6 @@ void MapMachine::frame(double dt) {
     receive_curtain_cards();
     receive_edit();
     receive_avatar();
-    refresh_socketed_boards(0.);
     if (panel_order.period) *panel_order.period = 0.;
     if (generator_card.period) *generator_card.period = 0.;
     publish_sheet_motion();

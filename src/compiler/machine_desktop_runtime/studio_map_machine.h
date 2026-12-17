@@ -573,6 +573,7 @@ private:
         int table{-1};
         std::optional<std::size_t> seat, chassis, active_chip;
         std::string work_gate;
+        std::string timing_card;   // the board's timing card row: it lets the chip run and writes its time step
         bool work_requested{};
         std::uint64_t evaluations{};
         CardPowerMetrics power;
@@ -585,7 +586,7 @@ private:
     double power_sample_time_{};
     void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder,
                               const BlueprintMachine::Endpoint& desk,std::string_view desk_owner);
-    void refresh_socketed_boards(double dt);
+    void refresh_socketed_boards();
 
     struct SheetMotion {
         struct Job {
