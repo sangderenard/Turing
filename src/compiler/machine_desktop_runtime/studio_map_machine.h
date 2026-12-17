@@ -63,6 +63,9 @@ struct PhongPanelSettings {
     double shadow_radius{1.};
     bool full_shadows{};
     int samples{};
+    // The REDRAW KEY knob: a camera feed is drawn again only when its change key moved. Full keys on everything
+    // the draw reads; narrow on the camera, the scene-change flag and the in-scene screens only.
+    bool narrow_redraw{};
 };
 
 struct HdrOutput {

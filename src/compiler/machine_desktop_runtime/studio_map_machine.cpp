@@ -826,7 +826,7 @@ constexpr char phong_schema[] = "nodus.table-class.v1\nclass PhongStack\n"
     "field powered int64 1\nfield camera_revision int64 1\nfield frames int64 1\nfield view float64 9\n"
     "field profile float64 6\nfield digit_mask int64 30\n"
     "field ev float64 1\nfield coverage int64 1\nfield softness float64 1\nfield aa int64 1\n"
-    "field renderer int64 1\n";
+    "field renderer int64 1\nfield redraw int64 1\n";
 constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 constexpr int phong_sample_counts[]{0,2,4,8};
 constexpr const char* phong_chips[]{"nodus.studio.phong.scene","nodus.studio.phong.raster",
@@ -9378,7 +9378,7 @@ PhongPanelSettings MapMachine::phong_panel() const {
     const auto* board = compute ? compute->phong() : nullptr;
     if (!board) return {};
     return {*board->columns<double>("ev",1),*board->columns<double>("softness",1),board->scalar("coverage") != 0,
-            phong_sample_counts[std::clamp<std::int64_t>(board->scalar("aa"),0,3)]};
+            phong_sample_counts[std::clamp<std::int64_t>(board->scalar("aa"),0,3)],board->scalar("redraw") != 0};
 }
 
 PhongRenderer MapMachine::phong_renderer_requested() const {
@@ -9402,8 +9402,8 @@ bool MapMachine::phong_control(std::string_view action, int steps) {
         coverage = steps ? steps > 0 : !coverage;
         return true;
     }
-    if (action == "aa" || action == "renderer") {
-        auto& setting = board->scalar(action == "aa" ? "aa" : "renderer");
+    if (action == "aa" || action == "renderer" || action == "redraw") {
+        auto& setting = board->scalar(std::string(action).c_str());
         const int detents = action == "aa" ? 4 : 2;
         setting = std::clamp<int64_t>(setting,0,detents-1);
         setting = steps ? std::clamp<int64_t>(setting+steps,0,detents-1) : (setting+1)%detents;
@@ -9422,9 +9422,9 @@ std::optional<double> MapMachine::phong_position(std::string_view action) const 
     if (action == "ev") return (1.+settings.exposure_trim/phong_ev_limit)*.5;
     if (action == "softness") return settings.shadow_radius/phong_filter_limit;
     if (action == "coverage") return settings.full_shadows ? 1. : 0.;
-    if (action == "aa" || action == "renderer") {
+    if (action == "aa" || action == "renderer" || action == "redraw") {
         const auto* board = compute ? compute->phong() : nullptr;
-        if (board) return action == "aa" ? board->scalar("aa")/3. : board->scalar("renderer") > 0 ? 1. : 0.;
+        if (board) return action == "aa" ? board->scalar("aa")/3. : board->scalar(std::string(action).c_str()) > 0 ? 1. : 0.;
     }
     return std::nullopt;
 }

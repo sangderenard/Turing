@@ -2941,6 +2941,9 @@ struct PhongWorkerGraphics {
     bool shown{};
     std::array<std::array<LiveSlot,2>,VideoMatrix::max_sources> live_slots{};
     std::array<bool,VideoMatrix::max_sources> live_changes{};
+    // The change key each camera feed was last drawn with (and the direct path's): unchanged keys are not drawn.
+    std::array<std::vector<double>,VideoMatrix::max_sources> live_keys{};
+    std::vector<double> direct_key;
     uint64_t sent_console{}, sent_slime{};
     uint64_t live_sequence{};
     bool buffered{};
@@ -3273,6 +3276,12 @@ private:
             return;
         }
         const auto& gl=renderer_->gl;
+        if (const auto* views = scene.map_machine->views()) {
+            auto key = change_key(scene,*views,nullptr,int(frame[0]),int(frame[1]),frame[3]);
+            // The last finished frame stays on screen: nothing it shows has changed.
+            if (frame[2]==0. && (graphics_.rendered || graphics_.shown) && key==graphics_.direct_key) return;
+            graphics_.direct_key = std::move(key);
+        }
         if (graphics_.presented) {
             gl.WaitSync(graphics_.presented,0,GL_TIMEOUT_IGNORED);
             gl.DeleteSync(std::exchange(graphics_.presented,nullptr));
@@ -3295,6 +3304,42 @@ private:
         glFlush();
         if (const auto error=glGetError(); !graphics_.rendered || error!=GL_NO_ERROR)
             throw std::runtime_error("Studio Phong worker OpenGL error " + std::to_string(error));
+    }
+
+    // What a camera feed's draw depends on. The REDRAW KEY knob selects the full key (everything the draw reads)
+    // or the narrow key (the camera, the frame and the in-scene screens); the scene-change flag forces a draw.
+    std::vector<double> change_key(Scene& scene,const ViewRack& views,const ViewRack::StillCamera* camera,
+                                   int width,int height,double exposure) {
+        auto& machine = *scene.map_machine;
+        const auto settings = machine.phong_panel();
+        std::vector<double> key{double(width),double(height),exposure,double(views.revision())};
+        const auto pose = scene.view_pose();
+        const auto& eye = camera ? camera->eye : pose.eye;
+        const auto& heading = camera ? camera->direction : pose.heading;
+        key.insert(key.end(),{eye[0],eye[1],eye[2],heading[0],heading[1],heading[2],camera ? camera->fov : scene.fov});
+        if (scene.monitor && scene.monitor->roster) {
+            renderer_->gl.UseProgram(renderer_->phong.id);
+            renderer_->update_console();
+        }
+        key.push_back(double(renderer_->console_revision));
+        if (const auto* matrix = machine.video_matrix())
+            key.insert(key.end(),{double(matrix->output(1).sequence),double(matrix->output(VideoMatrix::tv_sink).sequence)});
+        for (int layer = 0; layer < 2; ++layer)
+            if (const auto* monitor = machine.hdr_monitor(layer)) key.push_back(double(monitor->revision));
+        if (const auto* blueprint = machine.blueprint())
+            key.insert(key.end(),{double(blueprint->channel()),double(blueprint->reference())});
+        if (settings.narrow_redraw) return key;
+        key.insert(key.end(),{double(machine.light_mix_revision()),double(views.geometry_group_revision()),
+                              settings.exposure_trim,settings.shadow_radius,double(settings.full_shadows),
+                              double(settings.samples)});
+        const auto& walk = scene.walking();
+        key.push_back(double(walk.geometry_override_revision));
+        for (const auto& matrix : walk.poses) key.insert(key.end(),matrix.begin(),matrix.end());
+        const auto revision = [&](const std::string& text) { key.push_back(double(std::hash<std::string>{}(text)>>11)); };
+        for (const auto& [_,mesh] : scene.sheet_meshes) revision(mesh.revision);
+        for (const auto& [_,meshes] : scene.pcb_meshes) for (const auto& mesh : meshes) revision(mesh.revision);
+        for (const auto& mesh : scene.curtain_meshes) revision(mesh.revision);
+        return key;
     }
 
     void run_video(const std::array<double,4>& frame,VideoMatrix& matrix) {
@@ -3321,6 +3366,11 @@ private:
             const auto camera = (console || slime) ? std::nullopt :
                 views->video_camera(scene.view_pose(),scene.fov,double(width)/height,feed);
             if (!console && !slime && !camera) continue;
+            std::vector<double> key;
+            if (!console && !slime) {
+                key = change_key(scene,*views,&*camera,width,height,frame[3]);
+                if (!graphics_.live_changes[feed] && key==graphics_.live_keys[feed]) continue;
+            }
             auto& pool = graphics_.live_slots[feed];
             const auto slot = std::find_if(pool.begin(),pool.end(),[&](const auto& item) {
                 return !item.ready && (!item.published || !matrix.retains(item.frame)) &&
@@ -3351,7 +3401,10 @@ private:
                 }
                 slime_mesh_->draw(*renderer_,*geometry,slot->target);
                 graphics_.sent_slime=geometry->revision;
-            } else renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,&*camera);
+            } else {
+                renderer_->draw(width,height,resized || graphics_.live_changes[feed],frame[3],slot->target,true,true,&*camera);
+                graphics_.live_keys[feed] = std::move(key);
+            }
             slot->ready = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
             glFlush();
             if (!slot->ready || glGetError()!=GL_NO_ERROR)
