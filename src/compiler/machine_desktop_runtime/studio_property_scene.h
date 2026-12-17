@@ -163,6 +163,8 @@ struct WalkWorld : WalkActor {
     std::vector<Support> surfaces;
     std::map<std::string, std::size_t> physics_in, physics_out;
     std::vector<double> inputs, outputs;
+    // The doors and curtains move by the time the walker's tick is given.
+    bool move_doors(double dt);
 
 private:
     void horizontal(const Vec& previous, Vec& target);
@@ -170,7 +172,6 @@ private:
     void reset();
     void look(double x, double y);
     const Door* use();
-    bool move_doors(double dt);
     void walk(double dt, double forward, double strafe, bool sprint, bool jump,
               WalkStance stance = WalkStance::standing);
     std::unique_ptr<SDL_SharedObject, decltype(&SDL_UnloadObject)> library{nullptr, SDL_UnloadObject};
