@@ -732,6 +732,9 @@ private:
     std::shared_ptr<Slime> slime_;
     struct RoomTiming;
     std::unique_ptr<RoomTiming> room_timing_;
+    struct RenderTiming;
+    std::unique_ptr<RenderTiming> render_timing_;
+    void boot_render_timing(const std::filesystem::path& folder);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
     void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);

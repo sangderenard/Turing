@@ -832,6 +832,10 @@ constexpr int phong_sample_counts[]{0,2,4,8};
 constexpr const char* phong_chips[]{"nodus.studio.phong.scene","nodus.studio.phong.raster",
                                    "nodus.studio.phong.exposure","nodus.studio.phong.panel"};
 
+// A frame request: width, height, redraw, exposure, then the request's sequence number. A timing card may merge
+// requests; the board records the newest sequence it ordered, so a waiting caller knows its request was taken.
+using PhongRequest = std::array<double,5>;
+
 struct PhongCircuit {
     NodusHeadlessGraph* canvas{};
     int table{-1}, scene_row{-1}, work_row{-1};
@@ -845,6 +849,7 @@ struct PhongCircuit {
     std::atomic<nodus::gpu::TensorStateLibraryTool*> library{};
     std::atomic<uint64_t> device{}, program{};
     std::atomic<const std::atomic<uint64_t>*> finished{};
+    // requested: the newest request sequence put on the frame port; issued: the newest the board has ordered.
     std::atomic<uint64_t> generation{}, requested{}, issued{};
     std::atomic<std::size_t> queued_images{};
     bool image_next{};
@@ -898,7 +903,7 @@ public:
     int32_t row_port_count() const override { return chip_ == 0 ? 2 : chip_ == 2 ? 4 : 0; }
     ToolRowPort row_port(int32_t index) const override {
         if (chip_ == 0 && index == 1) return {ToolPortKind::Argument,0.f,.7f,"importance",8};
-        if (chip_ == 2 && index == 3) return {ToolPortKind::Argument,0.f,.9f,"frame",sizeof(std::array<double,4>)};
+        if (chip_ == 2 && index == 3) return {ToolPortKind::Argument,0.f,.9f,"frame",sizeof(PhongRequest)};
         if (index > 0) return {ToolPortKind::Argument,0.f,index*.3f,index == 1 ? "image 2" : "image 3",8};
         return chip_ == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"view",8}
                           : ToolRowPort{ToolPortKind::Return,1.f,.5f,"gpu_work",8};
@@ -967,20 +972,23 @@ private:
         const bool images = circuit_.queued_images.load(std::memory_order_acquire) && circuit_.scalar("powered");
         std::uint64_t address{};
         if (!(images && circuit_.image_next)) {
-            std::array<double,4> request{}, frame{};
-            std::size_t bytes{}, taken{};
+            PhongRequest request{}, frame{};
+            std::size_t bytes{};
+            bool taken{};
             while (port.consume(port.host,3,request.data(),sizeof(request),&bytes)) {
                 if (bytes != sizeof(request)) continue;
                 const double redraw = std::max(frame[2],request[2]);
                 frame = request;
                 frame[2] = redraw;
-                ++taken;
+                taken = true;
             }
             if (taken) {
+                std::array<double,4> context{};
+                std::copy_n(frame.begin(),context.size(),context.begin());
                 auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_frame,true);
-                if (!state || state.bytes() != sizeof(frame)) throw std::runtime_error("Cannot update the Phong work context");
-                std::memcpy(state.data(),frame.data(),sizeof(frame));
-                circuit_.issued.fetch_add(taken,std::memory_order_acq_rel);
+                if (!state || state.bytes() != sizeof(context)) throw std::runtime_error("Cannot update the Phong work context");
+                std::memcpy(state.data(),context.data(),sizeof(context));
+                circuit_.issued.store(static_cast<uint64_t>(frame[4]),std::memory_order_release);
                 address = MapMachine::phong_frame;
             }
         }
@@ -2144,6 +2152,8 @@ public:
     void verify(const std::function<void(double)>& frame, std::ostream& receipt);
     MapMachine::PhongJobFactory phong_worker;
     std::function<std::unique_ptr<StudioStillJob>()> still_source;
+    // A render timing card is fitted on the Phong board: the map machine wires the frame requests through it.
+    bool frame_timing{};
     int phong_cable() const;
     std::string render_cable;
     bool has_cable(const std::string& plug) const { return service_fibers.contains(plug); }
@@ -2357,13 +2367,15 @@ bool ComputeRack::submit_phong(std::string_view adapter, const std::array<double
     board.finished.store(&finished,std::memory_order_release);
     // A request on the board's frame port; the board orders the render on its own tick.
     const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(canvas),&board.frame_in);
+    const auto sequence = board.requested.load(std::memory_order_acquire)+1;
+    const PhongRequest request{frame[0],frame[1],frame[2],frame[3],static_cast<double>(sequence)};
     NodusHeadlessPublishResult publication{};
-    if (edge < 0 || !nodus_headless_publish_edge_token(canvas,edge,frame.data(),sizeof(frame),&publication) ||
+    if (edge < 0 || !nodus_headless_publish_edge_token(canvas,edge,request.data(),sizeof(request),&publication) ||
         !publication.accepted) {
         if (wait) throw std::runtime_error("The Phong board refused the render request");
         return false;
     }
-    board.requested.fetch_add(1,std::memory_order_acq_rel);
+    board.requested.store(sequence,std::memory_order_release);
     return true;
 }
 
@@ -2671,11 +2683,16 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             }
             {
                 const auto contact = nodus_headless_declare_canvas_port(canvas,"phong_frame",1,1);
+                if (contact < 0) throw std::runtime_error("Cannot wire the Phong frame request input");
                 phong.frame_in = {nodus_headless_canvas_root_module(canvas),contact,table,board_port(rows[2],3)};
-                const auto edge = contact < 0 ? -1 : nodus_headless_add_edge(canvas,&phong.frame_in,0);
-                const NodusHeadlessFifoConfig config{sizeof(std::array<double,4>),4,0,-1,2,0,0};
-                if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
-                    throw std::runtime_error("Cannot wire the Phong frame request input");
+                // With a fitted render timing card the requests reach this port through the card, wired once its
+                // law is loaded (MapMachine::boot_render_timing).
+                if (!frame_timing) {
+                    const auto edge = nodus_headless_add_edge(canvas,&phong.frame_in,0);
+                    const NodusHeadlessFifoConfig config{sizeof(PhongRequest),4,0,-1,2,0,0};
+                    if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
+                        throw std::runtime_error("Cannot wire the Phong frame request input");
+                }
             }
             contacts.emplace(board,std::pair{table,0});
             continue;
@@ -3801,7 +3818,8 @@ struct MapMachine::RoomTiming {
         }
     }
 
-    void bind_gate(Gate& gate,NodusHeadlessGraph* canvas,int module) {
+    void bind_gate(Gate& gate,NodusHeadlessGraph* canvas,int module) { bind_gate(gate,canvas,module,design); }
+    static void bind_gate(Gate& gate,NodusHeadlessGraph* canvas,int module,const nodus::machine::MachineTable& design) {
         if (module<0 || !nodus_headless_set_module_class(canvas,module,design.class_text.c_str()))
             throw std::runtime_error("Cannot mount the timing card's compiled table");
         const auto field=[&](const std::string& name) {
@@ -3831,6 +3849,70 @@ struct MapMachine::RoomTiming {
         gate.run=field("run");
     }
 };
+
+// The standard timing card fitted on the Phong board's order outlet. It holds the newest frame request and passes it
+// to the exposure chip only on a turn its gate runs; a turn it does not run is given back and nothing is rendered.
+struct MapMachine::RenderTiming {
+    static constexpr const char* row_id="nodus.studio.render_timing_card";
+    std::string card,product;
+    nodus::machine::MachineTable design;
+    std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
+    RoomTiming::GateLaw law{};
+    RoomTiming::Gate gate;
+    std::optional<PhongRequest> held;
+    bool registered{};
+    ~RenderTiming() { if (registered) tool_registry_global().unregister_tool(row_id); }
+
+    void tick(ToolStackContext& context) {
+        PhongRequest request;
+        while (slime_receive(context,request)) {
+            // A merged request keeps any redraw it absorbed and the newest sequence.
+            if (held) request[2]=std::max(request[2],(*held)[2]);
+            held=request;
+        }
+        const auto& ports=*context.row_ports;
+        if (!held || !ports.can_publish(ports.host,1,1)) return;
+        using Clock=std::chrono::steady_clock;
+        const auto seconds=std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+        if (!gate.evaluate(law,RoomClockSample{seconds,double(context.tick_id)})) return;
+        slime_send(context,*held);
+        held.reset();
+    }
+};
+
+void MapMachine::boot_render_timing(const std::filesystem::path& folder) {
+    if (!render_timing_) return;
+    auto* phong=compute ? compute->phong() : nullptr;
+    if (!phong || !phong->canvas || phong->work_row<0)
+        throw std::runtime_error("The render timing card needs its placed Phong board");
+    auto& timing=*render_timing_;
+    std::string error;
+    if (!nodus::machine::read_machine_table(packaged_file(folder,timing.product).string(),timing.design,&error) ||
+        timing.design.frame!=1 || timing.design.stages.size()!=1)
+        throw std::runtime_error("Cannot read the placed render timing card: "+error);
+    const auto& stage=timing.design.stages.front();
+    timing.library.reset(SDL_LoadObject(stage.dll.c_str()));
+    if (timing.library)
+        timing.law=reinterpret_cast<RoomTiming::GateLaw>(SDL_LoadFunction(timing.library.get(),stage.entry.c_str()));
+    if (!timing.law || stage.batch!=1 || stage.steps!=1)
+        throw std::runtime_error("Cannot load the render timing card's scalar LLVM gate");
+    auto* canvas=phong->canvas;
+    const auto card=add_table(canvas,timing.card);
+    RoomTiming::bind_gate(timing.gate,canvas,card,timing.design);
+    constexpr auto input=ToolPortKind::Argument, output=ToolPortKind::Return;
+    if (!tool_registry_global().register_tool({RenderTiming::row_id,RenderTiming::row_id,ToolCaps::None,{},[&timing] {
+            return ToolRegistry::Factory::result_type(new SlimeRow(RenderTiming::row_id,
+                {{"request",input,sizeof(PhongRequest)},{"frame",output,sizeof(PhongRequest)}},
+                [&timing](auto& context){timing.tick(context);}),[](ITool* tool){delete tool;});
+        }})) throw std::runtime_error("Cannot register the render timing card");
+    timing.registered=true;
+    const auto row=nodus_headless_bind_plugin_tool(canvas,card,RenderTiming::row_id);
+    if (row<0) throw std::runtime_error("Cannot mount the render timing card");
+    const GP_CanvasEdgeDesc requests{phong->frame_in.a_module,phong->frame_in.a_contact_idx,card,board_port(row)};
+    slime_wire(canvas,requests,sizeof(PhongRequest),false,4);
+    slime_wire(canvas,{card,board_port(row,1),phong->table,board_port(phong->work_row,3)},sizeof(PhongRequest),false,4);
+    phong->frame_in=requests;
+}
 
 void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& compute_rack,
                             const BlueprintMachine::Endpoint& matrix,const std::filesystem::path& folder) {
@@ -4677,6 +4759,12 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         for (std::string pin;port_stream>>pin;) slime_->batch_order.push_back(std::move(pin));
         if (slime_->batch_order.size()!=slime_ports.size())
             throw std::runtime_error("Invalid Slime particle card pin count");
+    } else if (key == "map_render_timing") {
+        render_timing_=std::make_unique<RenderTiming>();
+        if (!(row >> std::quoted(render_timing_->card) >> std::quoted(render_timing_->product)))
+            throw std::runtime_error("Invalid render timing card placement");
+        if (!compute) compute = std::make_shared<ComputeRack>();
+        compute->frame_timing=true;
     } else if (key == "map_room_timing") {
         room_timing_=std::make_unique<RoomTiming>();
         auto& timing=*room_timing_;
@@ -4973,6 +5061,7 @@ MapMachine::~MapMachine() {
     for (const auto& [_,board]:socketed_boards)
         if (!board.work_gate.empty()) tool_registry_global().unregister_tool(board.work_gate);
     room_timing_.reset();
+    render_timing_.reset();
     slime_.reset();
     for (auto* machine:{&nn,&hal.policy})
         for (auto token:machine->inputs) if (token) nodus_headless_tensor_destroy(token);
@@ -7905,6 +7994,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     if (rest_route) rest_route->boot(house,folder);
     BlueprintMachine::Endpoint compute_endpoint, matrix_endpoint;
     if (compute) compute->boot(house, folder, compute_endpoint);
+    boot_render_timing(folder);
     if (!video_matrix_board_.empty()) {
         if (!compute_endpoint.canvas) throw std::runtime_error("The video matrix needs its compute rack");
         auto* matrix = add_canvas(compute_endpoint.canvas,video_matrix_board_,empty_canvas,&matrix_endpoint);

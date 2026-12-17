@@ -568,6 +568,20 @@ def _package_room_timing(data, source, out, add, quoted):
                     quoted((target / "nodus-row-tool-product.receipt").as_posix()))
 
 
+def _package_render_timing(data, out, add, quoted):
+    if not (timing := data.get("render_timing")):
+        return
+    from tempfile import TemporaryDirectory
+    import pcb
+    import timing_card
+
+    card = pcb.machine_from_record(timing["circuit"])
+    with TemporaryDirectory(dir=out) as staging:
+        product, _ = timing_card.build(card, staging, installed=True)
+        destination = _stage_law_table(Path(product["table"]), out / "render-timing")
+    add("map_render_timing", quoted(timing["card"]), quoted(destination.relative_to(out).as_posix()))
+
+
 def _package_tone_tables(data, out, table, add, quoted):
     placed = data.get("tone_generators", ())
     if not placed or table is None:
@@ -1291,6 +1305,7 @@ void main() {""")
                         quoted(interface["ip"]), int(interface["loopback"].rsplit(":", 1)[1]))
         _package_table_modes(data, add, quoted)
         _package_room_timing(data, manifest.parent, out, add, quoted)
+        _package_render_timing(data, out, add, quoted)
     physics = data["native_physics"]
     if physics["abi"] != "f64-input-output-arrays":
         raise ValueError("Unsupported compiled world physics ABI")
