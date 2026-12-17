@@ -1191,6 +1191,19 @@ void main() {""")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(manifest.parent / path, target)
             add("map_generator_card", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
+        if plant := data.get("cat_plant"):
+            # the estate plant's control panel card, and the pad-mount that steps it up onto the backbone
+            card = plant["card"]
+            paths = [Path(card[key]) for key in ("class", "descriptor")]
+            for path in paths:
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid plant card package path {path}")
+                target = out / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(manifest.parent / path, target)
+            add("map_plant", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths),
+                quoted(plant["room"]), quoted(plant["transformer"]), float(plant["rated_w"]),
+                float(plant["rated_hz"]), float(plant["rated_phase_v"]))
         if order := data.get("fabricator_panel_order"):
             paths = [Path(order[key]) for key in ("class", "descriptor", "manifest")]
             for path in paths:

@@ -7,6 +7,7 @@
 #include "machines/tone_sample_clock.h"
 #include "machines/estate_backbone.h"
 #include "machines/house_power_core.h"
+#include "machines/plant_coupling.h"
 #include "machines/game_io_rows.h"
 
 #include "canvas_row_tool.h"
@@ -5143,6 +5144,12 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key == "map_mv_backbone") {
         if (!(row >> std::quoted(mv_backbone_package_)))
             throw std::runtime_error("Invalid estate backbone package");
+    } else if (key == "map_plant") {
+        if (!plant_.board.empty() ||
+            !(row >> std::quoted(plant_.board) >> std::quoted(plant_.schema) >> std::quoted(plant_.descriptor)
+                  >> std::quoted(plant_.room) >> std::quoted(plant_.transformer) >> plant_.rated_w >> plant_.rated_hz
+                  >> plant_.rated_phase_v) || plant_.board.empty() || !(plant_.rated_w > 0.) || !(plant_.rated_phase_v > 0.))
+            throw std::runtime_error("Invalid estate plant");
     } else if (key == "map_mv_serves") {
         std::string transformer,building;
         if (!(row >> std::quoted(transformer) >> std::quoted(building)) || transformer.empty() || building.empty())
@@ -7861,6 +7868,52 @@ MapMachine::GeneratorCardReading MapMachine::generator_reading() const {
             value("output_w"),value("fuel_frac"),*generator_card.field<const uint8_t>("running","uint8") != 0};
 }
 
+void MapMachine::boot_plant(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
+    if (plant_.board.empty()) return;
+    if (mv_backbone_table_<0) throw std::runtime_error("The estate plant needs the estate backbone");
+    const auto found=std::ranges::find(mv_boundaries_,plant_.transformer);
+    if (found==mv_boundaries_.end()) throw std::runtime_error("The estate backbone has no "+plant_.transformer);
+    const auto chip=load_board_row(packaged_file(folder,plant_.descriptor),plant_.board);
+    const auto schema=read_file(packaged_file(folder,plant_.schema));
+    plant_.table=add_table(house,plant_.board);
+    if (plant_.table<0 || !nodus_headless_set_module_class(house,plant_.table,schema.c_str()) ||
+        nodus_headless_bind_plugin_tool(house,plant_.table,chip.c_str())<0)
+        throw std::runtime_error("Cannot seat the estate plant's card");
+    // Its board: the timing card on the plant room's clock, then the coupling, then the engine chip. The card writes the
+    // chip's period; the coupling puts what crosses the pad-mount into the chip's demand, ahead of its step.
+    const auto clock=plant_.room+"/"+plant_.board.substr(plant_.board.rfind('/')+1);
+    const auto card=fit_timing_card(clock,house,plant_.table,folder,"period_s");
+    const auto coupling="nodus.studio.plant_coupling";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(coupling);
+    if (!registry.register_tool({coupling,coupling,ToolCaps::None,{},
+            [id=std::string(coupling),rating=studio::machines::PlantRating{plant_.rated_w,plant_.rated_hz,plant_.rated_phase_v}] {
+        return ToolRegistry::Factory::result_type(studio::machines::make_plant_coupling(id,rating),[](ITool* tool){delete tool;});
+    }})) throw std::runtime_error("Cannot register the estate plant's coupling");
+    const GP_CanvasModuleRowDesc rows[]{{1,0,0,1,card.c_str()},{1,0,0,1,coupling},{1,0,0,1,chip.c_str()}};
+    if (!nodus_headless_set_module_rows(house,plant_.table,rows,3))
+        throw std::runtime_error("Cannot fit the estate plant's card, coupling and chip");
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const char* what) {
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),slots,latest?slots:0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error(std::string("Cannot wire the estate plant's ")+what);
+    };
+    // The backbone's pins: a Norton input per boundary but the recloser (second in its order), the recloser's command,
+    // then a volts output per boundary.
+    const auto at=int(found-mv_boundaries_.begin());
+    wire({mv_backbone_table_,board_port(0,int(mv_boundaries_.size())-1+1+at),plant_.table,board_port(1,0)},
+         sizeof(studio::machines::BoundaryVolts),2,true,"pad-mount volts");
+    wire({plant_.table,board_port(1,2),mv_backbone_table_,board_port(0,at-1)},
+         sizeof(studio::machines::BoundaryNorton),2,true,"Norton");
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    const auto dispatch=nodus_headless_declare_canvas_port(house,"plant_dispatch",1,1);
+    const auto state=nodus_headless_declare_canvas_port(house,"plant_state",0,1);
+    if (boundary<0 || dispatch<0 || state<0) throw std::runtime_error("Cannot expose the estate plant's ports");
+    wire({boundary,dispatch,plant_.table,board_port(1,1)},sizeof(studio::machines::PlantDispatch),2,true,"dispatch");
+    wire({plant_.table,board_port(1,3),boundary,state},sizeof(studio::machines::PlantReading),2,true,"reading");
+}
+
 void MapMachine::boot_panel_order(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
     if (panel_order.board.empty()) return;
     const auto tool = load_board_row(packaged_file(folder,panel_order.descriptor),panel_order.board);
@@ -8518,6 +8571,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     for (const auto& [path, column] : reads) (void)field(column.c_str());
     boot_estate_backbone(house,folder);
     boot_house_power(house);
+    boot_plant(house,folder);
     if (blueprint_machine) {
         BlueprintMachine::Endpoint video;
         if (!blueprint_video_board.empty())
