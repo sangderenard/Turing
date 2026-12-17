@@ -1018,10 +1018,13 @@ private:
     bool excavation_ports{}, excavation_card{};
     std::map<std::vector<double>,std::vector<double>> edit_known;   // answered work; empty when refused
     std::deque<std::vector<double>> edit_queue;
-    bool edit_on_card{}, edit_counted{};
-    std::uint64_t edit_runs{};
-    int edit_waited{};
-    std::span<double> edit_pin(bool input,std::string_view name) const;
+    // The Room edit card is cabled; its asker, on the house canvas, sends each question on the card's contacts and
+    // the answer back on the edit_answer port.
+    bool edit_on_card{};
+    std::uint64_t edit_ticket{};
+    int edit_waited{}, edit_asker_table{-1};
+    void boot_edit_asker(NodusHeadlessGraph* house);
+    bool edit_has(bool input,std::string_view name) const;
     const std::vector<double>* edit_answer(std::span<const double> work);
     void feed_edit();
     void receive_edit();

@@ -10,6 +10,7 @@
 #include "machines/plant_coupling.h"
 #include "machines/energy_link.h"
 #include "machines/game_io_rows.h"
+#include "machines/card_asker.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -6692,7 +6693,7 @@ constexpr std::array edit_outputs{"distance","frontier","heave","allowed","soil_
 void MapMachine::unmount_edit_card() {
     if (edit_card) {
         std::string error;
-        nodus::machine::bind_machine_socket(edit_card->graph,edit_card->table,edit_card->design,{},&error);
+        nodus::machine::bind_machine_socket_tool(edit_card->graph,edit_card->table,edit_card->design,"",&error);
     }
     edit_card=nullptr;
     edit_known.clear();
@@ -6705,18 +6706,62 @@ void MapMachine::mount_edit_card(SocketedBoard& board,const std::filesystem::pat
     unmount_edit_card();
     if (receipt.empty()) return;
     std::string error;
-    if (!nodus::machine::bind_machine_socket(board.graph,board.table,board.design,receipt.string(),&error))
+    char chip[1024]{};
+    if (!gp_turing_product_loaded_tool(receipt.string().c_str(),chip,sizeof(chip)) ||
+        !nodus::machine::bind_machine_socket_tool(board.graph,board.table,board.design,chip,&error))
         throw std::runtime_error("Cannot fit the fabricated Room edit card: "+error);
     edit_card=&board;
-    excavation_ports=!edit_pin(false,"soil_response").empty();
+    excavation_ports=edit_has(false,"soil_response");
     if (excavation_ports) edit_answer(std::array<double,edit_inputs.size()>{});   // does the chip answer soil work?
 }
 
-std::span<double> MapMachine::edit_pin(bool input,std::string_view name) const {
-    if (!edit_card) return {};
+bool MapMachine::edit_has(bool input,std::string_view name) const {
+    if (!edit_card) return false;
     const auto& sockets=input?edit_card->design.inputs:edit_card->design.outputs;
-    const auto found=std::ranges::find(sockets,name,&std::pair<std::string,std::string>::first);
-    return found==sockets.end()?std::span<double>{}:edit_card->field(found->second.c_str());
+    return std::ranges::find(sockets,name,&std::pair<std::string,std::string>::first)!=sockets.end();
+}
+
+void MapMachine::boot_edit_asker(NodusHeadlessGraph* house) {
+    const auto found=socketed_boards.find(edit_clearance_board);
+    if (found==socketed_boards.end() || !found->second.cabled) return;
+    const auto& board=found->second;
+    const int inputs=int(board.design.inputs.size()), outputs=int(board.design.outputs.size());
+    if (inputs>int(studio::machines::CardAsk::capacity) || outputs>int(studio::machines::CardAsk::capacity))
+        throw std::runtime_error("The Room edit card has more contacts than its asker");
+    const std::string id="nodus.studio.room_edit.asker";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(id);
+    if (!registry.register_tool({id,id,ToolCaps::None,{},[id,inputs,outputs] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_card_asker(id,inputs,outputs),
+                                                      [](ITool* tool){delete tool;});
+        }}))
+        throw std::runtime_error("Cannot register the Room edit asker");
+    edit_asker_table=add_table(house,"Room edit asker");
+    if (edit_asker_table<0 || nodus_headless_bind_plugin_tool(house,edit_asker_table,id.c_str())<0)
+        throw std::runtime_error("Cannot seat the Room edit asker");
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    const auto ask=nodus_headless_declare_canvas_port(house,"edit_ask",1,1);
+    const auto answer=nodus_headless_declare_canvas_port(house,"edit_answer",0,1);
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes) {
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),16,0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error("Cannot wire the Room edit asker");
+    };
+    if (boundary<0 || ask<0 || answer<0) throw std::runtime_error("Cannot expose the Room edit asker's ports");
+    wire({boundary,ask,edit_asker_table,board_port(0,0)},sizeof(studio::machines::CardAsk));
+    wire({edit_asker_table,board_port(0,1),boundary,answer},sizeof(studio::machines::CardAnswer));
+    const NodusHeadlessFifoConfig packets{8,8,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    char error[256]{};
+    int pin=2;
+    for (const auto& [name,_]:board.design.inputs)
+        if (nodus_headless_connect_across(house,edit_asker_table,board_port(0,pin++),board.graph,board.table,
+                nodus::machine::machine_contact(board.design,name),("edit_"+name).c_str(),&packets,error,sizeof(error))<0)
+            throw std::runtime_error(std::string("Cannot cable the Room edit card: ")+error);
+    for (const auto& [name,_]:board.design.outputs)
+        if (nodus_headless_connect_across(board.graph,board.table,nodus::machine::machine_contact(board.design,name),
+                house,edit_asker_table,board_port(0,pin++),("edit_"+name).c_str(),&packets,error,sizeof(error))<0)
+            throw std::runtime_error(std::string("Cannot cable the Room edit card: ")+error);
 }
 
 // The card's answer to exactly this work, or null while the work waits for the house tick to run the card.
@@ -6730,38 +6775,45 @@ const std::vector<double>* MapMachine::edit_answer(std::span<const double> work)
 }
 
 void MapMachine::feed_edit() {
-    if (!edit_card || edit_on_card || edit_queue.empty()) return;
+    if (!edit_card || edit_on_card || edit_queue.empty() || edit_asker_table<0) return;
     const auto& work=edit_queue.front();
+    // The work in the card's own contact order; a card missing a contact the work needs refuses it.
+    studio::machines::CardAsk ask{++edit_ticket,{}};
+    const auto& inputs=edit_card->design.inputs;
     for (std::size_t i=0;i<work.size();++i) {
-        const auto pin=edit_pin(true,edit_inputs[i]);
-        if (pin.empty()) {
+        const auto found=std::ranges::find(inputs,std::string_view(edit_inputs[i]),
+                                           &std::pair<std::string,std::string>::first);
+        if (found==inputs.end()) {
             edit_known[work]={};
             edit_queue.pop_front();
             return;
         }
-        pin[0]=work[i];
+        ask.values[std::size_t(found-inputs.begin())]=work[i];
     }
-    double seconds{};
-    edit_runs=0;
-    edit_counted=nodus_headless_get_module_timing(edit_card->graph,edit_card->table,&edit_runs,&seconds)!=0;
+    if (!nodus_headless_canvas_port_publish(house_canvas,"edit_ask",&ask,sizeof(ask))) return;
     edit_on_card=true;
     edit_waited=0;
 }
 
 void MapMachine::receive_edit() {
     if (!edit_card || !edit_on_card) return;
-    std::uint64_t runs{};
-    double seconds{};
-    if (edit_counted && nodus_headless_get_module_timing(edit_card->graph,edit_card->table,&runs,&seconds) &&
-        runs==edit_runs && ++edit_waited<600) return;   // the card has not had its turn yet
+    std::optional<studio::machines::CardAnswer> answer;
+    studio::machines::CardAnswer packet{};
+    size_t bytes{};
+    while (nodus_headless_canvas_port_consume(house_canvas,"edit_answer",&packet,sizeof(packet),&bytes))
+        if (bytes==sizeof(packet) && packet.ticket==edit_ticket) answer=packet;
+    if (!answer && ++edit_waited<600) return;   // the card has not answered yet
     std::vector<double> result(excavation_ports?edit_outputs.size():EditResult{}.size());
+    const auto& outputs=edit_card->design.outputs;
     for (std::size_t i=0;i<result.size();++i) {
-        const auto pin=edit_pin(false,edit_outputs[i]);
-        if (pin.empty() || !std::isfinite(pin[0]) || (edit_counted && runs==edit_runs)) {
+        const auto found=std::ranges::find(outputs,std::string_view(edit_outputs[i]),
+                                           &std::pair<std::string,std::string>::first);
+        const auto value=answer && found!=outputs.end()?answer->values[std::size_t(found-outputs.begin())]:NAN;
+        if (!std::isfinite(value)) {
             result.clear();
             break;
         }
-        result[i]=pin[0];
+        result[i]=value;
     }
     const auto work=std::move(edit_queue.front());
     edit_queue.pop_front();
@@ -7475,7 +7527,8 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         std::string error;
         // The heavens' cloud card is cabled: the cloud board asks it on its enable contact and takes its answer
         // off its output contacts.
-        board.cabled=(!heavens_.clouds_file.empty() && identity==heavens_.cloud_card) ||
+        board.cabled=identity==edit_clearance_board ||
+            (!heavens_.clouds_file.empty() && identity==heavens_.cloud_card) ||
             (irrigation_seed_ && std::ranges::find(irrigation_seed_->soil_cards,identity,
                 &studio::machines::IrrigationModel::SoilCard::board)!=irrigation_seed_->soil_cards.end()) ||
             (ground_seed_ && std::ranges::find(ground_seed_->cards,identity)!=ground_seed_->cards.end()) ||
@@ -9393,6 +9446,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     if (video_matrix_ && video_matrix_->sources() > VideoMatrix::map_console_feed)
         BlueprintMachine::wire_map_console(house,walk_endpoint,compute_endpoint,matrix_endpoint,*video_matrix_);
     boot_ground(house);
+    boot_edit_asker(house);
     reset();
     if (!blueprint_machine) seed_occupants();
 }
