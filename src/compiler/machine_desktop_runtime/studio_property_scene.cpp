@@ -181,12 +181,11 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         } else if (key.starts_with("house_power_")) house_power.record(key,row);
         else if (key=="generator_engine") {
             auto& engine=generator_pose.emplace();
-            std::string program, identity;
-            row >> engine.pose >> engine.origin >> engine.axis >> std::quoted(program) >> std::quoted(identity);
-            if (!row || engine.pose<=0 || identity.empty() || std::abs(dot(engine.axis,engine.axis)-1.)>.001 ||
-                (program!="generator-engine/generator-engine" && program!="generator-engine/generator-engine.exe"))
+            std::string identity;
+            row >> engine.pose >> engine.origin >> engine.axis >> std::quoted(identity);
+            if (!row || engine.pose<=0 || identity.empty() || std::abs(dot(engine.axis,engine.axis)-1.)>.001)
                 throw std::runtime_error("Invalid installed Engine Sim generator");
-            house_power.install_generator(folder/std::filesystem::u8path(program),std::move(identity));
+            house_power.install_generator(std::move(identity));
         }
         else if (key=="generator_engine_bake") continue;
         else if (key=="garden_soil") {
@@ -1479,6 +1478,13 @@ bool Scene::step_house_power(double elapsed) {
     if (house_power_sample>=.25) {
         if (map_machine) map_machine->sample_house_power();
         house_power_sample=0.;
+    }
+    if (map_machine && map_machine->has_generator_card()) {
+        // Request now, read later: the card ran on the house's last tick; this frame's request rides the next.
+        const auto card=map_machine->generator_reading();
+        house_power.take_generator({card.rpm,card.crank_angle_deg,card.phase_v,card.line_v,card.frequency_hz,
+                                    card.output_w,card.fuel_frac,card.running});
+        map_machine->request_generator(house_power.generator_start(),house_power.read("gen_demand_w"));
     }
     const bool power_tick=elapsed<=0. || house_power.advance(elapsed);
     if (generator_pose && generator_pose->angle!=house_power.crank_angle()) {

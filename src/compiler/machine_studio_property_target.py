@@ -644,29 +644,6 @@ def _package_house_electrical(electric, native, out, add, quoted):
             add("house_power_rack_outlet", outlet["index"], quoted(outlet["owner"]), outlet["admittance"])
 
 
-def _bake_generator_engine(destination: Path) -> Path:
-    turing = Path(__file__).resolve().parents[2]
-    engine = Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "nogodsnomasters" / "engine_toy"))
-    worker = engine / "generator_engine_row.py"
-    if not worker.is_file():
-        worker = turing.parent / "engine_toy" / "generator_engine_row.py"
-    if not worker.is_file():
-        raise FileNotFoundError("Engine Sim source is required. Set ENGINE_TOY_ROOT or supply --generator-engine-product.")
-    with tempfile.TemporaryDirectory(prefix="generator-engine-", dir=destination.parent) as work:
-        scratch = Path(work)
-        command = [sys.executable, "-m", "PyInstaller", "--onedir", "--name", "generator-engine",
-                   "--workpath", str(scratch / "work"), "--distpath", str(scratch / "dist"),
-                   "--specpath", str(scratch), "--paths", str(turing),
-                   "--collect-submodules", "pkg_resources._vendor",
-                   "--add-data", f"{turing / 'src' / 'common'}:src/common",
-                   "--add-data", f"{turing / 'configs'}:configs"]
-        for module in ("torch", "tensorflow", "IPython", "matplotlib", "pytest"):
-            command.extend(("--exclude-module", module))
-        subprocess.run([*command, str(worker.resolve())], cwd=scratch, check=True)
-        shutil.copytree(scratch / "dist" / "generator-engine", destination, dirs_exist_ok=True)
-    return destination / ("generator-engine.exe" if os.name == "nt" else "generator-engine")
-
-
 def _package_static_file(source, destination):
     """Share immutable package inputs on the same drive, including across install moves."""
     destination = Path(destination)
@@ -689,7 +666,6 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    ray_receipt: Path | None = None,
                    rest_route: tuple[Path, Path] | None = None,
                    tone_table: Path | None = None, learning_table: Path | None = None,
-                   generator_engine_product: Path | None = None,
                    standalone_walk: bool = False) -> Path:
     import numpy as np
 
@@ -1124,6 +1100,16 @@ void main() {""")
                 (out / path).parent.mkdir(parents=True,exist_ok=True)
                 shutil.copyfile(manifest.parent / path,out / path)
                 add("map_programmer_math_notebook",quoted(path.as_posix()))
+        if card := data.get("property_services",{}).get("generator",{}).get("card"):
+            # the generator panel's card: Engine Sim's generator set as a Python chip on the house canvas
+            paths = [Path(card[key]) for key in ("class", "descriptor")]
+            for path in paths:
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid generator card package path {path}")
+                target = out / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(manifest.parent / path, target)
+            add("map_generator_card", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
         if order := data.get("fabricator_panel_order"):
             paths = [Path(order[key]) for key in ("class", "descriptor", "manifest")]
             for path in paths:
@@ -1358,22 +1344,15 @@ void main() {""")
                     *(quoted(part) for part in work["requires"]), len(work["produces"]),
                     *(quoted(part) for part in work["produces"]))
     generator=data.get("property_services",{}).get("generator",{})
-    if generator.get("engine") or generator_engine_product is not None:
-        if not generator.get("engine") or not generator.get("bake"):
-            raise ValueError("This property has no installed Engine Sim generator")
+    if generator.get("engine"):
+        if not generator.get("bake") or not generator.get("card"):
+            raise ValueError("This property's generator has no Engine Sim bay or panel card")
         baked=[row for row in data["placements"]
                if row[11]==generator["bake"] and "engine-sim-bake" in row[12]]
         if not baked or not any(row[3]==generator["flywheel"] for row in baked):
             raise ValueError("The installed generator is missing its Engine Sim mesh or crank group")
-        package=out/"generator-engine"
-        program=generator_engine_product.resolve() if generator_engine_product else _bake_generator_engine(package)
-        if program.name not in {"generator-engine","generator-engine.exe"} or not program.is_file():
-            raise ValueError("Expected the Engine Sim generator executable and its runtime directory")
-        if program.parent!=package:
-            shutil.copytree(program.parent,package,dirs_exist_ok=True,copy_function=_package_static_file)
         owners[generator["flywheel"]]=next_pose
-        add("generator_engine",next_pose,*generator["shaft_at"],*generator["crank_axis"],
-            quoted(f"generator-engine/{program.name}"),quoted(generator["engine"]))
+        add("generator_engine",next_pose,*generator["shaft_at"],*generator["crank_axis"],quoted(generator["engine"]))
         next_pose+=1
     for link in walk["connections"]:
         door = link.get("door")
@@ -2365,14 +2344,12 @@ def main() -> None:
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
     parser.add_argument("--learning-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
-    parser.add_argument("--generator-engine-product", type=Path, metavar="ENGINE_SIM_EXECUTABLE")
     parser.add_argument("--standalone-walk", action="store_true")
     args = parser.parse_args()
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
                                   map_origin=args.map_origin, map_product=args.map_product,
                                   compute_programs=args.compute_spring, ray_receipt=args.compute_ray_bvh,
                                   rest_route=args.rest_route, tone_table=args.tone_table, learning_table=args.learning_table,
-                                  generator_engine_product=args.generator_engine_product,
                                   standalone_walk=args.standalone_walk)))
 
 

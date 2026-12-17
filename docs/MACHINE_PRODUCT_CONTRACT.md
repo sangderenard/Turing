@@ -371,25 +371,14 @@ the edited property.
 with a berm. `NODUS_VERIFY_INVENTORY_UI=1` checks the selected hotbar slot and
 the carried-inventory page with the installed shed shovel.
 
-The standalone target bakes the installed generator with PyInstaller in the
-build environment. It finds Engine Sim in the adjacent checkout or at
-`ENGINE_TOY_ROOT`. To reuse an existing Engine Sim product, build the worker
-from `engine_toy` with `TURING_ROOT` set to the Turing checkout.
-
-```sh
-python -m PyInstaller --onedir --name generator-engine \
-  --paths "$TURING_ROOT" \
-  --add-data "$TURING_ROOT/src/common:src/common" \
-  --add-data "$TURING_ROOT/configs:configs" \
-  --exclude-module torch --exclude-module tensorflow --exclude-module IPython \
-  --exclude-module matplotlib --exclude-module pytest generator_engine_row.py
-```
-
-Pass `dist/generator-engine/generator-engine` (or `generator-engine.exe` on
-Windows) to the property target with `--generator-engine-product`. The
-installer bundles the executable with its support files. Its `EngineCycleSim`
-owns the starter, crank angle, and speed. The shell feeds alternator shaft
-torque back to it and uses measured speed for transfer.
+The installed generator is Engine Sim's generator set (`engine_toy/engines.py`,
+a fuel tank and a generator head on the crank) running as a Python chip on the
+generator panel's card, a table on the house canvas (`map_generator_card`,
+`engine_toy/generator_engine_chip.py`). Before the house tick the shell puts
+the start contact and the house's load demand in watts on the card's ports;
+after it, it takes crank speed, crank angle, head volts, frequency, output and
+tank level off them. The load is negotiated inside Engine Sim: the head turns
+the demand into the crank's load at the speed the engine really turns.
 
 The walk requires OpenGL 4.3. Click to capture the mouse, move with WASD, and
 press E to operate the door in front of the camera. Escape releases the

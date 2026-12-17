@@ -334,6 +334,15 @@ public:
     PanelOffsets panel_draft_offsets(std::string_view machine, const PanelOffsets& initial) const;
     void save_panel_draft(std::string_view machine, const PanelOffsets& offsets) const;
     bool has_panel_order() const { return panel_order.table >= 0; }
+    // The generator panel's card: Engine Sim's generator set as a Python chip on the house canvas. Its start
+    // contact and load demand go on its ports before the house tick; its reading is taken off them after.
+    struct GeneratorCardReading {
+        double rpm{}, crank_angle_deg{}, phase_v{}, line_v{}, frequency_hz{}, output_w{}, fuel_frac{};
+        bool running{};
+    };
+    bool has_generator_card() const { return generator_card.table >= 0; }
+    void request_generator(bool start, double demand_w);
+    GeneratorCardReading generator_reading() const;
     bool has_fabricator_jobs() const { return panel_order.period != nullptr; }
     bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
     bool has_office_stock() const { return panel_order.stock; }
@@ -656,6 +665,16 @@ private:
         std::string text(const char* name) const;
     } panel_order;
     void boot_panel_order(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    struct GeneratorCard {
+        std::string board, schema, descriptor;
+        NodusHeadlessGraph* graph{};
+        int table{-1};
+        double* period{};
+        uint8_t* start{};
+        double* demand{};
+        template <class T> T* field(const char* name, std::string_view storage) const;
+    } generator_card;
+    void boot_generator_card(NodusHeadlessGraph* house, const std::filesystem::path& folder);
 
     void* field_storage(const char* name, std::size_t count, std::string_view storage) const;
     int64_t* field(const char* name, std::size_t count = 1) const;

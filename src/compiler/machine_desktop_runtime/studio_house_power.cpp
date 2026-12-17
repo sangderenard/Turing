@@ -280,7 +280,6 @@ void HousePower::step(double seconds) {
 
 bool HousePower::advance(double elapsed) {
     if (!ready()) return false;
-    step_engine(elapsed);
     pending_+=elapsed;
     if (pending_<.25) return false;
     step(pending_);
@@ -288,82 +287,21 @@ bool HousePower::advance(double elapsed) {
     return true;
 }
 
-void HousePower::CloseProcess::operator()(SDL_Process* process) const {
-    SDL_KillProcess(process,true);
-    SDL_DestroyProcess(process);
-}
-
-void HousePower::install_generator(const std::filesystem::path& program,std::string engine) {
-    engine_program_=program.string();
+void HousePower::install_generator(std::string engine) {
     engine_id_=std::move(engine);
 }
 
-void HousePower::step_engine(double seconds) {
-    if (!generator_available() || engine_failed_) return;
-    const auto fail=[this](const std::string& reason) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"Engine Sim generator %s",reason.c_str());
-        engine_process_.reset();
-        engine_failed_=true;
-        state_["gen_rpm"]=state_["engine_running"]=0.;
-    };
-    const bool start=read("gen_run")>.5;
-    if (!engine_process_) {
-        if (!start) return;
-        const char* command[]{engine_program_.c_str(),engine_id_.c_str(),nullptr};
-        engine_process_.reset(SDL_CreateProcess(command,true));
-        if (!engine_process_) { fail(std::string("could not launch: ")+SDL_GetError()); return; }
-    }
-    int exit_status{};
-    if (SDL_WaitProcess(engine_process_.get(),false,&exit_status)) {
-        fail("worker exited ("+std::to_string(exit_status)+")");
-        return;
-    }
-
-    engine_pending_=std::min(.1,engine_pending_+seconds);
-    if (engine_request_time_) {
-        char buffer[128];
-        auto* output=SDL_GetProcessOutput(engine_process_.get());
-        if (!output) { fail("worker has no response pipe"); return; }
-        const auto received=SDL_ReadIO(output,buffer,sizeof(buffer));
-        if (!received) {
-            const auto io=SDL_GetIOStatus(output);
-            if (io==SDL_IO_STATUS_EOF || io==SDL_IO_STATUS_ERROR) {
-                fail("worker closed its response pipe");
-                return;
-            }
-        }
-        engine_response_.append(buffer,received);
-        if (engine_response_.size()>sizeof(buffer)) { fail("worker sent an oversized response"); return; }
-        if (!engine_response_.ends_with('\n')) {
-            // The first valid frame acknowledges the packaged Engine Sim's cold library and model load.
-            constexpr Uint64 startup_ms=20000, reply_ms=5000;
-            if (SDL_GetTicks()-engine_request_time_>(engine_ready_?reply_ms:startup_ms))
-                fail(engine_ready_?"worker stopped responding":"worker did not become ready during startup");
-            return;
-        }
-        std::istringstream reply(engine_response_);
-        double rpm{}, angle{};
-        int running{};
-        std::string trailing;
-        if (!(reply>>rpm>>angle>>running) || !std::isfinite(rpm) || rpm<0. || !std::isfinite(angle) ||
-            (running!=0 && running!=1) || (reply>>trailing)) { fail("worker sent an invalid response"); return; }
-        engine_ready_=true;
-        state_["gen_rpm"]=rpm;
-        state_["engine_running"]=running;
-        crank_angle_=angle;
-        engine_response_.clear();
-        engine_request_time_=0;
-    }
-    if (engine_pending_<.04 || (!start && read("gen_rpm")==0.)) return;
-    const auto request=std::to_string(engine_pending_)+" "+(start?"1 ":"0 ")+
-                       std::to_string(read("gen_shaft_nm"))+"\n";
-    auto* input=SDL_GetProcessInput(engine_process_.get());
-    if (!input || SDL_WriteIO(input,request.data(),request.size())!=request.size()) {
-        fail("worker rejected a shaft command");
-        return;
-    }
-    engine_pending_=0.;
-    engine_request_time_=SDL_GetTicks();
+void HousePower::take_generator(const GeneratorReading& reading) {
+    // The panel card's last reading: Engine Sim ran on the house's own tick.
+    state_["gen_rpm"]=reading.rpm;
+    state_["engine_running"]=reading.running?1.:0.;
+    state_["gen_v"]=reading.phase_v;
+    state_["gen_line_v"]=reading.line_v;
+    state_["gen_hz"]=reading.frequency_hz;
+    state_["gen_output_w"]=reading.output_w;
+    state_["gen_fuel"]=reading.fuel_frac;
+    crank_angle_=reading.crank_angle_deg;
+    engine_ready_=true;
 }
 
 const HousePower::Control* HousePower::aimed(const Position& eye,const Position& direction) const {

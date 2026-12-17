@@ -4818,6 +4818,11 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         auto [placement,inserted] = socketed_boards.try_emplace(board);
         if (!inserted) throw std::runtime_error("Duplicate socketed board " + board);
         placement->second.product = std::move(product);
+    } else if (key == "map_generator_card") {
+        if (!generator_card.board.empty() ||
+            !(row >> std::quoted(generator_card.board) >> std::quoted(generator_card.schema)
+                  >> std::quoted(generator_card.descriptor)) || generator_card.board.empty())
+            throw std::runtime_error("Invalid generator panel card");
     } else if (key == "map_panel_order") {
         if (!panel_order.board.empty() ||
             !(row >> std::quoted(panel_order.board) >> std::quoted(panel_order.schema)
@@ -7258,6 +7263,45 @@ static std::string load_board_row(const std::filesystem::path& abi_path, const s
     return tool;
 }
 
+template <class T>
+T* MapMachine::GeneratorCard::field(const char* name, std::string_view storage) const {
+    uint64_t count{};
+    const char* kind{};
+    auto* data = nodus_headless_module_object_field(graph,table,name,&count,&kind);
+    if (!data || count != 1 || !kind || std::string_view(kind) != storage)
+        throw std::runtime_error(std::string("Invalid generator card port ")+name);
+    return static_cast<T*>(data);
+}
+
+void MapMachine::boot_generator_card(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
+    if (generator_card.board.empty()) return;
+    const auto tool = load_board_row(packaged_file(folder,generator_card.descriptor),generator_card.board);
+    const auto schema = read_file(packaged_file(folder,generator_card.schema));
+    generator_card.graph = add_canvas(house,generator_card.board.substr(0,generator_card.board.rfind('/')),empty_canvas);
+    generator_card.table = add_table(generator_card.graph,generator_card.board);
+    if (generator_card.table < 0 ||
+        !nodus_headless_set_module_class(generator_card.graph,generator_card.table,schema.c_str()) ||
+        nodus_headless_bind_plugin_tool(generator_card.graph,generator_card.table,tool.c_str()) < 0)
+        throw std::runtime_error("Cannot boot the generator panel card");
+    generator_card.period = generator_card.field<double>("period_s","float64");
+    generator_card.start = generator_card.field<uint8_t>("start","uint8");
+    generator_card.demand = generator_card.field<double>("demand_w","float64");
+    *generator_card.period = 0.;
+}
+
+void MapMachine::request_generator(bool start, double demand_w) {
+    if (!has_generator_card()) return;
+    *generator_card.start = start ? 1 : 0;
+    *generator_card.demand = std::isfinite(demand_w) && demand_w > 0. ? demand_w : 0.;
+}
+
+MapMachine::GeneratorCardReading MapMachine::generator_reading() const {
+    if (!has_generator_card()) return {};
+    const auto value = [&](const char* name) { return *generator_card.field<const double>(name,"float64"); };
+    return {value("rpm"),value("crank_angle_deg"),value("phase_v"),value("line_v"),value("frequency_hz"),
+            value("output_w"),value("fuel_frac"),*generator_card.field<const uint8_t>("running","uint8") != 0};
+}
+
 void MapMachine::boot_panel_order(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
     if (panel_order.board.empty()) return;
     const auto tool = load_board_row(packaged_file(folder,panel_order.descriptor),panel_order.board);
@@ -7830,6 +7874,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_printer_wifi(paper_wifi,house,folder,"Fabricator switch office printer peer");
     boot_programmer(house,folder);
     boot_panel_order(house,folder);
+    boot_generator_card(house,folder);
     if (rest_route) rest_route->boot(house,folder);
     BlueprintMachine::Endpoint compute_endpoint, matrix_endpoint;
     if (compute) compute->boot(house, folder, compute_endpoint);
@@ -9226,6 +9271,7 @@ void MapMachine::frame(double dt) {
     feed_sheet_motion(std::exchange(sheet_advance,std::nullopt).value_or(dt));
     feed_edit();
     if (panel_order.period) *panel_order.period = std::exchange(fabricator_advance,std::nullopt).value_or(dt);
+    if (generator_card.period) *generator_card.period = dt;
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
     if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
@@ -9242,6 +9288,7 @@ void MapMachine::frame(double dt) {
     receive_edit();
     refresh_socketed_boards(0.);
     if (panel_order.period) *panel_order.period = 0.;
+    if (generator_card.period) *generator_card.period = 0.;
     publish_sheet_motion();
     settle_programmer_target();
     if (const auto* hdr = compute ? compute->hdr() : nullptr; hdr && hdr->failure)

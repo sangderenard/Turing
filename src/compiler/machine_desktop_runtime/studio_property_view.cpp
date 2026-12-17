@@ -5174,12 +5174,16 @@ public:
         } else if (id_=="generator") {
             const std::array<std::string_view,3> modes{"OFF","RUN","AUTO"};
             const auto mode=modes.at(static_cast<std::size_t>(power_.read("gen_mode")));
-            const auto status=power_.generator_failed()?"Engine Sim disconnected":
-                !power_.generator_available()?"Engine Sim product missing":
+            const auto status=!power_.generator_available()?"No Engine Sim generator":
                 power_.read("engine_running")>.5?"Engine running":power_.read("gen_run")>.5?"Starting":"Engine stopped";
             text_at(canvas,42,168,std::string(mode)+" · "+status,3,ink);
             text_at(canvas,42,241,"Battery "+fmt(power_.read("battery_soc")*100.)+"%",2,ink);
-            if (power_.generator_available()) text_at(canvas,42,293,fmt(power_.read("gen_rpm"),0)+" rpm",2,ink);
+            if (power_.generator_available()) {
+                text_at(canvas,42,293,fmt(power_.read("gen_rpm"),0)+" rpm   "+fmt(power_.read("gen_hz"),1)+" Hz",2,ink);
+                text_at(canvas,42,345,fmt(power_.read("gen_v"),0)+" / "+fmt(power_.read("gen_line_v"),0)+" V   "+
+                                      fmt(power_.read("gen_output_w"),0)+" W",2,ink);
+                text_at(canvas,42,397,"Tank "+fmt(power_.read("gen_fuel")*100.)+"%",2,ink);
+            }
             text_at(canvas,42,682,"G  Change start selector    Esc  Close",2,ink);
         } else {
             if (id_=="branch-transfer") {
@@ -11046,7 +11050,7 @@ void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
     auto& power=scene.house_power;
     const auto* control=power.control("generator");
     if (!scene.map_machine || scene.safety_mode() || !scene.generator_pose || !control || !power.generator_available())
-        throw std::runtime_error("Generator verification requires the full house and its Engine Sim product");
+        throw std::runtime_error("Generator verification requires the full house and its Engine Sim card");
     scene.place_for_verification(control->center+control->normal*.55);
     const auto direction=control->normal*-1.;
     const auto& walk=scene.walking();
@@ -11063,21 +11067,21 @@ void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
     bool cranked=false;
     const auto update=[&] {
         scene.step_house_power(1./120.);
-        if (power.generator_failed()) throw std::runtime_error("The Engine Sim worker disconnected");
+        scene.map_machine->idle(1./120.);   // the card runs on the house's own tick
         cranked|=power.read("gen_rpm")>0. && power.read("gen_rpm")<500.;
         SDL_Delay(8);
     };
     const auto started=SDL_GetTicks();
     while (!power.generator_ready() && SDL_GetTicks()-started<21000) update();
-    if (!power.generator_ready()) throw std::runtime_error("Engine Sim did not send its first shaft reading");
+    if (!power.generator_ready()) throw std::runtime_error("The generator card gave no reading");
     const auto ready=SDL_GetTicks();
     while (power.read("source")!=1. && SDL_GetTicks()-ready<26000) update();
-    const auto rpm=power.read("gen_rpm"), torque=power.read("gen_shaft_nm");
-    if (!cranked || power.read("source")!=1. || rpm<3100. || torque<=0. ||
+    const auto rpm=power.read("gen_rpm"), output=power.read("gen_output_w");
+    if (!cranked || power.read("source")!=1. || rpm<3100. || output<=0. ||
         scene.generator_pose->angle==0. || scene.generator_pose->angle!=power.crank_angle()) {
         std::ostringstream failure;
         failure << "Engine Sim did not drive the installed crank and take the transfer load (" << rpm
-                << " rpm, " << torque << " Nm, source " << power.read("source") << ", crank " << cranked << ')';
+                << " rpm, " << output << " W, source " << power.read("source") << ", crank " << cranked << ')';
         throw std::runtime_error(failure.str());
     }
     while (power.read("gen_mode")!=0.) panel.key(SDL_SCANCODE_G);
@@ -11089,7 +11093,7 @@ void verify_generator(Scene& scene, const std::filesystem::path& receipt) {
     std::ofstream report(receipt);
     report << "Cold start, crank pose, shaft load, generator transfer and inverter return passed in the full property.\n"
            << "First Engine Sim reading after " << ready-started << " ms.\n"
-           << "Loaded crank " << rpm << " rpm, alternator torque " << torque << " Nm.\n";
+           << "Loaded crank " << rpm << " rpm, head output " << output << " W.\n";
     if (!report) throw std::runtime_error("Could not write the generator verification receipt");
 }
 
