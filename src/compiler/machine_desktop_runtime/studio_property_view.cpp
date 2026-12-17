@@ -6221,6 +6221,169 @@ private:
     }
 };
 
+// The office bulletin board: every text file in the folder its environment variable names, read when the
+// board is opened and again on R. A file with a NUL byte in it is not text and is not pinned.
+class BulletinPage {
+public:
+    explicit BulletinPage(std::string env) : env_(std::move(env)) { read(); paint(); }
+
+    void key(SDL_Scancode key) {
+        switch (key) {
+        case SDL_SCANCODE_LEFT: select(selected_-1); break;
+        case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_TAB: select(selected_+1); break;
+        case SDL_SCANCODE_UP: scroll(-1); return;
+        case SDL_SCANCODE_DOWN: scroll(1); return;
+        case SDL_SCANCODE_PAGEUP: scroll(-lines_); return;
+        case SDL_SCANCODE_PAGEDOWN: case SDL_SCANCODE_SPACE: scroll(lines_); return;
+        case SDL_SCANCODE_HOME: top_ = 0; break;
+        case SDL_SCANCODE_R: read(); break;
+        default: return;
+        }
+        paint();
+    }
+
+    void scroll(int steps) {
+        if (docs_.empty()) return;
+        const int last = std::max(0,static_cast<int>(docs_[selected_].lines.size())-lines_);
+        top_ = std::clamp(top_+steps,0,last);
+        paint();
+    }
+
+    void click(float mx,float my,int width,int height) {
+        const auto [x,y] = PageSurface::coordinates(mx,my,width,height);
+        if (x >= 40. && x < 300. && y >= top_y && y < top_y+titles_*row_h)
+            select(static_cast<int>((y-top_y)/row_h));
+        paint();
+    }
+
+    void present(int width,int height) { sheet_.present(width,height); }
+
+private:
+    struct Document { std::string name; std::vector<std::string> lines; };
+    static constexpr float top_y = 104.f, row_h = 26.f, line_h = 17.f;
+    static constexpr int titles_ = 21, lines_ = 32, columns_ = 54, title_columns_ = 20;
+    std::string env_, folder_, status_;
+    std::vector<Document> docs_;
+    PageSurface sheet_;
+    int selected_{}, top_{};
+
+    void select(int index) {
+        if (docs_.empty()) return;
+        selected_ = std::clamp(index,0,static_cast<int>(docs_.size())-1);
+        top_ = 0;
+    }
+
+    // The page's bitmap font is ASCII: the common typographic marks become their ASCII forms.
+    static std::string ascii(const std::string& text) {
+        std::string out;
+        for (std::size_t i = 0; i < text.size();) {
+            const auto c = static_cast<unsigned char>(text[i]);
+            if (c < 0x80) {
+                if (c == '\t') out += "    ";
+                else if (c != '\r') out += static_cast<char>(c);
+                ++i;
+                continue;
+            }
+            const int length = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            std::uint32_t point = length == 4 ? c & 7u : length == 3 ? c & 15u : c & 31u;
+            for (int k = 1; k < length && i+k < text.size(); ++k) point = point<<6 | (static_cast<unsigned char>(text[i+k]) & 63u);
+            i += length;
+            switch (point) {
+            case 0x2013: case 0x2014: case 0x2212: out += '-'; break;
+            case 0x2018: case 0x2019: out += '\''; break;
+            case 0x201C: case 0x201D: out += '"'; break;
+            case 0x2026: out += "..."; break;
+            case 0x00A0: out += ' '; break;
+            case 0x00B0: out += " deg"; break;
+            case 0x00D7: out += 'x'; break;
+            case 0x2192: out += "->"; break;
+            default: out += '?';
+            }
+        }
+        return out;
+    }
+
+    static std::vector<std::string> wrap(const std::string& text,int columns) {
+        std::vector<std::string> lines;
+        std::istringstream source(text);
+        for (std::string line; std::getline(source,line);) {
+            const auto indent = std::min(line.find_first_not_of(' '),line.size());
+            const std::string lead(std::min<std::size_t>(indent,12),' ');
+            std::string current;
+            std::istringstream words(line);
+            for (std::string word; words >> word;) {
+                while (static_cast<int>(word.size()) > columns-static_cast<int>(lead.size())) {
+                    if (!current.empty()) lines.push_back(std::exchange(current,{}));
+                    const auto room = columns-lead.size();
+                    lines.push_back(lead+word.substr(0,room));
+                    word.erase(0,room);
+                }
+                if (current.empty()) current = lead+word;
+                else if (static_cast<int>(current.size()+1+word.size()) <= columns) current += ' '+word;
+                else lines.push_back(std::exchange(current,lead+word));
+            }
+            lines.push_back(current);
+        }
+        return lines;
+    }
+
+    void read() {
+        docs_.clear();
+        status_.clear();
+        selected_ = top_ = 0;
+        const auto* folder = std::getenv(env_.c_str());
+        if (!folder || !*folder) { status_ = "Set "+env_+" to a folder of text files to pin them here"; return; }
+        folder_ = folder;
+        try {
+            const auto root = std::filesystem::u8path(folder_);
+            if (!std::filesystem::is_directory(root)) { status_ = env_+" names no folder"; return; }
+            for (const auto& entry : std::filesystem::directory_iterator(root)) {
+                if (!entry.is_regular_file() || entry.file_size() > (std::uintmax_t{4} << 20)) continue;
+                std::ifstream in(entry.path(),std::ios::binary);
+                const std::string text{std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
+                if (!in.eof() && in.fail()) continue;
+                if (text.find('\0') != std::string::npos) continue;
+                const auto name = entry.path().filename().u8string();
+                docs_.push_back({ascii(std::string(name.begin(),name.end())),wrap(ascii(text),columns_)});
+            }
+        } catch (const std::exception& error) {
+            status_ = error.what();
+        }
+        std::ranges::sort(docs_,{},&Document::name);
+        if (docs_.empty() && status_.empty()) status_ = "Nothing pinned: the folder holds no text files";
+    }
+
+    void paint() {
+        auto* canvas = sheet_.canvas();
+        constexpr SDL_Color cork{196,160,112,255}, paper{246,243,232,255}, ink{29,36,39,255},
+                            blue{33,78,88,255}, white{250,248,238,255};
+        color(canvas,cork);
+        SDL_RenderClear(canvas);
+        text_at(canvas,40,26,"BULLETIN BOARD",3,ink);
+        text_at(canvas,40,66,ascii(folder_.empty() ? "$"+env_ : folder_),1.5,ink);
+        const int first = selected_/titles_*titles_;
+        for (int row = first; row < std::min(first+titles_,static_cast<int>(docs_.size())); ++row) {
+            const float y = top_y+row_h*(row-first);
+            const bool chosen = row == selected_;
+            box(canvas,40,y,260,row_h-4,chosen ? blue : paper);
+            auto title = docs_[row].name;
+            if (static_cast<int>(title.size()) > title_columns_) title = title.substr(0,title_columns_-2)+"..";
+            text_at(canvas,48,y+5,title,1.5,chosen ? white : ink);
+        }
+        box(canvas,318,top_y-8,666,lines_*line_h+16,paper);
+        if (docs_.empty()) text_at(canvas,334,top_y+4,status_,1.5,ink);
+        else {
+            const auto& lines = docs_[selected_].lines;
+            for (int k = 0; k < lines_ && top_+k < static_cast<int>(lines.size()); ++k)
+                text_at(canvas,334,top_y+4+line_h*k,lines[top_+k],1.5,ink);
+            text_at(canvas,334,top_y+lines_*line_h+14,std::to_string(top_+1)+"-"+
+                std::to_string(std::min<int>(top_+lines_,lines.size()))+" of "+std::to_string(lines.size()),1.5,ink);
+        }
+        text_at(canvas,40,686,"Left / Right  Document    Up / Down / Wheel  Scroll    R  Reread    Esc  Close",1.5,ink);
+        sheet_.upload();
+    }
+};
+
 class InventoryImages {
 public:
     bool refresh(SDL_Renderer* canvas,const InventoryPart& part) {
@@ -13227,6 +13390,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
     std::unique_ptr<PanelSketchPage> sketchbook;
     std::unique_ptr<CircuitPage> circuit;
     std::unique_ptr<StockPage> stock;
+    std::unique_ptr<BulletinPage> bulletin;
     std::unique_ptr<GeometryGroupsPage> geometry_groups;
     std::unique_ptr<HouseClockPage> house_clock;
     std::unique_ptr<RoomPlanPage> room_plans;
@@ -13336,6 +13500,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (scene.aimed_fabricator_output()) offered|=popup_offer(GamePopup::output);
         const bool office_computer = scene.aimed_office_computer();
         if (scene.aimed_office_tower()) offered|=popup_offer(GamePopup::office_profile);
+        if (scene.aimed_office_bulletin()) offered|=popup_offer(GamePopup::bulletin);
         if (office_computer || scene.aimed_office_catalogue()) offered|=popup_offer(GamePopup::catalogue);
         if (chassis) offered|=popup_offer(GamePopup::rack_stock);
         if (scene.map_machine && scene.map_machine->has_circuit_editor() && scene.aimed_circuit_sketchbook())
@@ -13362,6 +13527,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         case GamePopup::office_profile:
             capture(false);
             house_clock=std::make_unique<HouseClockPage>(scene,true);
+            return;
+        case GamePopup::bulletin:
+            capture(false);
+            bulletin=std::make_unique<BulletinPage>(scene.office_bulletin_env);
             return;
         case GamePopup::clock:
         case GamePopup::geometry:
@@ -13433,7 +13602,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                     return pad && SDL_GetGamepadID(pad)==e.gbutton.which;
                 })) {
                 const bool popup=room_plans || memory_cards || irrigation || house_power || house_clock || geometry_groups ||
-                                 manual || stock || circuit || sketchbook || notebook;
+                                 manual || stock || bulletin || circuit || sketchbook || notebook;
                 const auto key=e.gbutton.button==SDL_GAMEPAD_BUTTON_WEST && captured && !popup ? SDL_SCANCODE_E :
                                e.gbutton.button==SDL_GAMEPAD_BUTTON_EAST && popup ? SDL_SCANCODE_ESCAPE :
                                e.gbutton.button==SDL_GAMEPAD_BUTTON_START && !popup ? SDL_SCANCODE_I :
@@ -13641,6 +13810,22 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 } else if (e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.windowID == id) {
                     const int wheel = int(std::round(e.wheel.y));
                     manual->scroll(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? wheel : -wheel);
+                }
+            }
+            else if (bulletin) {
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.windowID == id) {
+                    if (!e.key.repeat && (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_E)) {
+                        bulletin.reset();
+                        capture(true);
+                    } else bulletin->key(e.key.scancode);
+                } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.windowID == id &&
+                           e.button.button == SDL_BUTTON_LEFT) {
+                    int width{},height{};
+                    SDL_GetWindowSize(window.window,&width,&height);
+                    bulletin->click(e.button.x,e.button.y,width,height);
+                } else if (e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.windowID == id) {
+                    const int wheel = int(std::round(e.wheel.y));
+                    bulletin->scroll(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? 3*wheel : -3*wheel);
                 }
             }
             else if (stock) {
@@ -13999,6 +14184,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (captured && scene.aimed_office_computer()) title = "Marble Studio | E use office computer";
         if (captured && scene.aimed_office_tower()) title = "Marble Studio | E inspect processor and memory";
         else if (captured && scene.aimed_office_catalogue()) title = "Marble Studio | E open parts catalogue";
+        if (captured && scene.aimed_office_bulletin()) title = "Marble Studio | E read the bulletin board";
         if (captured && scene.aimed_stock_rack()) title = "Marble Studio | E load rack stock";
         if (captured && scene.aimed_game_io()) title="Marble Studio | Game I/O · E open memory cards";
         if (captured && scene.aimed_game_receiver()) title="Marble Studio | Game I/O · E swap Resident and Player receivers";
@@ -14136,6 +14322,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         else if (geometry_groups) geometry_groups->present(width,height);
         else if (manual) manual->present(width,height,&worker);
         else if (stock) stock->present(width,height);
+        else if (bulletin) bulletin->present(width,height);
         else if (scene.map_machine && !scene.map_machine->inventory_slots().empty()) {
             if (!hotbar) hotbar.emplace();
             hotbar->present(scene,width,height,wall_hint,&worker);

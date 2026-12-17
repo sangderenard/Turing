@@ -1490,6 +1490,8 @@ void main() {""")
             add("timing_crystal", *(quoted(crystal[key]) for key in ("board", "reference", "frequency")))
         if tower := data.get("office_tower"):
             add("office_tower",*tower)
+        if bulletin := data.get("office_bulletin"):
+            add("office_bulletin",quoted(bulletin["folder_env"]),*bulletin["face"])
         if office := data.get("office_stock"):
             add("office_stock",indexes[office["mail"]],*office["position"])
             if computer := office.get("computer"):

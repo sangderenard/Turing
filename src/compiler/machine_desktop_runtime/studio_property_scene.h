@@ -741,6 +741,10 @@ struct Scene {
     bool aimed_office_computer() const;
     bool aimed_office_tower() const;
     std::optional<Vec> office_tower;
+    // The office bulletin board's face and the environment variable naming its folder of documents.
+    bool aimed_office_bulletin() const;
+    std::optional<Vec> office_bulletin;
+    std::string office_bulletin_env;
     struct TimingCrystal { std::string board, reference, frequency; };
     std::vector<TimingCrystal> timing_crystals;
     std::optional<std::size_t> aimed_stock_rack() const;

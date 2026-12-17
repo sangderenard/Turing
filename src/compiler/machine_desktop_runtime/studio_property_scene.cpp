@@ -692,6 +692,10 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         else if (key == "office_tower") {
             if (!(row >> office_tower.emplace())) throw std::runtime_error("Invalid office CPU tower placement");
         }
+        else if (key == "office_bulletin") {
+            if (!(row >> std::quoted(office_bulletin_env) >> office_bulletin.emplace()) || office_bulletin_env.empty())
+                throw std::runtime_error("Invalid office bulletin board");
+        }
         else if (key == "office_computer") {
             if (!office_stock || !(row >> office_stock->computer.emplace()))
                 throw std::runtime_error("The office computer has no stock catalogue");
@@ -2767,6 +2771,10 @@ bool Scene::aimed_circuit_sketchbook() const {
 bool Scene::aimed_office_catalogue() const {
     return office_stock && map_machine && map_machine->has_office_stock() &&
         aimed_workbench_surface(walking(),heading(),office_stock->catalogue,.11);
+}
+
+bool Scene::aimed_office_bulletin() const {
+    return aimed_workbench_surface(walking(),heading(),office_bulletin,.62);
 }
 
 bool Scene::aimed_office_tower() const {
