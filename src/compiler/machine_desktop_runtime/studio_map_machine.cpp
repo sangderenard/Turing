@@ -9412,19 +9412,16 @@ void MapMachine::wire_antenna_transmitter() {
     const auto table=add_table(canvas,antenna_board+"/transmitter");
     const auto row=table<0?-1:nodus_headless_bind_plugin_tool(canvas,table,sdl_transmitter_tool);
     if (row<0) throw std::runtime_error("Cannot mount the Antenna transmitter");
-    const auto rack=video_compute_.canvas;
-    const auto rack_outer=nodus_headless_canvas_port_count(rack);
-    const auto rack_inner=nodus_headless_declare_canvas_port(rack,"antenna_video",GP_CANVAS_PORT_OUT,1);
-    const auto walk_outer=nodus_headless_canvas_port_count(canvas);
-    const auto walk_inner=nodus_headless_declare_canvas_port(canvas,"antenna_video",GP_CANVAS_PORT_IN,1);
+    // One wire from the mixer's window output to the transmitter; Nodus builds the boundary ports through the
+    // canvases' common ancestor.
+    const NodusHeadlessFifoConfig video{static_cast<std::int32_t>(sizeof(VideoFrame)),2,2,-1,2,0,0};
+    char error[256]{};
+    if (nodus_headless_connect_across(video_compute_.canvas,video_mixer_.holder,
+            board_port(video_mixer_.row,video_matrix_->output_contact(VideoMatrix::shell_sink)),
+            canvas,table,board_port(row,0),"antenna_video",&video,error,sizeof(error))<0)
+        throw std::runtime_error(std::string("Cannot wire the mixer to the Antenna transmitter: ")+error);
     const auto sdl_out=nodus_headless_declare_canvas_port(canvas,"sdl_video",GP_CANVAS_PORT_OUT,1);
-    if (rack_inner<0 || walk_inner<0 || sdl_out<0) throw std::runtime_error("Cannot expose the Antenna video wire");
-    slime_wire(rack,{video_mixer_.holder,board_port(video_mixer_.row,video_matrix_->output_contact(VideoMatrix::shell_sink)),
-        nodus_headless_canvas_root_module(rack),rack_inner},sizeof(VideoFrame),true,2);
-    slime_wire(house_canvas,{video_compute_.holder,board_port(video_compute_.row,rack_outer),
-        walk_endpoint.holder,board_port(walk_endpoint.row,walk_outer)},sizeof(VideoFrame),true,2);
-    slime_wire(canvas,{nodus_headless_canvas_root_module(canvas),walk_inner,table,board_port(row,0)},
-               sizeof(VideoFrame),true,2);
+    if (sdl_out<0) throw std::runtime_error("Cannot expose the Antenna's SDL video port");
     slime_wire(canvas,{table,board_port(row,1),nodus_headless_canvas_root_module(canvas),sdl_out},
                sizeof(VideoFrame),true,2);
     video_matrix_->route_window(canvas,"sdl_video");
