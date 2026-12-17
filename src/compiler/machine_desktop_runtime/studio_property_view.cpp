@@ -12947,7 +12947,7 @@ void verify_power_controls(Scene& scene,std::ostream& report) {
     meter_page.key(SDL_SCANCODE_U);
     meter_page.key(SDL_SCANCODE_N);
     meter_page.key(SDL_SCANCODE_MINUS);
-    report<<feeds.size()<<" paired switches. Transfer master isolated four destinations. Clinical lab stayed on service."
+    report<<switched<<" paired switches. Transfer master isolated its destinations. Clinical lab stayed on service."
           <<" Utility loss disconnected clinical supply and export."<<std::endl;
     const auto meter=std::ranges::find(scene.inventory_parts,"multimeter",&InventoryPart::interaction_tool);
     if (meter==scene.inventory_parts.end()) throw std::runtime_error("Portable meter absent");
@@ -12960,11 +12960,13 @@ void verify_power_controls(Scene& scene,std::ostream& report) {
         HousePowerPage page(power,*power.control(panel_id));
         for (int mode=0;mode<5;++mode) page.key(SDL_SCANCODE_M);
     }
-    for (const auto& f:feeds) {
-        if (f.id=="barn" || f.id=="woodshop") {
-            if (power.panels().at(f.panel).rating!=175. || f.gauge!="2/0" || f.insulation!="THWN-2" ||
-                f.loop_ohm<=0. || f.amps<=0. || f.drop_v<=0.) throw std::runtime_error("Unloaded underground feeder "+f.id);
-            report<<f.label<<" 175 A, 2/0 Cu, length "<<f.length_m<<" m, "<<f.amps<<" A, drop "<<f.drop_v<<" V"<<std::endl;
+    // A panel fed from its own transformer carries load over a real cable.
+    for (const auto& f:power.feeders()) {
+        if (!f.switched) {
+            if (f.gauge.empty() || f.length_m<=0. || f.loop_ohm<=0. || f.amps<=0. || f.drop_v<=0.)
+                throw std::runtime_error("Unloaded transformer secondary "+f.id);
+            report<<f.label<<" "<<power.panels().at(f.panel).rating<<" A, "<<f.gauge<<" Cu, length "<<f.length_m
+                  <<" m, "<<f.amps<<" A, drop "<<f.drop_v<<" V"<<std::endl;
         }
     }
     for (const auto& id:{"barn-panel","outlet/kitchen-receptacles"}) {

@@ -66,7 +66,8 @@ void HousePower::record(std::string_view key,std::istream& row) {
             std::ranges::find(feeders_,panel,&Feeder::panel)!=feeders_.end() ||
             std::ranges::find(feeders_,id,&Feeder::id)!=feeders_.end())
             throw std::runtime_error("Invalid generator room feeder "+id);
-        feeders_.push_back({id,label,panel,panel.empty()?Supply::off:feed=="transfer"?Supply::battery:Supply::utility,loop});
+        feeders_.push_back({id,label,panel,panel.empty()?Supply::off:feed=="transfer"?Supply::battery:Supply::utility,
+                            feed!="service",loop});
         auto& f=feeders_.back();
         f.switched=feed!="service";
         row>>std::quoted(f.gauge)>>std::quoted(f.insulation)>>f.length_m;
