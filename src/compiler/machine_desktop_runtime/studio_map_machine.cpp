@@ -4,6 +4,7 @@
 #include "studio_view_rack.h"
 #include "studio_direct_wire.h"
 #include "machines/board_timing_card.h"
+#include "machines/tone_sample_clock.h"
 #include "machines/game_io_rows.h"
 
 #include "canvas_row_tool.h"
@@ -3989,6 +3990,8 @@ struct MapMachine::RoomTiming {
     }
     std::map<std::string,BoardClock,std::less<>> board_clocks;
     double game_seconds{};
+    std::mutex advance_mutex;
+    std::map<int64_t,double> advances;   // verification's clock moves, by place (-1: game time), for the next tick
     std::array<std::string,2> desk_boards;
     std::array<double,2> desk_periods{};
     std::string desk_room_name;
@@ -4031,6 +4034,13 @@ struct MapMachine::RoomTiming {
         }
         game_seconds+=elapsed;
         for (std::size_t room=0;room<seconds.size();++room) seconds[room]+=elapsed*rate(room);
+        {
+            std::lock_guard lock(advance_mutex);
+            for (const auto& [room,moved]:std::exchange(advances,{})) {
+                if (room<0) game_seconds+=moved;
+                else if (std::size_t(room)<seconds.size()) seconds[std::size_t(room)]+=moved;
+            }
+        }
         const auto& ports=*context.row_ports;
         if (ports.can_publish(ports.host,1,1))
             slime_send(context,RoomClockSample{seconds[destination],double(context.tick_id)});
@@ -5756,7 +5766,7 @@ std::string MapMachine::await_server_for_verification(const std::function<void(R
 // Verification advances the Fabricator's job clock by dt: the period is its input for the house's next frame tick.
 void MapMachine::step_fabricator_for_verification(double dt) {
     if (!panel_order.period) throw std::runtime_error("The placed Fabricator has no job clock");
-    fabricator_advance = dt;
+    advance_room_clock(std::string_view(panel_order.board).substr(0,panel_order.board.rfind('/')),dt);
     frame(1./120.);
 }
 
@@ -7010,17 +7020,32 @@ void MapMachine::boot_tones(NodusHeadlessGraph* house, const std::filesystem::pa
         tone.silence = nodus_tensor_create(NODUS_DTYPE_F64,1,&table.frame);
         if (!tone.silence || nodus_tensor_zero(tone.silence,0,0) < 0)
             throw std::runtime_error("Cannot reserve unpatched tone-generator input");
+        // The tone's sample clock: a crystal beside it on the rack, clocked by its room's clock, sends a silent block
+        // to every input each block period; nothing outside the house paces the tone.
+        const auto clock_id="nodus.studio.tone_clock."+owner;
+        const auto outputs=int(table.inputs.size());
+        if (!tool_registry_global().register_tool({clock_id,clock_id,ToolCaps::None,{},
+                [clock_id,period=tone.period,block=tone.silence,outputs] {
+            return ToolRegistry::Factory::result_type(
+                studio::machines::make_tone_sample_clock(clock_id,period,block,outputs),[](ITool* tool){delete tool;});
+        }})) throw std::runtime_error(tone.board+": cannot register its sample clock");
+        tone_tools.push_back(clock_id);
+        const auto crystal=add_table(canvas,tone.board+" sample clock");
+        if (crystal<0 || nodus_headless_bind_plugin_tool(canvas,crystal,clock_id.c_str())<0)
+            throw std::runtime_error(tone.board+": cannot fit its sample clock");
         const NodusHeadlessFifoConfig fifo{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+        int pin=1;
         for (const auto& [socket, field] : table.inputs) {
-            const auto& name = tone.inputs.emplace_back(owner + "/" + socket);
-            const auto contact = nodus::machine::machine_contact(table,socket);
-            if (!nodus_headless_declare_input_port_ex(canvas,name.c_str(),tone.table,contact,&fifo))
-                throw std::runtime_error("Cannot connect " + name);
+            const GP_CanvasEdgeDesc wire{crystal,board_port(0,pin++),tone.table,nodus::machine::machine_contact(table,socket)};
+            const auto edge=nodus_headless_add_edge(canvas,&wire,0);
+            if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifo))
+                throw std::runtime_error("Cannot clock " + owner + "/" + socket);
         }
+        subscribe_room_clock(tone.board+"/sample_clock",canvas,crystal);
     }
 }
 
-void MapMachine::feed_tones(double dt) {
+void MapMachine::feed_tones() {
     for (auto& [owner, tone] : tones) {
         if (!tone_powered(owner)) continue;
         if (house_power_) {
@@ -7030,20 +7055,6 @@ void MapMachine::feed_tones(double dt) {
                 *inlet=house_power_->rack_volts(owner).value_or(house_power_->volts_in(room));
             if (const auto* supply=house_power_->transformer_for(room))
                 if (auto* inlet=tone.scalar("analog_supply_v")) *inlet=supply->secondary_v;
-        }
-        tone.elapsed += dt;
-        while (tone.elapsed >= tone.period) {
-            for (; tone.next_input < tone.inputs.size(); ++tone.next_input) {
-                const auto& port = tone.inputs[tone.next_input];
-                NodusHeadlessPublishResult publication{};
-                if (!nodus_headless_push_token_ex(tone.graph,port.c_str(),&tone.silence,sizeof(tone.silence),&publication))
-                    throw std::runtime_error("Cannot clock " + port);
-                if (!publication.accepted) break;
-            }
-            // A full FIFO holds this sample and any unserved pins until the next tick.
-            if (tone.next_input != tone.inputs.size()) break;
-            tone.next_input = 0;
-            tone.elapsed -= tone.period;
         }
     }
 }
@@ -7113,23 +7124,8 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         board.power.field_bytes=power_field_bytes(graph,board.table,board.design.class_text);
         // Every board with a time step has its own timing card, its first row; its room's clock is wired to it when
         // the house clock boots (boot_room_timing).
-        if (identity!=edit_clearance_board && !board.field("dt").empty()) {
-            if (!room_timing_) throw std::runtime_error(identity+": its timing card needs the house clock");
-            auto& clock=room_timing_->board_clocks[identity];
-            clock.graph=graph;
-            clock.table=board.table;
-            const auto owner_name=std::string_view(identity).substr(0,identity.rfind('/'));
-            const auto rack_room=house_power_?house_power_->rack_room(owner_name):std::string_view{};
-            clock.room=place(std::string(rack_room.empty()?power_room(owner_name):rack_room));
-            room_timing_->load_card_law(folder);
-            const auto id="nodus.studio.board_timing."+identity;
-            if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},[id,layout=room_timing_->card_layout()] {
-                return ToolRegistry::Factory::result_type(studio::machines::make_board_timing_card(id,layout),
-                    [](ITool* tool){delete tool;});
-            }})) throw std::runtime_error(identity+": cannot register its timing card");
-            room_timing_->registered.push_back(id);
-            board.timing_card=id;
-        }
+        if (identity!=edit_clearance_board && !board.field("dt").empty())
+            board.timing_card=fit_timing_card(identity,graph,board.table,folder,"dt");
         if (!board.timing_card.empty() || !board.work_gate.empty()) {
             std::vector<std::string> gates;
             for (const auto* gate:{&board.timing_card,&board.work_gate}) if (!gate->empty()) gates.push_back(*gate);
@@ -7140,6 +7136,46 @@ void MapMachine::boot_socketed_boards(NodusHeadlessGraph* house,const std::files
         for (const auto* field : {"dt","level","mode","reset","output_v"})
             if (board.field(field).empty()) throw std::runtime_error(identity + ": missing board field " + field);
     }
+}
+
+void MapMachine::subscribe_room_clock(const std::string& identity,NodusHeadlessGraph* graph,int table) {
+    if (!room_timing_) throw std::runtime_error(identity+": it needs the house clock");
+    auto& clock=room_timing_->board_clocks[identity];
+    clock.graph=graph;
+    clock.table=table;
+    const auto owner_name=std::string_view(identity).substr(0,identity.rfind('/'));
+    const auto rack_room=house_power_?house_power_->rack_room(owner_name):std::string_view{};
+    clock.room=place(std::string(rack_room.empty()?power_room(owner_name):rack_room));
+}
+
+std::string MapMachine::fit_timing_card(const std::string& identity,NodusHeadlessGraph* graph,int table,
+                                        const std::filesystem::path& folder,const char* step_field) {
+    subscribe_room_clock(identity,graph,table);
+    room_timing_->load_card_law(folder);
+    const auto id="nodus.studio.board_timing."+identity;
+    if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},
+            [id,layout=room_timing_->card_layout(),field=std::string(step_field)] {
+        return ToolRegistry::Factory::result_type(studio::machines::make_board_timing_card(id,layout,field),
+            [](ITool* tool){delete tool;});
+    }})) throw std::runtime_error(identity+": cannot register its timing card");
+    room_timing_->registered.push_back(id);
+    return id;
+}
+
+void MapMachine::card_ahead_of_chip(const std::string& identity,NodusHeadlessGraph* graph,int table,
+                                    const std::string& chip,const std::filesystem::path& folder,const char* step_field) {
+    const auto card=fit_timing_card(identity,graph,table,folder,step_field);
+    const GP_CanvasModuleRowDesc rows[]{{1,0,0,1,card.c_str()},{1,0,0,1,chip.c_str()}};
+    if (!nodus_headless_set_module_rows(graph,table,rows,2))
+        throw std::runtime_error(identity+": cannot fit its timing card ahead of its chip");
+}
+
+void MapMachine::advance_room_clock(std::string_view owner,double seconds) {
+    if (!room_timing_ || !(seconds>0.)) return;
+    const auto rack_room=house_power_?house_power_->rack_room(owner):std::string_view{};
+    const auto room=place(std::string(rack_room.empty()?power_room(owner):rack_room));
+    std::lock_guard lock(room_timing_->advance_mutex);
+    room_timing_->advances[room]+=seconds;
 }
 
 void MapMachine::refresh_socketed_boards() {
@@ -7643,6 +7679,7 @@ void MapMachine::boot_generator_card(NodusHeadlessGraph* house, const std::files
         !nodus_headless_set_module_class(generator_card.graph,generator_card.table,schema.c_str()) ||
         nodus_headless_bind_plugin_tool(generator_card.graph,generator_card.table,tool.c_str()) < 0)
         throw std::runtime_error("Cannot boot the generator panel card");
+    card_ahead_of_chip(generator_card.board,generator_card.graph,generator_card.table,tool,folder,"period_s");
     generator_card.period = generator_card.field<double>("period_s","float64");
     generator_card.start = generator_card.field<uint8_t>("start","uint8");
     generator_card.demand = generator_card.field<double>("demand_w","float64");
@@ -7671,6 +7708,8 @@ void MapMachine::boot_panel_order(NodusHeadlessGraph* house, const std::filesyst
     if (panel_order.table < 0 || !nodus_headless_set_module_class(panel_order.graph,panel_order.table,schema.c_str()) ||
         nodus_headless_bind_plugin_tool(panel_order.graph,panel_order.table,tool.c_str()) < 0)
         throw std::runtime_error("Cannot boot the placed Fabricator Server panel order card");
+    if (nodus_headless_module_object_field(panel_order.graph,panel_order.table,"period_s",nullptr,nullptr))
+        card_ahead_of_chip(panel_order.board,panel_order.graph,panel_order.table,tool,folder,"period_s");
     panel_order.power.field_bytes=power_field_bytes(panel_order.graph,panel_order.table,schema);
     const auto copy = [&](const char* name, std::string_view text) {
         auto field = panel_order.field(name);
@@ -7731,6 +7770,7 @@ void MapMachine::boot_sheet_motion(NodusHeadlessGraph* house, const std::filesys
         if (card.table < 0 || !nodus_headless_set_module_class(card.graph,card.table,table_class.c_str()) ||
             nodus_headless_bind_plugin_tool(card.graph,card.table,card.tool.c_str()) < 0)
             throw std::runtime_error("Cannot boot the placed sheet motion card " + board);
+        card_ahead_of_chip(board,card.graph,card.table,card.tool,folder,"period_s");
         card.power.field_bytes=power_field_bytes(card.graph,card.table,table_class);
         if (card.jobs.empty() || (!card.source.empty() &&
             (card.source == board || !sheet_motion.contains(card.source))))
@@ -8041,10 +8081,9 @@ void MapMachine::prepare_print(std::string_view source,std::string_view key,
     });
 }
 
-void MapMachine::feed_sheet_motion(double dt) {
+void MapMachine::feed_sheet_motion() {
     for (const auto& [_,card] : sheet_motion) {
         if (card.table < 0) continue;
-        card.field<double>("period_s","float64")[0] = dt;
         if (!card.source.empty()) {
             const auto& cutter = sheet_motion.at(card.source);
             card.field<double>("available","float64")[0] = cutter.count("completed",cutter.slot("cover"));
@@ -8053,8 +8092,6 @@ void MapMachine::feed_sheet_motion(double dt) {
 }
 
 void MapMachine::publish_sheet_motion() {
-    for (const auto& [_,card] : sheet_motion)
-        if (card.table >= 0) card.field<double>("period_s","float64")[0] = 0.;
     if (sheet_outputs.empty()) return;
     auto released = inventory_field("output_released",inventory_items);
     for (const auto& [index,output] : sheet_outputs) {
@@ -8071,7 +8108,7 @@ bool MapMachine::sheet_control(std::string_view owner, std::string_view pin, std
         feedback = "Load a mesh from the Fabricator terminal";
         return true;
     }
-    feed_sheet_motion(0.);
+    feed_sheet_motion();
     auto& button = card->field<uint8_t>(std::string(pin).c_str(),"uint8")[0];
     if (button) {
         feedback = "Waiting for the motion card";
@@ -8122,7 +8159,14 @@ std::optional<MapMachine::SheetStatus> MapMachine::sheet_status(std::string_view
 
 // Verification advances the sheet motion cards by dt: their elapsed time is their input for the house's next frame tick.
 void MapMachine::step_sheet_for_verification(double dt) {
-    sheet_advance = dt;
+    // Every sheet motion card's room clock moves on by dt (once per room the cards share).
+    std::set<std::string> rooms;
+    for (const auto& [board,_]:sheet_motion) {
+        const std::string_view owner=std::string_view(board).substr(0,board.rfind('/'));
+        const auto rack_room=house_power_?house_power_->rack_room(owner):std::string_view{};
+        if (rooms.insert(std::string(rack_room.empty()?power_room(owner):rack_room)).second)
+            advance_room_clock(owner,dt);
+    }
     frame(1./120.);
 }
 
@@ -9940,12 +9984,10 @@ void MapMachine::frame(double dt) {
     feed_slime(dt);
     refresh_socketed_boards();
     feed_curtain_cards(dt);
-    feed_tones(dt);
-    feed_sheet_motion(std::exchange(sheet_advance,std::nullopt).value_or(dt));
+    feed_tones();
+    feed_sheet_motion();
     feed_edit();
     feed_avatar(dt);
-    if (panel_order.period) *panel_order.period = std::exchange(fabricator_advance,std::nullopt).value_or(dt);
-    if (generator_card.period) *generator_card.period = dt;
     if (auto* light = compute ? compute->light() : nullptr) light->simulation_dt = dt;
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->simulation_dt = dt;
     if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
@@ -9962,8 +10004,6 @@ void MapMachine::frame(double dt) {
     receive_curtain_cards();
     receive_edit();
     receive_avatar();
-    if (panel_order.period) *panel_order.period = 0.;
-    if (generator_card.period) *generator_card.period = 0.;
     publish_sheet_motion();
     settle_programmer_target();
     if (const auto* hdr = compute ? compute->hdr() : nullptr; hdr && hdr->failure)

@@ -509,12 +509,10 @@ private:
     struct ToneGenerator {
         std::string board, product;
         std::map<std::string, ToneControl> controls;
-        std::vector<std::string> inputs;
         NodusHeadlessGraph* graph{};
         int table{-1};
         std::uint64_t silence{};
-        std::size_t next_input{};
-        double period{}, elapsed{}, rate{};
+        double period{}, rate{};
         CardPowerMetrics power;
         double* scalar(const std::string& field) const;
         bool request_mode(int mode) const;
@@ -561,7 +559,7 @@ private:
     bool learning_batch(const std::string& response);
     void request_learning_batch(bool first);
     void boot_tones(NodusHeadlessGraph* house, const std::filesystem::path& folder);
-    void feed_tones(double dt);
+    void feed_tones();
     std::map<std::string, ToneGenerator> tones;
     std::vector<std::string> tone_tools;
 
@@ -587,6 +585,17 @@ private:
     void boot_socketed_boards(NodusHeadlessGraph* house,const std::filesystem::path& folder,
                               const BlueprintMachine::Endpoint& desk,std::string_view desk_owner);
     void refresh_socketed_boards();
+    // Fits a timing card ahead of a board's chip: registers its row, fed by the clock of the owner's room, and returns
+    // the row's tool id. step_field is the field it writes on a granted turn.
+    std::string fit_timing_card(const std::string& identity,NodusHeadlessGraph* graph,int table,
+                                const std::filesystem::path& folder,const char* step_field);
+    // Puts a table's first row on the house clock: its pin 0 is wired from the clock of the owner's room.
+    void subscribe_room_clock(const std::string& identity,NodusHeadlessGraph* graph,int table);
+    // A card table with one plugin chip: the timing card, then the chip.
+    void card_ahead_of_chip(const std::string& identity,NodusHeadlessGraph* graph,int table,const std::string& chip,
+                            const std::filesystem::path& folder,const char* step_field);
+    // Verification moves a room's clock on by `seconds` at the house clock's next tick, ahead of the room's rate.
+    void advance_room_clock(std::string_view owner,double seconds);
 
     struct SheetMotion {
         struct Job {
@@ -633,7 +642,7 @@ private:
     void receive_printer_wifi(PrinterWifi& wifi);
     bool printer_wifi_associated(PrinterWifi& wifi);
     bool custom_print_ready{};
-    void feed_sheet_motion(double dt);
+    void feed_sheet_motion();
     void publish_sheet_motion();
     const SheetMotion* sheet_card(std::string_view owner) const;
     std::map<std::string, SheetMotion> sheet_motion;
@@ -739,7 +748,7 @@ private:
     std::shared_ptr<BlueprintMachine> blueprint_machine;
     bool blueprint_received{};
     // Verification-only advances, taken as inputs by the house's next frame tick.
-    std::optional<double> sheet_advance, fabricator_advance;
+
     void receive_blueprint();
     void seed_occupants();
     std::string blueprint_map;

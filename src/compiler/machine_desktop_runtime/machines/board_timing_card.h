@@ -1,8 +1,8 @@
 #pragma once
 // A board's timing card: the first row of the board's table, ahead of its chip. Built in the machine target: it reads
-// only its pin (its room's clock) and its own table (the board's "dt"), and runs its compiled card law on its own
-// fields. On a turn its gate grants, it writes the clock's seconds since the board last ran into "dt" and lets the
-// chip run; any other turn skips the board.
+// only its pin (its room's clock) and its own table (the board's time step field), and runs its compiled card law on
+// its own fields. On a turn its gate grants, it writes the clock's seconds since the board last ran into the step
+// field ("dt" on a socketed board, "period_s" on a panel card) and lets the chip run; any other turn skips the board.
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -22,5 +22,5 @@ struct TimingCardLayout {
 };
 // A clock reading on the card's pin: the seconds of the board's room clock, and the turn it was offered on.
 struct ClockSample { double seconds{}, opportunity{}; };
-ITool* make_board_timing_card(std::string id, TimingCardLayout layout);
+ITool* make_board_timing_card(std::string id, TimingCardLayout layout, std::string step_field = "dt");
 }

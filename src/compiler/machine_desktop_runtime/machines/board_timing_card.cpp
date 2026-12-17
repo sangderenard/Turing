@@ -10,8 +10,8 @@ namespace studio::machines {
 namespace {
 class BoardTimingCard final : public ITool {
 public:
-    BoardTimingCard(std::string id, TimingCardLayout layout)
-        : id_(std::move(id)), layout_(std::move(layout)), fields_(layout_.initial) {
+    BoardTimingCard(std::string id, TimingCardLayout layout, std::string step_field)
+        : id_(std::move(id)), step_field_(std::move(step_field)), layout_(std::move(layout)), fields_(layout_.initial) {
         buffers_.reserve(layout_.buffer_slot.size());
         for (const int slot : layout_.buffer_slot) buffers_.push_back(&fields_.at(static_cast<std::size_t>(slot)));
     }
@@ -51,21 +51,21 @@ public:
         const auto& table = *context.object;
         std::uint64_t count{};
         const char* storage{};
-        auto* dt = static_cast<double*>(table.field(table.host, "dt", &count, &storage));
+        auto* dt = static_cast<double*>(table.field(table.host, step_field_.c_str(), &count, &storage));
         if (!dt || !storage || std::string_view(storage) != "float64") return;
         std::fill(dt, dt + count, step);
         context.flow_taken = false;
     }
 private:
     double& field(int slot) { return fields_.at(static_cast<std::size_t>(slot)); }
-    std::string id_;
+    std::string id_, step_field_;
     TimingCardLayout layout_;
     std::vector<double> fields_;
     std::vector<void*> buffers_;
 };
 }  // namespace
 
-ITool* make_board_timing_card(std::string id, TimingCardLayout layout) {
-    return new BoardTimingCard(std::move(id), std::move(layout));
+ITool* make_board_timing_card(std::string id, TimingCardLayout layout, std::string step_field) {
+    return new BoardTimingCard(std::move(id), std::move(layout), std::move(step_field));
 }
 }
