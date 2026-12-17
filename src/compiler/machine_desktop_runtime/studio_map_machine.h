@@ -790,14 +790,22 @@ private:
     // orders in and its state out on the house canvas's ports.
     void boot_house_power(NodusHeadlessGraph* house);
     // The estate plant: its control panel's card (a timing card, its coupling row, Engine Sim's C18 chip) on the house
-    // canvas, its coupling wired to the backbone at its pad-mount. Its dispatch arrives on the house canvas's
-    // plant_dispatch port and its reading leaves on plant_state.
+    // canvas, its coupling wired to the backbone at its pad-mount and to the energy controller, which dispatches it.
     struct Plant {
         std::string board, schema, descriptor, room, transformer;
         double rated_w{}, rated_hz{60.}, rated_phase_v{};
         int table{-1};
     } plant_;
     void boot_plant(NodusHeadlessGraph* house, const std::filesystem::path& folder);
+    // The estate energy controller: its strategy card (a timing card, its link row, the strategy chip) on the house
+    // canvas, reading the backbone's meter and the plant, dispatching the plant and commanding the recloser. Prices and
+    // resupplies arrive on the house canvas's energy_prices and fuel_resupply ports; its reading leaves on energy_state.
+    struct EnergyController {
+        std::string board, schema, descriptor, room;
+        double terms[6]{}, plant_kw{}, day_tank_l{};
+        int table{-1};
+    } energy_;
+    void boot_energy_controller(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     void boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& map,
                           const std::filesystem::path& folder);
     void boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk);

@@ -1204,6 +1204,20 @@ void main() {""")
             add("map_plant", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths),
                 quoted(plant["room"]), quoted(plant["transformer"]), float(plant["rated_w"]),
                 float(plant["rated_hz"]), float(plant["rated_phase_v"]))
+        if (controller := data.get("energy_controller")) and controller.get("card"):
+            # the energy controller's strategy card, the contract it starts from, and the plant it dispatches
+            card, terms = controller["card"], controller["contract"]
+            paths = [Path(card[key]) for key in ("class", "descriptor")]
+            for path in paths:
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid energy strategy package path {path}")
+                target = out / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(manifest.parent / path, target)
+            add("map_energy_controller", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths),
+                quoted(controller["room"]), *(float(terms[key]) for key in (
+                    "service_rate", "fuel_price", "offer_rate", "offer_kw", "refill_l", "registered_l_per_kwh")),
+                float(controller["plant_kw"]), float(controller["day_tank_l"]))
         if order := data.get("fabricator_panel_order"):
             paths = [Path(order[key]) for key in ("class", "descriptor", "manifest")]
             for path in paths:

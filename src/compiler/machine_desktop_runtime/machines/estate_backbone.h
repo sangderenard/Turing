@@ -27,6 +27,11 @@ struct BoundaryNorton {
 struct BoundaryVolts {
     double re[3]{}, im[3]{};
 };
+// The backbone's revenue metering, from each solve: what the city delivers into the estate at the service point, what
+// the boundaries' loads take (their admittances) and what their sources give (their currents), watts and vars.
+struct BackboneMeter {
+    double service_w{}, service_var{}, load_w{}, load_var{}, generation_w{}, generation_var{};
+};
 
 struct BackbonePort {
     std::string name, boundary;
@@ -55,6 +60,7 @@ bool read_backbone_package(const std::string& path, BackbonePackage& package, st
 ITool* make_city_service(std::string id, double line_kv, double short_circuit_mva, double x_over_r);
 
 // Pins: one Norton input per boundary that has one (every boundary but the recloser), then the recloser's command
-// (a double, nonzero closed), then one volts output per boundary, in boundaries() order.
+// (a double, nonzero closed), then one volts output per boundary, in boundaries() order, then the meter
+// (BackboneMeter).
 ITool* make_estate_backbone(std::string id, BackbonePackage package);
 }

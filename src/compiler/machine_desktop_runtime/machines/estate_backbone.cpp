@@ -103,7 +103,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return int32_t(inputs_.size() + 1 + order_.size()); }
+    int32_t row_port_count() const override { return int32_t(inputs_.size() + 1 + order_.size() + 1); }
     ToolRowPort row_port(int32_t pin) const override {
         const auto in_count = int32_t(inputs_.size());
         if (pin < in_count) {
@@ -115,6 +115,8 @@ public:
             return {ToolPortKind::Argument, 0.f, float(in_count + 1) / float(in_count + 2), "recloser",
                     std::uint32_t(sizeof(double))};
         const auto out = std::size_t(pin - in_count - 1);
+        if (out == order_.size())
+            return {ToolPortKind::Return, 1.f, 1.f, "meter", std::uint32_t(sizeof(BackboneMeter))};
         names_[std::size_t(pin)] = "volts " + order_[out];
         return {ToolPortKind::Return, 1.f, float(out + 1) / float(order_.size() + 1), names_[std::size_t(pin)].c_str(),
                 std::uint32_t(sizeof(BoundaryVolts))};
@@ -144,6 +146,11 @@ public:
             if (sent_[out] || !ports.can_publish(ports.host, pin, 1)) continue;
             ports.publish(ports.host, pin, &volts_[out], sizeof(BoundaryVolts));
             sent_[out] = true;
+        }
+        const auto meter_pin = in_count + 1 + int32_t(order_.size());
+        if (!metered_ && ports.can_publish(ports.host, meter_pin, 1)) {
+            ports.publish(ports.host, meter_pin, &meter_, sizeof(meter_));
+            metered_ = true;
         }
     }
 private:
@@ -199,6 +206,30 @@ private:
             volts_[out].im[phase] = rhs[n + k] / port.scale;
         }
         sent_.assign(order_.size(), false);
+        // What each boundary takes from the backbone: S = V conj(Y V - I) per phase, its load |V|^2 conj(Y) and its
+        // source V conj(I). The city's is what it delivers into the estate, with the sign turned.
+        meter_ = {};
+        for (std::size_t slot = 0; slot < inputs_.size(); ++slot) {
+            if (!have_[slot]) continue;
+            const auto out = std::size_t(std::ranges::find(order_, inputs_[slot]) - order_.begin());
+            const auto& norton = held_[slot];
+            for (int phase = 0; phase < 3; ++phase) {
+                const std::complex<double> v{volts_[out].re[phase], volts_[out].im[phase]};
+                const std::complex<double> y{norton.admittance_re[phase], norton.admittance_im[phase]};
+                const std::complex<double> i{norton.current_re[phase], norton.current_im[phase]};
+                const auto load = std::norm(v) * std::conj(y), source = v * std::conj(i);
+                if (inputs_[slot] == "city") {
+                    meter_.service_w += (source - load).real();
+                    meter_.service_var += (source - load).imag();
+                } else {
+                    meter_.load_w += load.real();
+                    meter_.load_var += load.imag();
+                    meter_.generation_w += source.real();
+                    meter_.generation_var += source.imag();
+                }
+            }
+        }
+        metered_ = false;
         solved_ = true;
     }
     std::size_t index_of(const std::string& name) const {
@@ -223,7 +254,8 @@ private:
     std::vector<std::vector<double>> storage_;
     std::vector<void*> pointers_;
     std::size_t matrix_{}, rhs_{};
-    bool closed_ = true, solved_ = false;
+    BackboneMeter meter_{};
+    bool closed_ = true, solved_ = false, metered_ = true;
 };
 class CityService final : public ITool {
 public:

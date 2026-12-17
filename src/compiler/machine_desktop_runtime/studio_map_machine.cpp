@@ -8,6 +8,7 @@
 #include "machines/estate_backbone.h"
 #include "machines/house_power_core.h"
 #include "machines/plant_coupling.h"
+#include "machines/energy_link.h"
 #include "machines/game_io_rows.h"
 
 #include "canvas_row_tool.h"
@@ -5150,6 +5151,12 @@ void MapMachine::record(const std::string& key, std::istream& row) {
                   >> std::quoted(plant_.room) >> std::quoted(plant_.transformer) >> plant_.rated_w >> plant_.rated_hz
                   >> plant_.rated_phase_v) || plant_.board.empty() || !(plant_.rated_w > 0.) || !(plant_.rated_phase_v > 0.))
             throw std::runtime_error("Invalid estate plant");
+    } else if (key == "map_energy_controller") {
+        auto& e=energy_;
+        if (!e.board.empty() || !(row >> std::quoted(e.board) >> std::quoted(e.schema) >> std::quoted(e.descriptor)
+                  >> std::quoted(e.room) >> e.terms[0] >> e.terms[1] >> e.terms[2] >> e.terms[3] >> e.terms[4]
+                  >> e.terms[5] >> e.plant_kw >> e.day_tank_l) || e.board.empty() || !(e.day_tank_l > 0.))
+            throw std::runtime_error("Invalid estate energy controller");
     } else if (key == "map_mv_serves") {
         std::string transformer,building;
         if (!(row >> std::quoted(transformer) >> std::quoted(building)) || transformer.empty() || building.empty())
@@ -7906,12 +7913,55 @@ void MapMachine::boot_plant(NodusHeadlessGraph* house, const std::filesystem::pa
          sizeof(studio::machines::BoundaryVolts),2,true,"pad-mount volts");
     wire({plant_.table,board_port(1,2),mv_backbone_table_,board_port(0,at-1)},
          sizeof(studio::machines::BoundaryNorton),2,true,"Norton");
+}
+
+void MapMachine::boot_energy_controller(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
+    if (energy_.board.empty()) return;
+    if (plant_.table<0) throw std::runtime_error("The energy controller needs the estate plant");
+    const auto chip=load_board_row(packaged_file(folder,energy_.descriptor),energy_.board);
+    const auto schema=read_file(packaged_file(folder,energy_.schema));
+    energy_.table=add_table(house,energy_.board);
+    if (energy_.table<0 || !nodus_headless_set_module_class(house,energy_.table,schema.c_str()) ||
+        nodus_headless_bind_plugin_tool(house,energy_.table,chip.c_str())<0)
+        throw std::runtime_error("Cannot seat the energy controller's strategy card");
+    const auto clock=energy_.room+"/"+energy_.board.substr(energy_.board.rfind('/')+1);
+    const auto card=fit_timing_card(clock,house,energy_.table,folder,"period_s");
+    const auto link="nodus.studio.energy_link";
+    auto& registry=tool_registry_global();
+    registry.unregister_tool(link);
+    const studio::machines::EnergyLinkSetup setup{{energy_.terms[0],energy_.terms[1],energy_.terms[2],energy_.terms[3],
+                                                   energy_.terms[4],energy_.terms[5]},energy_.plant_kw,energy_.day_tank_l};
+    if (!registry.register_tool({link,link,ToolCaps::None,{},[id=std::string(link),setup] {
+        return ToolRegistry::Factory::result_type(studio::machines::make_energy_link(id,setup),[](ITool* tool){delete tool;});
+    }})) throw std::runtime_error("Cannot register the energy controller's link");
+    const GP_CanvasModuleRowDesc rows[]{{1,0,0,1,card.c_str()},{1,0,0,1,link},{1,0,0,1,chip.c_str()}};
+    if (!nodus_headless_set_module_rows(house,energy_.table,rows,3))
+        throw std::runtime_error("Cannot fit the energy controller's card, link and chip");
+    const auto wire=[&](const GP_CanvasEdgeDesc& ends,std::size_t bytes,int slots,bool latest,const char* what) {
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{int32_t(bytes),slots,latest?slots:0,-1,2,0,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error(std::string("Cannot wire the energy controller's ")+what);
+    };
+    // The backbone's pins: a Norton input per boundary but the recloser, the recloser's command, a volts output per
+    // boundary, then its meter.
+    const auto n=int(mv_boundaries_.size());
+    wire({mv_backbone_table_,board_port(0,(n-1)+1+n),energy_.table,board_port(1,0)},
+         sizeof(studio::machines::BackboneMeter),2,true,"backbone meter");
+    wire({plant_.table,board_port(1,3),energy_.table,board_port(1,1)},sizeof(studio::machines::PlantReading),2,true,
+         "plant reading");
+    wire({energy_.table,board_port(1,4),plant_.table,board_port(1,1)},sizeof(studio::machines::PlantDispatch),2,true,
+         "plant dispatch");
+    wire({energy_.table,board_port(1,5),mv_backbone_table_,board_port(0,n-1)},sizeof(double),2,true,"recloser");
     const auto boundary=nodus_headless_canvas_root_module(house);
-    const auto dispatch=nodus_headless_declare_canvas_port(house,"plant_dispatch",1,1);
-    const auto state=nodus_headless_declare_canvas_port(house,"plant_state",0,1);
-    if (boundary<0 || dispatch<0 || state<0) throw std::runtime_error("Cannot expose the estate plant's ports");
-    wire({boundary,dispatch,plant_.table,board_port(1,1)},sizeof(studio::machines::PlantDispatch),2,true,"dispatch");
-    wire({plant_.table,board_port(1,3),boundary,state},sizeof(studio::machines::PlantReading),2,true,"reading");
+    const auto prices=nodus_headless_declare_canvas_port(house,"energy_prices",1,1);
+    const auto resupply=nodus_headless_declare_canvas_port(house,"fuel_resupply",1,1);
+    const auto state=nodus_headless_declare_canvas_port(house,"energy_state",0,1);
+    if (boundary<0 || prices<0 || resupply<0 || state<0)
+        throw std::runtime_error("Cannot expose the energy controller's ports");
+    wire({boundary,prices,energy_.table,board_port(1,2)},sizeof(studio::machines::EnergyPrices),2,true,"prices");
+    wire({boundary,resupply,energy_.table,board_port(1,3)},sizeof(studio::machines::FuelDelivery),16,false,"resupply");
+    wire({energy_.table,board_port(1,6),boundary,state},sizeof(studio::machines::EnergyReading),2,true,"reading");
 }
 
 void MapMachine::boot_panel_order(NodusHeadlessGraph* house, const std::filesystem::path& folder) {
@@ -8572,6 +8622,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_estate_backbone(house,folder);
     boot_house_power(house);
     boot_plant(house,folder);
+    boot_energy_controller(house,folder);
     if (blueprint_machine) {
         BlueprintMachine::Endpoint video;
         if (!blueprint_video_board.empty())

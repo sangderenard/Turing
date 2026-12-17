@@ -4,7 +4,7 @@ find_package(OpenGL REQUIRED)
 
 # The machines: every row the house runs. Built apart from the shell with STUDIO_MACHINE_ROW, under which every shell
 # header refuses to open, so a machine can only read its pins, its own table and the system calls it drives.
-add_library(studio_machines OBJECT machines/game_io_rows.cpp machines/board_timing_card.cpp machines/tone_sample_clock.cpp machines/estate_backbone.cpp machines/house_power_core.cpp machines/plant_coupling.cpp)
+add_library(studio_machines OBJECT machines/game_io_rows.cpp machines/board_timing_card.cpp machines/tone_sample_clock.cpp machines/estate_backbone.cpp machines/house_power_core.cpp machines/plant_coupling.cpp machines/energy_link.cpp)
 target_compile_definitions(studio_machines PRIVATE STUDIO_MACHINE_ROW=1 NODUS_HEADLESS_BUILD=1 NOMINMAX)
 target_link_libraries(studio_machines PRIVATE canvas_tables_static nodus_runtime)
 target_compile_features(studio_machines PRIVATE cxx_std_20)
