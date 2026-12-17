@@ -1816,6 +1816,8 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
     if (paused_machines) {
         if (control.is_phong())
             return paused_machines->phong_control(control.action,steps);
+        if (control.machine == "joystick")
+            return paused_machines->joystick_control(control.action,steps);
         if (control.machine == "nodus.studio.light" &&
             (control.action == "light_limit" || control.action == "exposure_limit"))
             return paused_machines->light_control(control.action,steps);
@@ -1857,6 +1859,8 @@ bool Scene::dispatch_control(const FaceControl& control, int steps) {
         return map_machine->light_control(control.action, steps);
     if (control.is_phong())
         return map_machine->phong_control(control.action, steps);
+    if (control.machine == "joystick")
+        return map_machine->joystick_control(control.action, steps);
     if (control.machine == "hdr" || control.machine == "nodus.studio.hdr")
         return map_machine->hdr_control(control.action, steps);
     if (control.machine == "nodus.studio.geometry.camera" && map_machine->views())

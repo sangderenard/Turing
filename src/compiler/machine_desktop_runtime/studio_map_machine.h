@@ -401,6 +401,15 @@ public:
     std::array<int,30> phong_digits() const;
     PhongPanelSettings phong_panel() const;
     bool phong_control(std::string_view action, int steps);
+    // The Joystick Reader's PAD selector: Off, Pad 1, Pad 2.
+    bool joystick_control(std::string_view action, int steps);
+    std::optional<double> joystick_position(std::string_view action) const;
+    // forward, strafe, look x/y in mouse counts, look x/y in radians, action flags, present.
+    using PlayerControl = std::array<double,8>;
+    // The Game I/O controller chip and the Joystick Reader move the player inside the house tick.
+    bool player_on_machines() const { return player_wired; }
+    // The two things only the window's main thread can read: mouse motion and whether the game holds the cursor.
+    bool hand_mouse(double dx, double dy, bool play);
     std::optional<double> phong_position(std::string_view action) const;
     bool has_hdr() const;
     HdrOutput run_hdr(const std::vector<float>& samples, int width, int height, double ev,
@@ -789,6 +798,17 @@ private:
         bool registered{}, bridge_registered{}, end_registered{};
     } resident_rack;
     std::string walk_board, walk_tool, walk_ai_board, walk_ai_receiver_board;
+    std::string joystick_reader_board, joystick_game_io_board;
+    bool joystick_registered{}, game_controller_registered{}, player_wired{};
+    int game_io_table{-1};
+    int64_t* joystick_select{};
+    // Walk / Collide's player input, applied in its tick; what the main thread does with it after the tick.
+    std::mutex player_lock;
+    std::vector<WalkCommand> player_echo, player_routed;
+    double player_walked_dt{};
+    void player_control(const PlayerControl& control, double dt);
+    void wire_player_controls(int walk_table, int walk_row);
+    void receive_player();
     std::int64_t* ai_walk_sequence{};
     bool ai_walk_registered{}, ai_receiver_registered{}, ai_receivers_swapped{};
     std::optional<std::array<double,8>> ai_resident_receipt;

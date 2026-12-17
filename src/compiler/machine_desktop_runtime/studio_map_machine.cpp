@@ -248,6 +248,138 @@ struct AiMotion {
     WalkCommand command;
     int64_t resident;
 };
+using PlayerControl = MapMachine::PlayerControl;
+// Mouse motion x/y and whether the game holds the cursor: what the window's main thread hands the Game I/O.
+using MouseHand = std::array<double,3>;
+constexpr char joystick_reader_tool[]="nodus.studio.joystick_reader";
+constexpr char game_controller_tool[]="nodus.studio.game.controllers";
+constexpr char mouse_hand_port[]="mouse_hand";
+constexpr char joystick_schema[]="nodus.table-class.v1\nclass JoystickReader\nfield select int64 1\n";
+// Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
+constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8;
+constexpr double stick_dead_zone=.12, stick_look_rate=2.4;   // look rate in radians a second at full stick
+
+PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {
+    into[0]=next[0];
+    into[1]=next[1];
+    for (int i=2;i<6;++i) into[i]+=next[i];
+    into[6]=double(int64_t(into[6])|int64_t(next[6]));
+    into[7]=1.;
+    return into;
+}
+
+// The Joystick Reader's chip: reads the connected gamepads itself (SDL's gamepad calls are safe from any thread);
+// its PAD selector picks which one it passes on. Pad 1 is the first connected, pad 2 the second.
+class JoystickReaderTool final : public ITool {
+public:
+    ~JoystickReaderTool() override { close(); }
+    const char* id_cstr() const noexcept override { return joystick_reader_tool; }
+    const char* name_cstr() const noexcept override { return "Joystick Reader"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override { close(); }
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return 1; }
+    ToolRowPort row_port(int32_t) const override {
+        return {ToolPortKind::Return,1.f,.5f,"control",sizeof(PlayerControl)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded=true;
+        if (!context.row_ports || !context.object) return;
+        const auto& object=*context.object;
+        uint64_t count{};
+        const char* storage{};
+        const auto* select=static_cast<const int64_t*>(object.field(object.host,"select",&count,&storage));
+        open();
+        const auto slot=select?*select:0;
+        auto* pad=slot==1||slot==2?pads_[std::size_t(slot-1)]:nullptr;
+        const bool south=pad && SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_SOUTH);
+        const bool jump=south && !south_;
+        south_=south;
+        if (!pad) return;
+        const auto axis=[pad](SDL_GamepadAxis index) {
+            const double value=SDL_GetGamepadAxis(pad,index)/32768.;
+            return std::abs(value)<stick_dead_zone?0.:value;
+        };
+        const double turn=std::max(context.dt,0.)*stick_look_rate;
+        const auto flags=(SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_LEFT_STICK)?player_sprint:0)|
+                         (jump?player_jump:0);
+        const PlayerControl control{-axis(SDL_GAMEPAD_AXIS_LEFTY),axis(SDL_GAMEPAD_AXIS_LEFTX),0.,0.,
+                                    axis(SDL_GAMEPAD_AXIS_RIGHTX)*turn,axis(SDL_GAMEPAD_AXIS_RIGHTY)*turn,
+                                    double(flags),1.};
+        const auto& ports=*context.row_ports;
+        if (ports.can_publish(ports.host,0,1)) ports.publish(ports.host,0,&control,sizeof(control));
+    }
+private:
+    void open() {
+        int count=0;
+        SDL_JoystickID* ids=SDL_GetGamepads(&count);
+        for (int i=0;i<2;++i) {
+            const SDL_JoystickID wanted=ids && i<count?ids[i]:0;
+            auto*& pad=pads_[std::size_t(i)];
+            if (pad && SDL_GetGamepadID(pad)==wanted) continue;
+            if (pad) SDL_CloseGamepad(std::exchange(pad,nullptr));
+            if (wanted) pad=SDL_OpenGamepad(wanted);
+        }
+        SDL_free(ids);
+    }
+    void close() { for (auto*& pad:pads_) if (pad) SDL_CloseGamepad(std::exchange(pad,nullptr)); }
+    std::array<SDL_Gamepad*,2> pads_{};
+    bool south_{};
+};
+
+// The Game I/O controller chip: input A is the keyboard, which the chip reads itself, with the mouse motion and
+// play flag the window hands in; input B is the Joystick Reader. It adds them into one control frame a tick.
+class GameControllerTool final : public ITool {
+public:
+    const char* id_cstr() const noexcept override { return game_controller_tool; }
+    const char* name_cstr() const noexcept override { return "Game I/O controllers"; }
+    void initialize(const ToolInitContext&) override {}
+    void shutdown() override {}
+    void tick(double,HostAPI&) override {}
+    void render(RenderContext&) override {}
+    int32_t row_port_count() const override { return 3; }
+    ToolRowPort row_port(int32_t pin) const override {
+        if (pin==0) return {ToolPortKind::Argument,0.f,.3f,"input A",sizeof(MouseHand)};
+        if (pin==1) return {ToolPortKind::Argument,0.f,.7f,"input B",sizeof(PlayerControl)};
+        return {ToolPortKind::Return,1.f,.5f,"control",sizeof(PlayerControl)};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded=true;
+        if (!context.row_ports) return;
+        const auto& ports=*context.row_ports;
+        std::size_t used{};
+        double dx{}, dy{};
+        for (MouseHand hand{}; ports.consume(ports.host,0,&hand,sizeof(hand),&used);) {
+            if (used!=sizeof(hand)) throw std::runtime_error("Invalid Game I/O mouse input");
+            dx+=hand[0];
+            dy+=hand[1];
+            play_=hand[2]!=0.;
+        }
+        PlayerControl pad{};
+        for (PlayerControl frame{}; ports.consume(ports.host,1,&frame,sizeof(frame),&used);) {
+            if (used!=sizeof(frame)) throw std::runtime_error("Invalid Joystick Reader input");
+            pad=merge_control(pad,frame);
+        }
+        const bool* keys=SDL_GetKeyboardState(nullptr);
+        const auto key=[keys](SDL_Scancode code) { return keys && keys[code]?1.:0.; };
+        const bool space=key(SDL_SCANCODE_SPACE)!=0.;
+        const bool jump=space && !space_;
+        space_=space;
+        if (!play_) return;
+        auto flags=int64_t(pad[6]);
+        if (key(SDL_SCANCODE_LSHIFT) || key(SDL_SCANCODE_RSHIFT)) flags|=player_sprint;
+        if (jump) flags|=player_jump;
+        if (key(SDL_SCANCODE_LCTRL) || key(SDL_SCANCODE_RCTRL)) flags|=player_crouch;
+        else if (key(SDL_SCANCODE_C)) flags|=player_bend;
+        const PlayerControl control{std::clamp(key(SDL_SCANCODE_W)-key(SDL_SCANCODE_S)+pad[0],-1.,1.),
+                                    std::clamp(key(SDL_SCANCODE_D)-key(SDL_SCANCODE_A)+pad[1],-1.,1.),
+                                    dx,dy,pad[4],pad[5],double(flags),1.};
+        if (ports.can_publish(ports.host,2,1)) ports.publish(ports.host,2,&control,sizeof(control));
+    }
+private:
+    bool play_{}, space_{};
+};
 static_assert(sizeof(AiMotion)==6*sizeof(int64_t));
 
 class InventoryTool final : public ITool {
@@ -588,18 +720,21 @@ public:
     using Order = std::array<double,6>;
     using Receipt = std::array<double,8>;
     using Resident = std::function<Receipt(const Order&)>;
+    using Player = std::function<void(const PlayerControl&,double)>;
     struct WalkOrder { int64_t ticket{}; WalkCommand command{}; };
     struct WalkReceipt { int64_t ticket{}, result{}; };
-    WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident, Resident controller)
-        : world_(std::move(world)), resident_(std::move(resident)), controller_(std::move(controller)) {}
+    WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident, Resident controller, Player player={})
+        : world_(std::move(world)), resident_(std::move(resident)), controller_(std::move(controller)),
+          player_(std::move(player)) {}
     const char* id_cstr() const noexcept override { return "nodus.studio.walk_collide"; }
     const char* name_cstr() const noexcept override { return "Walk / Collide"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 6; }
+    int32_t row_port_count() const override { return 7; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==6) return {ToolPortKind::Argument,0.f,.5f,"player control",sizeof(PlayerControl)};
         if (pin==3) return {ToolPortKind::Argument,0.f,.7f,"AI motion",sizeof(AiMotion)};
         if (pin==4) return {ToolPortKind::Argument,0.f,.9f,"walk_order",sizeof(WalkOrder)};
         if (pin==5) return {ToolPortKind::Return,1.f,.9f,"walk_receipt",sizeof(WalkReceipt)};
@@ -637,6 +772,16 @@ public:
                     throw std::runtime_error("Cannot publish the walk receipt");
             }
         }
+        // The Game I/O's control frames for this tick: the latest movement, every look added.
+        if (const auto* ports=context.row_ports; ports && player_) {
+            PlayerControl control{};
+            std::size_t used{};
+            for (PlayerControl frame{}; ports->consume(ports->host,6,&frame,sizeof(frame),&used);) {
+                if (used!=sizeof(frame)) throw std::runtime_error("Invalid player control frame");
+                control=merge_control(control,frame);
+            }
+            if (control[7]!=0.) player_(control,context.dt);
+        }
         {
             AiMotion motion{};
             const auto* ports=context.row_ports;
@@ -660,6 +805,7 @@ private:
     std::weak_ptr<WalkWorld> world_;
     Resident resident_;
     Resident controller_;
+    Player player_;
 };
 
 constexpr char avatar_projector_tool[] = "nodus.studio.avatar_projector";
@@ -4898,6 +5044,9 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         initial_table_modes.push_back(std::move(setting));
     } else if (key == "map_walk_board") {
         row >> std::quoted(walk_board) >> std::quoted(walk_tool);
+    } else if (key == "map_joystick_reader") {
+        if (!(row >> std::quoted(joystick_reader_board) >> std::quoted(joystick_game_io_board)))
+            throw std::runtime_error("Invalid Joystick Reader record");
     } else if (key == "map_walk_ai") {
         row >> std::quoted(walk_ai_board);
         if (!row.eof()) row >> std::ws;
@@ -5127,6 +5276,8 @@ MapMachine::~MapMachine() {
     for (const auto& tool:tone_tools) tool_registry_global().unregister_tool(tool);
     if (ai_walk_registered) tool_registry_global().unregister_tool(ai_motion_tool);
     if (ai_receiver_registered) tool_registry_global().unregister_tool(ai_receiver_tool);
+    if (joystick_registered) tool_registry_global().unregister_tool(joystick_reader_tool);
+    if (game_controller_registered) tool_registry_global().unregister_tool(game_controller_tool);
     unmount_edit_card();
     if (programmer.acquired)
         nodus_headless_release_contract_pair(programmer.prefix.c_str());
@@ -9085,8 +9236,12 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
             ai_resident_receipt=receipt;
             return receipt;
         };
+        WalkCollideTool::Player player;
+        if (!joystick_reader_board.empty())
+            player=[this](const PlayerControl& control,double dt) { player_control(control,dt); };
         return std::unique_ptr<ITool, std::function<void(ITool*)>>(
-            new WalkCollideTool(weak,std::move(resident),std::move(controller)), [](ITool* tool) { delete tool; });
+            new WalkCollideTool(weak,std::move(resident),std::move(controller),std::move(player)),
+            [](ITool* tool) { delete tool; });
     }});
     if (!walk_registered) throw std::runtime_error("Cannot register Walk / Collide firmware");
     walk_table = add_table(canvas, walk_board);
@@ -9139,6 +9294,7 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
                         [](ITool* tool) { delete tool; });
                 }});
             sender=ai_receiver_registered?add_table(canvas,walk_ai_receiver_board):-1;
+            game_io_table=sender;
             const auto receiver=sender<0?-1:nodus_headless_bind_plugin_tool(canvas,sender,ai_receiver_tool);
             if (receiver<0) throw std::runtime_error("Cannot mount the Game I/O AI receiver");
             resident_wire(canvas,{ai_table,output,sender,board_port(receiver,0)},ai_motion_bytes);
@@ -9152,9 +9308,113 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
         if (!ai_walk_sequence)
             throw std::runtime_error("Cannot connect the AI control fiber to Walk / Collide");
     }
+    if (!joystick_reader_board.empty()) wire_player_controls(walk_table,walk_row);
     if (walk({WalkOperation::stop})) return true;
     release_walk();
     return false;
+}
+
+void MapMachine::wire_player_controls(int walk_table,int walk_row) {
+    const auto factory=[](auto make) {
+        return [make] { return ToolRegistry::Factory::result_type(make(),[](ITool* tool) { delete tool; }); };
+    };
+    joystick_registered=tool_registry_global().register_tool(
+        {joystick_reader_tool,"Joystick Reader",ToolCaps::None,{},factory([] { return new JoystickReaderTool; })});
+    game_controller_registered=tool_registry_global().register_tool(
+        {game_controller_tool,"Game I/O controllers",ToolCaps::None,{},factory([] { return new GameControllerTool; })});
+    if (!joystick_registered || !game_controller_registered)
+        throw std::runtime_error("Cannot register the Joystick Reader and Game I/O controller chips");
+    const auto reader_table=add_table(canvas,joystick_reader_board);
+    if (reader_table<0 || !nodus_headless_set_module_class(canvas,reader_table,joystick_schema))
+        throw std::runtime_error("Cannot install the placed Joystick Reader board");
+    const auto reader_row=nodus_headless_bind_plugin_tool(canvas,reader_table,joystick_reader_tool);
+    const auto io_table=game_io_table>=0 && joystick_game_io_board==walk_ai_receiver_board ?
+        game_io_table : add_table(canvas,joystick_game_io_board);
+    const auto controller_row=io_table<0?-1:nodus_headless_bind_plugin_tool(canvas,io_table,game_controller_tool);
+    if (reader_row<0 || controller_row<0)
+        throw std::runtime_error("Cannot mount the Joystick Reader and Game I/O controller chips");
+    wire_control_input(canvas,io_table,controller_row,0,mouse_hand_port,sizeof(MouseHand));
+    resident_wire(canvas,{reader_table,board_port(reader_row,0),io_table,board_port(controller_row,1)},
+                  sizeof(PlayerControl));
+    resident_wire(canvas,{io_table,board_port(controller_row,2),walk_table,board_port(walk_row,6)},
+                  sizeof(PlayerControl));
+    uint64_t count{};
+    const char* type{};
+    joystick_select=static_cast<int64_t*>(nodus_headless_module_object_field(canvas,reader_table,"select",&count,&type));
+    if (!joystick_select) throw std::runtime_error("Cannot read the Joystick Reader's selector");
+    *joystick_select=1;
+    player_wired=true;
+}
+
+// In Walk / Collide's tick: look, then walk, on the player's world. The bookkeeping that belongs to the main
+// thread (the HAL copy, the Resident when the receivers are swapped, the map's observation) waits for the tick.
+void MapMachine::player_control(const PlayerControl& control,double dt) {
+    if (!walk_world || player_frozen()) return;
+    const double sensitivity=walk_world->sensitivity>0.?walk_world->sensitivity:1.;
+    const WalkCommand look{WalkOperation::look,{control[2]+control[4]/sensitivity,control[3]+control[5]/sensitivity}};
+    const WalkCommand walk{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],control[6]}};
+    std::lock_guard lock(player_lock);
+    for (const auto* command:{&look,&walk}) {
+        if (command==&look && !look.parameters[0] && !look.parameters[1]) continue;
+        if (command==&walk && dt<=0.) continue;
+        if (ai_receivers_swapped) {
+            player_routed.push_back(*command);
+            continue;
+        }
+        walk_world->apply(*command);
+        player_echo.push_back(*command);
+        if (command==&walk) player_walked_dt+=walk.parameters[0];
+    }
+}
+
+void MapMachine::receive_player() {
+    std::vector<WalkCommand> echo, routed;
+    double walked{};
+    {
+        std::lock_guard lock(player_lock);
+        echo.swap(player_echo);
+        routed.swap(player_routed);
+        walked=std::exchange(player_walked_dt,0.);
+    }
+    for (auto command:routed) {
+        if (command.operation==WalkOperation::walk) {
+            auto& p=command.parameters;
+            const auto length=std::max(1.,std::hypot(p[1],p[2]));
+            p[1]/=length;
+            p[2]/=length;
+        }
+        resident_submit(command);
+    }
+    if (!hal.board.empty()) for (const auto& command:echo) {
+        HalSource input{};
+        std::copy_n(command.parameters.begin(),4,input.values.begin());
+        input.values[4]=double(command.operation);
+        hal_input(1,input);
+    }
+    if (walked>0. && walk_world) {
+        ++walk_count;
+        update_event_view();
+        observe(walk_world->position,walk_world->height(),walked,true);
+    }
+}
+
+bool MapMachine::hand_mouse(double dx,double dy,bool play) {
+    if (!player_wired) return false;
+    const MouseHand hand{dx,dy,play?1.:0.};
+    return nodus_headless_canvas_port_publish(canvas,mouse_hand_port,&hand,sizeof(hand));
+}
+
+bool MapMachine::joystick_control(std::string_view action,int steps) {
+    if (action!="pad_select" || !joystick_select) return false;
+    auto& select=*joystick_select;
+    select=std::clamp<int64_t>(select,0,2);
+    select=steps?std::clamp<int64_t>(select+steps,0,2):(select+1)%3;
+    return true;
+}
+
+std::optional<double> MapMachine::joystick_position(std::string_view action) const {
+    if (action!="pad_select" || !joystick_select) return std::nullopt;
+    return double(std::clamp<int64_t>(*joystick_select,0,2))/2.;
 }
 
 bool MapMachine::submit_ai_walk(const WalkCommand& command) {
@@ -9565,6 +9825,7 @@ void MapMachine::frame(double dt) {
     if (root && !nodus_headless_step(root.get(), dt)) throw std::runtime_error("Cannot step the house canvas");
     for (auto* pulse : std::exchange(pulses,{})) *pulse = 0.;
     receive_walk();
+    receive_player();
     receive_inventory();
     receive_server();
     receive_live_take();

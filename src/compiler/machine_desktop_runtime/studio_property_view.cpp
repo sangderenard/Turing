@@ -1708,6 +1708,7 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
         if (!position) position = map->light_position(knob.action);
         if (!position) position = map->hdr_position(knob.action);
         if (!position) position = map->slime_position(knob.action);
+        if (!position) position = map->joystick_position(knob.action);
         if (const auto* views = map->views()) {
             if (!position) position = views->camera_position(knob.action);
             if (knob.action == "detail" || knob.action == "mesh_detail")
@@ -13580,6 +13581,11 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         return std::abs(value)<.12?0.:value;
     };
     bool pad_respawn = false;
+    // Mouse motion for the Game I/O, handed over once a frame; only this thread may read the mouse.
+    double hand_dx{}, hand_dy{};
+    const auto machines_move=[&] {
+        return scene.map_machine && scene.map_machine->player_on_machines() && !scene.using_walk_recovery();
+    };
     const auto face_popup = [&] {
         const auto* control = scene.aimed_face_control();
         if (!control || !scene.map_machine) return GamePopupOffers{};
@@ -14047,8 +14053,12 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 if (scene.placement_tool.locked) {
                     gimbal.drag(scene,e.motion.xrel,e.motion.yrel);
                     dirty=true;
-                } else if (!scene.drag_face_control(e.motion.yrel,e.motion.xrel) && !scene.drag_map_dial(e.motion.yrel))
-                    scene.look(e.motion.xrel,e.motion.yrel);
+                } else if (!scene.drag_face_control(e.motion.yrel,e.motion.xrel) && !scene.drag_map_dial(e.motion.yrel)) {
+                    if (machines_move()) {
+                        hand_dx+=e.motion.xrel;
+                        hand_dy+=e.motion.yrel;
+                    } else scene.look(e.motion.xrel,e.motion.yrel);
+                }
             }
             else if (e.type==SDL_EVENT_GAMEPAD_ADDED) connect_pad();
             else if (e.type==SDL_EVENT_GAMEPAD_REMOVED) {
@@ -14175,6 +14185,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         }
         const auto buttons=SDL_GetMouseState(nullptr,nullptr);
         if (pending > 0.) {
+            // The Game I/O reads the keyboard and the Joystick Reader the pads in this frame's house tick.
+            if (machines_move() && scene.map_machine->hand_mouse(hand_dx,hand_dy,captured)) hand_dx=hand_dy=0.;
             dirty = scene.move_doors(dt) || dirty;
             dirty = scene.step_weather(dt) || dirty;
             dirty = scene.step_house_power(dt) || dirty;
@@ -14204,13 +14216,15 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
             }
             if (captured) {
                 if (respawn) scene.reset();
-                scene.look(axis(SDL_GAMEPAD_AXIS_RIGHTX)*dt*2.4/scene.walking().sensitivity,
-                           axis(SDL_GAMEPAD_AXIS_RIGHTY)*dt*2.4/scene.walking().sensitivity);
-                const double forward = std::clamp(keys[SDL_SCANCODE_W]-keys[SDL_SCANCODE_S]-axis(SDL_GAMEPAD_AXIS_LEFTY), -1.0, 1.0);
-                const double strafe = std::clamp(keys[SDL_SCANCODE_D]-keys[SDL_SCANCODE_A]+axis(SDL_GAMEPAD_AXIS_LEFTX), -1.0, 1.0);
-                const auto stance = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL] ? WalkStance::crouch :
-                                    keys[SDL_SCANCODE_C] ? WalkStance::bend : WalkStance::standing;
-                scene.walk(dt, forward, strafe, keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT], jump, stance);
+                if (!machines_move()) {
+                    scene.look(axis(SDL_GAMEPAD_AXIS_RIGHTX)*dt*2.4/scene.walking().sensitivity,
+                               axis(SDL_GAMEPAD_AXIS_RIGHTY)*dt*2.4/scene.walking().sensitivity);
+                    const double forward = std::clamp(keys[SDL_SCANCODE_W]-keys[SDL_SCANCODE_S]-axis(SDL_GAMEPAD_AXIS_LEFTY), -1.0, 1.0);
+                    const double strafe = std::clamp(keys[SDL_SCANCODE_D]-keys[SDL_SCANCODE_A]+axis(SDL_GAMEPAD_AXIS_LEFTX), -1.0, 1.0);
+                    const auto stance = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL] ? WalkStance::crouch :
+                                        keys[SDL_SCANCODE_C] ? WalkStance::bend : WalkStance::standing;
+                    scene.walk(dt, forward, strafe, keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT], jump, stance);
+                }
                 jump = respawn = false;
             } else if (scene.map_machine && !scene.machine_walking()) scene.map_machine->idle(dt);
             pending = 0.;

@@ -1801,6 +1801,8 @@ void main() {""")
                     x,z=left+(i+.5)*dx,back+(j+.5)*dz
                     pose=part(f"spoil-{i}-{j}",(x,0.,z),(dx,1.,dz),moving=True,turf=True,support=True)
                     add("excavation_spoil",pose,x,z,dx,dz,min(i+1,3-i)*min(j+1,3-j))
+    if (reader := data.get("joystick_reader")) and data.get("map_machine"):
+        add("map_joystick_reader",quoted(reader["board"]),quoted(reader["game_io_board"]))
     if (game_io := data.get("game_io")) and data.get("map_machine"):
         add("map_game_io",quoted(game_io["part"]))
         for card in game_io["cards"]:
