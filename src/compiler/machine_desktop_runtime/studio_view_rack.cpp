@@ -23,9 +23,9 @@ namespace {
 constexpr const char* names[]{"nodus.studio.geometry.bounds", "nodus.studio.geometry.pose",
                              "nodus.studio.geometry.camera", "nodus.studio.geometry.filter",
                              "nodus.studio.geometry.emissive_input", "nodus.studio.geometry.emissive_output"};
-constexpr std::array<int,6> board_ports{2,2,11,12,1,1};
-// The Player Camera's display input: width, height, exposure, buffered, field of view, lamps.
-using CameraDisplay = std::array<double,6>;
+constexpr std::array<int,6> board_ports{2,2,12,12,1,1};
+// The Player Camera's display pin: window width, height, and the player's exposure.
+using CameraDisplay = std::array<double,3>;
 constexpr std::size_t emissive_batch = 512;
 constexpr std::array<const char*,6> importance_fields{
     "delta_x","delta_y","delta_z","light_radius","viewer_radius","overlap_margin_m2"};
@@ -136,11 +136,12 @@ public:
     ToolRowPort row_port(int32_t pin) const override {
         static constexpr const char* ports[][12]{{"bounds","backup"},{"pose","override"},
             {"view","plan","backup","phong","head_pose","groups","shadow_views","shadow_masks","importance","phong_importance",
-             "display"},
+             "display","walker"},
             {"bounds","pose","view","plan","override","emissive_result","emissive_view",
              "group_mask","shadow_views","shadow_masks","importance","room_proximity"},
             {"emissive_view"},{"emissive_result"}};
         if (kind_ == 2 && pin == 10) return {ToolPortKind::Argument,0.f,.95f,"display",sizeof(CameraDisplay)};
+        if (kind_ == 2 && pin == 11) return {ToolPortKind::Argument,0.f,.05f,"walker",8};
         const bool input = (kind_ == 1 && pin == 1) || (kind_ == 2 && (pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8)) ||
                            (kind_ == 3 && (pin < 3 || pin == 5 || pin == 7 || pin == 8 || pin == 11)) || kind_ == 4;
         return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .1f+.8f*pin/board_ports[kind_],
@@ -417,7 +418,7 @@ struct ViewRack::Circuit {
 
     NodusHeadlessGraph* camera{};
     NodusHeadlessGraph* geometry_filter{};
-    BlueprintMachine::Endpoint filter_endpoint;
+    BlueprintMachine::Endpoint filter_endpoint, camera_endpoint;
     int filter_row{-1};
     std::vector<double> room_proximity;
     std::vector<int> group_rooms;
@@ -447,6 +448,13 @@ struct ViewRack::Circuit {
     CameraDisplay display{};
     bool display_live{};
     std::uint64_t phong_sequence{};
+    // Load-time lens and house settings, and what the walker wire last carried: eye, heading, part poses.
+    double lens_fov{};
+    std::size_t lamps{};
+    bool buffered{};
+    std::optional<ViewPose> walker;
+    std::vector<Mat> walker_poses;
+    int camera_row{-1};
     std::optional<Plan> direct_plan;
     std::array<std::optional<StillCamera>,2> feed_views;
     std::array<std::optional<Plan>,2> feed_plans;
@@ -971,6 +979,7 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     c.camera = camera.canvas;
     c.geometry_filter = filter.canvas;
     c.filter_endpoint = filter;
+    c.camera_endpoint = camera;
     if (std::ifstream source(folder/"blueprint-geometry-rooms.txt"); source) {
         std::string group,room;
         while (source >> std::quoted(group) >> std::quoted(room)) c.authored_rooms.emplace(group,room);
@@ -1035,18 +1044,29 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
             CameraDisplay shown{};
             std::size_t used{};
             while (p.consume(p.host,10,&shown,sizeof(shown),&used))
-                if (used == sizeof(shown) && shown[0] > 0 && shown[1] > 0 && shown[4] > 0) {
+                if (used == sizeof(shown) && shown[0] > 0 && shown[1] > 0) {
                     c.display = shown;
                     c.display_live = true;
                 }
-            if (const auto world = c.display_live ? c.walk_world.lock() : nullptr) {
-                const ViewPose walk{world->eye(),world->heading()};
-                const auto [width,height,exposure,buffered,fov,lamps] = c.display;
+            // The walker wire: eye, heading, then every part pose (16 values each).
+            for (std::vector<double> signal; receive(p,11,signal);) {
+                if (signal.size() < 6 || (signal.size()-6) % 16)
+                    throw std::runtime_error("Player Camera received an invalid walker signal");
+                c.walker = ViewPose{{signal[0],signal[1],signal[2]},{signal[3],signal[4],signal[5]}};
+                c.walker_poses.resize((signal.size()-6)/16);
+                for (std::size_t i = 0; i < c.walker_poses.size(); ++i)
+                    std::copy_n(signal.begin()+6+std::ptrdiff_t(16*i),16,c.walker_poses[i].begin());
+            }
+            if (c.display_live && c.walker && c.lens_fov > 0) {
+                const auto walk = *c.walker;
+                const auto [width,height,exposure] = c.display;
+                const auto fov = c.lens_fov;
+                const bool buffered = c.buffered;
                 const double aspect = width/height;
-                const auto poses = sampled_visibility_enabled() ? std::span<const Mat>(world->poses) : std::span<const Mat>{};
-                const auto lights = static_cast<std::size_t>(lamps);
+                const auto poses = sampled_visibility_enabled() ? std::span<const Mat>(c.walker_poses) : std::span<const Mat>{};
+                const auto lights = c.lamps;
                 int planned = -1;
-                if (buffered == 0.) c.direct_plan = update(walk,fov,aspect,exposure,lights,poses,int(width),int(height));
+                if (!buffered) c.direct_plan = update(walk,fov,aspect,exposure,lights,poses,int(width),int(height));
                 else {
                     for (int feed = 0; feed < 2; ++feed) c.feed_views[feed] = video_camera(walk,fov,aspect,feed);
                     planned = c.feed_views[c.next_feed] ? c.next_feed : 0;
@@ -1100,6 +1120,7 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
         if (rows[i] < 0) throw std::runtime_error("Cannot bind view rack firmware");
     }
     c.camera_table = tables[2];
+    c.camera_row = rows[2];
     c.filter_table = tables[3];
     c.filter_row = rows[3];
     const auto importance_product = folder/"emissive-importance";
@@ -1580,10 +1601,29 @@ std::optional<double> ViewRack::camera_position(std::string_view action) const {
 
 void ViewRack::attach_walk(const std::shared_ptr<WalkWorld>& world) { circuit_->walk_world = world; }
 
-bool ViewRack::publish_display(int width, int height, double exposure, bool buffered, double fov, std::size_t lights) {
-    const CameraDisplay display{double(width),double(height),exposure,buffered ? 1. : 0.,fov,double(lights)};
+bool ViewRack::publish_display(int width, int height, double exposure) {
+    const CameraDisplay display{double(width),double(height),exposure};
     return circuit_->camera &&
         nodus_headless_canvas_port_publish(circuit_->camera,"camera_display",&display,sizeof(display));
+}
+
+void ViewRack::attach_lens(double fov, std::size_t lamps) {
+    circuit_->lens_fov = fov;
+    circuit_->lamps = lamps;
+}
+
+void ViewRack::attach_video_matrix(bool buffered) { circuit_->buffered = buffered; }
+
+void ViewRack::wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int walk_row) {
+    auto& c = *circuit_;
+    if (!c.camera || c.camera_row < 0) return;
+    const ViewRack::Fiber policy{"walker",4,0};
+    const Port tx{walk,walk_table,walk_row,7}, rx{c.camera_endpoint,c.camera_table,c.camera_row,11};
+    const auto output = tx.expose("walker",false,policy);
+    const auto input = rx.expose("walker",true,policy);
+    for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(c.house,lane.holder,lane.row);
+    connect(c.house,tx.endpoint.holder,output,rx.endpoint.holder,input,policy);
+    c.links.emplace("walker",Circuit::Link{{tx.endpoint.holder,output,rx.endpoint.holder,input},policy,true});
 }
 
 

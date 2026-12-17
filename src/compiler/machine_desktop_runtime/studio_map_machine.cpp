@@ -732,8 +732,9 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 7; }
+    int32_t row_port_count() const override { return 8; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==7) return {ToolPortKind::Return,1.f,.1f,"walker",sizeof(uint64_t)};
         if (pin==6) return {ToolPortKind::Argument,0.f,.5f,"player control",sizeof(PlayerControl)};
         if (pin==3) return {ToolPortKind::Argument,0.f,.7f,"AI motion",sizeof(AiMotion)};
         if (pin==4) return {ToolPortKind::Argument,0.f,.9f,"walk_order",sizeof(WalkOrder)};
@@ -799,6 +800,15 @@ public:
                     ++*sequence;
             }
             context.succeeded=true;
+        }
+        // The walker wire: eye, heading, then every part pose, to the Player Camera.
+        if (const auto* ports=context.row_ports; ports && ports->can_publish(ports->host,7,1)) {
+            const auto eye=world->eye(), heading=world->heading();
+            std::vector<double> walker{eye[0],eye[1],eye[2],heading[0],heading[1],heading[2]};
+            walker.reserve(6+16*world->poses.size());
+            for (const auto& pose : world->poses) walker.insert(walker.end(),pose.begin(),pose.end());
+            auto signal=tensor(NODUS_DTYPE_F64,walker);
+            if (!ports->publish(ports->host,7,&signal,sizeof(signal))) nodus_tensor_destroy(signal);
         }
     }
 private:
@@ -8238,7 +8248,6 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         const auto* light = compute->light();
         rest_route->connect_card(house,compute_endpoint,compute->light_ethernet,light->route_out,light->route_in);
     }
-    BlueprintMachine::Endpoint walk_endpoint;
     canvas = add_canvas(house, machine, compiled, &walk_endpoint);
     if (!canvas || nodus_headless_get_module_count(canvas) != static_cast<int>(places.size()) ||
         nodus_headless_get_edge_count(canvas) != static_cast<int>(crossings.size()))
@@ -8291,6 +8300,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             add_canvas(house, camera_board.substr(0, camera_board.rfind('/')), empty_canvas, &camera);
             add_canvas(house, filter_board.substr(0, filter_board.rfind('/')), empty_canvas, &filter);
             view_rack = std::make_unique<ViewRack>();
+            view_rack->attach_video_matrix(video_matrix_ != nullptr);
             const auto* phong = compute ? compute->phong() : nullptr;
             view_rack->boot(root.get(), house, producer, walk_endpoint, camera, filter, folder, camera_board, filter_board,
                             compute_endpoint, phong ? phong->table : -1, phong ? phong->scene_row : -1, view_fibers);
@@ -9257,6 +9267,7 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     const auto walk_row=nodus_headless_bind_plugin_tool(canvas,walk_table,walk_tool.c_str());
     if (walk_row<0)
         throw std::runtime_error("Cannot install the placed Walk / Collide board");
+    if (view_rack) view_rack->wire_walker(walk_endpoint,walk_table,walk_row);
     {
         const auto order = nodus_headless_declare_canvas_port(canvas,"walk_order",1,1);
         const auto receipt = nodus_headless_declare_canvas_port(canvas,"walk_receipt",0,1);

@@ -3099,7 +3099,7 @@ struct PhongWorkerGraphics {
         failure = {};
         // The Player Camera serves this display: it builds its views from it on the house's next tick.
         if (auto* views = scene->map_machine->views())
-            views->publish_display(int(frame[0]),int(frame[1]),frame[3],buffered,scene->fov,scene->lights.size());
+            views->publish_display(int(frame[0]),int(frame[1]),frame[3]);
         const bool published = scene->map_machine->submit_phong(adapter,frame,access,finished,false);
         if (failure) std::rethrow_exception(failure);
         return published;

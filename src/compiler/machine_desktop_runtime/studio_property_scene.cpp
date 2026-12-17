@@ -1386,6 +1386,7 @@ void Scene::complete_load(PendingLoad& load) {
                                            "Blueprint projector", "Blueprint projector"});
     if (!grouped_lights.empty()) grouped_lights.insert(grouped_lights.begin(),lights.begin(),lights.end());
     lights.insert(lights.end(), lamps.begin(), lamps.end());
+    if (auto* rack = map_machine ? map_machine->views() : nullptr) rack->attach_lens(fov,lights.size());
     house_power.boot(folder);
     if (generator_pose && !valid_pose(generator_pose->pose)) throw std::runtime_error("Invalid generator shaft pose");
     if (house_power.ready()) step_house_power(0.);

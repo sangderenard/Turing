@@ -832,6 +832,7 @@ private:
     NodusHeadlessGraph* canvas{};
     int table{-1};
     int walk_table{-1};
+    BlueprintMachine::Endpoint walk_endpoint;   // the house holder of the walker's canvas
     bool walk_registered{};
     std::string inventory_board, inventory_tool;
     std::size_t inventory_items{}, inventory_width{}, inventory_actors{};

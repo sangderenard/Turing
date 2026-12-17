@@ -58,10 +58,15 @@ public:
                        std::span<const Mat> poses = {}, int width = 0, int height = 0,
                        const StillCamera* still = nullptr);
     StillCamera still_camera(const ViewPose& walk, double fov, double aspect) const;
-    // The display the camera serves, put on the Player Camera's display input once a frame: window size,
-    // exposure, whether the video matrix carries the feeds, the field of view and the lamp count. The camera
-    // builds its views and filter requests from it and the walker's world in its own tick.
-    bool publish_display(int width, int height, double exposure, bool buffered, double fov, std::size_t lights);
+    // The window the camera serves, put on the Player Camera's display pin once a frame: the window's size
+    // and the player's exposure keys. The camera builds its views from it and the walker wire in its own tick.
+    bool publish_display(int width, int height, double exposure);
+    // Load-time settings of the camera: the export's field of view, the house's lamp count, and whether the
+    // video matrix carries the feeds.
+    void attach_lens(double fov, std::size_t lamps);
+    void attach_video_matrix(bool buffered);
+    // Wire Walk / Collide's walker output into the Player Camera's walker pin.
+    void wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int walk_row);
 
     std::optional<StillCamera> video_camera(const ViewPose& walk,double fov,double aspect,int feed) const;
     bool has_sampled_visibility() const;
