@@ -70,7 +70,7 @@ function row(item, list) {
 }
 
 let viewVersion = 0;
-async function load({ reopen = true } = {}) {
+async function load({ reopen = true, canRefresh = () => true } = {}) {
   const version = viewVersion;
   try {
     who = await request("/api/whoami").catch(() => ({ signed_in: false }));
@@ -84,19 +84,19 @@ async function load({ reopen = true } = {}) {
     byId("new").hidden = !who.signed_in; byId("signin").hidden = !!who.signed_in;
     status(`${lists.published.length} published article${lists.published.length === 1 ? "" : "s"}` +
       (lists.waiting && lists.waiting.length ? `; ${lists.waiting.length} waiting for review.` : "."));
-    if (reopen && selected && version === viewVersion) await open(selected, true);
+    if (reopen && selected && version === viewVersion && canRefresh()) await open(selected, true, canRefresh);
   } catch (error) { status(error.message); }
 }
 
 function keyField() { const k = el("input"); k.type = "password"; k.autocomplete = "off"; k.placeholder = "the key you were given"; return k; }
 
-async function open(id, quiet) {
+async function open(id, quiet, canRefresh = () => true) {
   const version = ++viewVersion;
   selected = id;
   const view = byId("view");
   try {
     const { article } = await request(`/api/newsletter/${id}`);
-    if (version !== viewVersion) return;
+    if (version !== viewVersion || !canRefresh()) return;
     history.replaceState(null, "", `?a=${id}`);
     view.replaceChildren(el("h2", article.title), el("p", `${article.author_name} · ${article.status === "published" ? "published " +
       when(article.published_at) : article.status}${article.decided_by ? " · reviewed by " + article.decided_by : ""}`, "muted"));
@@ -116,7 +116,7 @@ async function open(id, quiet) {
     };
     thread.append(a); view.append(thread);
   } catch (error) {
-    if (version !== viewVersion) return;
+    if (version !== viewVersion || !canRefresh()) return;
     if (!quiet) status(error.message);
     view.replaceChildren(el("p", error.message, "muted"));
   }
@@ -147,9 +147,15 @@ function authorBox(article) {
   const send = (path, extra, done) => async () => {
     const version = viewVersion;
     try {
-      const answer = await request(`/api/newsletter/${article.id}/${path}`, { key: key.value, ...extra() });
+      const payload = { key: key.value, ...extra() };
+      const answer = await request(`/api/newsletter/${article.id}/${path}`, payload);
       status(done(answer));
-      if (path !== "verify") await load({ reopen: version === viewVersion && selected === article.id });
+      if (path !== "verify") await load({
+        reopen: version === viewVersion && selected === article.id,
+        // The editor stays interactive through the save, list refresh and article fetch.
+        canRefresh: () => path !== "edit" ||
+          (title.value === payload.title && body.value === payload.body && key.value === payload.key),
+      });
     }
     catch (error) { status(`Not done: ${error.message}`); }
   };
