@@ -13739,8 +13739,15 @@ class CorrelationTable:
                 # the scope.  A seed in the preheader is storage
                 # initialization and is correct; a seed that is its ONLY
                 # definition means the body never wrote the slot.
+                # A storage carry the loop declares unchanged (inner is the
+                # outer generation: the carried Phi takes the same handle on
+                # entry and from the latch, and the body writes through the
+                # carried name) has no inner generation to define.  It is the
+                # same declaration whether the handle is a formal, which has
+                # no defining block, or a value the preheader defined (an
+                # earlier loop's exit Phi of that storage): rule on both alike.
                 where = definitions.get(inner)
-                if where is not None and where not in inside:
+                if where is not None and where not in inside and int(inner) != int(outer):
                     found.append(Finding(
                         "loop-scope-inner-outside", name, inner,
                         f"the inner generation is defined in {where}, "
