@@ -47,6 +47,13 @@ async function load(append = false) {
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
 
+function latestTicketLink(id) {
+  const latest = el("a", "Open latest ticket (new tab)");
+  latest.href = "?id=" + encodeURIComponent(id);
+  latest.target = "_blank"; latest.rel = "noopener";
+  return latest;
+}
+
 const reopenAdvice = 'Use “Open latest ticket” above to check History and Ticket team. Apply only missing changes in the new tab.';
 let activeEditor = null;
 function keepEditor(id) {
@@ -71,9 +78,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     if (superseded()) return;
     const heading = el("h2", ticket.title), description = el("p", ticket.description);
     const meta = el("p", `${ticket.status} · Ticket ${ticket.id} · version ${ticket.version}`); meta.className = "muted";
-    const latest = el("a", "Open latest ticket (new tab)");
-    latest.href = "?id=" + encodeURIComponent(ticket.id);
-    latest.target = "_blank"; latest.rel = "noopener";
+    const latest = latestTicketLink(ticket.id);
     const details = document.createElement("details"); details.append(el("summary", "Submitted diagnostics"), el("pre", JSON.stringify(ticket.diagnostics, null, 2)));
     const form = document.createElement("form"), label = el("label", "Status"), select = document.createElement("select");
     label.htmlFor = "ticket-status"; select.id = "ticket-status";
@@ -217,7 +222,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     }
     activeEditor = null;
     if (statusSave) {
-      byId("detail").replaceChildren(el("p", `Status and note saved, but the ticket could not reload. ${error.message} Use Refresh to see the saved ticket.`));
+      byId("detail").replaceChildren(el("p", `Status and note saved, but the ticket could not reload. ${error.message}`), latestTicketLink(id));
       return;
     }
     byId("detail").replaceChildren(el("p", error.message));
