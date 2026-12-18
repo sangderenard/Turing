@@ -263,15 +263,19 @@ private:
 class Monitor final : public ITool {
 public:
     explicit Monitor(std::string id) : id_(std::move(id)) {}
-    ~Monitor() override { if (pending_) nodus_tensor_destroy(pending_); }
+    ~Monitor() override {
+        if (pending_) nodus_tensor_destroy(pending_);
+        if (record_) nodus_tensor_destroy(record_);
+    }
     const char* id_cstr() const noexcept override { return id_.c_str(); }
     const char* name_cstr() const noexcept override { return "HDR monitor"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return 3; }
     ToolRowPort row_port(int32_t i) const override {
+        if (i == 2) return ToolRowPort{ToolPortKind::Return,1.f,.8f,"phong",8};
         return i ? ToolRowPort{ToolPortKind::Return,1.f,.5f,"screen",8} : ToolRowPort{ToolPortKind::Argument,0.f,.5f,"image",8};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -290,12 +294,27 @@ public:
             }
             if (pending_) nodus_tensor_destroy(pending_);
             pending_ = input;   // the newest frame is the one the screen shows
+            // The Phong board's copy, numbered, when its wire is laid: the newest replaces one not yet taken.
+            if (port.connected && port.connected(port.host,2)) {
+                const std::uint64_t shape[1]{hdr_monitor_record};
+                const auto record = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+                std::vector<std::uint8_t> bytes_out(hdr_monitor_record);
+                const auto sequence = ++sequence_;
+                std::memcpy(bytes_out.data(),&sequence,sizeof(sequence));
+                if (record && nodus_tensor_read(input,0,bytes_out.data()+sizeof(sequence),bytes_out.size()-sizeof(sequence)) ==
+                        std::int64_t(bytes_out.size()-sizeof(sequence)) &&
+                    nodus_tensor_write(record,0,bytes_out.data(),bytes_out.size()) == std::int64_t(bytes_out.size())) {
+                    if (record_) nodus_tensor_destroy(record_);
+                    record_ = record;
+                } else if (record) nodus_tensor_destroy(record);
+            }
         }
         if (pending_ && port.can_publish(port.host,1,1) && port.publish(port.host,1,&pending_,sizeof(pending_))) pending_ = 0;
+        if (record_ && port.can_publish(port.host,2,1) && port.publish(port.host,2,&record_,sizeof(record_))) record_ = 0;
     }
 private:
     std::string id_;
-    std::uint64_t pending_{};
+    std::uint64_t pending_{}, record_{}, sequence_{};
 };
 
 class StillContact final : public ITool {
