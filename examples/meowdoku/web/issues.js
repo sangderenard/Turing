@@ -47,6 +47,7 @@ async function load(append = false) {
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
 
+const reopenAdvice = "Copy your note and record your selections first. Reopening the ticket from the list discards unsaved edits. Check History and Ticket team before retrying.";
 let activeEditor = null;
 function keepEditor(id) {
   if (activeEditor?.id !== id || !activeEditor.hasChanges()) return false;
@@ -90,7 +91,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
         if (generation === detailGeneration) await show(id, null, { readTeamDraft: currentTeamDraft });
         await load();
-      } catch (error) { feedback.textContent = `${error.message}. Your note is kept. Refresh this ticket before retrying if the outcome is uncertain.`; }
+      } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
       finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; }
     };
     const team = document.createElement("section"); team.className = "team";
@@ -148,7 +149,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
             });
             if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
             await load();
-          } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept; refresh before retrying if the ticket changed.`; }
+          } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
           finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; }
         };
         team.append(teamForm);
@@ -203,12 +204,12 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       return;
     }
     if (statusDraft) {
-      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} Copy your draft before refreshing.`;
+      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
       return;
     }
     const draft = statusSave?.readTeamDraft?.();
     if (draft) {
-      draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} Record your team selections before refreshing.`;
+      draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
       return;
     }
     activeEditor = null;
