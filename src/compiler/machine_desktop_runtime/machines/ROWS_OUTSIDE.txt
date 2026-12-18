@@ -6,5 +6,4 @@
 # Every row listed here is DEFECTIVE: it reaches beyond its own wires, which a KPN node never does.
 # In the house these are machines with outdated, unsupported firmware: the packager marks every machine whose chip
 # runs one of these tools as faulted (machine_studio_property_target.py). A tool id ending in "." names its family.
-WalkCollideTool                             tools=nodus.studio.walk_collide  reads only its pins; still built in the shell file on the shell's walker type
 PhongShaderJob                              tools=nodus.studio.phong.opengl  holds the window's GL worker graphics
