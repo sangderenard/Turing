@@ -75,6 +75,8 @@ public:
     int output_contact(int sink) const { return output_contacts_.at(sink); }
     // The Lab TV receiver board's pin its frames leave on, for the wire to the Phong board's Lab TV input.
     int tv_output_contact() const { return tv_output_contact_; }
+    // The Map Console's DVI cable, laid by Nodus from the house's declaration: the matrix pulls and reseats it.
+    void adopt_map_dvi(NodusHeadlessGraph* tree,int wire);
     bool slime_dvi_seated() const;
     bool slime_routed() const { return slime_dvi_seated(); }
     void attach_vcr(NodusHeadlessGraph* rack,GP_CanvasEdgeDesc source,NodusHeadlessGraph* receiver,

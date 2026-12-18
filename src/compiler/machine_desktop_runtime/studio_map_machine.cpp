@@ -2273,10 +2273,9 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
     auto* house_video=compute_rack.canvas;
     slime_wire(house_video,{phong->table,board_port(dvi_row,1),matrix.holder,
                             board_port(matrix.row,video_matrix_->slime_input_contact())},sizeof(VideoFrame),false,2);
-    // The DT mixer's video straight to the Phong board's DVI receiver, the slime DVI cable the matrix seats and pulls.
-    const auto rack_video=direct_wire(rack,local_mixer.holder,board_port(local_mixer.row,dt_video_matrix_->output_contact(0)),
-        house_video,phong->table,board_port(dvi_row),{int32_t(sizeof(VideoFrame)),2,0,-1,2,0,0},"slime DVI");
-    video_matrix_->attach_slime_dvi(house,rack_video,rack,*dt_video_matrix_);
+    // The DT mixer's video to the Phong board's DVI receiver is the house's slime DVI cable (map_cable); the matrix
+    // adopts it to seat and pull.
+    slime_dvi_producer_=rack;
     // The slime scene fiber to the Phong board's slime input is the house's (map_cable).
     if (!lab_vcr_board_.empty()) {
         BlueprintMachine::Endpoint receiver;
@@ -3091,7 +3090,12 @@ void MapMachine::lay_declared_cables(NodusHeadlessGraph* any, bool last) {
                                                    sizeof(error));
         if (made >= 0) {
             // A named cable has a plug: the machine that pulls and reseats it holds its wire.
-            if (!cable.name.empty() && kind == 1 && view_rack) view_rack->adopt_cable(cable.name,made);
+            if (!cable.name.empty() && kind == 1) {
+                if (cable.name == "map console DVI" && video_matrix_) video_matrix_->adopt_map_dvi(tree_of(any),made);
+                else if (cable.name == "slime DVI" && video_matrix_ && dt_video_matrix_)
+                    video_matrix_->attach_slime_dvi(tree_of(any),made,slime_dvi_producer_,*dt_video_matrix_);
+                else if (view_rack) view_rack->adopt_cable(cable.name,made);
+            }
             continue;
         }
         if (last) throw std::runtime_error("Cannot lay the house's cable " + cable.pair + ": " + error);

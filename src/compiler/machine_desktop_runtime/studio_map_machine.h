@@ -963,6 +963,7 @@ private:
     // The cables the house declares (map_cable): a port pair and its contract, laid by Nodus at the end of boot.
     // A named cable has a plug the house can pull and reseat.
     struct DeclaredCable { std::string pair, contract, name; };
+    NodusHeadlessGraph* slime_dvi_producer_{};
     std::vector<DeclaredCable> declared_cables;
     void lay_declared_cables(NodusHeadlessGraph* any, bool last);
     std::optional<PondSeed> pond_seed_;

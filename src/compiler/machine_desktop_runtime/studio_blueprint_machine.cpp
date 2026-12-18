@@ -335,11 +335,14 @@ void BlueprintMachine::wire_map_console(NodusHeadlessGraph* house,Endpoint map,E
         throw std::runtime_error("Cannot expose the Map Console DVI contacts");
     const auto map_boundary = nodus_headless_canvas_root_module(map.canvas);
     connect_fifo(map.canvas,map_boundary,generated,map_boundary,dvi,video_fifo);
-    // The Map Console's DVI cable straight into the matrix's map input.
-    router.map_link_ = house;
-    router.map_wire_ = direct_wire(house,map.holder,port(map.row,map_pin),compute.canvas,matrix.holder,
-                                   port(matrix.row,router.map_input_contact()),video_fifo,"map console DVI");
+    // The Map Console's DVI cable into the matrix's map input is the house's (map_cable); the matrix adopts it.
+    (void)map_pin;
     router.attach_map_console(map.canvas);
+}
+
+void VideoMatrix::adopt_map_dvi(NodusHeadlessGraph* tree,int wire) {
+    map_link_ = tree;
+    map_wire_ = wire;
 }
 
 bool VideoMatrix::map_dvi_seated() const { return direct_wire_seated(map_link_,map_wire_); }
@@ -506,9 +509,7 @@ int BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint com
         !nodus_headless_row_canvas(house,projector.holder,projector.row))
         throw std::runtime_error("Cannot wire the matrix to the projector video input board");
     const auto lens = nodus_headless_canvas_root_module(projector.canvas);
-    // The matrix's projector output straight to the projector's video input.
-    direct_wire(compute.canvas,matrix.holder,port(matrix.row,router.output_contacts_[VideoMatrix::projector_sink]),
-                house,projector.holder,port(projector.row,projector_pin),video_fifo,"projector video");
+    // The matrix's projector output to the projector's video input is the house's cable (map_cable).
     connect_fifo(projector.canvas,lens,input,lens,output,video_fifo);
     router.attach_projector(projector.canvas);
     return projector_pin+1;

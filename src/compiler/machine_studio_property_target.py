@@ -527,6 +527,12 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             table, program = _package_dt_system(out, slime["controls"])
             add("map_dt_system", quoted(slime["dt-system"]), quoted(table), quoted(program),
                 int(slime["local_clock"]))
+            # The DT mixer's video to the Phong board's DVI receiver: the slime DVI cable, plugged.
+            phong_board = [placement for placement, machine in rack.get("boards", {}).items()
+                           if machine["name"] == "phong-renderer"]
+            if phong_board:
+                _cable(add, quoted, slime["mixer"], "window_video", phong_board[0], "DVI in",
+                       "bytes 24 slots 2 medium dvi", "slime DVI")
             add("map_dt_video", *(quoted(item) for item in
                 (slime["rack"], slime["mixer"], slime["buffers"]["player"], slime["buffers"]["studio"],
                  plugs[slime["video"]["jacket"]])))
@@ -1570,6 +1576,15 @@ void main() {""")
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
                              data.get("map_machine", {}).get("board", ""), manifest.parent)
+            matrix = rack.get("video_matrix", {})
+            # The Map Console's DVI cable into the matrix's map input, plugged.
+            if matrix.get("map_video") and data.get("map_machine"):
+                _cable(add, quoted, data["map_machine"]["circuit"]["name"], "console_dvi", matrix["board"], "map_video",
+                       "bytes 24 slots 2 medium dvi", "map console DVI")
+            # The matrix's projector output to the projector's video input.
+            if matrix and projector:
+                _cable(add, quoted, matrix["board"], "projector_video", projector["board"].rsplit("/", 1)[0], "live_video",
+                       "bytes 24 slots 2 medium dvi")
             if light:
                 thermal = light["thermal"]
                 if tuple(thermal["outputs"]) != ("temperature_next",):
