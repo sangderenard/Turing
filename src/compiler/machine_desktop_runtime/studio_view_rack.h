@@ -5,6 +5,7 @@
 
 #include "studio_blueprint_machine.h"
 #include "machines/phong_view_packet.h"
+#include "machines/camera_rack.h"
 #include <functional>
 #include <map>
 #include <span>
@@ -16,32 +17,10 @@ inline constexpr double emissive_importance_packet = machines::phong_emissive_im
 
 class ViewRack {
 public:
-    struct Optics {
-        double focal_mm{}, focus_m{}, f_number{}, gate_width{}, gate_height{};
-        double image_distance{}, pupil_radius{}, film_irradiance{};
-        double field(double aspect) const;
-    };
-    struct Plan {
-        Vec eye, direction;
-        double fov{}, aspect{}, exposure{};
-        std::vector<double> visible;
-        std::vector<unsigned> linear_passes;
-        std::size_t scene_occluded{};
-        bool high_detail = true;
-        bool from_filter{};
-        bool sampled{};
-        std::optional<Optics> optics;
-    };
-    struct StillCamera {
-        Vec eye, direction;
-        double fov{};
-        std::optional<Optics> optics;
-    };
-    struct Exposure {
-        int x{}, y{}, width{}, height{}, light{-1};
-        int light_count{};
-        bool last{};
-    };
+    using Optics = machines::CameraOptics;
+    using Plan = machines::CameraPlan;
+    using StillCamera = machines::CameraStill;
+    using Exposure = machines::CameraExposure;
 
     struct Fiber {
         std::string plug;
@@ -74,7 +53,6 @@ public:
     // Wire Walk / Collide's walker output into the Player Camera's walker pin.
     void wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int walk_row);
 
-    std::optional<StillCamera> video_camera(const ViewPose& walk,double fov,double aspect,int feed) const;
     bool has_sampled_visibility() const;
     bool sampled_visibility_enabled() const;
     bool adjust_sampled_visibility(int steps);
@@ -128,6 +106,10 @@ public:
     std::uint64_t render_revision() const;
     std::uint64_t override_revision() const;
 
+    // Drains what the rack's boards sent the shell's view: the Player Camera's status, planned views and
+    // replies, the pose output's walk revision, the filter's status and every board's fault.
+    void receive() const;
+
 private:
     struct Circuit;
     std::unique_ptr<Circuit> circuit_;
@@ -137,13 +119,13 @@ private:
 // feed (-1 the direct view, 0 the walker's eye, 1 the selected head), eye, direction, field of view,
 // aspect, exposure, detail, filtered, occluded instances, optics, the camera's render revision, the
 // visibility mask, the light passes, and a closing sequence number.
-struct PhongViewContext {
-    int feed{-1};
-    ViewRack::Plan plan;
-    std::uint64_t render_revision{};
-};
+using PhongViewContext = machines::CameraViewPacket;
 inline constexpr std::size_t phong_view_header = machines::phong_view_header;
-std::vector<double> encode_phong_view(int feed, const ViewRack::Plan& plan, std::uint64_t render_revision,
-                                      std::uint64_t sequence);
-std::optional<PhongViewContext> decode_phong_view(std::span<const double> packet);
+inline std::vector<double> encode_phong_view(int feed, const ViewRack::Plan& plan, std::uint64_t render_revision,
+                                             std::uint64_t sequence) {
+    return machines::encode_camera_view(feed,plan,render_revision,sequence);
+}
+inline std::optional<PhongViewContext> decode_phong_view(std::span<const double> packet) {
+    return machines::decode_camera_view(packet);
+}
 } // namespace studio

@@ -8,5 +8,3 @@
 # runs one of these tools as faulted (machine_studio_property_target.py). A tool id ending in "." names its family.
 WalkCollideTool                             tools=nodus.studio.walk_collide  reads only its pins; still built in the shell file on the shell's walker type
 PhongShaderJob                              tools=nodus.studio.phong.opengl  holds the window's GL worker graphics
-BoardRow                                    tools=nodus.studio.geometry.  runs a step the view rack gives it over the rack's shared circuit
-CameraHeadRow                               tools=nodus.studio.camera.head  built in the shell file; not yet audited
