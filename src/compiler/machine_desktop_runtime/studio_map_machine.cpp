@@ -9941,6 +9941,7 @@ void MapMachine::frame(double dt) {
     if (auto* phong = compute ? compute->phong() : nullptr) phong->receive();
     if (slime_ && slime_->rack) {
         slime_->receive();
+        if (dt_video_matrix_) dt_video_matrix_->receive();
         if (room_timing_) room_timing_->receive();
         // DEFECT: the seated card is read from the inventory's table in the shell and relayed on the rack's card
         // port. It leaves when the inventory is a machine that sends its seats on wires.

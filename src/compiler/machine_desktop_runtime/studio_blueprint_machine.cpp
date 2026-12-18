@@ -225,62 +225,6 @@ constexpr NodusHeadlessFifoConfig video_fifo{sizeof(VideoFrame),2,0,-1,2,0,0};
 constexpr NodusHeadlessFifoConfig selector_fifo{sizeof(int64_t),4,0,-1,2,0,0};
 }
 
-struct VideoMatrix::Switch final : FiberTool {
-    explicit Switch(VideoMatrix& matrix) : matrix_(matrix) {}
-    const char* id_cstr() const noexcept override { return matrix_.dt_relay_ ? dt_matrix_tool : video_matrix_tool; }
-    const char* name_cstr() const noexcept override { return "Video matrix switch"; }
-    int32_t row_port_count() const override { return matrix_.sources_+2*matrix_.sink_count_; }
-    ToolRowPort row_port(int32_t pin) const override {
-        const int sources = matrix_.sources_;
-        const auto output_end = sources+matrix_.sink_count_;
-        const bool selector = pin >= output_end;
-        const bool in = pin < sources || selector;
-        return {in ? ToolPortKind::Argument : ToolPortKind::Return,in ? 0.f : 1.f,
-                .1f+.8f*pin/(row_port_count()-1), selector ? video_controls[pin-output_end] :
-                    in ? video_inputs[pin] : video_outputs[pin-sources],
-                static_cast<uint32_t>(selector ? sizeof(int64_t) : sizeof(VideoFrame))};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        context.succeeded = true;
-        if (!context.row_ports) return;
-        const auto& ports = *context.row_ports;
-        const int sources = matrix_.sources_;
-        for (int feed=0; feed<sources; ++feed) {
-            VideoFrame frame{};
-            std::size_t size{};
-            while (ports.consume(ports.host,feed,&frame,sizeof(frame),&size)) {
-                if (size != sizeof(frame) || frame.feed != unsigned(feed)) {
-                    context.succeeded = false;
-                    return;
-                }
-                if (feed==slime_feed && frame.sequence && frame.sequence<=matrix_.slime_mixer_connected_after_) continue;
-                matrix_.inputs_[feed] = frame;
-            }
-        }
-        for (int sink=0; sink<matrix_.sink_count_; ++sink) {
-            size_t size{};
-            int64_t steps{};
-            const auto selector = sources+matrix_.sink_count_+sink;
-            while (ports.consume(ports.host,selector,&steps,sizeof(steps),&size)) {
-                if (size != sizeof(steps)) { context.succeeded = false; return; }
-                auto& state = *matrix_.selection_[sink];
-                const auto positions = matrix_.source_positions(sink);
-                state = (state+steps%positions+positions)%positions;
-            }
-            if (sink == VideoMatrix::tv_sink && !matrix_.tv_connected_) continue;
-            const auto source = matrix_.selected(sink);
-            auto frame = source < sources ? matrix_.inputs_.at(source) : VideoFrame{};
-            if (matrix_.dt_relay_) frame.feed=slime_feed;
-            if (frame.sequence == matrix_.delivered_[sink] && source == matrix_.routes_[sink]) continue;
-            if (ports.can_publish(ports.host,sink+sources,1) && ports.publish(ports.host,sink+sources,&frame,sizeof(frame))) {
-                matrix_.routes_[sink] = source;
-                matrix_.delivered_[sink] = frame.sequence;
-            }
-        }
-    }
-    VideoMatrix& matrix_;
-};
-
 VideoMatrix::~VideoMatrix() {
     if (registered_) tool_registry_global().unregister_tool(dt_relay_ ? dt_matrix_tool : video_matrix_tool);
 }
@@ -295,24 +239,14 @@ void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadless
     if (std::any_of(buffers.begin(),buffers.begin()+sources_,[](auto* buffer) { return !buffer; }))
         throw std::runtime_error("Missing intermediate video matrix input");
     const auto* tool=dt_relay_ ? dt_matrix_tool : video_matrix_tool;
+    studio::machines::VideoSwitchConfig config{sources_,sink_count_,dt_relay_,{}};
+    for (int sink=1;sink<sink_count_;++sink) config.selection[sink] = sources_; // Blueprint or TV off.
+    status_.selection = config.selection;
     registered_ = tool_registry_global().register_tool({tool,"Video matrix switch",ToolCaps::None,{},
-        [this] { return row(new Switch(*this)); }});
+        [tool,config] { return row(studio::machines::make_video_switch(tool,config)); }});
     const auto table = module(canvas_,"Video matrix board");
-    constexpr auto schema = "nodus.table-class.v1\nclass VideoMatrix\nfield shell_source int64 1\n"
-                            "field projector_source int64 1\nfield tv_source int64 1\n";
     const auto chip = table < 0 ? -1 : nodus_headless_bind_plugin_tool(canvas_,table,tool);
-    constexpr auto relay_schema="nodus.table-class.v1\nclass DtVideoMatrix\nfield dt_output_source int64 1\n";
-    if (!registered_ || chip < 0 || !nodus_headless_set_module_class(canvas_,table,dt_relay_ ? relay_schema : schema))
-        throw std::runtime_error("Cannot mount the video matrix board");
-    for (int sink=0; sink<sink_count_; ++sink) {
-        uint64_t count{};
-        const char* type{};
-        selection_[sink] = static_cast<int64_t*>(nodus_headless_module_object_field(
-            canvas_,table,dt_relay_ ? "dt_output_source" : video_routes[sink],&count,&type));
-        if (!selection_[sink] || count != 1 || !type || std::string_view(type) != "int64")
-            throw std::runtime_error("Missing video matrix selector");
-    }
-    for (int sink=1;sink<sink_count_;++sink) *selection_[sink] = sources_; // Blueprint or TV off.
+    if (!registered_ || chip < 0) throw std::runtime_error("Cannot mount the video matrix board");
     auto fifo = video_fifo;
     fifo.slots = slots;
     for (int feed=0; feed<sources_; ++feed) {
@@ -344,6 +278,21 @@ void VideoMatrix::boot(NodusHeadlessGraph* canvas,const std::array<NodusHeadless
         connect_fifo(canvas_,nodus_headless_canvas_root_module(canvas_),input,table,port(chip,sources_+sink_count_+sink),
                      selector_fifo);
     }
+    // The TV's DVI seat and the cables' orders come in on the switch's wires; its status goes out on its own.
+    const auto controls = sources_+2*sink_count_;
+    const auto tv_seat = nodus_headless_declare_canvas_port(canvas_,"tv_dvi_seated",1,1);
+    const auto cables = nodus_headless_declare_canvas_port(canvas_,"video_cables",1,1);
+    const auto status = nodus_headless_declare_canvas_port(canvas_,"video_status",0,1);
+    if (tv_seat < 0 || cables < 0 || status < 0) throw std::runtime_error("Cannot connect the video matrix's controls");
+    connect_fifo(canvas_,root,tv_seat,table,port(chip,controls),NodusHeadlessFifoConfig{1,4,0,-1,2,0,0});
+    connect_fifo(canvas_,root,cables,table,port(chip,controls+1),
+                 NodusHeadlessFifoConfig{sizeof(studio::machines::VideoCableOrder),8,0,-1,2,0,0});
+    connect_fifo(canvas_,table,port(chip,controls+2),root,status,
+                 NodusHeadlessFifoConfig{sizeof(studio::machines::VideoSwitchStatus),1,1,-1,2,0,0});
+}
+
+void VideoMatrix::cable(studio::machines::VideoCableOrder order) {
+    nodus_headless_canvas_port_publish(canvas_,"video_cables",&order,sizeof(order));
 }
 
 bool VideoMatrix::select(int sink,int steps) {
@@ -399,7 +348,7 @@ bool VideoMatrix::map_dvi_seated() const { return direct_wire_seated(map_link_,m
 bool VideoMatrix::seat_map_dvi(bool seated) {
     if (!map_link_) return false;
     if (seated == map_dvi_seated()) return true;
-    if (!seated) inputs_[map_console_feed] = {};
+    if (!seated) cable({studio::machines::VideoCableOrder::clear,map_console_feed});
     seat_direct_wire(map_link_,map_wire_,seated,"the Map Console DVI cable");
     return true;
 }
@@ -423,9 +372,10 @@ bool VideoMatrix::seat_slime_dvi(bool seated) {
         // The reseated wire starts empty: it only owes the texture producer new frames.
         // Earlier packets may still reach the VCR on its separate link.
         slime_mixer_connected_after_=slime_published_;
+        cable({studio::machines::VideoCableOrder::cutoff,slime_feed,slime_published_});
         return true;
     }
-    inputs_[slime_feed] = {};
+    cable({studio::machines::VideoCableOrder::clear,slime_feed});
     seat_direct_wire(slime_rack_,slime_wire_,false,"the slime DVI cable");
     return true;
 }
@@ -460,7 +410,6 @@ bool VideoMatrix::seat_tv_dvi(bool seated) {
     if (seated == tv_connected_) return true;
     if (seated) {
         connect_fifo(tv_rack_,tv_edge_.a_module,tv_edge_.a_contact_idx,tv_edge_.b_module,tv_edge_.b_contact_idx,video_fifo);
-        routes_[tv_sink] = -1;
     } else {
         const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(tv_rack_),&tv_edge_);
         if (edge < 0 || !nodus_headless_remove_edge(tv_rack_,edge)) return false;
@@ -469,6 +418,8 @@ bool VideoMatrix::seat_tv_dvi(bool seated) {
         nodus_headless_canvas_port_publish(tv_,"tv_dvi",&none,sizeof(none));
     }
     tv_connected_ = seated;
+    const std::uint8_t seat = seated;
+    nodus_headless_canvas_port_publish(canvas_,"tv_dvi_seated",&seat,sizeof(seat));
     return true;
 }
 
@@ -517,18 +468,23 @@ void VideoMatrix::receive() {
         }
     }
     // No sink is drained here: the window drains its own FIFO, the screens' frames go on wires to the Phong board.
+    // The switch's newest word on its status wire.
+    std::size_t size{};
+    for (studio::machines::VideoSwitchStatus status; canvas_ &&
+         nodus_headless_canvas_port_consume(canvas_,"video_status",&status,sizeof(status),&size);)
+        if (size == sizeof(status)) status_ = status;
 }
 
 bool VideoMatrix::retains(VideoFrame frame) const {
     const bool mixer_pending=(frame.feed!=slime_feed ||
         (slime_dvi_seated() && (!slime_relay_ || slime_relay_->selected(shell_sink)==0) &&
          frame.sequence>slime_mixer_connected_after_)) &&
-        inputs_.at(frame.feed).sequence<=frame.sequence;
+        status_.inputs.at(frame.feed)<=frame.sequence;
     const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && slime_dvi_seated() &&
         (!slime_relay_ || slime_relay_->selected(shell_sink)==0) && vcr_seen_<frame.sequence;
     return frame.sequence && (mixer_pending || vcr_pending ||
 
-        std::find(delivered_.begin(),delivered_.end(),frame.sequence) != delivered_.end());
+        std::find(status_.delivered.begin(),status_.delivered.end(),frame.sequence) != status_.delivered.end());
 }
 
 int BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,

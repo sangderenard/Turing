@@ -20,7 +20,6 @@ PhongShaderJob                              tools=nodus.studio.phong.opengl  hol
 BoardRow                                    tools=nodus.studio.geometry.  runs a step the view rack gives it over the rack's shared circuit
 CameraHeadRow                               tools=nodus.studio.camera.head  built in the shell file; not yet audited
 FiberTool                                   tools=-  base of the Blueprint machine's fiber rows; built in the shell file
-VideoMatrix::Switch                         tools=nodus.studio.video.matrix,nodus.studio.video.dt_matrix  reads and writes the video matrix the shell also holds
 BlueprintMachine::Transport::Publisher      tools=nodus.studio.blueprint.publish  sends from the Blueprint transport the shell also holds
 BlueprintMachine::Transport::Receiver       tools=nodus.studio.blueprint.receive  delivers into the Blueprint transport the shell also holds
 BlueprintMachine::Transport::VideoOut       tools=nodus.studio.blueprint.video_tx  sends from the Blueprint transport the shell also holds

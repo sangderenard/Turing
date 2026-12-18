@@ -6,6 +6,7 @@
 #include <deque>
 #include "studio_property_scene.h"
 #include "nodus_headless_abi.h"
+#include "machines/video_switch.h"
 
 #include <atomic>
 #include <cstdint>
@@ -81,7 +82,7 @@ public:
     // The VCR's DVI is plugged in and it is recording: the Phong worker reads back the slime frames it draws for it.
     bool vcr_recording() const { return vcr_ && vcr_connected_ && vcr_->active(); }
     bool seat_slime_dvi(bool seated);
-    int selected(int sink) const { return int(*selection_.at(sink)); }
+    int selected(int sink) const { return int(status_.selection.at(sink)); }
     int sources() const { return sources_; }
     int map_input_contact() const { return map_input_contact_; }
     int sink_count() const { return sink_count_; }
@@ -102,7 +103,7 @@ public:
     bool retains(VideoFrame frame) const;
 
 private:
-    struct Switch;
+    void cable(studio::machines::VideoCableOrder order);
     NodusHeadlessGraph* canvas_{};
     NodusHeadlessGraph* projector_{};
     NodusHeadlessGraph* window_canvas_{};
@@ -129,10 +130,7 @@ private:
     bool registered_{}, dt_relay_{};
     int sink_count_{2};
     std::array<int,3> output_contacts_{};
-    std::array<std::int64_t*,3> selection_{};
-    std::array<VideoFrame,max_sources> inputs_{};
-    std::array<std::uint64_t,3> delivered_{};
-    std::array<int,3> routes_{-1,-1,-1};
+    studio::machines::VideoSwitchStatus status_{};   // what the switch says on its status wire
     std::uint64_t slime_published_{}, slime_mixer_connected_after_{};
     friend class BlueprintMachine;
 };
