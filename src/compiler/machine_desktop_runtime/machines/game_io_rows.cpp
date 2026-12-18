@@ -1,6 +1,7 @@
 // The SDL Input node, the Joystick Reader and the Game I/O controller chip. Machine code: compiled with
 // STUDIO_MACHINE_ROW, so no shell header opens here, and no machine reads SDL. Each reads only its pins and its table.
 #include "game_io_rows.h"
+#include "record_out.h"
 #include "machine_signals.h"
 
 #include "tool_api.h"
@@ -104,10 +105,11 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 3; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin<2) return {ToolPortKind::Argument,0.f,pin==0?.3f:.7f,pin==0?"pad 1":"pad 2",sizeof(signals::PadState)};
-        return {ToolPortKind::Return,1.f,.5f,"control",sizeof(signals::PlayerControl)};
+        if (pin==2) return {ToolPortKind::Return,1.f,.5f,"control",sizeof(signals::PlayerControl)};
+        return {ToolPortKind::Return,1.f,.8f,"positions to Phong",8};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
@@ -124,6 +126,11 @@ public:
         const char* storage{};
         const auto* select=static_cast<const int64_t*>(object.field(object.host,"select",&count,&storage));
         const auto slot=select?*select:0;
+        // The panel-position signal: the PAD SELECT switch, when it moves.
+        if (slot!=select_sent_) {
+            const double position=double(std::clamp<int64_t>(slot,0,2))/2.;
+            if (publish_positions(ports,3,&position,1)) select_sent_=slot;
+        }
         const auto* pad=slot==1||slot==2?&pads_[std::size_t(slot-1)]:nullptr;
         const auto buttons=pad?int64_t((*pad)[7]):0;
         const auto button=[buttons](int index) { return ((buttons>>index)&1)!=0; };
@@ -145,6 +152,7 @@ public:
 private:
     std::array<signals::PadState,2> pads_{};
     bool south_{};
+    int64_t select_sent_{-1};
 };
 
 // The Game I/O controller chip: input A is the keyboard and the mouse, input B the Joystick Reader. It adds them

@@ -12,6 +12,8 @@ inline constexpr char joystick_schema[]="nodus.table-class.v1\nclass JoystickRea
 ITool* make_sdl_input();
 // The transmitter carries one video wire through, newest frame first; frame_bytes is the wire's frame size.
 ITool* make_sdl_transmitter(unsigned frame_bytes);
+// Joystick Reader pins: 0/1 pads in (PadState), 2 control out (PlayerControl), 3 positions to the Phong board
+// (PAD SELECT: the panel-position signal, record_out.h).
 ITool* make_joystick_reader();
 ITool* make_game_controller();
 }

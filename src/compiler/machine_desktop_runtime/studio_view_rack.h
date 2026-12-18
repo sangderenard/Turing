@@ -91,6 +91,8 @@ public:
     void adjust_detail(int steps);
     bool adjust_camera(std::string_view action, int steps);
     std::optional<double> camera_position(std::string_view action) const;
+    // Each optics control's stop count (lens, focus, iris, back, finder); none when the camera has no optics.
+    std::optional<std::array<int,5>> camera_stops() const;
     std::optional<Optics> camera_optics() const;
     bool select_camera_head(std::string_view owner);
     bool mounted_camera() const;

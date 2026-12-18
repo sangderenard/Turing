@@ -1,5 +1,6 @@
 // The exposure rack's HDR boards. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "hdr_board.h"
+#include "record_out.h"
 
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -50,7 +51,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 12; }
+    int32_t row_port_count() const override { return 13; }
     ToolRowPort row_port(int32_t i) const override {
         switch (i) {
         case 0: return {ToolPortKind::Argument,0.f,.1f,"linear",8};
@@ -64,7 +65,8 @@ public:
         case 8: return {ToolPortKind::Return,1.f,.5f,"result",sizeof(HdrResult)};
         case 9: return {ToolPortKind::Return,1.f,.6f,"state",sizeof(HdrState)};
         case 10: return {ToolPortKind::Argument,0.f,.6f,"still preview",sizeof(HdrStillPreview)};
-        default: return {ToolPortKind::Return,1.f,.7f,"still events",sizeof(HdrStillEvent)};
+        case 11: return {ToolPortKind::Return,1.f,.7f,"still events",sizeof(HdrStillEvent)};
+        default: return {ToolPortKind::Return,1.f,.8f,"positions to Phong",8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -137,7 +139,12 @@ public:
             catch (...) {}
             state.failed = failed_;
             state.message = message_;
-            if (port.publish(port.host,9,&state,sizeof(state))) state_sent_ = true;
+            if (port.publish(port.host,9,&state,sizeof(state))) {
+                state_sent_ = true;
+                // The panel-position signal: the MANUAL switch and the TRIM knob.
+                const double positions[2]{state.manual ? 1. : 0.,.5+state.trim_ev/12.};
+                publish_positions(port,12,positions,2);
+            }
         }
     }
 

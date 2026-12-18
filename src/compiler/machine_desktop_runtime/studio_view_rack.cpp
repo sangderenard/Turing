@@ -902,6 +902,14 @@ bool ViewRack::mounted_camera() const {
     return circuit_->selected_head >= 0;
 }
 
+std::optional<std::array<int,5>> ViewRack::camera_stops() const {
+    const auto& c = *circuit_;
+    if (c.setup->optics_profiles.empty()) return std::nullopt;
+    std::array<int,5> stops{2,2,2,2,2};
+    for (std::size_t i = 0; i < stops.size() && i < c.setup->optics_shape.size(); ++i) stops[i] = c.setup->optics_shape[i];
+    return stops;
+}
+
 std::optional<double> ViewRack::camera_position(std::string_view action) const {
     const auto& c = *circuit_;
     receive();

@@ -6,7 +6,9 @@
 #include "studio_view_rack.h"
 #include "tensor_state_library_tool.h"
 #include "thread_manager.h"
+#include "machines/slime_core.h"
 
+#include <functional>
 #include <SDL3/SDL_opengl.h>
 #include <SDL3/SDL_opengl_glext.h>
 
@@ -712,10 +714,65 @@ struct PhongDrawInputs {
         bool present{}, sampled{}, high_detail{true};
         std::uint64_t request{}, group_revision{};
         std::vector<double> group_mask;
+        std::array<double,5> detents{};
+        std::optional<std::array<int,5>> stops;   // the camera's optics, from its boot setup
     } camera;
     std::array<int,30> digits{};
     std::vector<Mat> poses;
+    // The panel-position signals: where the Phong panel's servos have got to, and each machine's knobs.
+    std::optional<std::array<double,7>> phong_knobs;
+    enum Knobs { light_knobs, hdr_knobs, pad_knobs, slime_knobs, dt_knobs, knob_sets };
+    std::array<std::vector<double>,knob_sets> knobs;
 };
+
+using KnobReader = std::function<std::optional<double>(std::string_view)>;
+
+// Where a knob the draw turns stands, 0..1 of its travel, from the signals the job read; none: not on a wire.
+std::optional<double> job_knob_position(const PhongDrawInputs& in, std::string_view action) {
+    namespace m = studio::machines;
+    const auto from = [&](int set, std::size_t index) -> std::optional<double> {
+        const auto& values = in.knobs[std::size_t(set)];
+        if (index >= values.size() || !std::isfinite(values[index])) return std::nullopt;
+        return values[index];
+    };
+    if (in.phong_knobs) {
+        constexpr std::string_view names[]{"coverage","aa","renderer","redraw","ev","softness","lane"};
+        if (const auto found = std::ranges::find(names,action); found != std::end(names))
+            return (*in.phong_knobs)[std::size_t(found-std::begin(names))];
+    }
+    if (in.lighting && action == "light_limit")
+        return double(in.lighting->state.light_limit)/double(m::light_scene_limit_stops-1);
+    if (in.lighting && action == "exposure_limit")
+        return double(in.lighting->state.exposure_limit)/double(m::light_exposure_limit_stops-1);
+    if (const auto found = std::ranges::find(m::light_knob_names,action); found != m::light_knob_names.end())
+        return from(PhongDrawInputs::light_knobs,std::size_t(found-m::light_knob_names.begin()));
+    if (action == "manual" || action == "normalization") return from(PhongDrawInputs::hdr_knobs,0);
+    if (action == "trim_ev" || action == "hdr_ev") return from(PhongDrawInputs::hdr_knobs,1);
+    if (action == "pad_select") return from(PhongDrawInputs::pad_knobs,0);
+    if (action == "dt_window") return from(PhongDrawInputs::dt_knobs,0);
+    if (action == "dt_max_step") return from(PhongDrawInputs::dt_knobs,1);
+    if (const auto found = std::ranges::find(m::slime_dials,action); found != m::slime_dials.end())
+        return from(PhongDrawInputs::slime_knobs,std::size_t(found-m::slime_dials.begin()));
+    if (in.camera.present) {
+        if (action == "detail" || action == "mesh_detail") return in.camera.high_detail ? 1. : 0.;
+        if (action == "sampled_visibility") return in.camera.sampled ? 1. : 0.;
+        constexpr std::string_view controls[]{"lens","focus","iris","back","finder"};
+        if (const auto found = std::ranges::find(controls,action); found != std::end(controls) && in.camera.stops) {
+            const auto i = std::size_t(found-std::begin(controls));
+            return in.camera.detents[i]/((*in.camera.stops)[i]-1);
+        }
+    }
+    const auto& r = in.routing;
+    const auto selector = [&](int sink) -> std::optional<double> {
+        if (sink >= int(r.sinks) || r.positions[std::size_t(sink)] < 2) return std::nullopt;
+        return double(r.selection[std::size_t(sink)])/(r.positions[std::size_t(sink)]-1);
+    };
+    if (action == "shell_source") return selector(0);
+    if (action == "projector_source") return selector(1);
+    if (action == "tv_source") return selector(VideoMatrix::tv_sink);
+    if (action == "dt_output_source" && r.dt_positions > 1) return double(r.dt_selection)/(r.dt_positions-1);
+    return std::nullopt;
+}
 
 struct Renderer {
     explicit Renderer(Scene& scene, PhongInputs* inputs = nullptr);
@@ -776,6 +833,13 @@ struct Renderer {
     PhongPanelSettings panel_settings;
     // Set by a Phong job for its draw: the inputs its ticket read from the library.
     const PhongDrawInputs* job_inputs{};
+    // The knobs' positions: a job's signals, else (the shell's own draws) none, and the shell's mirrors are used.
+    KnobReader job_knobs;
+    const KnobReader* knob_reader() {
+        if (!job_inputs) return nullptr;
+        job_knobs = [in = job_inputs](std::string_view action) { return job_knob_position(*in,action); };
+        return &job_knobs;
+    }
     // Light's reading: the job's lighting input, else (the shell's own draws) the map machine's mirror.
     std::optional<LightReading> lighting() const {
         if (job_inputs && job_inputs->lighting) return job_inputs->lighting;
@@ -1795,9 +1859,10 @@ void Renderer::upload_sheet_meshes(const StillInput* still) {
     }
 }
 
-std::vector<Mat> resolved_poses(const Scene& scene, int seek, std::span<const Mat> walker);
+std::vector<Mat> resolved_poses(const Scene& scene, int seek, std::span<const Mat> walker, const KnobReader* knobs = nullptr);
 std::vector<Mat> resolved_poses(const Scene& scene, int seek) { return resolved_poses(scene,seek,scene.walking().poses); }
-std::vector<Mat> resolved_poses(const Scene& scene, int seek, std::span<const Mat> walker) {
+// knobs: where each knob stands, from the signals a Phong job read; without it, the shell's own mirrors.
+std::vector<Mat> resolved_poses(const Scene& scene, int seek, std::span<const Mat> walker, const KnobReader* knobs) {
     std::vector<Mat> poses(walker.begin(),walker.end());
     if (const auto* inventory = scene.inventory_machine()) {
         const auto held = inventory->inventory_owners();
@@ -1838,7 +1903,13 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek, std::span<const Ma
             poses.at(scene.monitor_knob_pose) = pose;
         }
     }
-    if (const auto* map = scene.inventory_machine()) for (const auto& knob : scene.light_panel_poses) {
+    if (knobs) for (const auto& knob : scene.light_panel_poses) {
+        const auto position = (*knobs)(knob.action);
+        if (!position) continue;
+        const auto pose = rigid(knob.normal,(.5-*position)*1.5*std::numbers::pi,knob.center,knob.center);
+        poses.at(knob.pose) = multiply(poses.at(knob.pose),pose);
+    }
+    else if (const auto* map = scene.inventory_machine()) for (const auto& knob : scene.light_panel_poses) {
         auto position = map->phong_position(knob.action);
         if (scene.safety_mode() && !position) continue;
         if (!position) position = map->light_position(knob.action);
@@ -1873,7 +1944,7 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek, std::span<const Ma
 }
 
 void Renderer::upload_poses(int seek) {
-    upload_poses(resolved_poses(scene,seek,walker_poses()));
+    upload_poses(resolved_poses(scene,seek,walker_poses(),knob_reader()));
 }
 
 void Renderer::upload_poses(std::span<const Mat> poses) {
@@ -1944,7 +2015,7 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
     const auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
     const bool sampled = job_inputs ? job_inputs->camera.sampled : rack && rack->sampled_visibility_enabled();
     const auto poses = sample_geometry && sampled && filter_view
-        ? resolved_poses(scene,scene.map_machine->seek_turn(),walker_poses()) : std::vector<Mat>{};
+        ? resolved_poses(scene,scene.map_machine->seek_turn(),walker_poses(),knob_reader()) : std::vector<Mat>{};
     const auto* plan = filter_view ? update_view(width,height,exposure,scene.lights.size(),poses,video_camera) : nullptr;
     prepare_displays();
     if (wall && inputs && (job_inputs ? job_inputs->routing.present != 0 : scene.map_machine && scene.map_machine->video_matrix())) {
@@ -3324,6 +3395,7 @@ struct PhongWorkerGraphics {
     // Light's sources, fixed at boot: what the lighting record's mix is read against.
     std::vector<LightReading::Source> light_sources;
     std::array<std::vector<std::string>,2> light_source_lists;
+    std::optional<std::array<int,5>> camera_stops;   // the Player Camera's optics stops, from its boot setup
     // The Phong jobs' shared residence on this worker (PhongShaderJob).
     std::shared_ptr<struct PhongResidence> residence;
 
@@ -3674,6 +3746,18 @@ private:
             for (int k = 0; k < studio::machines::phong_lanes; ++k) lanes[std::size_t(k)] = phong_lane_settings(panel,k);
             in.lanes = lanes;
             in.digits = phong_panel_digits(panel);
+            in.phong_knobs = panel.knobs;
+        }
+        {
+            namespace m = studio::machines;
+            constexpr int inputs[]{m::phong_state_light_knobs,m::phong_state_hdr_knobs,m::phong_state_pad_knobs,
+                                   m::phong_state_slime_knobs,m::phong_state_dt_knobs};
+            for (std::size_t k = 0; k < std::size(inputs); ++k)
+                if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,MapMachine::phong_state+inputs[k],false);
+                    loan && loan.bytes() && loan.bytes()%sizeof(double) == 0) {
+                    in.knobs[k].resize(loan.bytes()/sizeof(double));
+                    std::memcpy(in.knobs[k].data(),loan.data(),loan.bytes());
+                }
         }
         if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
                 MapMachine::phong_state+studio::machines::phong_state_poses,false);
@@ -3738,6 +3822,8 @@ private:
                 in.camera.sampled = status[c::sampled] != 0.;
                 in.camera.group_mask.assign(status.begin()+std::ptrdiff_t(c::header),
                                             status.begin()+std::ptrdiff_t(c::header+count));
+                for (std::size_t i = 0; i < in.camera.detents.size(); ++i) in.camera.detents[i] = status[c::detents+i];
+                in.camera.stops = graphics_.camera_stops;
             }
         }
         residence_->renderer->job_inputs = &in;
@@ -14272,6 +14358,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         worker.light_sources = *lit->sources;
         worker.light_source_lists = *lit->source_lists;
     }
+    if (const auto* views = scene.map_machine ? scene.map_machine->views() : nullptr) worker.camera_stops = views->camera_stops();
     std::unique_ptr<Renderer> local;
     std::unique_ptr<RackPage> manual;
     std::unique_ptr<NotebookPage> notebook;

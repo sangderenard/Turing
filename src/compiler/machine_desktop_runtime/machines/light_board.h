@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <string_view>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -14,6 +15,11 @@ namespace studio::machines {
 
 inline constexpr int light_adjustment_count = 8;
 using LightKnobs = std::array<double,light_adjustment_count>;
+// Light Controls' knobs, in their positions' order.
+inline constexpr std::array<std::string_view,light_adjustment_count> light_knob_names{
+    "rate","heat","cooling","diffusion","contrast","gain","hull","refresh"};
+// How many stops Light's scene and exposure limit switches have.
+inline constexpr int light_scene_limit_stops = 5, light_exposure_limit_stops = 7;
 using LightServoLanes = std::array<double,16>;
 using LightLaw = void (*)(const double*, double*);
 enum LightSlot : int { light_slot_rate, light_slot_heat, light_slot_cooling, light_slot_diffusion, light_slot_contrast,
@@ -65,7 +71,8 @@ struct LightPanelConfig {
     std::array<LightPanelKnob,light_adjustment_count> knobs{};
 };
 // Pins: 0 automation in (LightServoLanes), 1 out to Light (LightPanelOut), 2..9 knob positions in (double),
-// 10..15 source commands in (int64 steps), 16 positions out (LightKnobs).
+// 10..15 source commands in (int64 steps), 16 positions out (LightKnobs), 17 positions to the Phong board (the
+// panel-position signal, record_out.h).
 ITool* make_light_panel(std::string id, LightPanelConfig config);
 
 } // namespace studio::machines

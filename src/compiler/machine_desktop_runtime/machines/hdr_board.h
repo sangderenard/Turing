@@ -33,7 +33,8 @@ struct HdrStillEvent { std::int32_t kind{}; std::int32_t ok{}; double peak{}, sc
 
 // Normalizer pins: 0 linear in (tensor), 1 accumulator monitor out, 2 hdr monitor out (U8 tensors), 3 still order
 // out, 4 still receipt in, 5 still order in (the request text as a U8 tensor), 6 exposure in, 7 controls in,
-// 8 result out, 9 state out, 10 still preview in, 11 still events out.
+// 8 result out, 9 state out, 10 still preview in, 11 still events out, 12 positions to the Phong board (manual,
+// trim: the panel-position signal, record_out.h).
 ITool* make_hdr_normalizer(std::string id);
 // Monitor pins: 0 image in (U8 [360,640,3] tensor), 1 the same frame out, to the screen it lights.
 ITool* make_hdr_monitor(std::string id);

@@ -94,5 +94,7 @@ struct DtStatus {
 };
 
 ITool* make_slime_core(const char* id, SlimeCoreConfig config);
+// DT System pins: 0 controls, 1 step out, 2 metrics in, 3 room turn, 4 room clock, 5 status out, 6 positions to the
+// Phong board (WINDOW, MAX STEP). The Slime Core's pin 6 sends its dials' positions (record_out.h).
 ITool* make_dt_system(const char* id, DtConfig config);
 } // namespace studio::machines
