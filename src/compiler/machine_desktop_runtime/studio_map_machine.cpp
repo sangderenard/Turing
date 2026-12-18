@@ -15,6 +15,7 @@
 #include "machines/generator_link.h"
 #include "machines/field_mail.h"
 #include "machines/hdr_board.h"
+#include "machines/light_board.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -1932,185 +1933,42 @@ using LightFirmware = void (*)(const double*, double*);
 enum SourceControl { source_select, source_adjust, source_falloff, source_priority, source_group, source_all };
 constexpr std::array source_control_names{
     "source_select","source_adjust","source_falloff","source_priority","source_group","source_all"};
-struct LightPanelSample {
-    LightControls chamber{};
-    int64_t command{-1}, steps{};
-};
+using LightPanelSample = studio::machines::LightPanelOut;
 
+// The shell's view of Light and Light Controls: their configuration and what their wires last carried. The
+// boards own their state (machines/light_board).
 struct LightCircuit {
     NodusHeadlessGraph* canvas{};
     int table{-1}, row{-1};
     bool registered{};
-    uint64_t pending{};
-    std::uint32_t map_seed{}, observed_seed{};
-    double seed_elapsed{};
+    std::uint32_t map_seed{}, seed_sent{};
     std::vector<std::string> thermal_inputs;
     std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
-    LightFirmware thermal{};
-    std::array<std::size_t,7> input_slots{};
-    std::optional<RestOrder> order, reply;
-    int64_t route_sequence{}, ethernet_address{};
-    std::optional<LightControls> panel_sample;
     using Source = std::pair<std::string,std::string>;
     std::vector<Source> sources;
     std::array<std::vector<std::string>,2> source_lists;
+    studio::machines::LightState state{};
+    std::vector<double> mix;
+    std::optional<RestOrder> reply;
 
-    ~LightCircuit() {
-        if (pending) nodus_tensor_destroy(pending);
-        if (registered) tool_registry_global().unregister_tool(light_tool);
-    }
-
-    template<class T> T* columns(const char* field, std::size_t n = 1) const {
-        uint64_t count{};
-        const char* type{};
-        auto* data = nodus_headless_module_object_field(canvas,table,field,&count,&type);
-        const std::string_view expected = std::is_same_v<T,double> ? "float64" : "int64";
-        if (!data || count != n || !type || type != expected)
-            throw std::runtime_error("Invalid Light board field " + std::string(field));
-        return static_cast<T*>(data);
-    }
-
-    double* settings() const { return columns<double>("adjustments",light_adjustments); }
-    double* mixer() const { return columns<double>("source_mix",3*sources.size()); }
-    int64_t* selection() const { return columns<int64_t>("source_selection",5); }
-
-    void source_control(int64_t command, int64_t steps) {
-        if (sources.empty()) return;
-        auto* state = selection();
-        auto& index = state[0];
-        auto& grouped = state[1];
-        auto& priority = state[2];
-        auto& all = state[3];
-        if (command == source_priority) priority = !priority;
-        else if (command == source_all) all = !all;
-        else if (command == source_group) {
-            grouped = !grouped;
-            index = 0;
-        } else if (command == source_select) {
-            const auto count = static_cast<int64_t>(source_lists[grouped].size());
-            index = ((index+steps)%count + count)%count;
-        } else if (command == source_adjust || command == source_falloff) {
-            const auto& selected = source_lists[grouped].at(index);
-            auto* values = mixer();
-            for (std::size_t i=0; i<sources.size(); ++i) {
-                if (!all && (grouped ? sources[i].second : sources[i].first) != selected) continue;
-                auto* mix = values + 3*i;
-                if (command == source_falloff) mix[2] = std::clamp(mix[2]+.1*steps,0.,6.);
-                else if (priority) mix[1] = std::clamp(mix[1]+steps,-10.,10.);
-                else mix[0] = std::clamp(mix[0]+.05*steps,0.,4.);
+    ~LightCircuit() { if (registered) tool_registry_global().unregister_tool(light_tool); }
+    const double* settings() const { return state.settings.data(); }
+    void receive() {
+        if (!canvas) return;
+        size_t bytes{};
+        for (studio::machines::LightState st{}; nodus_headless_canvas_port_consume(canvas,"light_state",&st,sizeof(st),&bytes);)
+            if (bytes==sizeof(st)) {
+                state=st;
+                if (st.has_reply) reply=RestOrder{st.reply[0],st.reply[1],st.reply[2]};
+                else reply.reset();
             }
-        } else return;
-        ++state[4];
-    }
-
-    void step(double seconds, bool activity) {
-        const auto dt = std::clamp(seconds,0.,1./60.);
-        auto& load = *columns<double>("optical_load");
-        if (activity) {
-            load = std::min(1., load+.24);
-            ++*columns<int64_t>("jobs");
-        }
-        const auto* setting = settings();
-        const auto period = setting[light_refresh];
-        if (dt == 0. && seed_elapsed < period) return;
-        const auto expanded = thermal_inputs.size() == input_slots.size();
-        load *= std::exp(-dt/6.);
-        if ((seed_elapsed += dt) >= period) {
-            seed_elapsed = 0.;
-            auto seed = observed_seed;
-            auto* hull = columns<double>("hull",3);
-            for (int i = 0; i < 3; ++i) {
-                seed = seed*1664525u+1013904223u;
-                hull[i] = 6.283185307179586*(seed >> 8)/16777216.;
-            }
-        }
-        auto& phase = *columns<double>("phase");
-        if (!*columns<int64_t>("hold")) phase = std::fmod(phase+dt*setting[light_rate_slot],6.283185307179586);
-        auto* previous = columns<double>("temperature",48);
-        std::array<double,48> next{};
-        for (int ring=0; ring<3; ++ring) for (int sector=0; sector<16; ++sector) {
-            const auto i = ring*16+sector;
-            const double neighbors = .25*(previous[ring*16+(sector+15)%16]+previous[ring*16+(sector+1)%16]+
-                                          previous[std::max(0,ring-1)*16+sector]+previous[std::min(2,ring+1)*16+sector]);
-            const double spot = .5+.5*std::cos(sector*.392699081698724-phase);
-            const auto hotspot = .975 + setting[light_contrast]*(.55+.85*spot-.975);
-            const double values[]{previous[i],neighbors,(170.+540.*load)*hotspot*setting[light_heat],
-                                  ring*.5,dt,setting[light_diffusion],setting[light_cooling]};
-            std::array<double,7> inputs{};
-            for (std::size_t k = 0; k < (expanded ? 7u : 5u); ++k) inputs[input_slots[k]] = values[k];
-            thermal(inputs.data(),&next[i]);
-        }
-        std::copy(next.begin(),next.end(),previous);
-    }
-};
-
-class LightChip final : public ITool {
-public:
-    explicit LightChip(LightCircuit& board) : board_(board) {}
-    const char* id_cstr() const noexcept override { return light_tool; }
-    const char* name_cstr() const noexcept override { return "Light"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 8; }
-    ToolRowPort row_port(int32_t i) const override {
-        switch (i) {
-        case 0: return {ToolPortKind::Argument,0.f,.5f,"ray_in",8};
-        case 1: return {ToolPortKind::Return,1.f,.5f,"ray_work",8};
-        case 2: return {ToolPortKind::Return,1.f,.75f,"route_order",sizeof(RestOrder)};
-        case 3: return {ToolPortKind::Argument,0.f,.75f,"route_reply",sizeof(RestOrder)};
-        case 4: return {ToolPortKind::Argument,0.f,.25f,"controls",sizeof(LightPanelSample)};
-        case 5: return {ToolPortKind::Argument,0.f,.25f,"rate",sizeof(double)};
-        case 6: return {ToolPortKind::Argument,0.f,.25f,"hold",sizeof(uint8_t)};
-        default: return {ToolPortKind::Argument,0.f,.25f,"link",sizeof(uint8_t)};
+        for (uint64_t handle{}; nodus_headless_canvas_port_consume(canvas,"light_mix",&handle,sizeof(handle),&bytes);) {
+            if (bytes!=sizeof(handle) || !handle) continue;
+            mix.assign(3*sources.size(),0.);
+            nodus_tensor_read(handle,0,mix.data(),mix.size()*sizeof(double));
+            nodus_tensor_destroy(handle);
         }
     }
-    void execute_stack(ToolStackContext& context) override {
-        bool sent{};
-        if (context.row_ports) {
-            const auto& port = *context.row_ports;
-            std::size_t size{};
-            if (!board_.pending) port.consume(port.host,0,&board_.pending,sizeof(board_.pending),&size);
-            if (board_.pending && port.can_publish(port.host,1,1) &&
-                port.publish(port.host,1,&board_.pending,sizeof(board_.pending))) {
-                board_.pending = 0;
-                sent = true;
-            }
-            if (board_.order && port.can_publish(port.host,2,1) &&
-                port.publish(port.host,2,&*board_.order,sizeof(RestOrder))) board_.order.reset();
-            RestOrder reply{};
-            if (port.consume(port.host,3,&reply,sizeof(reply),&size) && size == sizeof(reply) &&
-                reply[0] == board_.route_sequence) {
-                *board_.columns<int64_t>("route") = reply[1];
-                board_.reply = reply;
-            }
-            LightPanelSample sample{};
-            if (port.consume(port.host,4,&sample,sizeof(sample),&size) && size == sizeof(sample)) {
-                const auto& controls = sample.chamber;
-                auto* settings = board_.settings();
-                for (std::size_t i = 0; i < controls.size(); ++i)
-                    if (!board_.panel_sample || (*board_.panel_sample)[i] != controls[i]) settings[i] = controls[i];
-                board_.panel_sample = controls;
-                if (sample.command >= 0) board_.source_control(sample.command,sample.steps);
-            }
-            double rate{};
-            if (port.consume(port.host,5,&rate,sizeof(rate),&size) && size == sizeof(rate) && std::isfinite(rate))
-                board_.settings()[light_rate_slot] = std::clamp(rate,.05,4.);
-            uint8_t pressed{};
-            if (port.consume(port.host,6,&pressed,sizeof(pressed),&size) && size == sizeof(pressed) && pressed) {
-                auto& hold = *board_.columns<int64_t>("hold");
-                hold = !hold;
-            }
-            if (port.consume(port.host,7,&pressed,sizeof(pressed),&size) && size == sizeof(pressed) && pressed) {
-                board_.reply.reset();
-                board_.order = RestOrder{++board_.route_sequence,board_.ethernet_address,80};
-            }
-        }
-        board_.step(table_step(context),sent);
-    }
-private:
-    LightCircuit& board_;
 };
 
 struct LightPanel {
@@ -2120,89 +1978,20 @@ struct LightPanel {
     std::vector<Adjustment> knobs;
     std::array<std::size_t,19> slots{};
     int fifo_slots{}, table{-1}, row{-1};
-    bool registered{}, changed{true};
-    LightAutomationLanes lanes{};
+    bool registered{};
     NodusHeadlessGraph* canvas{};
     std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
-    LightFirmware servo{};
+    studio::machines::LightKnobs position{};
 
     ~LightPanel() { if (registered) tool_registry_global().unregister_tool(light_panel_tool); }
-    double* positions() const {
-        uint64_t count{};
-        const char* type{};
-        auto* data = nodus_headless_module_object_field(canvas,table,"position",&count,&type);
-        if (!data || !type || std::string_view(type) != "float64" || count != light_adjustments)
-            throw std::runtime_error("Invalid Light Controls servo state");
-        return static_cast<double*>(data);
+    const double* positions() const { return position.data(); }
+    double value(std::size_t i) const { return std::lerp(knobs[i].low,knobs[i].high,position[i]); }
+    void receive() {
+        if (!canvas) return;
+        size_t bytes{};
+        for (studio::machines::LightKnobs p{}; nodus_headless_canvas_port_consume(canvas,"light_panel_positions",&p,sizeof(p),&bytes);)
+            if (bytes==sizeof(p)) position=p;
     }
-    double value(std::size_t i) const { return std::lerp(knobs[i].low,knobs[i].high,positions()[i]); }
-    void step(double dt) {
-        if (!dt || std::all_of(lanes.begin(),lanes.end(),[](double item) { return item == 0.; })) return;
-        auto* position = positions();
-        std::array<double,19> input{};
-        input[slots[0]] = dt;
-        for (std::size_t lane=0; lane<lanes.size(); ++lane) input[slots[lane+3]] = lanes[lane];
-        for (std::size_t i=0; i<knobs.size(); ++i) {
-            input[slots[1]] = double(i+1);
-            input[slots[2]] = position[i];
-            double next{};
-            servo(input.data(),&next);
-            next = std::clamp(next,0.,1.);
-            changed = changed || next != position[i];
-            position[i] = next;
-        }
-    }
-};
-
-class LightPanelChip final : public ITool {
-public:
-    explicit LightPanelChip(LightPanel& panel) : panel_(panel) {}
-    const char* id_cstr() const noexcept override { return light_panel_tool; }
-    const char* name_cstr() const noexcept override { return "Light Controls"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2 + light_adjustments + int(source_control_names.size()); }
-    ToolRowPort row_port(int32_t i) const override {
-        if (i == 0) return {ToolPortKind::Argument,0.f,.5f,"automation",sizeof(LightAutomationLanes)};
-        if (i == 1) return {ToolPortKind::Return,1.f,.5f,"controls",sizeof(LightPanelSample)};
-        if (i < 2 + light_adjustments)
-            return {ToolPortKind::Argument,0.f,.5f,light_adjustment_names.at(i-2).data(),sizeof(double)};
-        return {ToolPortKind::Argument,0.f,.5f,source_control_names.at(i-2-light_adjustments),sizeof(int64_t)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports) return;
-        const auto& port = *context.row_ports;
-        LightAutomationLanes lanes{};
-        std::size_t size{};
-        while (port.consume(port.host,0,lanes.data(),sizeof(lanes),&size)) {
-            if (size == sizeof(lanes) &&
-                std::all_of(lanes.begin(),lanes.end(),[](double v) { return std::isfinite(v); })) panel_.lanes = lanes;
-        }
-        for (int i = 0; i < light_adjustments; ++i) {
-            double input{};
-            if (port.consume(port.host,2+i,&input,sizeof(input),&size) && size == sizeof(input) && std::isfinite(input)) {
-                panel_.positions()[i] = std::clamp(input,0.,1.);
-                panel_.changed = true;
-            }
-        }
-        panel_.step(table_step(context));
-        if (!port.can_publish(port.host,1,1)) return;
-        LightPanelSample sample;
-        for (std::size_t i=0; i<source_control_names.size(); ++i) {
-            if (port.consume(port.host,2+light_adjustments+int(i),&sample.steps,sizeof(sample.steps),&size) &&
-                size == sizeof(sample.steps)) {
-                sample.command = int64_t(i);
-                break;
-            }
-        }
-        if (!panel_.changed && sample.command < 0) return;
-        for (std::size_t i=0; i<sample.chamber.size(); ++i) sample.chamber[i] = panel_.value(i);
-        if (port.publish(port.host,1,&sample,sizeof(sample))) panel_.changed = false;
-    }
-private:
-    LightPanel& panel_;
 };
 
 namespace {
@@ -2749,7 +2538,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             const auto path = packaged_file(folder,panel.library_path).u8string();
             panel.library.reset(SDL_LoadObject(reinterpret_cast<const char*>(path.c_str())));
             if (!panel.library) throw std::runtime_error(SDL_GetError());
-            panel.servo = reinterpret_cast<LightFirmware>(SDL_LoadFunction(panel.library.get(),panel.entry.c_str()));
+            studio::machines::LightPanelConfig config;
+            config.servo = reinterpret_cast<LightFirmware>(SDL_LoadFunction(panel.library.get(),panel.entry.c_str()));
             std::vector<std::string> names{"dt","chan_position","position"};
             for (int i=1; i<=8; ++i) {
                 const auto lane = "lane_"+std::to_string(i);
@@ -2761,18 +2551,21 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                 if (found == panel.inputs.end()) throw std::runtime_error("Light Contacts servo firmware ABI changed");
                 panel.slots[i] = std::size_t(found-panel.inputs.begin());
             }
-            if (table < 0 || !panel.servo || !nodus_headless_set_module_class(canvas,table,light_panel_schema))
+            config.slots = panel.slots;
+            if (table < 0 || !config.servo || !nodus_headless_set_module_class(canvas,table,light_panel_schema))
                 throw std::runtime_error("Cannot install Light Controls' compiled servo board");
-            auto* positions = panel.positions();
             for (std::size_t i=0; i<panel.knobs.size(); ++i) {
                 const auto& knob = panel.knobs[i];
                 if (knob.name != light_adjustment_names[i] || !(knob.low < knob.high) ||
                     knob.initial < knob.low || knob.initial > knob.high || !(knob.step > 0.))
                     throw std::runtime_error("Invalid Light Controls pin assignment or travel");
-                positions[i] = (knob.initial-knob.low)/(knob.high-knob.low);
+                panel.position[i] = (knob.initial-knob.low)/(knob.high-knob.low);
+                config.knobs[i] = {knob.low,knob.high,knob.initial,knob.step};
             }
-            panel.registered = registry.register_tool({light_panel_tool,"Light Controls",ToolCaps::None,{},[&panel] {
-                return ToolRegistry::Factory::result_type(new LightPanelChip(panel),[](ITool* tool){ delete tool; });
+            tool_registry_global().unregister_tool(light_panel_tool);
+            panel.registered = registry.register_tool({light_panel_tool,"Light Controls",ToolCaps::None,{},[config] {
+                return ToolRegistry::Factory::result_type(studio::machines::make_light_panel(light_panel_tool,config),
+                                                          [](ITool* tool){ delete tool; });
             }});
             if (!fit_card || nodus_headless_bind_plugin_tool(canvas,table,fit_card(board,canvas,table).c_str())<0)
                 throw std::runtime_error("Cannot fit Light Controls' timing card");
@@ -2789,6 +2582,15 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             for (std::size_t i = 0; i < source_control_names.size(); ++i)
                 wire_control_input(canvas,table,panel.row,2+light_adjustments+int(i),
                     source_control_names[i],sizeof(int64_t));
+            {
+                const auto out = nodus_headless_declare_canvas_port(canvas,"light_panel_positions",0,1);
+                const GP_CanvasEdgeDesc ends{table,board_port(panel.row,2+light_adjustments+int(source_control_names.size())),
+                                             nodus_headless_canvas_root_module(canvas),out};
+                const NodusHeadlessFifoConfig latest{sizeof(studio::machines::LightKnobs),1,1,-1,2,0,0};
+                const auto e = out < 0 ? -1 : nodus_headless_add_edge(canvas,&ends,0);
+                if (e < 0 || !nodus_headless_configure_edge_fifo(canvas,e,&latest))
+                    throw std::runtime_error("Cannot wire Light Controls' positions out");
+            }
             continue;
         }
         if (tool == light_tool) {
@@ -2799,7 +2601,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             const auto path = packaged_file(folder,light_library).u8string();
             light.library.reset(SDL_LoadObject(reinterpret_cast<const char*>(path.c_str())));
             if (!light.library) throw std::runtime_error(SDL_GetError());
-            light.thermal = reinterpret_cast<LightFirmware>(SDL_LoadFunction(light.library.get(),light_entry.c_str()));
+            studio::machines::LightConfig config;
+            config.thermal = reinterpret_cast<LightFirmware>(SDL_LoadFunction(light.library.get(),light_entry.c_str()));
             constexpr std::array<std::string_view,7> names{
                 "temperature","neighbors","load","radius","dt","diffusion_gain","cooling_gain"};
             if (light.thermal_inputs.size() != 5 && light.thermal_inputs.size() != names.size())
@@ -2807,37 +2610,37 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             for (std::size_t i = 0; i < light.thermal_inputs.size(); ++i) {
                 const auto found = std::find(light.thermal_inputs.begin(),light.thermal_inputs.end(),names[i]);
                 if (found == light.thermal_inputs.end()) throw std::runtime_error("Invalid Light thermal ABI");
-                light.input_slots[i] = std::size_t(found-light.thermal_inputs.begin());
+                config.input_slots[i] = std::size_t(found-light.thermal_inputs.begin());
             }
+            config.expanded = light.thermal_inputs.size() == config.input_slots.size();
             auto schema = std::string(light_schema);
             if (!light.sources.empty())
                 schema += "field source_selection int64 5\nfield source_mix float64 " +
                     std::to_string(3*light.sources.size()) + "\n";
-            if (table < 0 || !light.thermal || !nodus_headless_set_module_class(canvas,table,schema.c_str()))
+            if (table < 0 || !config.thermal || !nodus_headless_set_module_class(canvas,table,schema.c_str()))
                 throw std::runtime_error("Cannot mount Light's thermal firmware");
-            if (!light.sources.empty()) {
-                auto* values = light.mixer();
-                for (std::size_t i=0; i<light.sources.size(); ++i) {
-                    values[3*i] = 1.;
-                    values[3*i+1] = 0.;
-                    values[3*i+2] = light.sources[i].first.starts_with("led-lens-") ? 6. : 2.;
-                }
-                std::fill_n(light.selection(),5,0);
-            }
             unsigned a{},b{},c{},d{};
             if (std::sscanf(light_ip.c_str(),"%u.%u.%u.%u",&a,&b,&c,&d) != 4 || (a|b|c|d) > 255)
                 throw std::runtime_error("Invalid Light Ethernet address");
-            light.ethernet_address = (int64_t(a)<<24)|(int64_t(b)<<16)|(int64_t(c)<<8)|d;
+            config.ethernet_address = (int64_t(a)<<24)|(int64_t(b)<<16)|(int64_t(c)<<8)|d;
+            config.map_seed = light.map_seed;
+            light.seed_sent = light.map_seed;
+            config.scene_limits = int64_t(light_scene_limits.size());
+            config.exposure_limits = int64_t(light_exposure_limits.size());
+            config.sources = light.sources;
+            config.source_lists = light.source_lists;
             constexpr LightControls defaults{1.1,1.,1.,1.,1.,.025,1.,1.};
-            std::copy(defaults.begin(),defaults.end(),light.settings());
-            *light.columns<int64_t>("light_limit") = light_scene_limits.size()-1;
-            *light.columns<int64_t>("exposure_limit") = light_exposure_limits.size()-1;
-            std::fill_n(light.columns<double>("temperature",48),48,920.);
-            light.observed_seed = light.map_seed;
-            light.seed_elapsed = 1.;
-            light.step(0.,false);
-            light.registered = registry.register_tool({light_tool,"Light",ToolCaps::None,{},[&light] {
-                return ToolRegistry::Factory::result_type(new LightChip(light),[](ITool* tool){ delete tool; });
+            std::copy(defaults.begin(),defaults.end(),light.state.settings.begin());
+            light.state.light_limit = int64_t(light_scene_limits.size())-1;
+            light.state.exposure_limit = int64_t(light_exposure_limits.size())-1;
+            light.state.temperature.fill(920.);
+            light.mix.clear();
+            for (const auto& source : light.sources)
+                light.mix.insert(light.mix.end(),{1.,0.,source.first.starts_with("led-lens-") ? 6. : 2.});
+            tool_registry_global().unregister_tool(light_tool);
+            light.registered = registry.register_tool({light_tool,"Light",ToolCaps::None,{},[config] {
+                return ToolRegistry::Factory::result_type(studio::machines::make_light(light_tool,config),
+                                                          [](ITool* tool){ delete tool; });
             }});
             if (!fit_card || nodus_headless_bind_plugin_tool(canvas,table,fit_card(board,canvas,table).c_str())<0)
                 throw std::runtime_error("Cannot fit Light's timing card");
@@ -2848,6 +2651,21 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             wire_control_input(canvas,table,light.row,5,"light_rate",sizeof(double));
             wire_control_input(canvas,table,light.row,6,"light_hold",sizeof(uint8_t));
             wire_control_input(canvas,table,light.row,7,"light_link",sizeof(uint8_t));
+            wire_control_input(canvas,table,light.row,8,"light_seed",sizeof(uint32_t));
+            wire_control_input(canvas,table,light.row,9,"light_limits",sizeof(studio::machines::LightLimitControl));
+            {
+                const auto root = nodus_headless_canvas_root_module(canvas);
+                const auto state = nodus_headless_declare_canvas_port(canvas,"light_state",0,1);
+                const auto mixes = nodus_headless_declare_canvas_port(canvas,"light_mix",0,1);
+                const GP_CanvasEdgeDesc a{table,board_port(light.row,10),root,state}, b{table,board_port(light.row,11),root,mixes};
+                const NodusHeadlessFifoConfig latest{sizeof(studio::machines::LightState),1,1,-1,2,0,0};
+                const NodusHeadlessFifoConfig handles{8,8,0,-1,2,0,0};
+                const auto ea = state < 0 ? -1 : nodus_headless_add_edge(canvas,&a,0);
+                const auto eb = mixes < 0 ? -1 : nodus_headless_add_edge(canvas,&b,0);
+                if (ea < 0 || eb < 0 || !nodus_headless_configure_edge_fifo(canvas,ea,&latest) ||
+                    !nodus_headless_configure_edge_fifo(canvas,eb,&handles))
+                    throw std::runtime_error("Cannot wire Light's state out");
+            }
             const auto rack_root = nodus_headless_canvas_root_module(canvas);
             compute_wire(canvas,rack_root,input,table,board_port(light.row),4);
             contacts.emplace(board,std::pair{table,0});
@@ -3100,7 +2918,7 @@ void ComputeRack::verify(const std::function<void(double)>& frame, std::ostream&
     if (light_panel) {
         auto& panel = *light_panel;
         constexpr auto slot = light_gain;
-        auto* position = panel.positions();
+        const auto* position = panel.positions();
         const auto initial = position[slot];
         LightAutomationLanes lanes{};
         lanes[0] = slot+1;
@@ -3116,8 +2934,8 @@ void ComputeRack::verify(const std::function<void(double)>& frame, std::ostream&
         lanes.fill(0.);
         if (!nodus_headless_canvas_port_publish(canvas,"light_automation",lanes.data(),sizeof(lanes)))
             throw std::runtime_error("Cannot release Light Controls' automation channels");
-        position[slot] = initial;
-        panel.changed = true;
+        if (!nodus_headless_canvas_port_publish(canvas,("light_panel_"+panel.knobs[slot].name).c_str(),&initial,sizeof(initial)))
+            throw std::runtime_error("Cannot return Light Controls' channel to its position");
     }
     if (order_ports) {
         receipt << "Work-order fiber ports " << order_ports << ", CPU dispatch targets 1, placed GPU workers "
@@ -3242,10 +3060,10 @@ void ComputeRack::verify(const std::function<void(double)>& frame, std::ostream&
         receipt << "Spectral T1 BVH GPU worker job 1, hits " << c[0] << ", misses " << c[1]
                 << ", hit X " << x << " m\n";
         if (light_connected) {
-            if (*light_board->columns<int64_t>("jobs") != 1 || *light_board->columns<double>("optical_load") <= 0.)
+            if (light_board->state.jobs != 1 || light_board->state.optical_load <= 0.)
                 throw std::runtime_error("Light did not account for its submitted ray order");
             receipt << "Light LC dispatch through Tensor State Library order_2, board optical load "
-                    << *light_board->columns<double>("optical_load") << '\n';
+                    << light_board->state.optical_load << '\n';
         }
     }
     if (!spring) return;
@@ -11097,6 +10915,8 @@ void MapMachine::frame(double dt) {
         hdr->receive();
         hdr->rethrow();
     }
+    if (auto* light = compute ? compute->light() : nullptr) light->receive();
+    if (auto* panel = compute ? compute->light_controls() : nullptr) panel->receive();
 }
 
 bool MapMachine::light_control(std::string_view action, int steps) {
@@ -11104,10 +10924,8 @@ bool MapMachine::light_control(std::string_view action, int steps) {
     if (!light) return false;
     if (action == "light_limit" || action == "exposure_limit") {
         const bool scene = action == "light_limit";
-        auto& value = *light->columns<int64_t>(scene ? "light_limit" : "exposure_limit");
-        const auto stops = scene ? light_scene_limits.size() : light_exposure_limits.size();
-        value = steps ? std::clamp<int64_t>(value+steps,0,stops-1) : (value+1)%stops;
-        return true;
+        const studio::machines::LightLimitControl control{scene ? 0 : 1,steps};
+        return nodus_headless_canvas_port_publish(light->canvas,"light_limits",&control,sizeof(control)) != 0;
     }
     if (action == "rate") {
         const auto rate = std::clamp(light_rate()+.15*(steps ? steps : 1),.05,4.);
@@ -11168,13 +10986,15 @@ LightMixValue MapMachine::light_mix(std::string_view profile, std::string_view g
             return std::pair<std::string_view,std::string_view>{source.first,source.second} < key;
         });
     if (it == light->sources.end() || it->first != profile || it->second != group) return {};
-    const auto* value = light->mixer()+3*(it-light->sources.begin());
+    const auto at = std::size_t(3*(it-light->sources.begin()));
+    if (at+2 >= light->mix.size()) return {};
+    const auto* value = light->mix.data()+at;
     return {value[0],value[1],value[2]};
 }
 
 uint64_t MapMachine::light_mix_revision() const {
     const auto* light = compute ? compute->light() : nullptr;
-    return light && !light->sources.empty() ? uint64_t(light->selection()[4]) : 0;
+    return light && !light->sources.empty() ? uint64_t(light->state.selection[4]) : 0;
 }
 
 std::vector<std::size_t> MapMachine::phong_emissive_order() const {
@@ -11188,7 +11008,7 @@ LightMixDisplay MapMachine::light_mix_display() const {
     LightMixDisplay result;
     const auto* light = compute ? compute->light() : nullptr;
     if (!light || light->sources.empty()) return result;
-    const auto* selection = light->selection();
+    const auto* selection = light->state.selection;
     result.grouped = selection[1] != 0;
     result.priority = selection[2] != 0;
     result.all = selection[3] != 0;
@@ -11213,8 +11033,8 @@ LightMixDisplay MapMachine::light_mix_display() const {
 LightBudget MapMachine::light_budget() const {
     const auto* light = compute ? compute->light() : nullptr;
     if (!light) return {};
-    return {light_scene_limits.at(*light->columns<int64_t>("light_limit")),
-            light_exposure_limits.at(*light->columns<int64_t>("exposure_limit"))};
+    return {light_scene_limits.at(std::size_t(light->state.light_limit)),
+            light_exposure_limits.at(std::size_t(light->state.exposure_limit))};
 }
 
 double MapMachine::light_rate() const {
@@ -11224,15 +11044,15 @@ double MapMachine::light_rate() const {
 
 double MapMachine::light_phase() const {
     const auto* light = compute ? compute->light() : nullptr;
-    return light ? *light->columns<double>("phase") : 0.;
+    return light ? light->state.phase : 0.;
 }
 
 std::optional<double> MapMachine::light_position(std::string_view action) const {
     const auto* light = compute ? compute->light() : nullptr;
     if (light && action == "light_limit")
-        return double(*light->columns<int64_t>("light_limit"))/double(light_scene_limits.size()-1);
+        return double(light->state.light_limit)/double(light_scene_limits.size()-1);
     if (light && action == "exposure_limit")
-        return double(*light->columns<int64_t>("exposure_limit"))/double(light_exposure_limits.size()-1);
+        return double(light->state.exposure_limit)/double(light_exposure_limits.size()-1);
     const auto* panel = compute ? compute->light_controls() : nullptr;
     const auto found = std::find(light_adjustment_names.begin(),light_adjustment_names.end(),action);
     if (!panel || found == light_adjustment_names.end()) return std::nullopt;
@@ -11245,9 +11065,9 @@ std::optional<LightSurface> MapMachine::light_surface() const {
     LightSurface surface;
     surface.gain = float(light->settings()[light_gain]);
     surface.hull_amount = float(light->settings()[light_hull]);
-    std::copy_n(light->columns<double>("hull",3),3,surface.hull.begin());
-    const auto* temperature = light->columns<double>("temperature",48);
-    std::transform(temperature,temperature+48,surface.temperature.begin(),[](double kelvin) { return float(kelvin); });
+    std::copy_n(light->state.hull.data(),3,surface.hull.begin());
+    const auto& temperature = light->state.temperature;
+    std::transform(temperature.begin(),temperature.end(),surface.temperature.begin(),[](double kelvin) { return float(kelvin); });
     return surface;
 }
 
@@ -11394,7 +11214,8 @@ void MapMachine::observe(const Vec& position, double height, double dt, bool alr
         if (walk_world)
             for (const auto& pose : walk_world->poses)
                 for (const auto value : pose) add(value);
-        light->observed_seed = seed;
+        if (seed != light->seed_sent &&
+            nodus_headless_canvas_port_publish(light->canvas,"light_seed",&seed,sizeof(seed))) light->seed_sent = seed;
     }
 }
 
