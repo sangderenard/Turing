@@ -698,6 +698,7 @@ std::optional<PhongViewContext> job_view(nodus::gpu::TensorStateLibraryTool& lib
 // shell's own draws, which read the scene.
 struct PhongDrawInputs {
     std::optional<PhongPanelSettings> panel;
+    studio::machines::PhongRouting routing{};
     std::array<int,30> digits{};
     std::vector<Mat> poses;
 };
@@ -1899,14 +1900,14 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
         ? resolved_poses(scene,scene.map_machine->seek_turn(),walker_poses()) : std::vector<Mat>{};
     const auto* plan = filter_view ? update_view(width,height,exposure,scene.lights.size(),poses,video_camera) : nullptr;
     prepare_displays();
-    if (wall && inputs && scene.map_machine && scene.map_machine->video_matrix()) {
+    if (wall && inputs && (job_inputs ? job_inputs->routing.present != 0 : scene.map_machine && scene.map_machine->video_matrix())) {
         const auto frame = inputs->screen(MapMachine::projector_screen);
         gl.ActiveTexture(GL_TEXTURE17);
         glBindTexture(GL_TEXTURE_2D,frame.texture ? frame.texture : projector_slide);
         phong.integer("uWallLiveVideo",frame.texture != 0);
         projected_video = frame.sequence;
     }
-    if (scene.lab_tv && inputs && scene.map_machine && scene.map_machine->video_matrix()) {
+    if (scene.lab_tv && inputs && (job_inputs ? job_inputs->routing.present != 0 : scene.map_machine && scene.map_machine->video_matrix())) {
         const auto frame = inputs->screen(MapMachine::lab_tv_screen);
         gl.ActiveTexture(GL_TEXTURE0+lab_tv_unit);
         glBindTexture(GL_TEXTURE_2D,frame.texture);
@@ -3266,6 +3267,8 @@ struct PhongWorkerGraphics {
     bool sample_geometry = true;
     CaptureReference* reference{};
     CaptureTimings capture_timings;
+    // The Lab VCR's recorder: the slime frames the worker draws for it are read back and written there.
+    VideoRecorder* recorder{};
     // The Phong jobs' shared residence on this worker (PhongShaderJob).
     std::shared_ptr<struct PhongResidence> residence;
 
@@ -3621,6 +3624,10 @@ private:
             in.poses.resize(loan.bytes()/sizeof(Mat));
             std::memcpy(in.poses.data(),loan.data(),loan.bytes());
         }
+        if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
+                MapMachine::phong_state+studio::machines::phong_state_routing,false);
+            loan && loan.bytes()==sizeof(in.routing))
+            std::memcpy(&in.routing,loan.data(),sizeof(in.routing));
         residence_->renderer->job_inputs = &in;
     }
 
@@ -3692,8 +3699,7 @@ private:
                 if (!slime_frame_) slime_frame_ = std::make_unique<SlimeGeometry>();
                 std::memcpy(slime_frame_.get(),state.data(),sizeof(SlimeGeometry));
             }
-            if (graphics_.buffered && scene.map_machine->video_matrix())
-                run_video({},*scene.map_machine->video_matrix(),true);
+            if (graphics_.buffered && r.drawn.routing.present) run_video({},r.drawn.routing,true);
             return;
         }
         if (ticket[1] != MapMachine::phong_frame) throw std::runtime_error("Unknown Phong work address");
@@ -3707,8 +3713,8 @@ private:
             graphics_.capture_timings = renderer_->hdr(*graphics_.shot,CapturePath::tensor,graphics_.reference);
             return;
         }
-        if (graphics_.buffered && scene.map_machine->video_matrix()) {
-            run_video(frame,*scene.map_machine->video_matrix());
+        if (graphics_.buffered && r.drawn.routing.present) {
+            run_video(frame,r.drawn.routing);
             return;
         }
         const auto& gl=renderer_->gl;
@@ -3759,9 +3765,9 @@ private:
             renderer_->update_console();
         }
         key.push_back(double(renderer_->console_revision));
-        if (const auto* matrix = machine.video_matrix())
-            key.insert(key.end(),{double(scene.map_machine->phong_screen(MapMachine::projector_screen).sequence),
-                                 double(scene.map_machine->phong_screen(MapMachine::lab_tv_screen).sequence)});
+        if (residence_->drawn.routing.present)
+            key.insert(key.end(),{double(screen_sequence(MapMachine::projector_screen)),
+                                 double(screen_sequence(MapMachine::lab_tv_screen))});
         for (int layer = 0; layer < 2; ++layer)
             if (const auto* monitor = machine.hdr_monitor(layer)) key.push_back(double(monitor->revision));
         if (const auto* blueprint = machine.blueprint())
@@ -3788,7 +3794,7 @@ private:
         return shown.sequence;
     }
 
-    void run_video(const std::array<double,4>& frame,VideoMatrix& matrix,bool slime_order=false) {
+    void run_video(const std::array<double,4>& frame,const studio::machines::PhongRouting& routing,bool slime_order=false) {
         auto& scene = *graphics_.scene;
         auto& renderer_ = residence_->renderer;
         auto& slime_frame_ = residence_->slime_frame;
@@ -3797,17 +3803,17 @@ private:
         if (!views) return;
         const auto& gl = renderer_->gl;
         if (!slime_order && frame[2]!=0.) graphics_.live_changes.fill(true);
-        for (int feed=0; feed<matrix.sources(); ++feed) {
-            if (!matrix.needs_feed(feed)) continue;
+        for (int feed=0; feed<int(routing.sources) && feed<int(routing.needs.size()); ++feed) {
+            if (!routing.needs[feed]) continue;
             const bool console = feed == VideoMatrix::map_console_feed;
             const bool slime = feed == VideoMatrix::slime_feed;
             // The slime feed is drawn only on its own orders; a player order draws the other feeds.
             if (slime != slime_order) continue;
             const auto* geometry = slime && slime_frame_ && slime_frame_->revision ? slime_frame_.get() : nullptr;
-            if (slime && (!matrix.slime_routed() || !geometry || graphics_.sent_slime==geometry->revision))
+            if (slime && (!routing.slime_dvi || !geometry || graphics_.sent_slime==geometry->revision))
                 continue;
             if (console) {
-                if (!matrix.map_dvi_seated() || !scene.monitor || !scene.monitor->roster) continue;
+                if (!routing.map_dvi || !scene.monitor || !scene.monitor->roster) continue;
                 gl.UseProgram(renderer_->phong.id);
                 renderer_->update_console();
                 if (graphics_.sent_console == renderer_->console_revision) continue;
@@ -3827,7 +3833,8 @@ private:
             }
             auto& pool = graphics_.live_slots[feed];
             const auto slot = std::find_if(pool.begin(),pool.end(),[&](const auto& item) {
-                return !item.ready && (!item.published || (!matrix.retains(item.frame) &&
+                return !item.ready && (!item.published || (!studio::machines::phong_retains(routing,item.frame.feed,
+                        item.frame.sequence) &&
                         item.frame.sequence!=graphics_.window_sequence.load(std::memory_order_acquire) &&
                         item.frame.sequence!=screen_sequence(MapMachine::projector_screen) &&
                         item.frame.sequence!=screen_sequence(MapMachine::lab_tv_screen))) &&
@@ -3860,7 +3867,7 @@ private:
                 graphics_.sent_slime=geometry->revision;
                 // The VCR records the slime at its own pace: the frame is read back here, in the work that drew
                 // it, and written on this thread; the main thread neither reads pixels nor writes the take.
-                if (auto* vcr = matrix.recorder(); vcr && matrix.vcr_recording() && vcr->due()) {
+                if (auto* vcr = graphics_.recorder; vcr && routing.vcr_recording && vcr->due()) {
                     gl.BindFramebuffer(GL_READ_FRAMEBUFFER,slot->target);
                     const auto pixels = read_camera(width,height,{});
                     gl.BindFramebuffer(GL_READ_FRAMEBUFFER,0);
@@ -14145,6 +14152,7 @@ void verify_game_io(Scene& scene,const std::filesystem::path& receipt,
 void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
               const std::filesystem::path& editions, WallPressReload& reload, bool resume) {
     worker.buffered = scene.map_machine && scene.map_machine->video_matrix();
+    if (worker.buffered) worker.recorder = scene.map_machine->video_matrix()->recorder();
     std::unique_ptr<Renderer> local;
     std::unique_ptr<RackPage> manual;
     std::unique_ptr<NotebookPage> notebook;

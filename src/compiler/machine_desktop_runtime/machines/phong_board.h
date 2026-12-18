@@ -26,9 +26,32 @@ struct PhongAddresses {
 enum PhongStateInput : int {
     phong_state_panel,    // PhongPanelState, from the panel chip
     phong_state_poses,    // the walker's poses, 16 floats each, from Walk / Collide
+    phong_state_routing,  // PhongRouting, the video matrix's routing
     phong_state_inputs
 };
 inline constexpr int phong_state_pin = 11;
+// The video matrix's routing as the draw needs it: which feeds an output takes, which cables are seated, and the
+// frames the matrix and the VCR still hold.
+struct PhongRouting {
+    std::uint32_t present{}, sources{};
+    std::array<std::uint8_t,8> needs{};       // feed k is taken by an output (or the recording VCR)
+    std::uint8_t map_dvi{}, slime_dvi{}, slime_mixed{}, vcr_connected{}, vcr_recording{};
+    std::array<std::uint8_t,3> reserved{};
+    std::array<std::uint64_t,4> inputs{};     // each feed's held frame
+    std::array<std::uint64_t,3> delivered{};  // each output's last frame
+    std::uint64_t slime_mixer_after{}, vcr_seen{};
+    bool operator==(const PhongRouting&) const = default;
+};
+inline constexpr int phong_slime_feed = 3;
+// A frame the matrix, its mixer or the VCR may still read: its slot must not be drawn over.
+inline bool phong_retains(const PhongRouting& r, std::uint32_t feed, std::uint64_t sequence) {
+    const bool mixer_pending = (feed != phong_slime_feed || (r.slime_mixed && sequence > r.slime_mixer_after)) &&
+                               feed < r.inputs.size() && r.inputs[feed] <= sequence;
+    const bool vcr_pending = feed == phong_slime_feed && r.vcr_connected && r.slime_mixed && r.vcr_seen < sequence;
+    bool delivered = false;
+    for (const auto d : r.delivered) delivered |= d == sequence;
+    return sequence && (mixer_pending || vcr_pending || delivered);
+}
 // The jobs on the graphics worker, one program each: the frame and feeds, the slime, the inventory images.
 enum PhongJob : std::uint64_t { phong_job_frame, phong_job_slime, phong_job_image, phong_jobs };
 // The graphics worker the render jobs run on: device + 1, the first job's program (job k is program + k), and the view

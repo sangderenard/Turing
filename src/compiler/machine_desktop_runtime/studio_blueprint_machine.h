@@ -8,6 +8,7 @@
 #include "studio_property_scene.h"
 #include "nodus_headless_abi.h"
 #include "machines/video_switch.h"
+#include "machines/phong_board.h"
 
 #include <atomic>
 #include <cstdint>
@@ -102,6 +103,8 @@ public:
     NodusHeadlessGraph* shell_canvas() const { return window_canvas_ ? window_canvas_ : canvas_; }
     void route_window(NodusHeadlessGraph* canvas,const char* port) { window_canvas_ = canvas; window_port_ = port; }
     bool retains(VideoFrame frame) const;
+    // The routing the Phong draw reads, sent to the Phong board when it changes.
+    studio::machines::PhongRouting routing() const;
 
 private:
     void cable(studio::machines::VideoCableOrder order);

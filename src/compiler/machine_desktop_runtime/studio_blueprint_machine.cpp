@@ -471,16 +471,25 @@ void VideoMatrix::receive() {
         if (size == sizeof(status)) status_ = status;
 }
 
-bool VideoMatrix::retains(VideoFrame frame) const {
-    const bool mixer_pending=(frame.feed!=slime_feed ||
-        (slime_dvi_seated() && (!slime_relay_ || slime_relay_->selected(shell_sink)==0) &&
-         frame.sequence>slime_mixer_connected_after_)) &&
-        status_.inputs.at(frame.feed)<=frame.sequence;
-    const bool vcr_pending=frame.feed==slime_feed && vcr_connected_ && slime_dvi_seated() &&
-        (!slime_relay_ || slime_relay_->selected(shell_sink)==0) && vcr_seen_<frame.sequence;
-    return frame.sequence && (mixer_pending || vcr_pending ||
+studio::machines::PhongRouting VideoMatrix::routing() const {
+    studio::machines::PhongRouting r{};
+    r.present = 1;
+    r.sources = std::uint32_t(sources_);
+    for (int feed = 0; feed < sources_ && feed < int(r.needs.size()); ++feed) r.needs[feed] = needs_feed(feed);
+    r.map_dvi = map_dvi_seated();
+    r.slime_dvi = slime_dvi_seated();
+    r.slime_mixed = slime_dvi_seated() && (!slime_relay_ || slime_relay_->selected(shell_sink)==0);
+    r.vcr_connected = vcr_connected_;
+    r.vcr_recording = vcr_recording();
+    r.inputs = status_.inputs;
+    r.delivered = status_.delivered;
+    r.slime_mixer_after = slime_mixer_connected_after_;
+    r.vcr_seen = vcr_seen_;
+    return r;
+}
 
-        std::find(status_.delivered.begin(),status_.delivered.end(),frame.sequence) != status_.delivered.end());
+bool VideoMatrix::retains(VideoFrame frame) const {
+    return studio::machines::phong_retains(routing(),frame.feed,frame.sequence);
 }
 
 int BlueprintMachine::wire_live_projector(NodusHeadlessGraph* house,Endpoint compute,Endpoint matrix,

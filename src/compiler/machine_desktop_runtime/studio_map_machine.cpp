@@ -314,6 +314,7 @@ struct PhongCircuit {
     std::uint64_t requested{};   // the newest request sequence this shell put on the frame port
     studio::machines::PhongWorkState work{};
     studio::machines::PhongPanelState panel{};
+    studio::machines::PhongRouting routing_sent{};
     std::vector<std::size_t> emissive_order;
 
     ~PhongCircuit() {
@@ -1405,6 +1406,16 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                 port("phong_controls",true,rows[3],1,sizeof(studio::machines::PhongControl),16,false);
                 port("phong_panel",false,rows[3],2,sizeof(studio::machines::PhongPanelState),1,true);
                 port("phong_importance",false,rows[0],3,8,4,false);
+                {
+                    // The video matrix's routing, a record the draw reads from the library.
+                    const auto contact = nodus_headless_declare_canvas_port(canvas,"phong_routing",1,1);
+                    const GP_CanvasEdgeDesc ends{root,contact,table,board_port(rows[2],
+                        studio::machines::phong_state_pin+studio::machines::phong_state_routing)};
+                    const NodusHeadlessFifoConfig config{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0};
+                    const auto edge = contact < 0 ? -1 : nodus_headless_add_edge(canvas,&ends,0);
+                    if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
+                        throw std::runtime_error("Cannot wire the Phong board's routing input");
+                }
             }
             for (const auto& [from,out,to,in] : {std::array{rows[0],2,rows[1],0},std::array{rows[1],1,rows[2],5},
                     std::array{rows[3],3,rows[2],studio::machines::phong_state_pin+studio::machines::phong_state_panel}}) {
@@ -9080,7 +9091,23 @@ void MapMachine::frame(double dt) {
         hdr->rethrow();
     }
     if (auto* light = compute ? compute->light() : nullptr) light->receive();
-    if (auto* phong = compute ? compute->phong() : nullptr) phong->receive();
+    if (auto* phong = compute ? compute->phong() : nullptr) {
+        phong->receive();
+        // The hand's cable seats and the switch's status, as the routing the draw reads: on the board's port when
+        // they change.
+        if (video_matrix_) {
+            video_matrix_->receive();
+            const auto routing = video_matrix_->routing();
+            if (routing != phong->routing_sent) {
+                const uint64_t shape[]{sizeof(routing)};
+                const auto record = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+                if (record && nodus_tensor_write(record,0,&routing,sizeof(routing)) == int64_t(sizeof(routing)) &&
+                    nodus_headless_canvas_port_publish(phong->canvas,"phong_routing",&record,sizeof(record)))
+                    phong->routing_sent = routing;
+                else if (record) nodus_tensor_destroy(record);
+            }
+        }
+    }
     if (slime_ && slime_->rack) {
         slime_->receive();
         if (dt_video_matrix_) dt_video_matrix_->receive();
