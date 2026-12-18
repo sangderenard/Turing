@@ -1519,6 +1519,10 @@ void main() {""")
             view_fiber("shadow_views", camera, "shadow_views", filter_box, "shadow_views")
             view_fiber("shadow_masks", filter_box, "shadow_masks", camera, "shadow_masks")
             view_fiber("emissive_importance", filter_box, "importance", camera, "importance")
+            # The House Clock's room proximity to the filter: the house's time faculty, invisible.
+            if timing := data.get("room_timing"):
+                _cable(add, quoted, timing["clock"], "room_proximity", places[filter_box], "room_proximity",
+                       "bytes 8 slots 4 type abstract-tensor dtype 16 medium invisible")
             # The poses the filter answers, back to the walker's pose output: pose data, no jacket of its own.
             _cable(add, quoted, places[camera], "geometry_pose", places[walk_box], "camera_pose",
                    "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible")
@@ -1555,6 +1559,14 @@ void main() {""")
                 # The camera's status to the Phong board's camera input (machines/phong_board.cpp's state pins).
                 _cable(add, quoted, places[camera], "status", places[renderer], "camera",
                        "bytes 8 slots 2 type abstract-tensor dtype 16 medium fiber")
+                # The camera's frame orders (machines/timing_gates.h FrameRequest, 5 doubles): through the render
+                # timing card when one is fitted, which lets frames through to the board's frame pin, else straight in.
+                orders = "bytes 40 slots 4 medium fiber"
+                if card := data.get("render_timing", {}).get("card"):
+                    _cable(add, quoted, places[camera], "frame_orders", card, "request", orders)
+                    _cable(add, quoted, card, "frame", places[renderer], "frame", "bytes 40 slots 4 medium ribbon")
+                else:
+                    _cable(add, quoted, places[camera], "frame_orders", places[renderer], "frame", orders)
                 add("map_compute_phong_glyphs", *phong_glyphs)
                 images = [(route, endpoint) for route in data.get("rest_routes", ())
                           for endpoint in route["manifest"]["endpoints"]

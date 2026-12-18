@@ -685,10 +685,8 @@ void ViewRack::wire_room_proximity(int clock_table,int clock_contact,std::span<c
         order.push_back(room_index);
     }
     post_values(c.geometry_filter,"rack_filter_order",order);
-    const Fiber policy{"",4,0};
-    nodus_headless_row_canvas(c.house,c.filter_endpoint.holder,c.filter_endpoint.row);
-    direct_wire(c.house,clock_table,clock_contact,c.filter_endpoint.canvas,c.filter_table,contact(c.filter_row,11),
-                optical_fifo(policy),"room_proximity");
+    // The House Clock's room proximity cable to the filter is the house's (map_cable).
+    (void)clock_table; (void)clock_contact;
 }
 
 bool ViewRack::room_proximity_received() const {
@@ -892,14 +890,6 @@ std::optional<double> ViewRack::camera_position(std::string_view action) const {
     if (c.setup->optics_profiles.empty() || index >= camera_controls.size()) return std::nullopt;
     const int stops = index < c.setup->optics_shape.size() ? c.setup->optics_shape[index] : 2;
     return double(c.detents[index])/(stops-1);
-}
-
-void ViewRack::wire_frame_orders(NodusHeadlessGraph* canvas, int table, int contact_index) {
-    const auto& c = *circuit_;
-    if (!c.camera || c.camera_row < 0 || !canvas || table < 0 || contact_index < 0) return;
-    // The camera's frame orders (pin 18) to the render timing card, or straight to the Phong board's frame pin.
-    direct_wire(c.camera,c.camera_table,contact(c.camera_row,18),canvas,table,contact_index,
-                {int32_t(sizeof(machines::FrameOrder)),4,0,-1,2,0,0},"camera frame orders");
 }
 
 void ViewRack::attach_lens(double fov, std::size_t lamps) {

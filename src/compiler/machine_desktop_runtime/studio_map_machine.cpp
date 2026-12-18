@@ -314,7 +314,6 @@ struct PhongCircuit {
     std::array<GP_CanvasEdgeDesc,2> image_in{};
     // Where frame orders enter: the render timing card when one is fitted, else the resolve chip's frame pin. The
     // Player Camera's frame orders are wired here (ViewRack::wire_frame_orders).
-    struct { NodusHeadlessGraph* canvas{}; int table{-1}, contact{-1}; } frame_target;
     // A still capture's order (a game order, kept until the HDR capture is the HDR machine's own): straight onto the
     // resolve chip's frame pin.
     GP_CanvasEdgeDesc capture_in{};
@@ -1442,7 +1441,6 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                     throw std::runtime_error("Cannot wire the Phong capture input");
                 // Frame orders come from the Player Camera; a fitted render timing card takes them first
                 // (MapMachine::boot_render_timing moves the target onto the card).
-                phong.frame_target = {canvas,table,board_port(rows[2],3)};
             }
             contacts.emplace(board,std::pair{table,0});
             continue;
@@ -2131,8 +2129,7 @@ void MapMachine::boot_render_timing(const std::filesystem::path& folder) {
     timing.registered=true;
     const auto row=nodus_headless_bind_plugin_tool(canvas,card,RenderTiming::row_id);
     if (row<0) throw std::runtime_error("Cannot mount the render timing card");
-    slime_wire(canvas,{card,board_port(row,1),phong->table,board_port(phong->work_row,3)},sizeof(PhongRequest),false,4);
-    phong->frame_target={canvas,card,board_port(row)};
+    // Its cables (the camera's frame orders in, the frames it lets through to the Phong board) are the house's.
 }
 
 void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& compute_rack,
@@ -7654,8 +7651,6 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             view_rack->boot(root.get(), house, producer, walk_endpoint, camera, filter, folder, camera_board, filter_board,
                             compute_endpoint, phong ? phong->table : -1, phong ? phong->scene_row : -1,
                             phong ? phong->work_row : -1, view_fibers);
-            if (phong) view_rack->wire_frame_orders(phong->frame_target.canvas,phong->frame_target.table,
-                                                    phong->frame_target.contact);
             if (room_timing_) {
                 std::vector<std::string> names;
                 for (const auto& room:places) names.push_back(room.name);
