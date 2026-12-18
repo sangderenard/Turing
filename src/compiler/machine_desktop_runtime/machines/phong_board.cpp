@@ -1,5 +1,6 @@
 // The Phong board's chips. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "phong_board.h"
+#include "screen_state.h"
 #include "phong_view_packet.h"
 
 #include "tool_api.h"
@@ -201,6 +202,8 @@ private:
             for (std::size_t feed = 0; feed < 3; ++feed) write_view(feed,views_[feed]);
             for (int k = 0; k < phong_state_inputs; ++k)
                 if (!states_[k].empty()) send(8,a_.state+std::uint64_t(k),states_[k].data(),states_[k].size());
+            for (std::uint32_t k = 0; k < screen_objects; ++k)
+                if (!screens_[k].empty()) send(8,a_.screen_state+k,screens_[k].data(),screens_[k].size());
         }
         // The draw's state inputs: the newest record on each wire becomes its library input.
         for (int k = 0; k < phong_state_inputs; ++k) {
@@ -216,6 +219,24 @@ private:
                 }
                 nodus_tensor_destroy(signal);
                 if (record.empty()) continue;
+                if (k == phong_state_poses) {
+                    // The world's part state: its poses, or one screen's state.
+                    std::uint64_t tag{};
+                    if (record.size() < sizeof(tag)) continue;
+                    std::memcpy(&tag,record.data(),sizeof(tag));
+                    record.erase(record.begin(),record.begin()+std::ptrdiff_t(sizeof(tag)));
+                    if (tag == part_screen) {
+                        ScreenStateHeader head{};
+                        if (record.size() < sizeof(head)) continue;
+                        std::memcpy(&head,record.data(),sizeof(head));
+                        if (screen_state_bytes(head) != record.size()) continue;
+                        screens_[head.object] = std::move(record);
+                        if (device_.device) send(8,a_.screen_state+head.object,screens_[head.object].data(),
+                                                 screens_[head.object].size());
+                        continue;
+                    }
+                    if (tag != part_poses) continue;
+                }
                 states_[k] = std::move(record);
                 arrived = true;
             }
@@ -459,6 +480,7 @@ private:
     std::array<std::vector<double>,3> views_;
     std::deque<std::uint64_t> outbox_;
     std::array<std::vector<std::uint8_t>,phong_state_inputs> states_;
+    std::array<std::vector<std::uint8_t>,screen_objects> screens_;
     std::uint64_t held_image_{}, slime_frame_{}, slime_seen_{}, slime_ordered_{};
     bool image_next_{};
     // panel
