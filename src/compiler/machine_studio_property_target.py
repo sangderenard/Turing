@@ -1520,6 +1520,17 @@ void main() {""")
                          if route["interface"] == bridge)
                 add("map_resident_rack", quoted(resident), quoted(avatar), quoted(card),
                     int(IPv4Address(bridge["ip"])), int(bridge["loopback"].rsplit(":", 1)[1]))
+                # The Resident's cables to Walk / Collide, by place and port name; their bytes are the ports' declared
+                # records. The three fibre cables have plugs the rack pulls and reseats.
+                walker = walking["board"]
+                _cable(add, quoted, resident, "order", walker, "resident_order", "slots 4 medium fiber", "resident_order")
+                _cable(add, quoted, walker, "resident_receipt", resident, "receipt", "slots 4 medium fiber",
+                       "resident_receipt")
+                _cable(add, quoted, walker, "avatar_pose", avatar, "pose", "slots 4 medium fiber", "resident_avatar")
+                _cable(add, quoted, "Avatar Projector board", "avatar pose", walker, "avatar pose", "slots 4")
+                if data.get("map_machine"):
+                    _cable(add, quoted, _map_state_place(data), "resident place", walker, "Resident place", "slots 4")
+                    _cable(add, quoted, walker, "Resident move", _map_state_place(data), "resident moves", "slots 64")
                 if service:
                     paths = [Path(resident_rack[key]) for key in ("class", "descriptor")]
                     for path in paths:

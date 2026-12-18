@@ -3094,6 +3094,10 @@ void MapMachine::lay_declared_cables(NodusHeadlessGraph* any, bool last) {
                 if (cable.name == "map console DVI" && video_matrix_) video_matrix_->adopt_map_dvi(tree_of(any),made);
                 else if (cable.name == "slime DVI" && video_matrix_ && dt_video_matrix_)
                     video_matrix_->attach_slime_dvi(tree_of(any),made,slime_dvi_producer_,*dt_video_matrix_);
+                else if (const auto found = resident_rack.cables.find(cable.name); found != resident_rack.cables.end()) {
+                    found->second.wire = made;
+                    if (!found->second.seated) seat_direct_wire(tree_of(any),made,false,cable.name);
+                }
                 else if (view_rack) view_rack->adopt_cable(cable.name,made);
             }
             continue;
@@ -7720,7 +7724,6 @@ void MapMachine::seed_occupants() {
             !nodus_headless_configure_edge_fifo(canvas,b,&state_fifo))
             throw std::runtime_error("Cannot wire the House Map's orders and state");
         for (const auto& order : std::exchange(pending_map_orders,{})) map_order(order);
-        wire_resident_map();
         occupant_spawns.clear();
     }
 }
@@ -8071,7 +8074,7 @@ void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, i
         !nodus_headless_row_canvas(house,resident.holder,resident.row) ||
         !nodus_headless_row_canvas(house,projector.holder,projector.row))
         throw std::runtime_error("Cannot expose the Resident rack contacts");
-    // The order, receipt and avatar cables go straight to Walk / Collide once its board is mounted (wire_resident_walk).
+    // The order, receipt and avatar cables to Walk / Collide are the house's (map_cable); the rack adopts its plugged ones.
     rack.resident_holder = resident.holder;
     rack.resident_row = resident.row;
     rack.projector_holder = projector.holder;
@@ -8150,30 +8153,6 @@ void MapMachine::seat_resident_cable(std::string_view name, bool seated) {
             if (size == sizeof(handle) && handle) nodus_tensor_destroy(handle);
     }
     if (!nodus_headless_remove_edge(graph,edge)) throw std::runtime_error("Cannot remove the unplugged Resident fiber FIFO");
-}
-
-void MapMachine::wire_resident_walk(int row) {
-    auto& rack = resident_rack;
-    auto* house = rack.housing;
-    const auto lay = [&](const std::string& name,NodusHeadlessGraph* from,int from_module,int from_contact,
-                         NodusHeadlessGraph* to,int to_module,int to_contact,int32_t bytes) {
-        const auto wire = direct_wire(from,from_module,from_contact,to,to_module,to_contact,{bytes,4,0,-1,2,0,0},name);
-        const auto found = rack.cables.find(name);
-        if (found == rack.cables.end()) return;
-        found->second.wire = wire;
-        found->second.bytes = bytes;
-        if (!found->second.seated) seat_direct_wire(house,wire,false,name);
-    };
-    lay("resident_order",house,rack.resident_holder,board_port(rack.resident_row,1),canvas,walk_table,board_port(row,0),
-        sizeof(WalkCollideTool::Order));
-    lay("resident_receipt",canvas,walk_table,board_port(row,1),house,rack.resident_holder,board_port(rack.resident_row,2),
-        sizeof(WalkCollideTool::Receipt));
-    lay("resident_avatar",canvas,walk_table,board_port(row,2),house,rack.projector_holder,
-        board_port(rack.projector_row,0),sizeof(WalkCollideTool::Receipt));
-    // The projector's pose for the Resident's body back to Walk / Collide.
-    direct_wire(rack.projector_canvas,rack.projector_table,board_port(rack.projector_chip,1),canvas,walk_table,
-                board_port(row,WalkCollideTool::avatar_pin),{int32_t(sizeof(studio::machines::WalkEdit)),4,0,-1,2,0,0},
-                "resident_avatar_pose");
 }
 
 bool MapMachine::resident_submit(const WalkCommand& command) {
@@ -8485,9 +8464,8 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
                 throw std::runtime_error("Cannot wire the Walk / Collide state, edits and player commands");
         }
     }
-    if (resident_installed()) wire_resident_walk(walk_row);
+    // The Resident's order, receipt, avatar and House Map cables to Walk / Collide are the house's (map_cable).
     walk_row_ = walk_row;
-    wire_resident_map();
     // Each curtain's card: a cable from the walker to the card's command contact and one back from its answer;
     // the hand's seat orders on the walker's canvas port.
     if (!driven.empty()) {
@@ -9447,19 +9425,6 @@ void MapMachine::reset() {
     map_view.at = place(spawn);
     map_view.revision = map_view.step_pending = 0;
     map_order({studio::machines::MapOrder::place,0,map_view.at,1});
-}
-
-// The Resident's entry from the House Map to Walk / Collide, and its moves back: once both boards are in.
-void MapMachine::wire_resident_map() {
-    if (resident_map_wired || !resident_installed() || map_row<0 || walk_table<0 || walk_row_<0) return;
-    namespace m=studio::machines::map_console;
-    direct_wire(canvas,table,board_port(map_row,m::pins+2),canvas,walk_table,
-                board_port(walk_row_,WalkCollideTool::resident_place_pin),
-                {int32_t(sizeof(studio::machines::ResidentPlace)),4,0,-1,2,0,0},"resident_place");
-    direct_wire(canvas,walk_table,board_port(walk_row_,WalkCollideTool::resident_move_pin),canvas,table,
-                board_port(map_row,m::pins+3),{int32_t(sizeof(studio::machines::MapOrder)),64,0,-1,2,0,0},
-                "resident_move");
-    resident_map_wired=true;
 }
 
 void MapMachine::map_order(const studio::machines::MapOrder& order) {

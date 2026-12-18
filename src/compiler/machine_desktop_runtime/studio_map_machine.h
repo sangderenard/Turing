@@ -832,12 +832,9 @@ private:
     } map_view;
     void map_order(const studio::machines::MapOrder& order);
     void receive_map_state();
-    void wire_resident_map();
     std::vector<studio::machines::MapOrder> pending_map_orders;
     int map_row{-1}, walk_row_{-1};
-    bool resident_map_wired{};
     void boot_resident_rack(NodusHeadlessGraph* house, int map_holder, int map_row,const std::filesystem::path& folder);
-    void wire_resident_walk(int row);
     void seat_resident_cable(std::string_view name, bool seated);
     void walk_edit(const studio::machines::WalkEdit& edit);
     void receive_walk_state();
