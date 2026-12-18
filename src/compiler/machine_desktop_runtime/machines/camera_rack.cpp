@@ -232,6 +232,7 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 8: return "importance";
         case 9: return "phong_importance";
         case 10: return "display";
+        case 11: return "walker";
         case 12: return "geometry_pose";
         case 17: return "status";
         case 18: return "frame_orders";

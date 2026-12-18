@@ -1601,6 +1601,9 @@ void main() {""")
             # The poses the filter answers, back to the walker's pose output: pose data, no jacket of its own.
             _cable(add, quoted, places[camera], "geometry_pose", places[walk_box], "camera_pose",
                    "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible")
+            # Walk / Collide's walker to the camera: sent every tick, it advances only when the walker moved.
+            _cable(add, quoted, data["walk_machine"]["board"], "walker", places[camera], "walker",
+                   "bytes 8 slots 4 type abstract-tensor dtype 16 on_change 1 medium invisible", "walker")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),

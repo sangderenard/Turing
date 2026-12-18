@@ -64,14 +64,6 @@ NodusHeadlessFifoConfig optical_fifo(const ViewRack::Fiber& policy) {
     return {8,policy.slots,policy.keep,nodus_headless_abstract_tensor_type_id(),2,16,0};
 }
 
-// One optical fiber straight from a board's output to another board's input, wherever their canvases sit in the house.
-int optical_fiber(NodusHeadlessGraph* house, const Port& tx, const Port& rx, const ViewRack::Fiber& policy,
-                  const std::string& name, bool on_change = false) {
-    for (auto lane : {tx.endpoint,rx.endpoint}) nodus_headless_row_canvas(house,lane.holder,lane.row);
-    return direct_wire(tx.endpoint.canvas,tx.table,contact(tx.row,tx.pin),rx.endpoint.canvas,rx.table,
-                       contact(rx.row,rx.pin),optical_fifo(policy),name,on_change);
-}
-
 struct Tensor {
     uint64_t id{};
     ~Tensor() { if (id) nodus_tensor_destroy(id); }
@@ -911,12 +903,11 @@ void ViewRack::wire_walker(BlueprintMachine::Endpoint walk, int walk_table, int 
     auto& c = *circuit_;
     if (!c.camera || c.camera_row < 0) return;
     const ViewRack::Fiber policy{"walker",4,0};
-    const Port tx{walk,walk_table,walk_row,7}, rx{c.camera_endpoint,c.camera_table,c.camera_row,11};
-    // Walk / Collide sends its walker every tick; the wire advances only when the walker moved.
-    const auto wire = optical_fiber(c.house,tx,rx,policy,"walker",true);
+    // Walk / Collide's walker to the camera is the house's cable (map_cable), advancing only when the walker moved;
+    // the rack adopts it by name.
     // Walk / Collide pose output walker_override -> Walk / Collide geometry override, on the walker's canvas.
     connect(walk.canvas,c.pose_table,contact(c.pose_row,3),walk_table,contact(walk_row,8),ViewRack::Fiber{"walker_override",4,0});
-    c.links.emplace("walker",Circuit::Link{wire,policy,true});
+    c.links.emplace("walker",Circuit::Link{-1,policy,false});
 }
 
 void ViewRack::enable_guidance(bool enabled) {
