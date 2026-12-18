@@ -47,11 +47,11 @@ async function load(append = false) {
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
 
-const reopenAdvice = "Copy your note and record your selections first. Reopening the ticket from the list discards unsaved edits. Check History and Ticket team before retrying.";
+const reopenAdvice = 'Use “Open latest ticket” above to check History and Ticket team. Apply only missing changes in the new tab.';
 let activeEditor = null;
 function keepEditor(id) {
   if (activeEditor?.id !== id || !activeEditor.hasChanges()) return false;
-  status("List refreshed. Ticket details kept to protect your edits. Save first, or reopen the ticket to discard changes.");
+  status("List refreshed. Ticket details kept to protect your edits. Use “Open latest ticket” above the description to check the saved version in a new tab.");
   return true;
 }
 
@@ -71,6 +71,9 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     if (superseded()) return;
     const heading = el("h2", ticket.title), description = el("p", ticket.description);
     const meta = el("p", `${ticket.status} · Ticket ${ticket.id} · version ${ticket.version}`); meta.className = "muted";
+    const latest = el("a", "Open latest ticket (new tab)");
+    latest.href = "?id=" + encodeURIComponent(ticket.id);
+    latest.target = "_blank"; latest.rel = "noopener";
     const details = document.createElement("details"); details.append(el("summary", "Submitted diagnostics"), el("pre", JSON.stringify(ticket.diagnostics, null, 2)));
     const form = document.createElement("form"), label = el("label", "Status"), select = document.createElement("select");
     label.htmlFor = "ticket-status"; select.id = "ticket-status";
@@ -190,7 +193,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     }
     activeEditor = { id, hasChanges: () => updating || assigning || note.value !== "" ||
       select.value !== ticket.status || currentTeamDraft?.() };
-    byId("detail").replaceChildren(heading, meta, description, details, team, form, history);
+    byId("detail").replaceChildren(heading, meta, latest, description, details, team, form, history);
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
       url.searchParams.set("id", ticket.id);
