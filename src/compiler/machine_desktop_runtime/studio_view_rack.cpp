@@ -1712,13 +1712,9 @@ std::vector<double> encode_phong_view(int feed, const ViewRack::Plan& plan, std:
 }
 
 std::optional<PhongViewContext> decode_phong_view(std::span<const double> p) {
-    if (p.size() < phong_view_header+1 || !std::all_of(p.begin(),p.end(),[](double v) { return std::isfinite(v); }))
-        return std::nullopt;
-    const auto feed = p[0];
-    const auto visible = p[24], passes = p[25];
-    if ((feed != -1. && feed != 0. && feed != 1.) || visible < 0 || passes < 0 ||
-        p.size() != phong_view_header+std::size_t(visible)+std::size_t(passes)+1)
-        return std::nullopt;
+    if (!machines::phong_view_valid(p)) return std::nullopt;
+    const auto feed = p[machines::phong_view_feed];
+    const auto visible = p[machines::phong_view_visible];
     PhongViewContext view{int(feed)};
     auto& plan = view.plan;
     plan.eye = {p[1],p[2],p[3]};

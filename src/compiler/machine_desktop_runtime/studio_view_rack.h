@@ -4,6 +4,7 @@
 #endif
 
 #include "studio_blueprint_machine.h"
+#include "machines/phong_view_packet.h"
 #include <functional>
 #include <map>
 #include <span>
@@ -11,7 +12,7 @@
 namespace studio {
 struct LightMixValue;
 struct PhongView;
-inline constexpr double emissive_importance_packet = -5.;
+inline constexpr double emissive_importance_packet = machines::phong_emissive_importance;
 
 class ViewRack {
 public:
@@ -141,7 +142,7 @@ struct PhongViewContext {
     ViewRack::Plan plan;
     std::uint64_t render_revision{};
 };
-inline constexpr std::size_t phong_view_header = 26;
+inline constexpr std::size_t phong_view_header = machines::phong_view_header;
 std::vector<double> encode_phong_view(int feed, const ViewRack::Plan& plan, std::uint64_t render_revision,
                                       std::uint64_t sequence);
 std::optional<PhongViewContext> decode_phong_view(std::span<const double> packet);

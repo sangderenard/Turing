@@ -10,7 +10,6 @@ InventoryTool                               tools=nodus.studio.inventory  uses t
 WalkCollideTool                             tools=nodus.studio.walk_collide  holds the walker's world by pointer; calls into the map machine for Resident orders, AI control and player control
 AvatarProjectorTool                         tools=nodus.studio.avatar_projector  calls into the map machine to project each walk receipt
 MapConsoleTool                              tools=nodus.studio.map_console  built in the shell file; not yet audited
-PhongChip                                   tools=nodus.studio.phong.scene,nodus.studio.phong.raster,nodus.studio.phong.exposure,nodus.studio.phong.panel  holds the Phong circuit the map machine also reads and writes
 GameEventTool                               tools=nodus.studio.game.events,nodus.studio.game.ai_receiver,nodus.studio.ai.control,nodus.studio.pond.  calls a signal sink the map machine gives it
 TerrainGeometryTool                         tools=nodus.studio.terrain.  calls a receive function the map machine gives it
 SpeakToMeBridgeIo                           tools=nodus.studio.speaktome_bridge.fiber  built in the shell file; not yet audited

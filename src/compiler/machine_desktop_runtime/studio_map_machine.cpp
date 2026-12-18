@@ -16,6 +16,7 @@
 #include "machines/field_mail.h"
 #include "machines/hdr_board.h"
 #include "machines/light_board.h"
+#include "machines/phong_board.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -1052,289 +1053,54 @@ constexpr char phong_schema[] = "nodus.table-class.v1\nclass PhongStack\n"
     "field profile float64 6\nfield digit_mask int64 30\n"
     "field ev float64 1\nfield coverage int64 1\nfield softness float64 1\nfield aa int64 1\n"
     "field renderer int64 1\nfield redraw int64 1\n";
-constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
+using studio::machines::phong_ev_limit, studio::machines::phong_filter_limit;
 constexpr int phong_sample_counts[]{0,2,4,8};
-constexpr const char* phong_chips[]{"nodus.studio.phong.scene","nodus.studio.phong.raster",
-                                   "nodus.studio.phong.exposure","nodus.studio.phong.panel"};
+using studio::machines::phong_chip_ids;
+using PhongRequest = studio::machines::PhongRequest;
+static_assert(sizeof(studio::machines::PhongScreen) == sizeof(VideoFrame));
 
-// A frame request: width, height, redraw, exposure, then the request's sequence number. A timing card may merge
-// requests; the board records the newest sequence it ordered, so a waiting caller knows its request was taken.
-using PhongRequest = std::array<double,5>;
-
+// The shell's view of the Phong board (machines/phong_board): its wires and what they last carried. The board owns
+// its fields, orders its own render work and sends the render job's inputs to the library itself.
 struct PhongCircuit {
     NodusHeadlessGraph* canvas{};
-    int table{-1}, scene_row{-1}, work_row{-1};
-    std::array<int,10> glyphs{};
+    int table{-1}, scene_row{-1}, work_row{-1}, panel_row{-1};
     std::array<bool,4> installed{};
-    uint64_t work{};
     std::array<GP_CanvasEdgeDesc,2> image_in{};
-    // The board's own order outlet: frame and image requests on its ports become
-    // worker orders on the house tick, one in flight. The shell only requests.
     GP_CanvasEdgeDesc frame_in{};
-    std::atomic<nodus::gpu::TensorStateLibraryTool*> library{};
-    std::atomic<uint64_t> device{}, program{};
-    std::atomic<const std::atomic<uint64_t>*> finished{};
-    // requested: the newest request sequence put on the frame port; issued: the newest the board has ordered.
-    std::atomic<uint64_t> generation{}, requested{}, issued{};
-    std::atomic<std::size_t> queued_images{};
-    bool image_next{};
-    // The slime's auxiliary input: the newest slime revision announced, and the newest ordered.
-    uint64_t slime_seen{}, slime_ordered{};
-    bool paint{};
-    mutable std::mutex importance_lock;
+    std::uint64_t requested{};   // the newest request sequence this shell put on the frame port
+    studio::machines::PhongWorkState work{};
+    studio::machines::PhongPanelState panel{};
     std::vector<std::size_t> emissive_order;
-    // The values each of the resolve chip's view inputs holds (0 until the render job's slots exist).
-    std::atomic<std::size_t> view_values{};
 
     ~PhongCircuit() {
-        if (work) nodus_tensor_destroy(work);
         for (int i = 0; i < 4; ++i)
-            if (installed[i]) tool_registry_global().unregister_tool(phong_chips[i]);
+            if (installed[i]) tool_registry_global().unregister_tool(phong_chip_ids[i]);
     }
-    template<class T> T* columns(const char* name, std::size_t n) const {
-        uint64_t count{};
-        const char* type{};
-        auto* storage = nodus_headless_module_object_field(canvas,table,name,&count,&type);
-        const std::string_view expected = std::is_same_v<T,double> ? "float64" : "int64";
-        if (!storage || count != n || !type || type != expected)
-            throw std::runtime_error("Invalid Phong board field " + std::string(name));
-        return static_cast<T*>(storage);
-    }
-    int64_t& scalar(const char* name) const { return *columns<int64_t>(name,1); }
-    void panel() {
-        if (!paint) return;
-        const auto* samples = columns<double>("profile",6);
-        auto* display = columns<int64_t>("digit_mask",30);
-        for (int field = 0; field < 6; ++field) {
-            if (!std::isfinite(samples[field]) || samples[field] < 0.) continue;
-            const bool decimal = field == 0 || field == 1 || field == 3 || field == 5;
-            const auto value = std::llround(std::clamp(samples[field]*(decimal ? 100. : 1.),0.,99999.));
-            auto digits = value;
-            for (int slot = 4; slot >= 0; --slot) {
-                display[5*field+slot] = (digits || slot == 4 || (decimal && slot >= 2)) ? glyphs[digits%10] : 0;
-                if (decimal && slot == 2) display[5*field+slot] |= 128;
-                digits /= 10;
-            }
-        }
-        paint = false;
-    }
-};
-
-class PhongChip final : public ITool {
-public:
-    PhongChip(PhongCircuit& circuit, int chip) : circuit_(circuit), chip_(chip) {}
-    const char* id_cstr() const noexcept override { return phong_chips[chip_]; }
-    const char* name_cstr() const noexcept override { return id_cstr(); }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    // Board traces: scene "context" (pin 2) -> shade "context" (pin 0); shade "linear" (pin 1) -> resolve
-    // "linear" (pin 5). Each carries the view signal the Player Camera sent.
-    int32_t row_port_count() const override { return chip_ == 0 ? 3 : chip_ == 1 ? 2 : chip_ == 2 ? 8 : 0; }
-    ToolRowPort row_port(int32_t index) const override {
-        if (chip_ == 0 && index == 2) return {ToolPortKind::Return,1.f,.5f,"context",8};
-        if (chip_ == 1) return index == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"context",8}
-                                          : ToolRowPort{ToolPortKind::Return,1.f,.5f,"linear",8};
-        if (chip_ == 2 && index == 5) return {ToolPortKind::Argument,0.f,.6f,"linear",8};
-        if (chip_ == 2 && index >= 6)
-            return {ToolPortKind::Argument,0.f,index == 6 ? .15f : .3f,index == 6 ? "projector" : "lab tv",
-                    sizeof(VideoFrame)};
-        if (chip_ == 0 && index == 1) return {ToolPortKind::Argument,0.f,.7f,"importance",8};
-        if (chip_ == 2 && index == 3) return {ToolPortKind::Argument,0.f,.9f,"frame",sizeof(PhongRequest)};
-        if (chip_ == 2 && index == 4) return {ToolPortKind::Argument,0.f,.75f,"slime",sizeof(uint64_t)};
-        if (index > 0) return {ToolPortKind::Argument,0.f,index*.3f,index == 1 ? "image 2" : "image 3",8};
-        return chip_ == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"view",8}
-                          : ToolRowPort{ToolPortKind::Return,1.f,.5f,"gpu_work",8};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        try {
-            if (chip_ == 0 && context.row_ports) {
-                const auto& port = *context.row_ports;
-                uint64_t handle{};
-                std::size_t size{};
-                for (int pin : {0,1}) {
-                    if (!port.consume(port.host,pin,&handle,sizeof(handle),&size)) continue;
-                    NodusTensorDesc desc{};
-                    const bool shape_valid = size == sizeof(handle) && nodus_tensor_describe(handle,&desc) == NODUS_OK &&
-                        desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1 && desc.shape[0] >= 2 && desc.shape[0] <= (1u<<20);
-                    double tag{};
-                    const bool valid = shape_valid && nodus_tensor_read(handle,(desc.shape[0]-1)*sizeof(tag),
-                                                                       &tag,sizeof(tag)) == sizeof(tag);
-                    if (pin == 1 && valid && tag == emissive_importance_packet) {
-                        std::vector<double> packet(desc.shape[0]);
-                        const auto bytes = packet.size()*sizeof(double);
-                        const bool complete = nodus_tensor_read(handle,0,packet.data(),bytes) == int64_t(bytes);
-                        nodus_tensor_destroy(handle);
-                        if (!complete || !std::isfinite(packet[packet.size()-2]) || packet[packet.size()-2] < 1.)
-                            throw std::runtime_error("Phong scene chip rejected emissive importance");
-                        std::vector<std::size_t> groups;
-                        for (const auto value : std::span(packet).first(packet.size()-2)) {
-                            if (!std::isfinite(value) || value < 0 || value >= (1u<<20) || value != std::floor(value))
-                                throw std::runtime_error("Phong scene chip rejected an emissive group identity");
-                            groups.push_back(static_cast<std::size_t>(value));
-                        }
-                        const std::lock_guard lock(circuit_.importance_lock);
-                        circuit_.emissive_order = std::move(groups);
-                        return;
-                    }
-                    std::vector<double> packet(pin == 0 && valid ? desc.shape[0] : 0);
-                    const auto bytes = int64_t(packet.size()*sizeof(double));
-                    const bool read = !packet.empty() && nodus_tensor_read(handle,0,packet.data(),bytes) == bytes;
-                    nodus_tensor_destroy(handle);
-                    const auto view = read ? decode_phong_view(packet) : std::nullopt;
-                    if (!view) throw std::runtime_error("Phong scene chip rejected the Camera view");
-                    const auto& plan = view->plan;
-                    const std::array<double,9> columns{plan.eye[0],plan.eye[1],plan.eye[2],plan.direction[0],
-                        plan.direction[1],plan.direction[2],plan.fov,plan.aspect,plan.exposure};
-                    std::copy(columns.begin(),columns.end(),circuit_.columns<double>("view",9));
-                    circuit_.scalar("camera_revision") = static_cast<int64_t>(packet.back());
-                    // The view goes on along the board trace to the shade chip.
-                    auto context_signal = tensor(NODUS_DTYPE_F64,packet);
-                    if (!port.publish(port.host,2,&context_signal,sizeof(context_signal)))
-                        nodus_tensor_destroy(context_signal);
-                }
-            } else if (chip_ == 1 && context.row_ports) {
-                // Shade: the view the scene chip set up, on to the resolve chip.
-                const auto& port = *context.row_ports;
-                uint64_t signal{};
-                std::size_t size{};
-                while (port.can_publish(port.host,1,1) && port.consume(port.host,0,&signal,sizeof(signal),&size)) {
-                    if (size != sizeof(signal) || !port.publish(port.host,1,&signal,sizeof(signal)))
-                        nodus_tensor_destroy(signal);
-                }
-            } else if (chip_ == 2 && context.row_ports) {
-                const auto& port = *context.row_ports;
-                resolve_views(port);
-                resolve_screens(port);
-                if (!circuit_.work) circuit_.work = order(port);
-                if (circuit_.work && port.can_publish(port.host,0,1) &&
-                    port.publish(port.host,0,&circuit_.work,sizeof(circuit_.work)))
-                    circuit_.work = 0;
-            } else if (chip_ == 3) circuit_.panel();
-        } catch (...) {
-            context.succeeded = false;
-        }
-    }
-private:
-    // Turn the next request into a worker order once the last one has finished.
-    // Frames and images take alternate turns when both wait; a frame request
-    // drains to the newest, keeping any redraw it carried.
-    // Each view arriving on the linear trace becomes the render job's view input for its feed.
-    void resolve_views(const ToolRowPortAccess& port) {
-        auto* library = circuit_.library.load(std::memory_order_acquire);
-        const auto capacity = circuit_.view_values.load(std::memory_order_acquire);
-        uint64_t handle{};
-        std::size_t size{};
-        while (port.consume(port.host,5,&handle,sizeof(handle),&size)) {
+    void receive() {
+        if (!canvas) return;
+        std::size_t bytes{};
+        for (studio::machines::PhongWorkState next{};
+             nodus_headless_canvas_port_consume(canvas,"phong_work_state",&next,sizeof(next),&bytes);)
+            if (bytes == sizeof(next)) work = next;
+        for (studio::machines::PhongPanelState next{};
+             nodus_headless_canvas_port_consume(canvas,"phong_panel",&next,sizeof(next),&bytes);)
+            if (bytes == sizeof(next)) panel = next;
+        for (uint64_t handle{}; nodus_headless_canvas_port_consume(canvas,"phong_importance",&handle,sizeof(handle),&bytes);) {
+            if (bytes != sizeof(handle) || !handle) continue;
             NodusTensorDesc desc{};
-            std::vector<double> packet;
-            if (size == sizeof(handle) && nodus_tensor_describe(handle,&desc) == NODUS_OK &&
-                desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1) {
-                packet.resize(desc.shape[0]);
-                const auto bytes = int64_t(packet.size()*sizeof(double));
-                if (nodus_tensor_read(handle,0,packet.data(),bytes) != bytes) packet.clear();
+            std::vector<double> groups;
+            if (nodus_tensor_describe(handle,&desc) == NODUS_OK && desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1) {
+                groups.resize(desc.shape[0]);
+                nodus_tensor_read(handle,0,groups.data(),groups.size()*sizeof(double));
             }
-            if (size == sizeof(handle)) nodus_tensor_destroy(handle);
-            const auto view = decode_phong_view(packet);
-            if (!view) throw std::runtime_error("Phong resolve chip rejected a view");
-            if (!library || !capacity) continue;   // no render job yet: the next view is current when it starts
-            if (packet.size() > capacity) throw std::runtime_error("A view exceeds the Phong render job's input");
-            auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_view+std::uint64_t(view->feed+1),true);
-            if (!state || state.bytes() != (capacity+1)*sizeof(double))
-                throw std::runtime_error("Cannot update the Phong view input");
-            auto* slot = static_cast<double*>(state.data());
-            slot[0] = double(packet.size());
-            std::copy(packet.begin(),packet.end(),slot+1);
+            nodus_tensor_destroy(handle);
+            emissive_order.clear();
+            for (const auto g : groups) if (g >= 0.) emissive_order.push_back(static_cast<std::size_t>(g));
         }
     }
-
-    // The newest frame on each screen's wire becomes the render job's screen input; the draw reads only that.
-    void resolve_screens(const ToolRowPortAccess& port) {
-        auto* library = circuit_.library.load(std::memory_order_acquire);
-        for (int screen : {MapMachine::projector_screen,MapMachine::lab_tv_screen}) {
-            VideoFrame frame{};
-            std::size_t size{};
-            bool arrived{};
-            for (VideoFrame next{}; port.consume(port.host,6+screen,&next,sizeof(next),&size);) {
-                if (size != sizeof(next)) throw std::runtime_error("Phong resolve chip rejected a screen frame");
-                frame = next;
-                arrived = true;
-            }
-            if (!arrived || !library) continue;
-            auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_screens+std::uint64_t(screen),true);
-            if (!state || state.bytes() != sizeof(frame)) throw std::runtime_error("Cannot update a Phong screen input");
-            std::memcpy(state.data(),&frame,sizeof(frame));
-        }
+    bool publish(const char* port, const void* data, std::size_t bytes) const {
+        return canvas && nodus_headless_canvas_port_publish(canvas,port,data,bytes);
     }
-
-    uint64_t order(const ToolRowPortAccess& port) {
-        {
-            uint64_t revision{};
-            std::size_t bytes{};
-            while (port.consume(port.host,4,&revision,sizeof(revision),&bytes))
-                if (bytes == sizeof(revision)) circuit_.slime_seen = std::max(circuit_.slime_seen,revision);
-        }
-        auto* library = circuit_.library.load(std::memory_order_acquire);
-        const auto* finished = circuit_.finished.load(std::memory_order_acquire);
-        const auto device = circuit_.device.load(std::memory_order_acquire);
-        if (!library || !finished || !device ||
-            finished->load(std::memory_order_acquire) < circuit_.generation.load(std::memory_order_acquire)) return 0;
-        const bool images = circuit_.queued_images.load(std::memory_order_acquire) && circuit_.scalar("powered");
-        std::uint64_t address{};
-        if (!(images && circuit_.image_next)) {
-            PhongRequest request{}, frame{};
-            std::size_t bytes{};
-            bool taken{};
-            while (port.consume(port.host,3,request.data(),sizeof(request),&bytes)) {
-                if (bytes != sizeof(request)) continue;
-                const double redraw = std::max(frame[2],request[2]);
-                frame = request;
-                frame[2] = redraw;
-                taken = true;
-            }
-            if (taken) {
-                std::array<double,4> context{};
-                std::copy_n(frame.begin(),context.size(),context.begin());
-                auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_frame,true);
-                if (!state || state.bytes() != sizeof(context)) throw std::runtime_error("Cannot update the Phong work context");
-                std::memcpy(state.data(),context.data(),sizeof(context));
-                circuit_.issued.store(static_cast<uint64_t>(frame[4]),std::memory_order_release);
-                address = MapMachine::phong_frame;
-            }
-        }
-        // The slime's frames are their own orders at the slime's pace, behind the player's view.
-        if (!address && circuit_.slime_seen > circuit_.slime_ordered) {
-            auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_slime,true);
-            if (!state || state.bytes() != sizeof(circuit_.slime_seen))
-                throw std::runtime_error("Cannot update the Phong slime context");
-            std::memcpy(state.data(),&circuit_.slime_seen,sizeof(circuit_.slime_seen));
-            circuit_.slime_ordered = circuit_.slime_seen;
-            address = MapMachine::phong_slime;
-        }
-        if (!address && images) {
-            uint64_t image{};
-            std::size_t bytes{};
-            // Local image work takes precedence over the Ethernet spool.
-            if ((port.consume(port.host,1,&image,sizeof(image),&bytes) ||
-                 port.consume(port.host,2,&image,sizeof(image),&bytes)) && bytes == sizeof(image) && image) {
-                auto state = library->borrow_cpu(MapMachine::phong_card,MapMachine::phong_image,true);
-                if (!state || state.bytes() != sizeof(image)) throw std::runtime_error("Cannot update the Phong image context");
-                std::memcpy(state.data(),&image,sizeof(image));
-                circuit_.queued_images.fetch_sub(1,std::memory_order_acq_rel);
-                address = MapMachine::phong_image;
-            }
-        }
-        if (images) circuit_.image_next = !circuit_.image_next;
-        if (!address) return 0;
-        const auto generation = circuit_.generation.load(std::memory_order_acquire)+1;
-        const auto ticket = tensor(NODUS_DTYPE_U64,std::array<uint64_t,7>{
-            MapMachine::phong_card,address,1,generation,0,device,circuit_.program.load(std::memory_order_acquire)});
-        circuit_.generation.store(generation,std::memory_order_release);
-        return ticket;
-    }
-    PhongCircuit& circuit_;
-    int chip_;
 };
 
 void compute_wire(NodusHeadlessGraph* canvas, int source, int output, int sink, int input, int slots) {
@@ -2128,7 +1894,6 @@ public:
     bool seat_cable(const std::string& plug, bool seated);
     bool submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
                       const std::atomic<std::uint64_t>& finished, bool wait = true);
-    void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
     PhongCircuit* phong() const { return phong_board.get(); }
     std::size_t phong_view_values{};   // the house's largest view signal, from the Player Camera
     LightCircuit* light() const { return light_board.get(); }
@@ -2144,17 +1909,9 @@ public:
             throw std::runtime_error("Cannot register the curtain's fabric firmware");
     }
     std::optional<HdrOutput> hdr_latest;
-    std::uint64_t generation() const { return phong_board ? phong_board->generation.load(std::memory_order_acquire) : 0; }
-    bool order_in_flight() const {
-        if (!phong_board) return false;
-        const auto* finished = phong_board->finished.load(std::memory_order_acquire);
-        return finished && finished->load(std::memory_order_acquire) <
-                           phong_board->generation.load(std::memory_order_acquire);
-    }
-    bool phong_ordered() const {
-        return !phong_board || phong_board->issued.load(std::memory_order_acquire) >=
-                               phong_board->requested.load(std::memory_order_acquire);
-    }
+    std::uint64_t generation() const { return phong_board ? phong_board->work.generation : 0; }
+    bool order_in_flight() const { return phong_board && phong_board->work.finished < phong_board->work.generation; }
+    bool phong_ordered() const { return !phong_board || phong_board->work.issued >= phong_board->requested; }
     HdrOutput hdr_frame(NodusHeadlessGraph* root, const std::vector<float>& samples,
                         int width, int height, double ev, std::optional<float> peak);
     bool queue_image(std::uint64_t image, bool ethernet);
@@ -2289,17 +2046,6 @@ int ComputeRack::phong_cable() const {
     return -1;
 }
 
-void ComputeRack::store_phong_input(std::uint64_t address, std::span<const std::byte> data) {
-    const auto value = tensor(NODUS_DTYPE_U8,data);
-    try {
-        library_request(session->library_row(), {2, MapMachine::phong_card, 1, address}, value);
-    } catch (...) {
-        nodus_tensor_destroy(value);
-        throw;
-    }
-    nodus_tensor_destroy(value);
-}
-
 void ComputeRack::bind_phong_device(std::string_view adapter) {
     if (phong_device) return;
     auto& library = session->library();
@@ -2310,39 +2056,11 @@ void ComputeRack::bind_phong_device(std::string_view adapter) {
     const auto device = std::find_if(phong_devices.begin(),phong_devices.end(),matches);
     if (device == phong_devices.end() || *device >= 3 || std::any_of(device+1,phong_devices.end(),matches))
         throw std::runtime_error("The Phong graphics adapter does not match a unique placed GPU worker");
-    constexpr uint64_t budget = 512ull << 20;
-    std::array<uint64_t,12> card{1,MapMachine::phong_card,1,0,budget};
-    card[5 + *device] = budget;
-    const auto empty = tensor(NODUS_DTYPE_U64,std::array<uint64_t,1>{0});
-    try {
-        library_request(session->library_row(),card,empty);
-    } catch (...) {
-        nodus_tensor_destroy(empty);
-        throw;
-    }
-    nodus_tensor_destroy(empty);
-
-    const uint64_t image{};
-    store_phong_input(MapMachine::phong_image,std::as_bytes(std::span(&image,1)));
-    const std::array<double,4> frame{};
-    store_phong_input(MapMachine::phong_frame,std::as_bytes(std::span(frame)));
-    const uint64_t slime{};
-    store_phong_input(MapMachine::phong_slime,std::as_bytes(std::span(&slime,1)));
-    for (const auto screen : {MapMachine::projector_screen,MapMachine::lab_tv_screen}) {
-        const VideoFrame none{};
-        store_phong_input(MapMachine::phong_screens+std::uint64_t(screen),std::as_bytes(std::span(&none,1)));
-    }
-    if (phong_view_values) {
-        const std::vector<double> empty_view(phong_view_values+1);
-        for (std::uint64_t feed = 0; feed < 3; ++feed)
-            store_phong_input(MapMachine::phong_view+feed,std::as_bytes(std::span(empty_view)));
-        phong_board->view_values.store(phong_view_values,std::memory_order_release);
-    }
-
+    // The board opens its card and sends its inputs itself once it knows the worker.
+    const studio::machines::PhongDevice worker{*device+1,phong_program,phong_view_values};
+    if (!phong_board->publish("phong_device",&worker,sizeof(worker)))
+        throw std::runtime_error("Cannot tell the Phong board its graphics worker");
     phong_device = *device;
-    phong_board->program.store(phong_program,std::memory_order_release);
-    phong_board->library.store(&library,std::memory_order_release);
-    phong_board->device.store(*device+1,std::memory_order_release);
 }
 
 bool ComputeRack::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
@@ -2350,10 +2068,9 @@ bool ComputeRack::submit_phong(std::string_view adapter, const std::array<double
     if (phong_cable() < 0) throw std::runtime_error("The Phong worker cable is disconnected");
     bind_phong_device(adapter);
     auto& board = *phong_board;
-    board.finished.store(&finished,std::memory_order_release);
     // A request on the board's frame port; the board orders the render on its own tick.
     const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(canvas),&board.frame_in);
-    const auto sequence = board.requested.load(std::memory_order_acquire)+1;
+    const auto sequence = board.requested+1;
     const PhongRequest request{frame[0],frame[1],frame[2],frame[3],static_cast<double>(sequence)};
     NodusHeadlessPublishResult publication{};
     if (edge < 0 || !nodus_headless_publish_edge_token(canvas,edge,request.data(),sizeof(request),&publication) ||
@@ -2361,7 +2078,7 @@ bool ComputeRack::submit_phong(std::string_view adapter, const std::array<double
         if (wait) throw std::runtime_error("The Phong board refused the render request");
         return false;
     }
-    board.requested.store(sequence,std::memory_order_release);
+    board.requested = sequence;
     return true;
 }
 
@@ -2371,17 +2088,14 @@ bool ComputeRack::queue_image(std::uint64_t image, bool ethernet) {
     NodusHeadlessPublishResult result{};
     if (edge < 0 || !nodus_headless_publish_edge_token(canvas,edge,&image,sizeof(image),&result) || !result.accepted)
         return false;
-    phong_board->queued_images.fetch_add(1,std::memory_order_acq_rel);
     return true;
 }
 
 void ComputeRack::service_images(std::string_view adapter, std::mutex&,
                                  const std::atomic<std::uint64_t>& finished) {
     // Images are ordered by the board itself; this only seats the worker it orders on.
-    if (!phong_board->queued_images.load(std::memory_order_acquire) || !phong_board->scalar("powered") ||
-        phong_cable() < 0) return;
+    if (!phong_board->panel.powered || phong_cable() < 0) return;
     bind_phong_device(adapter);
-    phong_board->finished.store(&finished,std::memory_order_release);
 }
 
 void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& folder, BlueprintMachine::Endpoint& endpoint) {
@@ -2671,31 +2385,47 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             contacts.emplace(board,std::pair{table,0});
             continue;
         }
-        if (tool == phong_chips[1]) {
+        if (tool == phong_chip_ids[1]) {
             phong_board = std::make_unique<PhongCircuit>();
             auto& phong = *phong_board;
             phong.canvas = canvas;
             phong.table = table;
-            phong.glyphs = phong_glyphs;
             if (table < 0 || !nodus_headless_set_module_class(canvas,table,phong_schema))
                 throw std::runtime_error("Cannot mount Phong stack table");
-            phong.scalar("powered") = 1;
-            phong.scalar("aa") = 2;
-            phong.scalar("renderer") = static_cast<int64_t>(PhongRenderer::library);
-            *phong.columns<double>("softness",1) = 1.;
-            std::fill_n(phong.columns<double>("profile",6),6,-1.);
+            const studio::machines::PhongAddresses addresses{MapMachine::phong_card,MapMachine::phong_frame,
+                MapMachine::phong_image,MapMachine::phong_slime,MapMachine::phong_view,MapMachine::phong_screens,512ull<<20};
+            const auto glyphs = phong_glyphs;
             int rows[4];
             for (int i = 0; i < 4; ++i) {
-                auto* circuit = &phong;
-                phong.installed[i] = registry.register_tool({phong_chips[i],phong_chips[i],ToolCaps::None,{},
-                    [circuit,i] { return std::unique_ptr<ITool,std::function<void(ITool*)>>(
-                        new PhongChip(*circuit,i),[](ITool* tool){ delete tool; }); }});
-                rows[i] = nodus_headless_bind_plugin_tool(canvas,table,phong_chips[i]);
+                tool_registry_global().unregister_tool(phong_chip_ids[i]);
+                phong.installed[i] = registry.register_tool({phong_chip_ids[i],phong_chip_ids[i],ToolCaps::None,{},
+                    [addresses,glyphs,i] { return std::unique_ptr<ITool,std::function<void(ITool*)>>(
+                        studio::machines::make_phong_chip(i,addresses,glyphs),[](ITool* tool){ delete tool; }); }});
+                rows[i] = nodus_headless_bind_plugin_tool(canvas,table,phong_chip_ids[i]);
                 if (!phong.installed[i] || rows[i] < 0)
                     throw std::runtime_error("Cannot bind the placed Phong circuit chip");
             }
             phong.work_row = rows[2];
             phong.scene_row = rows[0];
+            phong.panel_row = rows[3];
+            {
+                const auto root = nodus_headless_canvas_root_module(canvas);
+                const auto port = [&](const char* name, bool in, int row, int pin, std::size_t bytes, int slots, bool latest) {
+                    const auto contact = nodus_headless_declare_canvas_port(canvas,name,in?1:0,1);
+                    const GP_CanvasEdgeDesc ends = in ? GP_CanvasEdgeDesc{root,contact,table,board_port(row,pin)}
+                                                      : GP_CanvasEdgeDesc{table,board_port(row,pin),root,contact};
+                    const NodusHeadlessFifoConfig config{bytes,slots,latest?slots:0,-1,2,0,0};
+                    const auto edge = contact < 0 ? -1 : nodus_headless_add_edge(canvas,&ends,0);
+                    if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
+                        throw std::runtime_error(std::string("Cannot wire the Phong board's ")+name);
+                };
+                port("phong_device",true,rows[2],8,sizeof(studio::machines::PhongDevice),2,false);
+                port("phong_work_state",false,rows[2],10,sizeof(studio::machines::PhongWorkState),1,true);
+                port("phong_profile",true,rows[3],0,sizeof(studio::machines::PhongProfile),8,false);
+                port("phong_controls",true,rows[3],1,sizeof(studio::machines::PhongControl),16,false);
+                port("phong_panel",false,rows[3],2,sizeof(studio::machines::PhongPanelState),1,true);
+                port("phong_importance",false,rows[0],3,8,4,false);
+            }
             for (const auto& [from,out,to,in] : {std::array{rows[0],2,rows[1],0},std::array{rows[1],1,rows[2],5}}) {
                 const GP_CanvasEdgeDesc trace{table,board_port(from,out),table,board_port(to,in)};
                 const NodusHeadlessFifoConfig config{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
@@ -2772,6 +2502,15 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
     if (phong_board)
         phong_fiber = GP_CanvasEdgeDesc{phong_board->table,board_port(phong_board->work_row),
                                        lib,order_ports ? 0 : 2};
+    if (phong_board) {
+        // The library tells the board which of its orders are drawn, and how each of its packets settled.
+        const GP_CanvasEdgeDesc settled{lib,board_port(1,session->library().settled_pin()),
+                                        phong_board->table,board_port(phong_board->work_row,9)};
+        const NodusHeadlessFifoConfig config{sizeof(studio::machines::PhongSettled),64,0,-1,2,0,0};
+        const auto edge = nodus_headless_add_edge(canvas,&settled,0);
+        if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
+            throw std::runtime_error("Cannot wire the tensor library's settled pin to the Phong board");
+    }
     std::set<std::string> dispatch_fibers, return_fibers;
     for (const auto& link : links) {
         const auto [from, output] = contacts.at(link.from);
@@ -10727,10 +10466,8 @@ void MapMachine::service_phong_images(std::string_view adapter, std::mutex& scen
 
 VideoFrame MapMachine::phong_screen(int screen) const {
     VideoFrame frame{};
-    if (!compute || !compute->phong() || !compute->phong()->library.load(std::memory_order_acquire)) return frame;
-    auto& library = *compute->phong()->library.load(std::memory_order_acquire);
-    const auto loan = library.borrow_cpu(phong_card,phong_screens+std::uint64_t(screen),false);
-    if (loan && loan.bytes() == sizeof(frame)) std::memcpy(&frame,loan.data(),sizeof(frame));
+    if (const auto* board = compute ? compute->phong() : nullptr; board && (screen == 0 || screen == 1))
+        std::memcpy(&frame,&board->work.screens[screen],sizeof(frame));
     return frame;
 }
 
@@ -10744,7 +10481,7 @@ bool MapMachine::submit_phong(std::string_view adapter, const std::array<double,
     // An offline capture runs ordinary house frames until the board has ordered
     // the request and the worker reports that order done.
     const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(45);
-    while (!compute->phong_ordered() || finished.load(std::memory_order_acquire) < compute->generation()) {
+    while (!compute->phong_ordered() || compute->order_in_flight()) {
         if (std::chrono::steady_clock::now() >= deadline)
             throw std::runtime_error("The Phong worker did not complete the render order");
         {
@@ -10756,40 +10493,31 @@ bool MapMachine::submit_phong(std::string_view adapter, const std::array<double,
     return true;
 }
 
-void MapMachine::store_phong_input(std::uint64_t address, std::span<const std::byte> data) {
-    if (!compute) throw std::runtime_error("There is no State Tensor Library in this house");
-    compute->store_phong_input(address,data);
-}
-
 void MapMachine::phong_profile(const std::array<double,6>& samples) {
-    if (auto* board = compute ? compute->phong() : nullptr) {
-        auto* fields = board->columns<double>("profile",6);
-        for (int i = 0; i < 6; ++i) if (samples[i] >= 0.) fields[i] = samples[i];
-        board->paint = true;
-    }
+    if (auto* board = compute ? compute->phong() : nullptr) board->publish("phong_profile",samples.data(),sizeof(samples));
 }
 
 std::array<int,30> MapMachine::phong_digits() const {
     std::array<int,30> digits{};
-    if (auto* board = compute ? compute->phong() : nullptr; board && board->scalar("powered")) {
-        const auto* masks = board->columns<int64_t>("digit_mask",30);
-        for (int i = 0; i < 30; ++i) digits[i] = static_cast<int>(masks[i]);
-    }
+    if (auto* board = compute ? compute->phong() : nullptr; board && board->panel.powered)
+        for (int i = 0; i < 30; ++i) digits[i] = static_cast<int>(board->panel.digits[i]);
     return digits;
 }
 
 PhongPanelSettings MapMachine::phong_panel() const {
     const auto* board = compute ? compute->phong() : nullptr;
     if (!board) return {};
-    return {*board->columns<double>("ev",1),*board->columns<double>("softness",1),board->scalar("coverage") != 0,
-            phong_sample_counts[std::clamp<std::int64_t>(board->scalar("aa"),0,3)],board->scalar("redraw") != 0};
+    const auto& panel = board->panel;
+    if (!panel.revision) return {0.,1.,false,phong_sample_counts[2],false};   // the board's own starting positions
+    return {panel.ev,panel.softness,panel.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(panel.aa,0,3)],
+            panel.redraw != 0};
 }
 
 PhongRenderer MapMachine::phong_renderer_requested() const {
     const auto* board = compute ? compute->phong() : nullptr;
-    if (!board || !board->scalar("powered")) return PhongRenderer::sdl;
+    if (!board || !board->panel.powered) return PhongRenderer::sdl;
     // Any other stored position, including the removed middle detent, is the Library.
-    return board->scalar("renderer") > 0 ? PhongRenderer::library : PhongRenderer::sdl;
+    return board->panel.renderer > 0 ? PhongRenderer::library : PhongRenderer::sdl;
 }
 
 PhongRenderer MapMachine::phong_renderer() const {
@@ -10800,25 +10528,14 @@ PhongRenderer MapMachine::phong_renderer() const {
 
 bool MapMachine::phong_control(std::string_view action, int steps) {
     auto* board = compute ? compute->phong() : nullptr;
-    if (!board || !board->scalar("powered")) return false;
-    if (action == "coverage") {
-        auto& coverage = board->scalar("coverage");
-        coverage = steps ? steps > 0 : !coverage;
-        return true;
-    }
-    if (action == "aa" || action == "renderer" || action == "redraw") {
-        auto& setting = board->scalar(std::string(action).c_str());
-        const int detents = action == "aa" ? 4 : 2;
-        setting = std::clamp<int64_t>(setting,0,detents-1);
-        setting = steps ? std::clamp<int64_t>(setting+steps,0,detents-1) : (setting+1)%detents;
-        return true;
-    }
-    const bool exposure = action == "ev";
-    if (!exposure && action != "softness") return false;
-    auto& value = *board->columns<double>(exposure ? "ev" : "softness",1);
-    value = std::clamp(value + (steps ? steps : 1)*.25,
-                       exposure ? -phong_ev_limit : 0.,exposure ? phong_ev_limit : phong_filter_limit);
-    return true;
+    if (!board || !board->panel.powered) return false;
+    namespace m = studio::machines;
+    const std::int32_t code = action == "coverage" ? m::phong_coverage : action == "aa" ? m::phong_aa :
+        action == "renderer" ? m::phong_renderer : action == "redraw" ? m::phong_redraw : action == "ev" ? m::phong_ev :
+        action == "softness" ? m::phong_softness : -1;
+    if (code < 0) return false;
+    const m::PhongControl control{code,steps};
+    return board->publish("phong_controls",&control,sizeof(control));
 }
 
 std::optional<double> MapMachine::phong_position(std::string_view action) const {
@@ -10828,7 +10545,10 @@ std::optional<double> MapMachine::phong_position(std::string_view action) const 
     if (action == "coverage") return settings.full_shadows ? 1. : 0.;
     if (action == "aa" || action == "renderer" || action == "redraw") {
         const auto* board = compute ? compute->phong() : nullptr;
-        if (board) return action == "aa" ? board->scalar("aa")/3. : board->scalar(std::string(action).c_str()) > 0 ? 1. : 0.;
+        if (board) {
+            const auto& panel = board->panel;
+            return action == "aa" ? panel.aa/3. : (action == "renderer" ? panel.renderer : panel.redraw) > 0 ? 1. : 0.;
+        }
     }
     return std::nullopt;
 }
@@ -10916,6 +10636,7 @@ void MapMachine::frame(double dt) {
         hdr->rethrow();
     }
     if (auto* light = compute ? compute->light() : nullptr) light->receive();
+    if (auto* phong = compute ? compute->phong() : nullptr) phong->receive();
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->receive();
 }
 
@@ -11000,7 +10721,6 @@ uint64_t MapMachine::light_mix_revision() const {
 std::vector<std::size_t> MapMachine::phong_emissive_order() const {
     const auto* board = compute ? compute->phong() : nullptr;
     if (!board) return {};
-    const std::lock_guard lock(board->importance_lock);
     return board->emissive_order;
 }
 

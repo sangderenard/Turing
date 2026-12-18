@@ -161,7 +161,6 @@ public:
     void service_phong_images(std::string_view adapter, std::mutex& scene_access, const std::atomic<std::uint64_t>& finished);
     bool submit_phong(std::string_view adapter, const std::array<double,4>& frame, std::mutex& scene_access,
                       const std::atomic<std::uint64_t>& finished, bool wait = true);
-    void store_phong_input(std::uint64_t address, std::span<const std::byte> data);
     MapMachine();
     ~MapMachine();
     void record(const std::string& key, std::istream& row);

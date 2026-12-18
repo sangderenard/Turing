@@ -621,6 +621,36 @@ StillNormalization normalize_still(const StudioHdrCapture& shot, std::span<const
     return response;
 }
 
+// The render job puts its own inputs with its library row's Put request, as the library's other rows do, while it
+// holds its work order.
+void put_phong_input(nodus::gpu::TensorStateLibraryTool& library, uint64_t address, std::span<const std::byte> bytes) {
+    const uint64_t control_shape[1]{12}, payload_shape[1]{bytes.size()};
+    const std::array<uint64_t,12> request{2,MapMachine::phong_card,1,address};
+    const auto control = nodus_tensor_create(NODUS_DTYPE_U64,1,control_shape);
+    const auto payload = nodus_tensor_create(NODUS_DTYPE_U8,1,payload_shape);
+    uint64_t status = UINT64_MAX;
+    RawStackFrame stack{};
+    if (control && payload && raw_stack_init_frame(stack,4096)) {
+        nodus_tensor_write(control,0,request.data(),sizeof(request));
+        nodus_tensor_write(payload,0,bytes.data(),bytes.size());
+        raw_stack_push_abstract_tensor(stack,{control});
+        raw_stack_push_abstract_tensor(stack,{payload});
+        ToolStackContext context{};
+        context.stack.raw = &stack;
+        library.execute_stack(context);
+        nodus::tensors::AbstractTensorHandle receipt{};
+        if (context.succeeded && raw_stack_pop_abstract_tensor(stack,receipt)) {
+            nodus_tensor_read(receipt.id,0,&status,sizeof(status));
+            nodus_tensor_destroy(receipt.id);
+        }
+        raw_stack_free_mask(stack);
+        if (stack.backend) gp_mem_backend_release(stack.backend);
+    }
+    if (control) nodus_tensor_destroy(control);
+    if (payload) nodus_tensor_destroy(payload);
+    if (status) throw std::runtime_error("Phong input " + std::to_string(address) + " was refused: " + std::to_string(status));
+}
+
 struct PhongInputs {
     static constexpr uint64_t geometry = 1001, instances = 1002, poses = 1003, vert = 1004, frag = 1005;
     MapMachine& map;
@@ -632,7 +662,7 @@ struct PhongInputs {
         :map(machine),library(state),buffers(state,MapMachine::phong_card,device,context,limits) {}
 
     GLuint store(uint64_t address, std::span<const std::byte> bytes) {
-        map.store_phong_input(address,bytes);
+        put_phong_input(library,address,bytes);
         return buffers.view(address).buffer;
     }
 
@@ -646,7 +676,7 @@ struct PhongInputs {
 
     std::string shader(uint64_t address,const std::filesystem::path& path) {
         const auto source = read_text(path);
-        map.store_phong_input(address,std::as_bytes(std::span(source.data(),source.size())));
+        put_phong_input(library,address,std::as_bytes(std::span(source.data(),source.size())));
         const auto loan = library.borrow_cpu(MapMachine::phong_card,address,false);
         if (!loan) throw std::runtime_error("Cannot borrow the original Studio shader");
         return {static_cast<const char*>(loan.data()),loan.bytes()};
