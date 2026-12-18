@@ -1425,6 +1425,13 @@ void main() {""")
             card, = walking["circuit"]["boards"]
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")
             add("map_walk_board", quoted(walking["board"]), quoted(chip["source"]))
+            # The walker's poses to the Phong board's poses input (machines/walk_collide.h, machines/phong_board.cpp):
+            # the newest pose tensor only. Pose data of every moving part: a faculty cable, invisible.
+            phong = [placement for placement, machine in data.get("compute_rack", {}).get("boards", {}).items()
+                     if machine["name"] == "phong-renderer"]
+            if phong:
+                _cable(add, quoted, walking["board"], "poses", phong[0], "poses",
+                       "bytes 8 slots 2 keep 2 type abstract-tensor dtype 16 medium invisible")
             if ai := walking.get("ai"):
                 source = ai["board"].removesuffix(".main") + ".control_out."
                 target = walking["board"].removesuffix(".walk_board") + ".ai_input."

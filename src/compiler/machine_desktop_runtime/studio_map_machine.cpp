@@ -3064,6 +3064,21 @@ void MapMachine::boot_objects(const std::filesystem::path& folder, NodusHeadless
     }
 }
 
+// Every cable the house declares, laid by Nodus by its ends' places and pin names (nodus_headless_lay_cable) once both
+// its machines stand. A cable whose machine has not booted yet waits for the next call; the last call lays every one
+// that is left or throws its reason.
+void MapMachine::lay_declared_cables(NodusHeadlessGraph* any, bool last) {
+    std::vector<std::pair<std::string,std::string>> waiting;
+    for (auto& [pair,contract] : declared_cables) {
+        char error[256]{};
+        int32_t kind{};
+        if (nodus_headless_lay_cable(tree_of(any),pair.c_str(),contract.c_str(),&kind,error,sizeof(error)) >= 0) continue;
+        if (last) throw std::runtime_error("Cannot lay the house's cable " + pair + ": " + error);
+        waiting.emplace_back(std::move(pair),std::move(contract));
+    }
+    declared_cables = std::move(waiting);
+}
+
 void MapMachine::wire_objects_to_phong() {
     // The store's changes straight to the Phong board: it keeps each class's object in the library for the draw.
     auto* phong = compute ? compute->phong() : nullptr;
@@ -7647,13 +7662,8 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_ground(house);
     boot_edit_asker(house);
     boot_control_desk(house);
-    // Every cable the house declares, laid by Nodus by its ends' places and pin names once all its machines stand.
-    for (const auto& [pair,contract] : declared_cables) {
-        char error[256]{};
-        int32_t kind{};
-        if (nodus_headless_lay_cable(tree_of(house),pair.c_str(),contract.c_str(),&kind,error,sizeof(error)) < 0)
-            throw std::runtime_error("Cannot lay the house's cable " + pair + ": " + error);
-    }
+    // The cables the house declares whose machines all stand now; Walk / Collide's wait for it (boot_walk).
+    lay_declared_cables(house,walk_board.empty());
     reset();
     if (!blueprint_machine) seed_occupants();
 }
@@ -8495,11 +8505,6 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     if (resident_installed()) wire_resident_walk(walk_row);
     walk_row_ = walk_row;
     wire_objects_to_phong();
-    // The walker's poses straight to the Phong board's poses input: the draw reads them from the library.
-    if (auto* phong = compute ? compute->phong() : nullptr)
-        direct_wire(canvas,walk_table,board_port(walk_row,WalkCollideTool::poses_pin),phong->canvas,phong->table,
-                    board_port(phong->work_row,studio::machines::phong_state_pin+studio::machines::phong_state_poses),
-                    {8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0},"walker poses");
     wire_resident_map();
     // Each curtain's card: a cable from the walker to the card's command contact and one back from its answer;
     // the hand's seat orders on the walker's canvas port.
@@ -8592,6 +8597,7 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     }
     if (!joystick_reader_board.empty()) wire_player_controls(walk_table,walk_row);
     wire_antenna_transmitter();
+    lay_declared_cables(canvas,true);
     if (walk({WalkOperation::stop})) return true;
     release_walk();
     return false;
