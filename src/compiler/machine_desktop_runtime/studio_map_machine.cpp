@@ -3057,17 +3057,19 @@ void MapMachine::boot_objects(const std::filesystem::path& folder) {
             }}) ||
         (object_store_row = nodus_headless_bind_plugin_tool(objects_canvas,object_directory,object_store_tool.c_str())) < 0)
         throw std::runtime_error("Cannot bind the object store");
-    const NodusHeadlessFifoConfig order_fifo{int32_t(sizeof(studio::machines::ObjectOrder)),64,0,-1,2,0,0};
-    const NodusHeadlessFifoConfig change_fifo{8,8,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    // Each class's private pair of cables with the store: its orders out, its changes back. The store's faculty over
+    // every class of the house: invisible, they exist and carry, and are never drawn.
+    const auto orders="bytes "+std::to_string(sizeof(studio::machines::ObjectOrder))+" slots 64 medium invisible";
+    const auto changes="bytes 8 slots 8 type "+std::to_string(nodus_headless_abstract_tensor_type_id())+
+                       " dtype 16 medium invisible";
+    auto* top = tree_of(objects_canvas);
     for (std::uint32_t k = 0; k < classes; ++k) {
         const auto& cls = object_classes[k];
-        const GP_CanvasEdgeDesc out{object_directory,board_port(object_store_row,studio::machines::object_store_first_class+int(k)),
-                                    cls.table,board_port(cls.row,0)};
-        const GP_CanvasEdgeDesc back{cls.table,board_port(cls.row,1),object_directory,board_port(object_store_row,2)};
-        const auto a = nodus_headless_add_edge(objects_canvas,&out,0), b = nodus_headless_add_edge(objects_canvas,&back,0);
-        if (a < 0 || b < 0 || !nodus_headless_configure_edge_fifo(objects_canvas,a,&order_fifo) ||
-            !nodus_headless_configure_edge_fifo(objects_canvas,b,&change_fifo))
-            throw std::runtime_error("Cannot wire object class " + cls.maker);
+        lay_cable(top,cable_end(objects_canvas,object_directory,object_store_row,
+                                std::to_string(studio::machines::object_store_first_class+int(k))),
+                  cable_end(objects_canvas,cls.table,cls.row,"orders"),orders);
+        lay_cable(top,cable_end(objects_canvas,cls.table,cls.row,"changes"),
+                  cable_end(objects_canvas,object_directory,object_store_row,"class changes"),changes);
     }
 }
 
