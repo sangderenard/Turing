@@ -6,7 +6,6 @@
 # Every row listed here is DEFECTIVE: it reaches beyond its own wires, which a KPN node never does.
 # In the house these are machines with outdated, unsupported firmware: the packager marks every machine whose chip
 # runs one of these tools as faulted (machine_studio_property_target.py). A tool id ending in "." names its family.
-InventoryTool                               tools=nodus.studio.inventory  uses the scene's mount type and a revision string shared with the shell
 WalkCollideTool                             tools=nodus.studio.walk_collide  calls into the map machine for the Resident's and AI walks (the occupant table is the map's)
 MapConsoleTool                              tools=nodus.studio.map_console  built in the shell file; not yet audited
 GameEventTool                               tools=nodus.studio.game.events,nodus.studio.game.ai_receiver,nodus.studio.ai.control,nodus.studio.pond.  calls a signal sink the map machine gives it

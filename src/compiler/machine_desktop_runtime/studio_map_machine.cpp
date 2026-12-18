@@ -5,6 +5,7 @@
 #include "studio_direct_wire.h"
 #include "machines/board_timing_card.h"
 #include "machines/walk_signals.h"
+#include "machines/inventory.h"
 #include "machines/avatar_projector.h"
 #include "machines/tone_sample_clock.h"
 #include "machines/estate_backbone.h"
@@ -279,338 +280,6 @@ constexpr char sdl_dump_port[]="sdl_dump";
 
 static_assert(sizeof(AiMotion)==6*sizeof(int64_t));
 
-class InventoryTool final : public ITool {
-public:
-    struct Mount {
-        std::vector<std::size_t> boards;
-        std::optional<std::size_t> plate;
-        InventoryPart::MountVariant variant;
-        std::shared_ptr<std::string> revision;
-    };
-    InventoryTool(std::size_t width, std::size_t actors,
-                  std::map<std::size_t,std::vector<std::size_t>> release,
-                  std::map<std::size_t,std::size_t> bench_parent,
-                  std::map<std::size_t,std::size_t> cover_of_fastener,
-                  std::map<std::size_t,std::vector<std::size_t>> rack_mounts,
-                  std::shared_ptr<const std::vector<std::string>> fabrication_keys,std::map<std::size_t,std::size_t> panel_cover,
-                  std::vector<bool> output_items,std::vector<bool> workpieces,std::vector<bool> fixed_bins,
-                  std::vector<bool> portable,
-                  std::map<std::size_t,Mount> mounts,std::map<std::size_t,std::vector<std::size_t>> harness_plates,
-                  std::map<std::size_t,InventoryPart::KnobMount> knobs,
-                  std::map<std::size_t,std::optional<std::size_t>> covers,
-                  std::map<std::size_t,std::string> override_sockets,std::map<std::size_t,std::string> override_cards)
-        : width_(width), actors_(actors), release_(std::move(release)),
-          bench_parent_(std::move(bench_parent)), cover_of_fastener_(std::move(cover_of_fastener)),
-          rack_mounts_(std::move(rack_mounts)), fabrication_keys_(std::move(fabrication_keys)),
-          panel_cover_(std::move(panel_cover)), output_items_(std::move(output_items)), workpieces_(std::move(workpieces)),
-          fixed_bins_(std::move(fixed_bins)), portable_(std::move(portable)), mounts_(std::move(mounts)), harness_plates_(std::move(harness_plates)),
-          knobs_(std::move(knobs)), covers_(std::move(covers)), override_sockets_(std::move(override_sockets)),
-          override_cards_(std::move(override_cards)) {}
-    const char* id_cstr() const noexcept override { return "nodus.studio.inventory"; }
-    const char* name_cstr() const noexcept override { return "Living Map inventory"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double, HostAPI&) override {}
-    void render(RenderContext&) override {}
-    // Orders arrive on an edge and every queued order is consumed each run; each
-    // gets a receipt on the outlet edge. The table's `result` holds the last one.
-    struct Order { int64_t ticket{}, actor{}, action{}, target{}; };
-    struct Receipt { int64_t ticket{}, result{}; };
-    int32_t row_port_count() const override { return 2; }
-    ToolRowPort row_port(int32_t pin) const override {
-        return pin ? ToolRowPort{ToolPortKind::Return,1.f,.5f,"inventory_receipt",sizeof(Receipt)}
-                   : ToolRowPort{ToolPortKind::Argument,0.f,.5f,"inventory_order",sizeof(Order)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.object || !context.row_ports) return;
-        const auto& ports = *context.row_ports;
-        Order order{};
-        std::size_t size{};
-        while (ports.can_publish(ports.host,1,1) && ports.consume(ports.host,0,&order,sizeof(order),&size)) {
-            if (size != sizeof(order)) throw std::runtime_error("Invalid inventory order");
-            context.succeeded = true;
-            const Receipt receipt{order.ticket,apply(*context.object,order.actor,order.action,order.target)};
-            if (!ports.publish(ports.host,1,&receipt,sizeof(receipt)))
-                throw std::runtime_error("Cannot publish the inventory receipt");
-        }
-    }
-private:
-    int64_t apply(const ToolTableObject& object, int64_t actor, int64_t action, int64_t target) {
-        auto field = [&](const char* name, std::size_t size) -> std::span<int64_t> {
-            uint64_t count{};
-            const char* storage{};
-            auto* value = static_cast<int64_t*>(object.field(object.host,name,&count,&storage));
-            if (!value || count != size || !storage || std::string_view(storage) != "int64")
-                throw std::runtime_error(std::string("Invalid inventory field ") + name);
-            return {value,size};
-        };
-        auto result = field("result",1);
-        result[0] = 0;
-        resolve(field,result,actor,action,target);
-        return result[0];
-    }
-    template <class Field>
-    void resolve(Field& field, std::span<int64_t> result, int64_t actor, int64_t action, int64_t target) {
-        if (actor < 0 || static_cast<std::size_t>(actor) >= actors_ || target < 0) return;
-        auto& selected = field("selected",actors_)[actor];
-        auto slots = field("slots",width_*actors_).subspan(actor*width_,width_);
-        if (action == 2) {
-            if (static_cast<std::size_t>(target) >= width_) return;
-            selected = target + 1;
-            result[0] = 1;
-            return;
-        }
-        const auto items = fabrication_keys_->size();
-        const auto is_workpiece = [&](std::size_t index) { return index < workpieces_.size() && workpieces_[index]; };
-        auto owners = field("held_by",items);
-        auto installed = field("installed",items);
-        const auto equipped = selected ? slots[selected-1] : 0;
-        auto& workbench = field("workbench",1)[0];
-        if (action==8 || action==9) {
-            if (static_cast<std::size_t>(target)>=items || installed[target] || workbench==target+1) return;
-            if (action==8 && owners[target]==actor+1) {
-                owners[target]=-1;
-                for (auto& slot:slots) if (slot==target+1) slot=0;
-                if (equipped==target+1) selected=0;
-                result[0]=1;
-            } else if (action==9 && owners[target]==-1) {
-                owners[target]=actor+1;
-                if (const auto free=std::ranges::find(slots,0); free!=slots.end()) *free=target+1;
-                result[0]=1;
-            }
-            return;
-        }
-        if (action == 7) {
-            if (static_cast<std::size_t>(target)>=portable_.size() || !portable_[target] ||
-                owners[target]!=actor+1 || installed[target] || workbench==target+1) return;
-            owners[target]=0;
-            for (auto& slot:slots) if (slot==target+1) slot=0;
-            if (equipped==target+1) selected=0;
-            result[0]=1;
-            return;
-        }
-        if (action == 3) {
-            if (!equipped || owners[equipped-1] != actor+1 ||
-                !(is_workpiece(equipped-1) || (release_.contains(equipped-1) && !bench_parent_.contains(equipped-1)))) return;
-            if (workbench) {
-                result[0] = -3;
-                return;
-            }
-            workbench = equipped;
-            owners[equipped-1] = 0;
-            slots[selected-1] = 0;
-            selected = 0;
-            result[0] = 1;
-            return;
-        }
-        if ((action != 1 && action != 4 && action != 5 && action != 6) ||
-            static_cast<std::size_t>(target) >= items) return;
-        const auto kind = field("tool",items);
-        const bool live = static_cast<std::size_t>(target) >= output_items_.size();
-        const bool output = live || output_items_[target];
-        const auto hotbar_slot = [&](bool make_room) {
-            auto slot = std::find(slots.begin(),slots.end(),0);
-            if (slot != slots.end() || !make_room) return slot;
-            const auto spare = std::find_if(slots.rbegin(),slots.rend(),[&](int64_t item) {
-                return item != equipped && !kind[item-1];
-            });
-            return spare == slots.rend() ? slots.end()-1 : spare.base()-1;
-        };
-        if (action == 5) {
-            if (owners[target] != actor+1) return;
-            auto slot = std::find(slots.begin(),slots.end(),target+1);
-            if (slot == slots.end()) slot = hotbar_slot(true);
-            *slot = target+1;
-            selected = slot-slots.begin()+1;
-            result[0] = 1;
-            return;
-        }
-        if (action == 6) {
-            if (!live || owners[target] != actor+1 || equipped != target+1) return;
-            owners[target] = 0;
-            slots[selected-1] = 0;
-            selected = 0;
-            result[0] = 1;
-            return;
-        }
-        if (action == 4) {
-            if (!output || !field("output_released",items)[target] ||
-                owners[target] || workbench == target+1 ||
-                std::find(installed.begin(),installed.end(),target+1) != installed.end()) return;
-            owners[target] = actor+1;
-            *hotbar_slot(true) = target+1;
-            result[0] = 1;
-            return;
-        }
-        if (!live && fixed_bins_[target]) return;
-        if (output) {
-            if (is_workpiece(target) && workbench == target+1) {
-                workbench = 0;
-                owners[target] = actor+1;
-                *hotbar_slot(true) = target+1;
-                result[0] = 1;
-            }
-            return;
-        }
-        const auto parent = bench_parent_.find(target);
-        const bool needs_driver = field("requires_tool",items)[target];
-        if (parent != bench_parent_.end() && workbench != parent->second+1) return;
-        const auto service_mount = [&](const auto& fits) {
-            auto& mounted = installed[target];
-            if (mounted) {
-                owners[mounted-1] = actor+1;
-                *hotbar_slot(true) = std::exchange(mounted,0);
-                result[0] = 1;
-            } else if (equipped && owners[equipped-1] == actor+1 && fits(equipped-1)) {
-                mounted = equipped;
-                owners[equipped-1] = 0;
-                slots[selected-1] = 0;
-                selected = 0;
-                result[0] = 2;
-            } else result[0] = -8;
-        };
-        if (const auto socket = override_sockets_.find(target); socket != override_sockets_.end()) {
-            service_mount([&](std::size_t item) {
-                const auto card = override_cards_.find(item);
-                return card != override_cards_.end() && card->second == socket->second;
-            });
-            return;
-        }
-        if (const auto cover = covers_.find(target); cover != covers_.end()) {
-            const auto& screws = release_.at(target);
-            if (installed[target] && std::any_of(screws.begin(),screws.end(),[&](auto screw) { return !owners[screw]; })) {
-                result[0] = -2;
-                return;
-            }
-            service_mount([&](std::size_t item) { return item == cover->first || item == cover->second; });
-            return;
-        }
-        if (const auto knob = knobs_.find(target); knob != knobs_.end()) {
-            const auto& mount = knob->second;
-            if (!installed[mount.board] || (mount.plate >= 0 && !installed[mount.plate]) ||
-                (mount.requires_revised_plate && installed[mount.plate] != mounts_.at(mount.plate).variant.plate+1)) {
-                result[0] = -12;
-                return;
-            }
-            service_mount([&](std::size_t item) {
-                return item == static_cast<std::size_t>(target) || fabrication_keys_->at(item) == mount.revision;
-            });
-            return;
-        }
-        if (const auto cover = panel_cover_.find(target); cover != panel_cover_.end()) {
-            if (cover->second!=static_cast<std::size_t>(target) && installed[cover->second]) {
-                result[0] = -7;
-                return;
-            }
-            if (installed[target] && std::any_of(knobs_.begin(),knobs_.end(),[&](const auto& knob) {
-                    const auto& [seat,mount] = knob;
-                    return mount.board == static_cast<std::size_t>(target) && installed[seat] && installed[seat] != seat+1;
-                })) {
-                result[0] = -13;
-                return;
-            }
-            const auto option = mounts_.find(target);
-            if (option != mounts_.end()) {
-                const auto& mount = option->second;
-                if (std::any_of(mount.boards.begin(),mount.boards.end(),[&](auto board) { return installed[board]; })) {
-                    result[0] = -10;
-                    return;
-                }
-                if (mount.plate && !installed[*mount.plate]) {
-                    result[0] = -9;
-                    return;
-                }
-            }
-            service_mount([&](std::size_t item) {
-                if (option == mounts_.end()) return fabrication_keys_->at(item) == fabrication_keys_->at(target);
-                const auto& mount = option->second;
-                if (!mount.plate)
-                    return item == static_cast<std::size_t>(target) || (item == mount.variant.plate &&
-                        fabrication_keys_->at(item) == *mount.revision);
-                const auto& revision = installed[*mount.plate] == mount.variant.plate+1
-                    ? *mount.revision : fabrication_keys_->at(target);
-                return fabrication_keys_->at(item) == revision;
-            });
-            return;
-        }
-        if (owners[target]) {
-            if (owners[target] != actor+1) return;
-            if (const auto harness = harness_plates_.find(target); harness != harness_plates_.end() &&
-                std::any_of(harness->second.begin(),harness->second.end(),[&](auto plate) { return !installed[plate]; })) {
-                result[0] = -11;
-                return;
-            }
-            const bool is_chassis = parent == bench_parent_.end() && release_.contains(target);
-            const auto mount = rack_mounts_.find(target);
-            if (parent == bench_parent_.end() && !is_chassis && mount == rack_mounts_.end()) return;
-            if (mount != rack_mounts_.end() &&
-                std::any_of(mount->second.begin(),mount->second.end(),[&](std::size_t chassis) {
-                    return owners[chassis] || workbench == chassis+1;
-                })) {
-                result[0] = -6;
-                return;
-            }
-            if (needs_driver && (!equipped || kind[equipped-1]!=1)) {
-                result[0] = -1;
-                return;
-            }
-            if (const auto cover = cover_of_fastener_.find(target);
-                cover != cover_of_fastener_.end() && !installed[cover->second]) {
-                result[0] = -4;
-                return;
-            }
-            if (!needs_driver && mount == rack_mounts_.end() && equipped != target+1) return;
-            owners[target] = 0;
-            if (const auto slot = std::find(slots.begin(),slots.end(),target+1); slot != slots.end())
-                *slot = 0;
-            if (equipped == target+1) selected = 0;
-            result[0] = 2;
-            return;
-        }
-        if (workbench == target+1 && std::any_of(bench_parent_.begin(),bench_parent_.end(),[&](const auto& part) {
-                if (part.second != target || panel_cover_.contains(part.first) || knobs_.contains(part.first)) return false;
-                return covers_.contains(part.first) ? !installed[part.first] : owners[part.first] != 0;
-            })) {
-            result[0] = -5;
-            return;
-        }
-        auto slot = hotbar_slot(false);
-        if (const auto unit = release_.find(target); unit != release_.end()) {
-            if (workbench != target+1 && std::any_of(unit->second.begin(),unit->second.end(),
-                                                    [&](std::size_t part) { return !owners[part]; })) {
-                result[0] = -2;
-                return;
-            }
-            // Keep the machine selectable even when its loose hardware filled the hotbar.
-            // The displaced item stays in the same player's inventory.
-            if (slot == slots.end()) slot = hotbar_slot(true);
-        }
-        if (needs_driver && (!equipped || kind[equipped-1]!=1)) {
-            result[0] = -1;
-            return;
-        }
-        owners[target] = actor + 1;
-        if (workbench == target+1) workbench = 0;
-        // The hotbar is a view of inventory. Items remain carried after its ten slots fill.
-        if (slot != slots.end()) *slot = target + 1;
-        result[0] = 1;
-    }
-    std::size_t width_, actors_;
-    const std::map<std::size_t,std::vector<std::size_t>> release_;
-    const std::map<std::size_t,std::size_t> bench_parent_, cover_of_fastener_;
-    const std::map<std::size_t,std::vector<std::size_t>> rack_mounts_;
-    const std::shared_ptr<const std::vector<std::string>> fabrication_keys_;
-    const std::map<std::size_t,std::size_t> panel_cover_;
-    const std::vector<bool> output_items_;
-    const std::vector<bool> workpieces_;
-    const std::vector<bool> fixed_bins_;
-    const std::vector<bool> portable_;
-    const std::map<std::size_t,Mount> mounts_;
-    const std::map<std::size_t,std::vector<std::size_t>> harness_plates_;
-    const std::map<std::size_t,InventoryPart::KnobMount> knobs_;
-    const std::map<std::size_t,std::optional<std::size_t>> covers_;
-    const std::map<std::size_t,std::string> override_sockets_, override_cards_;
-};
 
 class WalkCollideTool final : public ITool {
 public:
@@ -4940,7 +4609,10 @@ void MapMachine::update_panel_mounts(const std::map<std::size_t,std::string>& re
             (installed[seat] && installed[seat] != seat+1))
             throw std::runtime_error("Remove the previously fitted revision before loading a new one");
     }
-    for (const auto& [seat,revision] : revisions) *mount_revisions.at(seat) = revision;
+    for (const auto& [seat,revision] : revisions) {
+        mount_revisions.at(seat) = revision;
+        inventory_text(studio::machines::InventoryEdit::mount_revision,seat,revision);
+    }
 }
 
 void MapMachine::load_sheet_order(std::vector<SheetOrder>& orders) {
@@ -4967,6 +4639,7 @@ void MapMachine::load_sheet_order(std::vector<SheetOrder>& orders) {
         })->second;
         card.jobs[output.job].phases = std::move(order.phases);
         (*inventory_revisions)[order.item] = order.revision;
+        inventory_text(studio::machines::InventoryEdit::revision,order.item,order.revision);
         if (card.selected() == output.job) mail_sheet_job(card,output.job);
     }
 }
@@ -5150,8 +4823,8 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
     std::map<std::size_t,std::vector<std::size_t>> harness_plates;
     std::map<std::size_t,std::size_t> bench_parent, cover_of_fastener;
     std::map<std::size_t,std::size_t> panel_cover;
-    std::map<std::size_t,InventoryTool::Mount> mounts;
-    std::map<std::size_t,InventoryPart::KnobMount> knobs;
+    std::map<std::size_t,studio::machines::InventoryMount> mounts;
+    std::map<std::size_t,studio::machines::InventoryKnob> knobs;
     std::map<std::size_t,std::optional<std::size_t>> covers;
     std::map<std::size_t,std::string> override_sockets, override_cards;
     inventory_revisions = std::make_shared<std::vector<std::string>>(items);
@@ -5177,7 +4850,8 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
                                                   parts[mount.board].pcb_plate != mount.plate)) ||
                 !fabrication_hash(mount.revision))
                 throw std::runtime_error("Invalid knob seat on a front-panel board");
-            knobs.emplace(i,mount);
+            knobs.emplace(i,studio::machines::InventoryKnob{mount.board,mount.plate,mount.requires_revised_plate,
+                                                            mount.revision});
         }
         if (!part.harness_variants.empty()) {
             auto& list = harness_plates[i];
@@ -5196,15 +4870,12 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
                 part.bench_parent != parts[plate].bench_parent || part.panel_cover != parts[plate].panel_cover ||
                 part.mount_variant->revision.empty() || part.fabrication_key.empty())
                 throw std::runtime_error("Invalid paired faceplate and PCB seats");
-            auto [parent,inserted] = mounts.try_emplace(plate,InventoryTool::Mount{{},{},*parts[plate].mount_variant,{}});
-            if (inserted) {
-                parent->second.revision = std::make_shared<std::string>(parts[plate].mount_variant->revision);
-                mount_revisions.emplace(plate,parent->second.revision);
-            }
+            auto [parent,inserted] = mounts.try_emplace(plate,studio::machines::InventoryMount{{},{},
+                                                                                             parts[plate].mount_variant->plate});
+            if (inserted) mount_revisions.emplace(plate,parts[plate].mount_variant->revision);
             parent->second.boards.push_back(i);
-            auto revision = std::make_shared<std::string>(part.mount_variant->revision);
-            mount_revisions.emplace(i,revision);
-            mounts.emplace(i,InventoryTool::Mount{{},plate,*part.mount_variant,std::move(revision)});
+            mount_revisions.emplace(i,part.mount_variant->revision);
+            mounts.emplace(i,studio::machines::InventoryMount{{},plate,part.mount_variant->plate});
         } else if (part.panel_cover && !part.plate_mount && part.fabrication_key.empty()) {
             throw std::runtime_error("A PCB seat needs a fabrication revision");
         }
@@ -5233,19 +4904,21 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
     }
     std::vector<bool> portable;
     for (const auto& part:parts) portable.push_back(part.portable_bounds.has_value());
+    studio::machines::InventoryConfig config{width,actors,std::move(release),std::move(rack_mounts),
+        std::move(harness_plates),std::move(bench_parent),std::move(cover_of_fastener),std::move(panel_cover),
+        *inventory_revisions,std::move(output_items),std::move(workpieces),std::move(fixed_bins),std::move(portable),
+        std::move(mounts),mount_revisions,std::move(knobs),std::move(covers),std::move(override_sockets),
+        std::move(override_cards)};
+    for (int f=0;f<int(studio::machines::InventoryField::count);++f) {
+        const auto field=studio::machines::InventoryField(f);
+        inventory_view[f].assign(field==studio::machines::InventoryField::selected?actors:
+                                 field==studio::machines::InventoryField::slots?actors*width:
+                                 field==studio::machines::InventoryField::workbench?1:items,0);
+    }
     inventory_registered = tool_registry_global().register_tool({inventory_tool, "Living Map inventory",
-        ToolCaps::None, {}, [width,actors,release=std::move(release),
-                            bench_parent=std::move(bench_parent),cover_of_fastener=std::move(cover_of_fastener),
-                            rack_mounts=std::move(rack_mounts),fabrication_keys=inventory_revisions,
-                            panel_cover=std::move(panel_cover),output_items=std::move(output_items),
-                            workpieces=std::move(workpieces),fixed_bins=std::move(fixed_bins),portable=std::move(portable),mounts=std::move(mounts),
-                            harness_plates=std::move(harness_plates),knobs=std::move(knobs),covers=std::move(covers),
-                            override_sockets=std::move(override_sockets),override_cards=std::move(override_cards)] {
+        ToolCaps::None, {}, [id=inventory_tool,config=std::move(config)] {
             return std::unique_ptr<ITool, std::function<void(ITool*)>>(
-                new InventoryTool(width,actors,release,bench_parent,cover_of_fastener,rack_mounts,
-                                  fabrication_keys,panel_cover,output_items,workpieces,fixed_bins,portable,mounts,harness_plates,
-                                  knobs,covers,override_sockets,override_cards),
-                [](ITool* firmware) { delete firmware; });
+                studio::machines::make_inventory(id.c_str(),config),[](ITool* firmware) { delete firmware; });
         }});
     const auto class_text = inventory_class(items);
     inventory_table = add_table(canvas,inventory_board);
@@ -5259,13 +4932,28 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
         const auto boundary = nodus_headless_canvas_root_module(canvas);
         const GP_CanvasEdgeDesc in{boundary,order,inventory_table,board_port(inventory_row,0)};
         const GP_CanvasEdgeDesc out{inventory_table,board_port(inventory_row,1),boundary,receipt};
-        const NodusHeadlessFifoConfig order_fifo{int32_t(sizeof(InventoryTool::Order)),64,0,-1,2,0,0};
-        const NodusHeadlessFifoConfig receipt_fifo{int32_t(sizeof(InventoryTool::Receipt)),64,0,-1,2,0,0};
+        const NodusHeadlessFifoConfig order_fifo{int32_t(sizeof(studio::machines::InventoryOrder)),64,0,-1,2,0,0};
+        const NodusHeadlessFifoConfig receipt_fifo{int32_t(sizeof(studio::machines::InventoryReceipt)),64,0,-1,2,0,0};
         const auto a = order < 0 ? -1 : nodus_headless_add_edge(canvas,&in,0);
         const auto b = receipt < 0 ? -1 : nodus_headless_add_edge(canvas,&out,0);
         if (a < 0 || b < 0 || !nodus_headless_configure_edge_fifo(canvas,a,&order_fifo) ||
             !nodus_headless_configure_edge_fifo(canvas,b,&receipt_fifo))
             throw std::runtime_error("Cannot wire the inventory board's order and receipt edges");
+        // The shell's changes to the table as edits, a whole restored table as a load; the table back on its state wire.
+        const auto edits = nodus_headless_declare_canvas_port(canvas,"inventory_edit",1,1);
+        const auto loads = nodus_headless_declare_canvas_port(canvas,"inventory_load",1,1);
+        const auto state = nodus_headless_declare_canvas_port(canvas,"inventory_state",0,1);
+        const GP_CanvasEdgeDesc wires[]{{boundary,edits,inventory_table,board_port(inventory_row,2)},
+                                        {boundary,loads,inventory_table,board_port(inventory_row,3)},
+                                        {inventory_table,board_port(inventory_row,4),boundary,state}};
+        const NodusHeadlessFifoConfig fifos[]{{int32_t(sizeof(studio::machines::InventoryEdit)),256,0,-1,2,0,0},
+                                              {8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0},
+                                              {8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0}};
+        for (int k=0;k<3;++k) {
+            const auto edge=(edits<0||loads<0||state<0)?-1:nodus_headless_add_edge(canvas,&wires[k],0);
+            if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifos[k]))
+                throw std::runtime_error("Cannot wire the inventory board's edits, loads and state");
+        }
     }
     auto kind = inventory_field("tool",items);
     auto requires_tool = inventory_field("requires_tool",items);
@@ -5349,6 +5037,74 @@ void MapMachine::boot_inventory(std::span<const InventoryPart> parts) {
         throw std::runtime_error("The Lab TV DVI is missing its inventory plug");
     if (!map_dvi_plug_.empty() && !map_dvi_part_)
         throw std::runtime_error("The Map Console DVI is missing its inventory plug");
+    inventory_load();
+}
+
+// The mirror's fields: the inventory board's newest state, or what the shell just sent it.
+std::span<int64_t> MapMachine::inventory_field(const char* name, std::size_t size) const {
+    if (inventory_table < 0) return {};
+    const auto& names = studio::machines::inventory_field_names;
+    const auto found = std::ranges::find_if(names,[&](const char* field) { return std::string_view(field) == name; });
+    if (found == std::end(names)) throw std::runtime_error(std::string("Unknown inventory field ") + name);
+    auto& values = inventory_view[std::size_t(found-std::begin(names))];
+    if (values.size() != size) throw std::runtime_error(std::string("Invalid inventory board field ") + name);
+    return values;
+}
+
+void MapMachine::inventory_set(studio::machines::InventoryField field, std::size_t index, int64_t value) {
+    auto& values = inventory_view[std::size_t(field)];
+    if (index >= values.size()) throw std::runtime_error("Inventory edit out of range");
+    values[index] = value;
+    inventory_edit({studio::machines::InventoryEdit::set,field,int64_t(index),value});
+}
+
+void MapMachine::inventory_edit(const studio::machines::InventoryEdit& edit) {
+    if (inventory_table >= 0 && !nodus_headless_canvas_port_publish(canvas,"inventory_edit",&edit,sizeof(edit)))
+        throw std::runtime_error("The inventory board's edit wire is full");
+}
+
+void MapMachine::inventory_text(studio::machines::InventoryEdit::Kind kind, std::size_t index, std::string_view text) {
+    studio::machines::InventoryEdit edit{kind,{},int64_t(index)};
+    if (text.size() >= edit.text.size()) throw std::runtime_error("Inventory revision is too long");
+    std::ranges::copy(text,edit.text.begin());
+    inventory_edit(edit);
+}
+
+// The whole table to the board: at boot and when a saved game is restored.
+void MapMachine::inventory_load() {
+    if (inventory_table < 0) return;
+    std::vector<int64_t> v{int64_t(inventory_items),int64_t(inventory_actors),int64_t(inventory_width)};
+    for (const auto& values : inventory_view) v.insert(v.end(),values.begin(),values.end());
+    auto signal = tensor(NODUS_DTYPE_I64,v);
+    if (!nodus_headless_canvas_port_publish(canvas,"inventory_load",&signal,sizeof(signal))) {
+        nodus_tensor_destroy(signal);
+        throw std::runtime_error("The inventory board's load wire is full");
+    }
+}
+
+void MapMachine::receive_inventory_state() {
+    std::uint64_t signal{};
+    std::size_t used{};
+    while (inventory_table >= 0 && nodus_headless_canvas_port_consume(canvas,"inventory_state",&signal,sizeof(signal),&used)) {
+        NodusTensorDesc desc{};
+        std::vector<int64_t> v;
+        if (used == sizeof(signal) && nodus_tensor_describe(signal,&desc) == NODUS_OK && desc.dtype == NODUS_DTYPE_I64 &&
+            desc.rank == 1 && desc.shape[0] >= 3) {
+            v.resize(desc.shape[0]);
+            const auto bytes = int64_t(v.size()*sizeof(int64_t));
+            if (nodus_tensor_read(signal,0,v.data(),bytes) != bytes) v.clear();
+        }
+        if (used == sizeof(signal)) nodus_tensor_destroy(signal);
+        // A state from before the shell's own last append is a different table: the next one will match.
+        if (v.empty() || std::size_t(v[0]) != inventory_items) continue;
+        std::size_t at = 3, total = 3;
+        for (const auto& values : inventory_view) total += values.size();
+        if (v.size() != total) continue;
+        for (auto& values : inventory_view) {
+            std::copy_n(v.begin()+std::ptrdiff_t(at),values.size(),values.begin());
+            at += values.size();
+        }
+    }
 }
 
 std::string MapMachine::inventory_class(std::size_t items) const {
@@ -5446,55 +5202,33 @@ void MapMachine::register_office_parcel(std::size_t index, std::string identity)
 void MapMachine::append_inventory_pickup(std::size_t index, std::string revision) {
     if (inventory_table < 0 || index != inventory_items)
         throw std::runtime_error("Invalid pickup place in the House Map inventory");
-    const auto old_count = inventory_items;
-    const auto enlarged = inventory_class(old_count+1);
-    constexpr std::array item_fields{"tool","requires_tool","held_by","output_released","installed","tool_wear"};
-    const std::array actor_fields{std::pair{"selected",inventory_actors},
-                                  std::pair{"slots",inventory_width*inventory_actors},
-                                  std::pair{"workbench",std::size_t(1)}};
-    std::vector<std::pair<const char*,std::vector<int64_t>>> saved;
-    const auto save = [&](const char* name, std::size_t size) {
-        const auto field = inventory_field(name,size);
-        saved.emplace_back(name,std::vector<int64_t>(field.begin(),field.end()));
-    };
-    for (const auto* name : item_fields) save(name,old_count);
-    for (const auto& [name,size] : actor_fields) save(name,size);
-    inventory_revisions->reserve(old_count+1);
-    if (!nodus_headless_set_module_class(canvas,inventory_table,enlarged.c_str()))
-        throw std::runtime_error("Cannot add a workpiece to the House Map inventory table");
+    // The board grows its own table: a new item, released for pickup.
+    inventory_text(studio::machines::InventoryEdit::append,index,revision);
+    for (int f=0;f<int(studio::machines::InventoryField::count);++f) {
+        const auto field=studio::machines::InventoryField(f);
+        if (field!=studio::machines::InventoryField::selected && field!=studio::machines::InventoryField::slots &&
+            field!=studio::machines::InventoryField::workbench) inventory_view[f].push_back(0);
+    }
+    inventory_view[std::size_t(studio::machines::InventoryField::output_released)].back() = 1;
     inventory_revisions->push_back(std::move(revision));
     ++inventory_items;
-    for (std::size_t i = 0; i < saved.size(); ++i) {
-        const auto& [name,contents] = saved[i];
-        auto field = inventory_field(name,i < item_fields.size() ? inventory_items : contents.size());
-        std::copy(contents.begin(),contents.end(),field.begin());
-    }
-    inventory_field("output_released",inventory_items)[index] = 1;
     ++inventory_output_revision;
 }
 
-std::span<int64_t> MapMachine::inventory_field(const char* name, std::size_t size) const {
-    if (inventory_table < 0) return {};
-    uint64_t count{};
-    const char* storage{};
-    auto* data = static_cast<int64_t*>(nodus_headless_module_object_field(canvas,inventory_table,name,&count,&storage));
-    if (!data || count != size || !storage || std::string_view(storage) != "int64")
-        throw std::runtime_error(std::string("Invalid inventory board field ") + name);
-    return {data,size};
-}
 
 int MapMachine::inventory_request(int action, int64_t target, std::function<void(int)> then) {
     if (inventory_table < 0) return 0;
     const auto actor = occupant_slot(player);
     if (actor < 0) return 0;
-    const InventoryTool::Order order{++inventory_ticket,actor,action,target};
+    const studio::machines::InventoryOrder order{++inventory_ticket,actor,action,target};
     if (!nodus_headless_canvas_port_publish(canvas,"inventory_order",&order,sizeof(order))) return 0;
     if (then) inventory_replies.emplace(order.ticket,std::move(then));
     return 1;   // sent; the receipt runs `then` once the board has consumed it
 }
 
 void MapMachine::receive_inventory() {
-    InventoryTool::Receipt receipt{};
+    receive_inventory_state();
+    studio::machines::InventoryReceipt receipt{};
     std::size_t size{};
     while (inventory_table >= 0 &&
            nodus_headless_canvas_port_consume(canvas,"inventory_receipt",&receipt,sizeof(receipt),&size)) {
@@ -5891,8 +5625,8 @@ void MapMachine::reattach_restored_fabricator_pickup(const FabricatorPickup& pic
 
 void MapMachine::restore_saved_card_slot(std::size_t item) {
     const auto& board=socketed_boards.at(programmer.products.at(item).board);
-    inventory_field("installed",inventory_items)[*board.seat]=item+1;
-    inventory_field("output_released",inventory_items)[item]=0;
+    inventory_set(studio::machines::InventoryField::installed,*board.seat,int64_t(item)+1);
+    inventory_set(studio::machines::InventoryField::output_released,item,0);
     refresh_socketed_boards();
 }
 
@@ -5957,15 +5691,14 @@ int MapMachine::collect_inventory_pickup(std::size_t index, Accept accept) {
         if (result != 1) return;
         accept([this,index,slots](bool accepted) {
             if (accepted) {
-                inventory_field("held_by",inventory_items)[index] = 0;
-                inventory_field("output_released",inventory_items)[index] = 0;
+                inventory_set(studio::machines::InventoryField::held_by,index,0);
+                inventory_set(studio::machines::InventoryField::output_released,index,0);
                 ++inventory_output_revision;
                 return;
             }
-            inventory_field("held_by",inventory_items)[index] = 0;
-            auto held = inventory_field("slots",inventory_width*inventory_actors);
+            inventory_set(studio::machines::InventoryField::held_by,index,0);
             const auto actor = static_cast<std::size_t>(occupant_slot(player));
-            std::copy(slots.begin(),slots.end(),held.subspan(actor*inventory_width,inventory_width).begin());
+            for (std::size_t k=0;k<slots.size();++k) inventory_set(studio::machines::InventoryField::slots,actor*inventory_width+k,slots[k]);
         });
     });
 }
@@ -6077,6 +5810,7 @@ void MapMachine::restore_inventory_for_reload(const InventoryReload& state) {
         auto field=inventory_field(name.c_str(),values.size());
         std::ranges::copy(values,field.begin());
     }
+    inventory_load();
     for (const auto& [index,name]:view_plugs)
         view_rack->seat_fiber(name,!inventory_owners()[index]);
     if (compute) for (const auto& [index,cable]:compute_cable_parts)
@@ -6094,7 +5828,7 @@ bool MapMachine::withdraw_construction_part(std::size_t index) {
 
 void MapMachine::restore_construction_part(std::size_t index) {
     if (index>=inventory_items) throw std::runtime_error("Unknown construction inventory part");
-    inventory_field("held_by",inventory_items)[index]=-1;
+    inventory_set(studio::machines::InventoryField::held_by,index,-1);
 }
 
 std::span<const int64_t> MapMachine::installed_panel_boards() const {
@@ -8152,6 +7886,7 @@ void MapMachine::prepare_print(std::string_view source,std::string_view key,
                {reinterpret_cast<const char*>(&cost),sizeof(cost)},int64_t(slot*sizeof(cost)));
     if (card.selected() == slot) mail_sheet_job(card,slot);
     (*inventory_revisions)[part] = print.revision;
+    inventory_text(studio::machines::InventoryEdit::revision,part,print.revision);
     custom_print_ready = true;
     done(std::move(print));
     } catch (const std::exception& error) { failed(error.what()); }
@@ -8225,7 +7960,7 @@ void MapMachine::publish_sheet_motion() {
     auto released = inventory_field("output_released",inventory_items);
     for (const auto& [index,output] : sheet_outputs) {
         if (released[index] || output.card->count("completed",output.job) < 1.) continue;
-        released[index] = 1;
+        inventory_set(studio::machines::InventoryField::output_released,index,1);
         ++inventory_output_revision;
     }
 }

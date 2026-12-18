@@ -11,6 +11,7 @@
 #include "machine_table.h"
 #include "machines/machine_signals.h"
 #include "machines/walk_signals.h"
+#include "machines/inventory.h"
 #include "machines/energy_link.h"
 #include "machines/heavens_ephemeris.h"
 #include "machines/heavens_atmosphere.h"
@@ -997,7 +998,14 @@ private:
     std::map<std::size_t,std::string> compute_cable_parts;
     bool inventory_registered{};
     std::shared_ptr<std::vector<std::string>> inventory_revisions;
-    std::map<std::size_t,std::shared_ptr<std::string>> mount_revisions;
+    std::map<std::size_t,std::string> mount_revisions;
+    // The mirror of the inventory board's table, from its state wire; the shell's changes go to it as edits.
+    mutable std::array<std::vector<int64_t>,std::size_t(studio::machines::InventoryField::count)> inventory_view;
+    void inventory_set(studio::machines::InventoryField field, std::size_t index, int64_t value);
+    void inventory_edit(const studio::machines::InventoryEdit& edit);
+    void inventory_text(studio::machines::InventoryEdit::Kind kind, std::size_t index, std::string_view text);
+    void inventory_load();
+    void receive_inventory_state();
     std::map<std::size_t,int64_t> live_pickups;
     std::map<std::string,std::size_t> tone_power_cords;
     std::map<std::string,std::vector<std::size_t>> panel_boards;
