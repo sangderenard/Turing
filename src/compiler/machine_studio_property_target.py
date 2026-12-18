@@ -1586,6 +1586,20 @@ void main() {""")
                         shutil.copy2(source, target)
                 add("map_compute_light", quoted(light["card"]), quoted(light["ip"]), light["loopback"],
                     light["map_seed"], quoted(thermal["library"]), quoted(thermal["entry"]), *thermal["inputs"])
+                # Light's Ethernet board to its card on the RestRoute: work orders out, replies back (RestOrder, 24
+                # bytes), on the slots the house gave its RestRoute FIFOs.
+                work = [edge["rest_work"] | {"slots": edge["slots"]} for edge in data.get("rest_work", ())]
+                light_board = next((placement for placement, machine in rack["boards"].items()
+                                    if any(chip["source"] == "nodus.studio.light"
+                                           for card in machine["boards"] for chip in card["chips"])), None)
+                if work and light_board:
+                    service, = {w["service"] for w in work}
+                    slots = {(w["card"], w["direction"]): int(w["slots"]) for w in work}
+                    card = light["card"]
+                    _cable(add, quoted, light_board, "route_order", service, f"orders {card}",
+                           f"bytes 24 slots {slots[(card, 'request')]} medium ethernet")
+                    _cable(add, quoted, service, f"replies {card}", light_board, "route_reply",
+                           f"bytes 24 slots {slots[(card, 'reply')]} medium ethernet")
             if phong_glyphs:
                 link, = (fiber for fiber in data["fiber_backbone"] if fiber["jacket"].endswith("/phong_view"))
                 if (not link["from"].startswith(camera) or link["transport"] != "nodus-fifo" or

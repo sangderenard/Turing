@@ -519,9 +519,9 @@ public:
             const auto table = add_table(canvas,card);
             const auto row = nodus_headless_bind_plugin_tool(canvas,table,rest_card_tool);
             if (table < 0 || row < 0) throw std::runtime_error("Cannot mount Ethernet route orders for "+card);
-            const auto suffix = std::to_string(index)+"_"+card.substr(card.rfind('/')+1,40);
-            link.orders = "orders_"+suffix;
-            link.results = "replies_"+suffix;
+            // Named by the card, so the house's cables find them: "orders <card>", "replies <card>".
+            link.orders = "orders "+card;
+            link.results = "replies "+card;
             const NodusHeadlessFifoConfig work{sizeof(RestOrder),link.request_slots,0,-1,2,0,0};
             const NodusHeadlessFifoConfig reply{sizeof(RestOrder),link.reply_slots,0,-1,2,0,0};
             wire(table,board_port(row,1),0,board_port(service,2*index),work);
@@ -537,18 +537,6 @@ public:
             wire(table,board_port(row,3),root,output,reply);
             ++index;
         }
-    }
-
-    // A board inside another machine wired straight to its card's order and reply ports on the RestRoute.
-    void connect_board(NodusHeadlessGraph* parent, NodusHeadlessGraph* board_canvas, int table, int order_contact,
-                       int reply_contact, const std::string& identity) const {
-        const auto& card = cards.at(identity);
-        if (!nodus_headless_row_canvas(parent,endpoint.holder,endpoint.row))
-            throw std::runtime_error("Cannot reach the RestRoute card ports");
-        direct_wire(board_canvas,table,order_contact,parent,endpoint.holder,board_port(endpoint.row,card.order_contact),
-                    {int32_t(sizeof(RestOrder)),card.request_slots,0,-1,2,0,0},identity+" orders");
-        direct_wire(parent,endpoint.holder,board_port(endpoint.row,card.reply_contact),board_canvas,table,reply_contact,
-                    {int32_t(sizeof(RestOrder)),card.reply_slots,0,-1,2,0,0},identity+" replies");
     }
 
     void connect_card(NodusHeadlessGraph* parent, const BlueprintMachine::Endpoint& device,
@@ -7565,12 +7553,9 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         }
         boot_slime(house,compute_endpoint,matrix_endpoint,folder);
     }
-    if (compute && compute->light()) {
-        if (!rest_route) throw std::runtime_error("Light's Ethernet board needs the placed RestRoute service");
-        const auto* light = compute->light();
-        rest_route->connect_board(house,compute_endpoint.canvas,light->table,board_port(light->row,2),
-                                  board_port(light->row,3),compute->light_ethernet);
-    }
+    // Light's Ethernet board reaches its card on the RestRoute on the house's cables (map_cable).
+    if (compute && compute->light() && !rest_route)
+        throw std::runtime_error("Light's Ethernet board needs the placed RestRoute service");
     canvas = add_canvas(house, machine, compiled, &walk_endpoint);
     if (!canvas || nodus_headless_get_module_count(canvas) != static_cast<int>(places.size()) ||
         nodus_headless_get_edge_count(canvas) != static_cast<int>(crossings.size()))
