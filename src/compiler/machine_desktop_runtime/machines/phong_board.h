@@ -33,12 +33,6 @@ enum PhongStateInput : int {
     phong_state_sky,      // the heavens' SkyState: the outdoor light's direction, strength and colour
     phong_state_sky_texture, // the atmosphere's SkyTexture
     phong_state_clouds,   // the cloud board's CloudTexture
-    // The panel-position signals (record_out.h) of the machines whose knobs the draw turns:
-    phong_state_light_knobs,  // Light Controls' eight chamber knobs
-    phong_state_hdr_knobs,    // the HDR board's MANUAL switch and TRIM knob
-    phong_state_pad_knobs,    // the Joystick Reader's PAD SELECT
-    phong_state_slime_knobs,  // the Slime Core's dials
-    phong_state_dt_knobs,     // the DT System's WINDOW and MAX STEP
     phong_state_inputs
 };
 inline constexpr int phong_state_pin = 11;
@@ -52,10 +46,6 @@ struct PhongRouting {
     std::array<std::uint64_t,4> inputs{};     // each feed's held frame
     std::array<std::uint64_t,3> delivered{};  // each output's last frame
     std::uint64_t slime_mixer_after{}, vcr_seen{};
-    // The source selectors: each output's selection and how many positions its switch has, and the DT rack's.
-    std::uint32_t sinks{};
-    std::array<std::int32_t,3> selection{}, positions{};
-    std::int32_t dt_selection{-1}, dt_positions{};
     bool operator==(const PhongRouting&) const = default;
 };
 inline constexpr int phong_slime_feed = 3;

@@ -1,7 +1,6 @@
 // The DT rack's Slime Core and DT System boards. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header
 // opens here.
 #include "slime_core.h"
-#include "record_out.h"
 
 #include "python_row_tool.h"
 
@@ -528,7 +527,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 7; }
+    int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
         const auto at = .22f+.13f*pin;
         switch (pin) {
@@ -537,8 +536,7 @@ public:
         case 2: return {ToolPortKind::Argument,0.f,at,"step",sizeof(LawStep)};
         case 3: return {ToolPortKind::Return,1.f,at,"metrics",sizeof(LawMetrics)};
         case 4: return {ToolPortKind::Argument,0.f,at,"card",sizeof(SlimeCard)};
-        case 5: return {ToolPortKind::Return,1.f,at,"status",sizeof(SlimeCoreStatus)};
-        default: return {ToolPortKind::Return,1.f,at,"positions to Phong",8};
+        default: return {ToolPortKind::Return,1.f,at,"status",sizeof(SlimeCoreStatus)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -598,17 +596,6 @@ public:
                     core.card == SlimeCore::batch ? SlimeCard::batch : SlimeCard::scalar;
                 s.mode = core.break_mode();
                 published_ = ports.publish(ports.host,5,&s,sizeof(s)) != 0;
-                // The panel-position signal: each dial's position over its travel (NaN: not fitted).
-                std::array<double,slime_dials.size()> positions{};
-                for (std::size_t i = 0; i < positions.size(); ++i) {
-                    const auto& dial = core.dials[i];
-                    // dt_window and dt_max_step are the DT System's: it sends their positions.
-                    const std::string_view name = slime_dials[i];
-                    positions[i] = dial.installed && dial.high > dial.low && name != "dt_window" && name != "dt_max_step"
-                        ? (dial.value-dial.low)/(dial.high-dial.low) : std::numeric_limits<double>::quiet_NaN();
-                }
-                if (positions != positions_sent_ && publish_positions(ports,6,positions.data(),positions.size()))
-                    positions_sent_ = positions;
             }
         } catch (...) {
             context.succeeded = false;
@@ -620,7 +607,6 @@ private:
     SlimeCore core_;
     SlimeCoreStatus status_;
     bool published_{};
-    std::array<double,slime_dials.size()> positions_sent_{};
 };
 
 class DtSystemRow final : public ITool {
@@ -633,7 +619,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 7; }
+    int32_t row_port_count() const override { return 6; }
     ToolRowPort row_port(int32_t pin) const override {
         const auto at = .22f+.13f*pin;
         switch (pin) {
@@ -642,8 +628,7 @@ public:
         case 2: return {ToolPortKind::Argument,0.f,at,"metrics",sizeof(LawMetrics)};
         case 3: return {ToolPortKind::Argument,0.f,at,"room turn",sizeof(RoomTurn)};
         case 4: return {ToolPortKind::Argument,0.f,at,"room clock",sizeof(RoomClockSample)};
-        case 5: return {ToolPortKind::Return,1.f,at,"status",sizeof(DtStatus)};
-        default: return {ToolPortKind::Return,1.f,at,"positions to Phong",8};
+        default: return {ToolPortKind::Return,1.f,at,"status",sizeof(DtStatus)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -655,14 +640,8 @@ public:
             DtStatus s{dt_.window,dt_.limit,dt_.next,dt_.last_step_s,dt_.clock_due,dt_.clock_returned,dt_.clock_runs,
                        dt_.clock_offers,dt_.running,dt_.room_scheduled,dt_.last_substeps};
             if (std::memcmp(&s,&status_,sizeof(s)) && ports.can_publish(ports.host,5,1) &&
-                ports.publish(ports.host,5,&s,sizeof(s))) {
-                // The panel-position signal: the WINDOW and MAX STEP knobs over their travel.
-                const auto travel = [](double v, const auto& r) { return r.high > r.low ? (v-r.low)/(r.high-r.low) : 0.; };
-                const double positions[2]{travel(s.window,dt_.window_range),travel(s.limit,dt_.limit_range)};
-                if (s.window != status_.window || s.limit != status_.limit || !positions_sent_)
-                    positions_sent_ = publish_positions(ports,6,positions,2);
+                ports.publish(ports.host,5,&s,sizeof(s)))
                 status_ = s;
-            }
         } catch (...) {
             context.succeeded = false;
         }
@@ -671,7 +650,6 @@ private:
     const char* id_;
     DtSystem dt_;
     DtStatus status_{-1.};
-    bool positions_sent_{};
 };
 } // namespace
 

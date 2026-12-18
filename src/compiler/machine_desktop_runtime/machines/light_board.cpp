@@ -1,6 +1,5 @@
 // Light and Light Controls. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "light_board.h"
-#include "record_out.h"
 
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -274,16 +273,14 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 4 + light_adjustment_count + light_source_commands; }
+    int32_t row_port_count() const override { return 3 + light_adjustment_count + light_source_commands; }
     ToolRowPort row_port(int32_t i) const override {
         if (i == 0) return {ToolPortKind::Argument,0.f,.5f,"automation",sizeof(LightServoLanes)};
         if (i == 1) return {ToolPortKind::Return,1.f,.5f,"controls",sizeof(LightPanelOut)};
         if (i < 2 + light_adjustment_count) return {ToolPortKind::Argument,0.f,.5f,"knob",sizeof(double)};
         if (i < 2 + light_adjustment_count + light_source_commands)
             return {ToolPortKind::Argument,0.f,.5f,"source command",sizeof(std::int64_t)};
-        if (i == 2 + light_adjustment_count + light_source_commands)
-            return {ToolPortKind::Return,1.f,.8f,"positions",sizeof(LightKnobs)};
-        return {ToolPortKind::Return,1.f,.9f,"positions to Phong",8};
+        return {ToolPortKind::Return,1.f,.8f,"positions",sizeof(LightKnobs)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -316,7 +313,6 @@ public:
                 LightKnobs out{};
                 std::copy_n(position,light_adjustment_count,out.begin());
                 port.publish(port.host,2+light_adjustment_count+light_source_commands,&out,sizeof(out));
-                publish_positions(port,3+light_adjustment_count+light_source_commands,out.data(),out.size());
             }
             if (!port.can_publish(port.host,1,1)) return;
             LightPanelOut sample;

@@ -485,11 +485,6 @@ studio::machines::PhongRouting VideoMatrix::routing() const {
     r.delivered = status_.delivered;
     r.slime_mixer_after = slime_mixer_connected_after_;
     r.vcr_seen = vcr_seen_;
-    r.sinks = std::uint32_t(sink_count_);
-    for (int sink = 0; sink < sink_count_ && sink < int(r.selection.size()); ++sink) {
-        r.selection[std::size_t(sink)] = selected(sink);
-        r.positions[std::size_t(sink)] = source_positions(sink);
-    }
     return r;
 }
 

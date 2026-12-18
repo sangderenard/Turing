@@ -663,13 +663,12 @@ constexpr char light_schema[] = "nodus.table-class.v1\nclass Light\nfield dt flo
     "field jobs int64 1\nfield route int64 1\nfield light_limit int64 1\nfield exposure_limit int64 1\n";
 constexpr std::array light_scene_limits{16,32,64,100,LightBudget::max_sources};
 constexpr std::array light_exposure_limits{1,4,8,16,32,64,100};
-static_assert(int(light_scene_limits.size()) == studio::machines::light_scene_limit_stops &&
-              int(light_exposure_limits.size()) == studio::machines::light_exposure_limit_stops);
 constexpr char light_panel_tool[] = "nodus.studio.light.panel";
 constexpr char light_panel_schema[] = "nodus.table-class.v1\nclass LightPanel\nfield dt float64 1\nfield position float64 8\n";
 enum LightAdjustment { light_rate_slot,light_heat,light_cooling,light_diffusion,light_contrast,
                        light_gain,light_hull,light_refresh,light_adjustments };
-constexpr auto light_adjustment_names = studio::machines::light_knob_names;
+constexpr std::array<std::string_view,light_adjustments> light_adjustment_names{
+    "rate","heat","cooling","diffusion","contrast","gain","hull","refresh"};
 using LightControls = std::array<double,light_adjustments>;
 using LightAutomationLanes = std::array<double,16>;
 using LightFirmware = void (*)(const double*, double*);
@@ -1518,22 +1517,6 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
         if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
             throw std::runtime_error("Cannot wire Light's lighting to the Phong board");
     }
-    // The panel-position signals of the compute rack's knobs to the Phong board, which turns them in the draw.
-    const auto knobs_to_phong = [&](int from_table, int from_pin, int state, const char* what) {
-        const GP_CanvasEdgeDesc ends{from_table,from_pin,phong_board->table,
-            board_port(phong_board->work_row,studio::machines::phong_state_pin+state)};
-        const NodusHeadlessFifoConfig config{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0};
-        const auto edge = nodus_headless_add_edge(canvas,&ends,0);
-        if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
-            throw std::runtime_error(std::string("Cannot wire ")+what+" to the Phong board");
-    };
-    if (phong_board && light_panel)
-        knobs_to_phong(light_panel->table,board_port(light_panel->row,
-                       3+studio::machines::light_adjustment_count+studio::machines::light_source_commands),
-                       studio::machines::phong_state_light_knobs,"Light Controls' knob positions");
-    if (phong_board && hdr_board && hdr_board->canvas == canvas && hdr_board->tables[0] >= 0 && hdr_board->rows[0] >= 0)
-        knobs_to_phong(hdr_board->tables[0],board_port(hdr_board->rows[0],12),studio::machines::phong_state_hdr_knobs,
-                       "the HDR board's positions");
     std::set<std::string> dispatch_fibers, return_fibers;
     for (const auto& link : links) {
         const auto [from, output] = contacts.at(link.from);
@@ -2267,11 +2250,6 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
         return chip;
     };
     const auto core_row=seat(0,rack,core_board,[config](const char* id) { return studio::machines::make_slime_core(id,config); });
-    // The dials' positions to the Phong board, which turns their knobs in the draw.
-    if (const auto* phong=compute ? compute->phong() : nullptr; phong && phong->work_row>=0)
-        direct_wire(rack,core_board,board_port(core_row,6),phong->canvas,phong->table,
-                    board_port(phong->work_row,studio::machines::phong_state_pin+studio::machines::phong_state_slime_knobs),
-                    {8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0},"slime dials to Phong");
     const auto geometry_row=seat(1,rack,geometry_board,studio::machines::make_slime_geometry);
     // The scene row hands the newest frame to the Phong board's slime input, where the board orders the slime's
     // frame as its own job, and shows it on the rack's slime_geometry port.
@@ -2280,10 +2258,6 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
     const auto video_row=seat(5,rack,geometry_board,studio::machines::make_slime_video);
     const auto dt_row=seat(4,rack,dt_board,[dt_config](const char* id) { return studio::machines::make_dt_system(id,dt_config); });
     if (room_timing_) room_timing_->dt_row=dt_row;
-    if (const auto* phong=compute ? compute->phong() : nullptr; phong && phong->work_row>=0)
-        direct_wire(rack,dt_board,board_port(dt_row,6),phong->canvas,phong->table,
-                    board_port(phong->work_row,studio::machines::phong_state_pin+studio::machines::phong_state_dt_knobs),
-                    {8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0},"DT dials to Phong");
     // The DT board's free-running time is its room's clock, on a wire from the house clock.
     subscribe_room_clock(dt_rack_identity_+"/dt",rack,dt_board,dt_row,4);
     const auto commands=nodus_headless_declare_canvas_port(rack,"slime_command",1,1);
@@ -8554,11 +8528,6 @@ void MapMachine::wire_player_controls(int walk_table,int walk_row) {
                   sizeof(signals::MouseHand));
     resident_wire(canvas,{sdl_table,board_port(sdl_row,3),reader_table,board_port(reader_row,0)},
                   sizeof(signals::PadState));
-    // PAD SELECT's position to the Phong board, which turns its knob in the draw.
-    if (const auto* phong=compute ? compute->phong() : nullptr; phong && phong->work_row>=0)
-        direct_wire(canvas,reader_table,board_port(reader_row,3),phong->canvas,phong->table,
-                    board_port(phong->work_row,studio::machines::phong_state_pin+studio::machines::phong_state_pad_knobs),
-                    {8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0},"pad select to Phong");
     resident_wire(canvas,{sdl_table,board_port(sdl_row,4),reader_table,board_port(reader_row,1)},
                   sizeof(signals::PadState));
     resident_wire(canvas,{reader_table,board_port(reader_row,2),io_table,board_port(controller_row,2)},
@@ -9176,11 +9145,7 @@ void MapMachine::frame(double dt) {
         // they change.
         if (video_matrix_) {
             video_matrix_->receive();
-            auto routing = video_matrix_->routing();
-            if (dt_video_matrix_) {
-                routing.dt_selection = dt_video_matrix_->selected(0);
-                routing.dt_positions = dt_video_matrix_->source_positions(0);
-            }
+            const auto routing = video_matrix_->routing();
             if (routing != phong->routing_sent) {
                 const uint64_t shape[]{sizeof(routing)};
                 const auto record = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
