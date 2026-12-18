@@ -706,7 +706,7 @@ def _package_room_timing(data, source, out, add, quoted):
                     quoted((target / "nodus-row-tool-product.receipt").as_posix()))
 
 
-def _package_heavens(heavens, out, add, quoted, cloud_card):
+def _package_heavens(heavens, out, add, quoted, cloud_card, phong=None):
     """The heavens' ephemeris, atmosphere and cloud law tables, and the property's starting place on Earth."""
     from tempfile import TemporaryDirectory
     import atmosphere
@@ -726,6 +726,12 @@ def _package_heavens(heavens, out, add, quoted, cloud_card):
         quoted(sunlight.relative_to(out).as_posix()), atmosphere.VIEW_STEPS)
     # The cloud board, and the roof station's cloud card it asks (a cabled socket, by its board's identity).
     add("map_heavens_clouds", quoted(cloud.relative_to(out).as_posix()), quoted(cloud_card), clouds.BASE_M)
+    if phong:
+        # The sky, its texture and the clouds to the Phong board's state inputs: the newest of each, invisible.
+        latest = "bytes 8 slots 2 keep 2 type abstract-tensor dtype 16 medium invisible"
+        _cable(add, quoted, "Heavens atmosphere", "texture to Phong", phong, "sky texture", latest)
+        _cable(add, quoted, "Heavens clouds", "sky to Phong", phong, "sky", latest)
+        _cable(add, quoted, "Heavens clouds", "texture to Phong", phong, "clouds", latest)
     if face := heavens.get("vane_face"):
         add("weather_vane", *face, heavens["heading_deg"], heavens["latitude_deg"], heavens["longitude_deg"])
 
@@ -1408,6 +1414,13 @@ void main() {""")
             if interior:
                 add("map_object_store", quoted(f"{blueprint['board'].rsplit('/', 1)[0]}/interior_design"),
                     quoted(interior[0]["source"]))
+                # The interior design layer's changes to the Phong board's objects input: every object's delta, a
+                # faculty cable, invisible.
+                phong = [placement for placement, machine in data.get("compute_rack", {}).get("boards", {}).items()
+                         if machine["name"] == "phong-renderer"]
+                if phong:
+                    _cable(add, quoted, "Object directory", "changes", phong[0], "objects",
+                           "bytes 8 slots 64 type abstract-tensor dtype 16 medium invisible")
             if projector:
                 if (projector["format"] != "DVI-D" or
                     not projector["from"].startswith(blueprint["board"].removesuffix(".main") + ".dvi.") or
@@ -2110,7 +2123,9 @@ void main() {""")
             add("roof_weather", *access["bottom"], *access["top"], *access["from"], *access["to"],
                 *(quoted(boards[stage]) for stage in ("cloud","sun","season","moon")))
             if heavens := weather.get("heavens"):
-                _package_heavens(heavens, out, add, quoted, boards["cloud"])
+                phong = [placement for placement, machine in data.get("compute_rack", {}).get("boards", {}).items()
+                         if machine["name"] == "phong-renderer"]
+                _package_heavens(heavens, out, add, quoted, boards["cloud"], phong[0] if phong else None)
     if data.get("map_machine") and not standalone_walk:
         terrain_links = [fiber for fiber in data.get("fiber_backbone", ()) if fiber.get("updates")]
         if terrain_links:

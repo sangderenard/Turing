@@ -3082,15 +3082,6 @@ void MapMachine::lay_declared_cables(NodusHeadlessGraph* any, bool last) {
     declared_cables = std::move(waiting);
 }
 
-void MapMachine::wire_objects_to_phong() {
-    // The store's changes straight to the Phong board: it keeps each class's object in the library for the draw.
-    auto* phong = compute ? compute->phong() : nullptr;
-    if (!objects_canvas || !phong || object_store_wire >= 0) return;
-    object_store_wire = direct_wire(objects_canvas,object_directory,board_port(object_store_row,1),phong->canvas,phong->table,
-                board_port(phong->work_row,studio::machines::phong_objects_pin),
-                {8,64,0,nodus_headless_abstract_tensor_type_id(),2,16,0},"object changes");
-}
-
 void MapMachine::record(const std::string& key, std::istream& row) {
     const auto vector = [&](Vec& v) { row >> v[0] >> v[1] >> v[2]; };
     if (key.starts_with("map_compute_")) {
@@ -6444,24 +6435,7 @@ void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::
     }
     if (house_power_table_>=0)
         wire({h.table,board_port(0,4),house_power_table_,board_port(0,5)},sizeof(double),2,true,"sunlight");
-    // The sky, its texture and the clouds to the Phong board's inputs: the draw reads them from the library.
-    if (auto* phong = compute ? compute->phong() : nullptr) {
-        namespace m = studio::machines;
-        const NodusHeadlessFifoConfig latest{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0};
-        const auto to_phong=[&](int table,int pin,int input,const char* name) {
-            direct_wire(house,table,board_port(0,pin),phong->canvas,phong->table,
-                        board_port(phong->work_row,m::phong_state_pin+input),latest,name);
-        };
-        if (h.sky_file.empty()) to_phong(h.table,7,m::phong_state_sky,"sky to Phong");
-        else {
-            to_phong(h.atmosphere_table,4,m::phong_state_sky_texture,"sky texture to Phong");
-            if (h.clouds_file.empty()) to_phong(h.atmosphere_table,3,m::phong_state_sky,"sky to Phong");
-            else {
-                to_phong(h.clouds_table,9,m::phong_state_sky,"sky to Phong");
-                to_phong(h.clouds_table,10,m::phong_state_clouds,"clouds to Phong");
-            }
-        }
-    }
+    // The sky, its texture and the clouds reach the Phong board on the house's cables (map_cable).
 }
 
 void MapMachine::boot_irrigation(NodusHeadlessGraph* house) {
@@ -8509,7 +8483,6 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     }
     if (resident_installed()) wire_resident_walk(walk_row);
     walk_row_ = walk_row;
-    wire_objects_to_phong();
     wire_resident_map();
     // Each curtain's card: a cable from the walker to the card's command contact and one back from its answer;
     // the hand's seat orders on the walker's canvas port.

@@ -950,7 +950,7 @@ private:
     std::vector<ObjectClass> object_classes;
     std::vector<ObjectName> object_names;
     NodusHeadlessGraph* objects_canvas{};
-    int object_directory{-1}, object_store_row{-1}, object_store_wire{-1};
+    int object_directory{-1}, object_store_row{-1};
     std::string object_store_board, object_store_tool;
     std::vector<std::string> object_class_tools;
     void boot_objects(const std::filesystem::path& folder, NodusHeadlessGraph* blueprint);
@@ -959,7 +959,6 @@ private:
     struct DeclaredCable { std::string pair, contract, name; };
     std::vector<DeclaredCable> declared_cables;
     void lay_declared_cables(NodusHeadlessGraph* any, bool last);
-    void wire_objects_to_phong();
     std::optional<PondSeed> pond_seed_;
     int pond_table_{-1};
     std::array<std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)>,4> pond_objects_{{
