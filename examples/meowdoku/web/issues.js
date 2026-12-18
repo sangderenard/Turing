@@ -20,7 +20,7 @@ async function request(path, body) {
   return result;
 }
 function status(message) { byId("message").textContent = message; }
-function openForm() { byId("create-panel").hidden = false; byId("title").focus(); }
+function openForm() { byId("create-panel").hidden = false; syncLeaveWarning(); byId("title").focus(); }
 
 async function load(append = false) {
   const generation = ++listGeneration;
@@ -63,15 +63,20 @@ function latestTicketLink(id) {
 
 const reopenAdvice = 'Use “Open latest ticket” above to check History and Ticket team. Apply only missing changes in the new tab.';
 let activeEditor = null;
+function hasUnsavedChanges() {
+  return sending || activeEditor?.hasChanges() ||
+    (!byId("create-panel").hidden && (byId("title").value !== "" || byId("description").value !== ""));
+}
 function warnBeforeLeaving(event) {
-  if (!activeEditor?.hasChanges()) return;
+  if (!hasUnsavedChanges()) return;
   event.preventDefault();
   event.returnValue = true;
 }
 function syncLeaveWarning() {
-  if (activeEditor?.hasChanges()) window.addEventListener("beforeunload", warnBeforeLeaving);
+  if (hasUnsavedChanges()) window.addEventListener("beforeunload", warnBeforeLeaving);
   else window.removeEventListener("beforeunload", warnBeforeLeaving);
 }
+byId("create-form").addEventListener("input", syncLeaveWarning);
 byId("detail").addEventListener("input", syncLeaveWarning);
 byId("detail").addEventListener("change", syncLeaveWarning);
 
@@ -275,7 +280,7 @@ byId("create-form").onsubmit = async event => {
   const submission = ++submissionGeneration;
   const detailAtSubmit = detailGeneration;
   let result;
-  sending = true;
+  sending = true; syncLeaveWarning();
   for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
   byId("create-status").textContent = "Sending…";
   try {
@@ -284,7 +289,7 @@ byId("create-form").onsubmit = async event => {
     byId("create-status").textContent = "";
     consumeNewFlag();
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
-  finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
+  finally { sending = false; syncLeaveWarning(); for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
   // A new report can start while the submitted ticket is still loading.
   const previousList = listGeneration;
   const refreshedList = await load();
@@ -304,7 +309,7 @@ function showSignIn() {
   byId("account-content").hidden = true;
 }
 byId("new-ticket").onclick = openForm;
-byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
+byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; syncLeaveWarning(); consumeNewFlag(); byId("new-ticket").focus(); } };
 byId("refresh").onclick = async () => {
   const detailAtRefresh = detailGeneration;
   const refreshedList = await load();
