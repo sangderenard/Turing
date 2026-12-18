@@ -23,7 +23,7 @@ struct WalkEdit {
 namespace walk_state {
 enum : int {
     position = 0, yaw = 3, pitch, eye_level, lean, velocity, vertical_velocity = 9, grounded, motion_revision,
-    override_revision, minimum_y, vane_heading, poses, doors, curtains, overrides, cloths, header
+    override_revision, minimum_y, vane_heading, poses, doors, curtains, overrides, cloths, ai_sequence, header
 };
 inline constexpr int door_values = 3, curtain_values = 5;
 }

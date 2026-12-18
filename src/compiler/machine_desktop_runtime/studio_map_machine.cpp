@@ -7,6 +7,7 @@
 #include "machines/walk_signals.h"
 #include "machines/inventory.h"
 #include "machines/house_map.h"
+#include "machines/signal_relays.h"
 #include "machines/avatar_projector.h"
 #include "machines/tone_sample_clock.h"
 #include "machines/estate_backbone.h"
@@ -466,8 +467,7 @@ public:
                     if (ports->can_publish(ports->host,ai_receipt_pin,1))
                         ports->publish(ports->host,ai_receipt_pin,&receipt,sizeof(receipt));
                 } else if (!motion.resident) world->apply(motion.command);
-                if (auto* sequence=static_cast<int64_t*>(object.field(object.host,"ai_sequence",&count,&storage)))
-                    ++*sequence;
+                ++ai_count_;
             }
             context.succeeded=true;
         }
@@ -605,6 +605,7 @@ private:
         state_[w::override_revision]=double(world.geometry_override_revision);
         state_[w::minimum_y]=world.minimum[1];
         state_[w::vane_heading]=world.vane_heading;
+        state_[w::ai_sequence]=double(ai_count_);
         state_[w::poses]=double(world.poses.size());
         state_[w::doors]=double(world.doors.size());
         state_[w::curtains]=double(world.curtains.size());
@@ -742,7 +743,7 @@ private:
     Crossing crossing_;
     WalkActor resident_actor_;
     studio::machines::ResidentPlace resident_place_{};
-    int64_t move_tag_{}, ai_sequence_{};
+    int64_t move_tag_{}, ai_sequence_{}, ai_count_{};
     bool avatar_placed_{};
     bool player_{}, frozen_{}, swapped_{};
     int avatar_pose_{};
@@ -839,101 +840,23 @@ constexpr char pond_clock_in[]="nodus.studio.pond.clock_in";
 enum class SignalKind : unsigned char { contact, controller, pose, popup, clock };
 constexpr std::size_t signal_header_bytes=8;
 using GamePacket=std::array<std::byte,signal_header_bytes+sizeof(SDL_Event)>;
-using SignalSink=std::function<void(GamePacket&)>;
-
-class GameEventTool final : public ITool {
-public:
-    explicit GameEventTool(const char* name,uint32_t size=sizeof(GamePacket),SignalSink sink={},
-                           uint32_t output_size=0)
-        : name_(name),size_(size),output_size_(output_size?output_size:size),sink_(std::move(sink)) {}
-    const char* id_cstr() const noexcept override { return name_; }
-    const char* name_cstr() const noexcept override { return name_; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2; }
-    ToolRowPort row_port(int32_t port) const override {
-        return {port?ToolPortKind::Return:ToolPortKind::Argument,float(port),.5f,
-                port?"event out":"event in",port?output_size_:size_};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports) return;
-        const auto& port=*context.row_ports;
-        if (port.can_publish(port.host,1,1)) {
-            GamePacket bytes{};
-            std::size_t used{};
-            if (!pending_ && port.consume(port.host,0,&bytes,size_,&used) && used==size_) {
-                if (sink_) sink_(bytes);
-                pending_=bytes;
-            }
-            if (pending_ && port.publish(port.host,1,&*pending_,output_size_)) pending_.reset();
-        }
-        context.succeeded=true;
-    }
-private:
-    const char* name_;
-    uint32_t size_;
-    uint32_t output_size_;
-    SignalSink sink_;
-    std::optional<GamePacket> pending_;
-};
-
-class TerrainGeometryTool final : public ITool {
-public:
-    using Receive=std::function<void(const TerrainGeometry&)>;
-    TerrainGeometryTool(const char* name,Receive receive,bool forward=false)
-        :name_(name),receive_(std::move(receive)),forward_(forward) {}
-    const char* id_cstr() const noexcept override { return name_; }
-    const char* name_cstr() const noexcept override { return "Terrain geometry"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return receive_?(forward_?2:1):4; }
-    ToolRowPort row_port(int32_t pin) const override {
-        if (receive_ && pin==1) return {ToolPortKind::Return,1.f,.5f,"Ground",sizeof(TerrainGeometry)};
-        constexpr const char* names[]{"Topology in","Pond","Irrigation","Soil"};
-        return {pin?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,
-                names[pin],sizeof(TerrainGeometry)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports) return;
-        const auto& ports=*context.row_ports;
-        TerrainGeometry packet{}, newest{};
-        std::size_t size{};
-        while (ports.consume(ports.host,0,&packet,sizeof(packet),&size)) {
-            if (size!=sizeof(packet)) throw std::runtime_error("Invalid terrain geometry frame");
-            if (packet.revision>newest.revision) newest=packet;
-        }
-        if (newest.revision) {
-            if (receive_) {
-                receive_(newest);
-                // A receiver forwards each delivery to the machine it serves (the pond ground).
-                if (forward_ && ports.can_publish(ports.host,1,1)) ports.publish(ports.host,1,&newest,sizeof(newest));
-            } else for (int pin=1;pin<row_port_count();++pin) {
-                if (!ports.publish(ports.host,pin,&newest,sizeof(newest)))
-                    throw std::runtime_error("The terrain fiber rejected its latest geometry frame");
-            }
-        }
-        context.succeeded=true;
-    }
-private:
-    const char* name_;
-    Receive receive_;
-    bool forward_{};
-};
 
 bool wire_signal_pair(NodusHeadlessGraph* graph,
                       const char* source_tool,const char* target_tool,
-                      const std::string& source_name,const std::string& target_name,SignalSink sink={}) {
+                      const std::string& source_name,const std::string& target_name,
+                      studio::machines::SignalRelay::Kind target_kind=studio::machines::SignalRelay::pass) {
     if (!nodus_headless_set_scheduler_mode(graph,1)) return false;
     auto& registry=tool_registry_global();
-    for (const auto* id:{source_tool,target_tool})
-        if (!registry.find(id) && !registry.register_tool({id,id,ToolCaps::None,{},[id,receive=id==target_tool?sink:SignalSink{}] {
-            return ToolRegistry::Factory::result_type(new GameEventTool(id,sizeof(GamePacket),receive),
+    for (const auto* id:{source_tool,target_tool}) {
+        studio::machines::SignalRelay relay{id==target_tool?target_kind:studio::machines::SignalRelay::pass,
+                                           uint32_t(sizeof(GamePacket)),uint32_t(sizeof(GamePacket)),
+                                           uint32_t(signal_header_bytes),uint8_t(SignalKind::popup),
+                                           uint32_t(GamePopup::none)};
+        if (!registry.find(id) && !registry.register_tool({id,id,ToolCaps::None,{},[id,relay] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_signal_relay(id,relay),
                                                       [](ITool* t) { delete t; });
         }})) return false;
+    }
     const auto source=add_table(graph,source_name), target=add_table(graph,target_name);
     const auto input=nodus_headless_bind_plugin_tool(graph,source,source_tool);
     const auto dispatch=nodus_headless_bind_plugin_tool(graph,target,target_tool);
@@ -7992,10 +7915,11 @@ void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
     terrain_canvas=add_canvas(house,"Terrain Geometry fibers",empty_canvas);
     if (!nodus_headless_set_scheduler_mode(terrain_canvas,1))
         throw std::runtime_error("Cannot schedule the terrain fibers");
-    const auto board=[&](const char* name,const std::string& placement,TerrainGeometryTool::Receive receive={},
-                         bool forward=false) {
-        if (!tool_registry_global().register_tool({name,name,ToolCaps::None,{},[name,receive=std::move(receive),forward] {
-            return ToolRegistry::Factory::result_type(new TerrainGeometryTool(name,receive,forward),[](ITool* tool) { delete tool; });
+    const auto board=[&](const char* name,const std::string& placement,bool receiver=false,bool forward=false) {
+        if (!tool_registry_global().register_tool({name,name,ToolCaps::None,{},[name,receiver,forward] {
+            return ToolRegistry::Factory::result_type(
+                studio::machines::make_terrain_relay(name,uint32_t(sizeof(TerrainGeometry)),receiver,forward),
+                [](ITool* tool) { delete tool; });
         }})) throw std::runtime_error("Cannot register the terrain geometry row");
         terrain_tools.push_back(name);
         const auto module=add_table(terrain_canvas,placement);
@@ -8014,14 +7938,30 @@ void MapMachine::boot_terrain_fibers(NodusHeadlessGraph* house) {
     for (std::size_t i=0;i<terrain_fibers.size();++i) {
         auto& fiber=terrain_fibers[i];
         if (fiber.receiver.empty()) continue;
-        const auto [receiver,row]=board(receivers[i],fiber.receiver,[this,i](const TerrainGeometry& frame) {
+        const auto [receiver,row]=board(receivers[i],fiber.receiver,true,i!=std::size_t(TerrainReceiver::irrigation));
+        terrain_receivers_[i]=std::pair{receiver,row};
+        wire({geometry,board_port(source,int(i)+1),receiver,board_port(row,0)},fiber.slots);
+        // Each delivery is reported to the shell's view of the ground on its own port.
+        const auto port_name="terrain_report_"+std::to_string(i);
+        const auto port=nodus_headless_declare_canvas_port(terrain_canvas,port_name.c_str(),0,1);
+        if (port<0) throw std::runtime_error("Cannot declare the terrain report port");
+        wire({receiver,board_port(row,2),nodus_headless_canvas_root_module(terrain_canvas),port},fiber.slots);
+    }
+}
+
+void MapMachine::receive_terrain() {
+    for (std::size_t i=0;terrain_canvas && i<terrain_fibers.size();++i) {
+        const auto port="terrain_report_"+std::to_string(i);
+        TerrainGeometry frame{};
+        std::size_t used{};
+        while (!terrain_fibers[i].receiver.empty() &&
+               nodus_headless_canvas_port_consume(terrain_canvas,port.c_str(),&frame,sizeof(frame),&used)) {
+            if (used!=sizeof(frame)) continue;
             auto& link=terrain_fibers[i];
             auto& region=link.regions[frame.origin];
             if (region.revision<frame.revision) region=frame;
             if (!link.latest || link.latest->revision<frame.revision) link.latest=frame;
-        },i!=std::size_t(TerrainReceiver::irrigation));
-        terrain_receivers_[i]=std::pair{receiver,row};
-        wire({geometry,board_port(source,int(i)+1),receiver,board_port(row,0)},fiber.slots);
+        }
     }
 }
 
@@ -8512,11 +8452,11 @@ void MapMachine::verify_hal(std::ostream& report) {
           "Published hue, saturation and lightness on the panel pins");
     tick();
     check(hal_rgb("ethernet")[2]>.99 && hal_rgb("ethernet")[0]<.01,"Ethernet lamp changed to blue");
-    check(ai_walk_sequence!=nullptr,"Walk / Collide AI receiver is installed");
-    const auto previous=*ai_walk_sequence;
+    check(ai_walk_installed,"Walk / Collide AI receiver is installed");
+    const auto previous=walk_ai_sequence;
     press("mode");
     tick();
-    check(*ai_walk_sequence!=previous,"Walk / Collide consumed the NN controller order");
+    check(walk_ai_sequence!=previous,"Walk / Collide consumed the NN controller order");
     check(hal.enabled && hal.replies && hal.motions &&
           std::equal(hal.policy.x.begin(),hal.policy.x.begin()+6,std::array{1.,2.,3.,4.,5.,6.}.begin()),
           "Ordered inputs ran through the NN and published to the controller receiver");
@@ -8620,7 +8560,7 @@ void MapMachine::receive_hal() {
     receive_learning(policy);
     if (policy.pending || !hal.powered || !hal.connected || !hal.enabled || hal.submitted!=hal.revision) return;
     ++hal.replies;
-    if (!canvas || !ai_walk_sequence || !has_ai_receivers() || (!inventory_items || !hal.socket ||
+    if (!canvas || !ai_walk_installed || !has_ai_receivers() || (!inventory_items || !hal.socket ||
         !installed_panel_boards()[*hal.socket]) || (ai_receivers_swapped && player_frozen())) return;
     const auto& prediction=policy.prediction;
     if (!std::isfinite(prediction[0]) || !std::isfinite(prediction[1])) return;
@@ -9136,17 +9076,13 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     if (!walk_ai_board.empty()) {
         if (has_ai_receivers() && !resident_installed())
             throw std::runtime_error("The Game I/O AI receiver needs the independent Resident rack");
-        const SignalSink route=[this](GamePacket& bytes) {
-            WalkCommand command{};
-            std::memcpy(&command,bytes.data(),sizeof(command));
-            const AiMotion motion{command,has_ai_receivers() && !ai_receivers_swapped};
-            std::memcpy(bytes.data(),&motion,sizeof(motion));
-        };
+        using studio::machines::SignalRelay;
+        const bool split=has_ai_receivers();
+        const SignalRelay transmit{split?SignalRelay::pass:SignalRelay::ai_route,uint32_t(ai_motion_bytes),
+                                   uint32_t(split?ai_motion_bytes:sizeof(AiMotion))};
         ai_walk_registered=tool_registry_global().register_tool(
-            {ai_motion_tool,"AI control",ToolCaps::None,{},[route,split=has_ai_receivers()] {
-                return ToolRegistry::Factory::result_type(
-                    new GameEventTool(ai_motion_tool,ai_motion_bytes,split?SignalSink{}:route,
-                                      split?ai_motion_bytes:sizeof(AiMotion)),
+            {ai_motion_tool,"AI control",ToolCaps::None,{},[transmit] {
+                return ToolRegistry::Factory::result_type(studio::machines::make_signal_relay(ai_motion_tool,transmit),
                                                           [](ITool* tool) { delete tool; });
             }});
         const auto ai_table=ai_walk_registered?add_table(canvas,walk_ai_board):-1;
@@ -9155,10 +9091,11 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
         wire_control_input(canvas,ai_table,ai_row,0,ai_motion_port,ai_motion_bytes);
         int sender=ai_table, output=board_port(ai_row,1);
         if (has_ai_receivers()) {
+            const SignalRelay receive{SignalRelay::ai_route,uint32_t(ai_motion_bytes),uint32_t(sizeof(AiMotion)),8,3,0,
+                                      true};
             ai_receiver_registered=tool_registry_global().register_tool(
-                {ai_receiver_tool,"Game I/O controller board",ToolCaps::None,{},[route] {
-                    return ToolRegistry::Factory::result_type(
-                        new GameEventTool(ai_receiver_tool,ai_motion_bytes,route,sizeof(AiMotion)),
+                {ai_receiver_tool,"Game I/O controller board",ToolCaps::None,{},[receive] {
+                    return ToolRegistry::Factory::result_type(studio::machines::make_signal_relay(ai_receiver_tool,receive),
                         [](ITool* tool) { delete tool; });
                 }});
             sender=ai_receiver_registered?add_table(canvas,walk_ai_receiver_board):-1;
@@ -9167,14 +9104,18 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
             if (receiver<0) throw std::runtime_error("Cannot mount the Game I/O AI receiver");
             resident_wire(canvas,{ai_table,output,sender,board_port(receiver,0)},ai_motion_bytes);
             output=board_port(receiver,1);
+            // Which way the receivers' plugs are swapped: from the shell's bridge, latest only.
+            const auto swap=nodus_headless_declare_canvas_port(canvas,"ai_receivers_swapped",1,1);
+            const GP_CanvasEdgeDesc wire{nodus_headless_canvas_root_module(canvas),swap,sender,board_port(receiver,2)};
+            const NodusHeadlessFifoConfig fifo{1,2,2,-1,2,0,0};
+            const auto edge=swap<0?-1:nodus_headless_add_edge(canvas,&wire,0);
+            if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifo))
+                throw std::runtime_error("Cannot wire the Game I/O receivers' swap");
+            ai_swap_wired=true;
+            publish_ai_swap();
         }
         resident_wire(canvas,{sender,output,walk_table,board_port(walk_row,3)},sizeof(AiMotion));
-        uint64_t count{};
-        const char* type{};
-        ai_walk_sequence=static_cast<int64_t*>(nodus_headless_module_object_field(
-            canvas,walk_table,"ai_sequence",&count,&type));
-        if (!ai_walk_sequence)
-            throw std::runtime_error("Cannot connect the AI control fiber to Walk / Collide");
+        ai_walk_installed=true;
     }
     if (!joystick_reader_board.empty()) wire_player_controls(walk_table,walk_row);
     wire_antenna_transmitter();
@@ -9326,7 +9267,7 @@ std::optional<double> MapMachine::joystick_position(std::string_view action) con
 
 bool MapMachine::submit_ai_walk(const WalkCommand& command) {
     const bool resident=has_ai_receivers() && !ai_receivers_swapped;
-    if (!ai_walk_sequence || !walk_world || (!resident && player_frozen())) return false;
+    if (!ai_walk_installed || !walk_world || (!resident && player_frozen())) return false;
     if (command.operation!=WalkOperation::look && command.operation!=WalkOperation::walk
         && command.operation!=WalkOperation::stop) return false;
     if (!std::ranges::all_of(command.parameters,[](double value) { return std::isfinite(value); })) return false;
@@ -9367,25 +9308,7 @@ bool MapMachine::boot_game_io() {
     // Nested in the house, so the house tick runs it.
     game_io_graph = add_canvas(house_canvas ? house_canvas : root.get(),"Game events",empty_canvas);
     return game_io_graph && wire_signal_pair(game_io_graph,controller_input,event_dispatch,
-                                            game_io_part,"Game events",[this](GamePacket& packet) {
-        auto* payload=packet.data()+signal_header_bytes;
-        switch (static_cast<SignalKind>(packet[0])) {
-        case SignalKind::pose: {
-            ViewPose pose;
-            std::memcpy(&pose,payload,sizeof(pose));
-            event_view=pose;
-            break;
-        }
-        case SignalKind::popup: {
-            GamePopupOffers offered{};
-            std::memcpy(&offered,payload,sizeof(offered));
-            const auto selected=static_cast<GamePopupOffers>(preferred_popup(offered));
-            std::memcpy(payload,&selected,sizeof(selected));
-            break;
-        }
-        default: break;
-        }
-    });
+                                            game_io_part,"Game events",studio::machines::SignalRelay::dispatch);
 }
 
 bool MapMachine::route_game_event(void* event,std::size_t size) {
@@ -9404,8 +9327,8 @@ void MapMachine::update_event_view() {
     if (game_io_part.empty() || !walk_world) return;
     ViewPose current{walk_world->eye(),walk_world->heading()};
     if (event_view==current) return;
-    if (!(game_io_graph || boot_game_io()) || !post_signal(game_io_graph,&current,sizeof(current),SignalKind::pose))
-        event_view.reset();
+    if ((game_io_graph || boot_game_io()) && post_signal(game_io_graph,&current,sizeof(current),SignalKind::pose))
+        event_view=current;
 }
 
 bool MapMachine::pond_fill_contact(bool closed) {
@@ -9430,6 +9353,7 @@ bool MapMachine::post_walk(const WalkCommand& command, std::function<void(int)> 
 
 void MapMachine::receive_walk() {
     receive_map_state();
+    receive_terrain();
     receive_walk_state();
     WalkCollideTool::WalkReceipt receipt{};
     std::size_t used{};
@@ -9547,6 +9471,7 @@ void MapMachine::receive_walk_state() {
         view->geometry_override_revision=std::uint64_t(v[w::override_revision]);
         view->minimum[1]=v[w::minimum_y];
         view->vane_heading=v[w::vane_heading];
+        walk_ai_sequence=int64_t(v[w::ai_sequence]);
         const double* at=v.data()+w::header;
         std::vector<char> moved(view->poses.size());
         for (std::size_t i=0;i<view->poses.size();++i,at+=16) {

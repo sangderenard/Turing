@@ -172,7 +172,7 @@ public:
     std::optional<int> walk(const WalkCommand& command,bool route_receiver=true,std::function<void(int)> then={});
     bool has_ai_walk() const { return !walk_ai_board.empty(); }
     bool has_ai_receivers() const { return !walk_ai_receiver_board.empty(); }
-    void set_ai_receivers_swapped(bool swapped) { ai_receivers_swapped=swapped; }
+    void set_ai_receivers_swapped(bool swapped) { ai_receivers_swapped=swapped; publish_ai_swap(); }
     bool submit_ai_walk(const WalkCommand& command);
     const std::optional<ViewPose>& event_view_pose() const { return event_view; }
     std::shared_ptr<WalkWorld> release_walk();
@@ -984,7 +984,12 @@ private:
     std::array<double,2> player_gate_sent{-1.,-1.};
     void wire_player_controls(int walk_table, int walk_row);
     void receive_player();
-    std::int64_t* ai_walk_sequence{};
+    std::int64_t walk_ai_sequence{};
+    bool ai_walk_installed{}, ai_swap_wired{};
+    void publish_ai_swap() {
+        const std::uint8_t swapped=ai_receivers_swapped;
+        if (ai_swap_wired) nodus_headless_canvas_port_publish(canvas,"ai_receivers_swapped",&swapped,1);
+    }
     bool ai_walk_registered{}, ai_receiver_registered{}, ai_receivers_swapped{};
     struct AvatarLink {
         struct Order { std::int64_t id{}; std::string from; int op{}; double seconds{}; std::array<double,4> p{}; };
@@ -1037,6 +1042,7 @@ private:
     std::vector<const char*> terrain_tools;
     NodusHeadlessGraph* terrain_canvas{};
     void boot_terrain_fibers(NodusHeadlessGraph* house);
+    void receive_terrain();
     NodusHeadlessGraph* pond_wire{};   // nested in the house
     int64_t pond_contact{};
     std::string pond_clock_terminal{"Pond valve sequencer"}, pond_clock_source;
