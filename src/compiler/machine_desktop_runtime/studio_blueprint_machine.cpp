@@ -675,8 +675,7 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
     if (tx < 0 || rx < 0) throw std::runtime_error("Cannot wire Blueprint ports");
     nodus_headless_row_canvas(house, source.holder, source.row);
     nodus_headless_row_canvas(house, sink.holder, sink.row);
-    // The Blueprint fiber straight from the publisher to the Walk / Collide LC receiver.
-    direct_wire(canvas_, table_, port(tx), sink.canvas, receiver, port(rx), signal_fifo(), "Blueprint fiber");
+    // The Blueprint fiber from the publisher to the Walk / Collide LC receiver is the house's cable (map_cable).
     // The panel's presses in and its status out; the fiber's deliveries out to Walk / Collide's view.
     sink_ = sink.canvas;
     const auto boundary = [](NodusHeadlessGraph* g) { return nodus_headless_canvas_root_module(g); };
@@ -715,14 +714,10 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
                 throw std::runtime_error("Cannot mount the projector's video buffer board");
             video_buffer_edge_ = join(buffer.canvas,root_port,frame_in,root_port,frame_out,buffer_slots);
             video_buffer_ = buffer.canvas;
-            // The DVI-D cable straight into the projector's video buffer.
-            direct_wire(canvas_, table_, port(video_tx), video.canvas, buffer.holder, port(buffer.row), signal_fifo(),
-                        "Blueprint DVI-D");
+            // The DVI-D cable into the projector's video buffer is the house's cable (map_cable).
             join(video.canvas,buffer.holder,port(buffer.row,1),projector,port(video_rx));
-        } else {
-            direct_wire(canvas_, table_, port(video_tx), video.canvas, projector, port(video_rx), signal_fifo(),
-                        "Blueprint DVI-D");
         }
+        // Without a buffer, the DVI-D cable runs straight into the projector's input: the house's cable too.
     }
     // Boot only wires. The map, the geometry and the slide cross the fiber on
     // the house's ordinary frame ticks; delivered() says when they have all arrived.

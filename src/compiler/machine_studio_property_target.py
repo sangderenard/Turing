@@ -464,6 +464,11 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                     or not tv["to"].startswith(tv["board"].rsplit("/", 1)[0]+"/")):
                 raise ValueError("Lab TV DVI must run from the Video Mixer to the placed TV")
             add("map_video_lab_tv", quoted(tv["board"]), quoted(plugs[tv["jacket"]]))
+            # The TV's frames (a VideoFrame, 24 bytes: a frame the Phong board drew) to the Phong board's screen 2.
+            phong = [placement for placement, machine in rack.get("boards", {}).items()
+                     if machine["name"] == "phong-renderer"]
+            if phong:
+                _cable(add, quoted, tv["board"], "tv_frame", phong[0], "screen 2", "bytes 24 slots 2 keep 2 medium ribbon")
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
         if slime_video:
@@ -1416,6 +1421,9 @@ void main() {""")
                 not link["to"].startswith(data["map_machine"]["board"].rsplit("/", 1)[0] + "/")):
                 raise ValueError("Blueprint fiber must connect the actual Blueprint and Walk / Collide machines")
             add("map_blueprint", quoted(blueprint["board"]), quoted(data["living_map"]["identity"]))
+            # The Blueprint fiber, from the publisher to Walk / Collide's LC receiver (the shell's board of that name).
+            _cable(add, quoted, blueprint["board"], "fiber", "Walk / Collide LC receiver", "fiber",
+                   "bytes 8 slots 4 type abstract-tensor dtype 16 medium fiber")
             interior = [chip for card in blueprint["circuit"]["boards"] for chip in card["chips"]
                         if chip["name"] == "interior_design"]
             if interior:
@@ -1434,6 +1442,12 @@ void main() {""")
                     not projector["to"].startswith(projector["board"].removesuffix(".input") + ".dvi.")):
                     raise ValueError("DVI-D must connect the Blueprint board to the placed ceiling projector")
                 add("map_blueprint_video", quoted(projector["board"]))
+                # The projector's frames (a VideoFrame, 24 bytes) to the Phong board's screen 1.
+                phong = [placement for placement, machine in data.get("compute_rack", {}).get("boards", {}).items()
+                         if machine["name"] == "phong-renderer"]
+                if phong and data.get("compute_rack", {}).get("video_matrix"):
+                    _cable(add, quoted, projector["board"].rsplit("/", 1)[0], "live_frame", phong[0], "screen 1",
+                           "bytes 24 slots 2 keep 2 medium fiber")
                 if buffer := projector.get("buffer"):
                     board, = buffer["circuit"]["boards"]
                     chip, = board["chips"]
@@ -1443,6 +1457,12 @@ void main() {""")
                             or settings["slots"] < 1 or settings["keep"] != 0):
                         raise ValueError("The projector's DVI tensor stream needs a placed lossless buffer board")
                     add("map_blueprint_video_buffer", quoted(buffer["board"]), settings["slots"])
+                # The DVI-D cable from the Blueprint board into the projector's buffer, or its input when it has none.
+                dvi = "bytes 8 slots 4 type abstract-tensor dtype 16 medium dvi"
+                if buffer:
+                    _cable(add, quoted, blueprint["board"], "frame", buffer["board"], "frame_in", dvi)
+                else:
+                    _cable(add, quoted, blueprint["board"], "frame", projector["board"], "frame", dvi)
         if (walking := data.get("walk_machine")) and not standalone_walk:
             card, = walking["circuit"]["boards"]
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")

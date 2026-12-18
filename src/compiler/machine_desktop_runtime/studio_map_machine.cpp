@@ -7561,14 +7561,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             add_canvas(compute_endpoint.canvas,lab_tv_board_,empty_canvas,&tv);
             video_matrix_->attach_tv(compute_endpoint.canvas,matrix_endpoint.holder,matrix_endpoint.row,
                                      tv.canvas,tv.holder,tv.row);
-            // The Lab TV's frames on a wire to the Phong board's Lab TV input.
-            if (const auto* phong = compute ? compute->phong() : nullptr) {
-                if (phong->canvas != compute_endpoint.canvas || phong->work_row < 0 ||
-                    !nodus_headless_row_canvas(compute_endpoint.canvas,tv.holder,tv.row))
-                    throw std::runtime_error("Cannot wire the Lab TV to the Phong board");
-                slime_wire(compute_endpoint.canvas,{tv.holder,board_port(tv.row,video_matrix_->tv_output_contact()),
-                    phong->table,board_port(phong->work_row,6+MapMachine::lab_tv_screen)},sizeof(VideoFrame),true,2);
-            }
+            // The Lab TV's frames reach the Phong board's screen input on the house's cable (map_cable).
         }
         boot_slime(house,compute_endpoint,matrix_endpoint,folder);
     }
@@ -7631,17 +7624,9 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             boot_room_timing(house,walk_endpoint,folder);
             boot_desk_timing(house,producer);
         }
-        if (video_matrix_ && video.canvas) {
-            const auto projector_out =
-                BlueprintMachine::wire_live_projector(house,compute_endpoint,matrix_endpoint,video,*video_matrix_);
-            // The projector's frames on a wire across the house to the Phong board's projector input.
-            const auto* phong = compute ? compute->phong() : nullptr;
-            if (phong && (phong->canvas != compute_endpoint.canvas || phong->work_row < 0))
-                throw std::runtime_error("Cannot wire the projector to the Phong board");
-            if (phong) direct_wire(house,video.holder,board_port(video.row,projector_out),compute_endpoint.canvas,
-                phong->table,board_port(phong->work_row,6+MapMachine::projector_screen),
-                {int32_t(sizeof(VideoFrame)),2,2,-1,2,0,0},"projector_screen");
-        }
+        // The projector's frames reach the Phong board's screen input on the house's cable (map_cable).
+        if (video_matrix_ && video.canvas)
+            BlueprintMachine::wire_live_projector(house,compute_endpoint,matrix_endpoint,video,*video_matrix_);
         if (!filter_board.empty()) {
             BlueprintMachine::Endpoint camera, filter;
             add_canvas(house, camera_board.substr(0, camera_board.rfind('/')), empty_canvas, &camera);
