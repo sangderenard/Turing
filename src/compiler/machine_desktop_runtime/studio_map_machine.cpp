@@ -14,6 +14,7 @@
 #include "machines/board_controls.h"
 #include "machines/generator_link.h"
 #include "machines/field_mail.h"
+#include "machines/hdr_board.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -2227,264 +2228,96 @@ constexpr char hdr_schema[] = "nodus.table-class.v1\nclass ExposureNormalizer\n"
 constexpr int monitor_width = HdrMonitorFrame::width, monitor_height = HdrMonitorFrame::height;
 constexpr int monitor_samples = monitor_width*monitor_height*3;
 
+// The shell's view of the exposure rack's HDR boards: what their wires last carried. The boards own their state
+// (machines/hdr_board).
 struct HdrCircuit {
     NodusHeadlessGraph* canvas{};
     std::array<int,3> tables{-1,-1,-1}, rows{-1,-1,-1};
     std::array<bool,3> registered{};
     std::array<HdrMonitorFrame,2> frames;
-    std::array<uint64_t,2> pending{};
     std::array<bool,2> wired{};
-    std::vector<float> preview;
     std::optional<HdrOutput> result;
-    std::exception_ptr failure;
-    bool full_output{};
-    bool adjust{};
+    studio::machines::HdrState state{};
     std::function<std::unique_ptr<StudioStillJob>()> still_source;
     std::unique_ptr<StudioStillJob> still;
     std::array<bool,2> still_registered{};
     std::array<uint64_t,2> still_revisions{};
-    uint64_t still_order{};
-    bool still_normalizing{}, still_normalized{}, still_error{};
+    bool still_previewed{}, still_normalized{};
+    std::optional<HdrOutput> still_output;
 
     ~HdrCircuit() {
-        for (auto handle : pending) if (handle) nodus_tensor_destroy(handle);
         for (int i = 0; i < 3; ++i)
             if (registered[i]) tool_registry_global().unregister_tool(hdr_tools[i]);
-        if (still_order) nodus_tensor_destroy(still_order);
         for (int i=0; i<2; ++i)
             if (still_registered[i]) tool_registry_global().unregister_tool(still_ports[i]);
     }
-    void* field(const char* name, uint64_t count, std::string_view storage) const {
-        uint64_t actual{};
-        const char* type{};
-        auto* ptr = nodus_headless_module_object_field(canvas,tables[0],name,&actual,&type);
-        if (!ptr || actual != count || !type || type != storage)
-            throw std::runtime_error("Invalid HDR board field " + std::string(name));
-        return ptr;
-    }
-    double& scalar(const char* name) const { return *static_cast<double*>(field(name,1,"float64")); }
-    int64_t& manual() const { return *static_cast<int64_t*>(field("manual",1,"int64")); }
-    int64_t& capture() const { return *static_cast<int64_t*>(field("capture",1,"int64")); }
-    double normalization() const {
-        return std::exp2(scalar("camera_ev")+scalar("trim_ev"))/(manual() ? 1. : std::max(1.,scalar("peak")));
-    }
-    void publish_preview(int layer, double scale) {
-        if (pending[layer]) nodus_tensor_destroy(std::exchange(pending[layer],0));
-        std::vector<uint8_t> pixels(monitor_samples);
-        std::transform(preview.begin(),preview.end(),pixels.begin(),[layer,scale](float sample) {
-            return layer ? studio_hdr_display_sample(sample,scale) : encode_display(std::clamp(sample,0.f,1.f));
-        });
-        const uint64_t shape[]{monitor_height,monitor_width,3};
-        pending[layer] = nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
-        if (!pending[layer] || nodus_tensor_write(pending[layer],0,pixels.data(),pixels.size()) != pixels.size())
-            throw std::runtime_error("Cannot prepare HDR monitor frame");
-    }
-    void receive_image(uint64_t input) {
-        NodusTensorDesc desc{};
-        if (nodus_tensor_describe(input,&desc) != NODUS_OK || desc.dtype != NODUS_DTYPE_F32 ||
-            desc.rank != 3 || desc.shape[2] != 3 || !desc.shape[0] || !desc.shape[1] ||
-            desc.shape[0] > 16384 || desc.shape[1] > 16384 || desc.shape[0]*desc.shape[1] > 100'000'000)
-            throw std::runtime_error("Invalid scene-linear RGB tensor at HDR input");
-        const int height = int(desc.shape[0]), width = int(desc.shape[1]);
-        const auto [thumb_width,thumb_height,left,top] = HdrMonitorFrame::fit(width,height);
-        preview.assign(monitor_samples,0.f);
-        std::vector<float> row(std::size_t(width)*3);
-        const auto row_bytes = row.size()*sizeof(float);
-        const auto read_row = [&](int y) {
-            if (nodus_tensor_read(input,std::size_t(y)*row_bytes,row.data(),row_bytes) != row_bytes)
-                throw std::runtime_error("Cannot read HDR input scanline");
-        };
-        auto& peak = scalar("peak");
-        if (peak < 0.) {
-            peak = 0.;
-            for (int y = 0; y < height; ++y) {
-                read_row(y);
-                peak = std::max(peak,double(*std::max_element(row.begin(),row.end())));
+    // Drains the boards' wires to the shell: monitor screens, the tone map's answers, its state and the still's
+    // progress; a still's preview goes to the board once its renderer has one.
+    void receive() {
+        size_t bytes{};
+        for (int layer=0; layer<2; ++layer) {
+            const auto name="hdr_screen_"+std::to_string(layer);
+            for (uint64_t handle{}; nodus_headless_canvas_port_consume(canvas,name.c_str(),&handle,sizeof(handle),&bytes);) {
+                if (bytes!=sizeof(handle) || !handle) continue;
+                auto& frame=frames[layer];
+                frame.pixels.resize(monitor_samples);
+                if (nodus_tensor_read(handle,0,frame.pixels.data(),frame.pixels.size())==frame.pixels.size()) ++frame.revision;
+                nodus_tensor_destroy(handle);
             }
         }
-        const double scale = normalization();
-        if (full_output) result = HdrOutput{peak,scale};
-        int preview_y = 0;
-        for (int y = 0; y < height; ++y) {
-            const auto next_preview_row = [&] { return (2*preview_y+1)*height/(2*thumb_height); };
-            if (next_preview_row() != y) continue;
-            read_row(y);
-            while (preview_y < thumb_height && next_preview_row() == y) {
-                for (int x = 0; x < thumb_width; ++x) {
-                    const auto source = 3*((2*x+1)*width/(2*thumb_width));
-                    const auto target = 3*((top+preview_y)*monitor_width+left+x);
-                    std::copy_n(row.data()+source,3,preview.data()+target);
-                }
-                ++preview_y;
+        for (studio::machines::HdrResult r{}; nodus_headless_canvas_port_consume(canvas,"hdr_result",&r,sizeof(r),&bytes);)
+            if (bytes==sizeof(r)) result=HdrOutput{r.peak,r.scale};
+        for (studio::machines::HdrState st{}; nodus_headless_canvas_port_consume(canvas,"hdr_state",&st,sizeof(st),&bytes);)
+            if (bytes==sizeof(st)) state=st;
+        for (studio::machines::HdrStillEvent e{}; nodus_headless_canvas_port_consume(canvas,"hdr_still_events",&e,sizeof(e),&bytes);) {
+            if (bytes!=sizeof(e)) continue;
+            if (e.kind==studio::machines::HdrStillEvent::normalized) {
+                still_output=HdrOutput{e.peak,e.scale};
+                still_revisions={frames[0].revision,frames[1].revision};
+            } else {
+                if (still) still->complete(e.ok && still_normalized);
+                still.reset();
+                still_output.reset();
             }
-        }
-        scalar("scale") = scale;
-        publish_preview(0,scale);
-        publish_preview(1,scale);
-        adjust = false;
-    }
-
-    void capture_tick(const ToolRowPortAccess& port) {
-        if (!still_source) return;
-        uint64_t token{};
-        std::size_t bytes{};
-        if (port.consume(port.host,4,&token,sizeof(token),&bytes)) {
-            NodusTensorDesc desc{};
-            std::array<char,StudioStillJob::success.size()> tail{};
-            const bool okay = token && nodus_tensor_describe(token,&desc) == NODUS_OK &&
-                desc.total_bytes >= tail.size() &&
-                nodus_tensor_read(token,desc.total_bytes-tail.size(),tail.data(),tail.size()) == tail.size() &&
-                std::string_view(tail.data(),tail.size()) == StudioStillJob::success;
-            if (token) nodus_tensor_destroy(token);
-            const bool delivered = okay && still_normalized;
-            if (still) still->complete(delivered);
-            still.reset();
-            capture() = delivered ? 2 : -1;
-        }
-        if (port.consume(port.host,5,&token,sizeof(token),&bytes) && !still) {
-            still = still_source();
-            if (!still) return;
-            still_order = tensor(NODUS_DTYPE_U8,still->request());
-            still_normalizing = still_normalized = still_error = false;
-            capture() = 1;
         }
         if (!still) return;
-        if (still_order && port.can_publish(port.host,3,1) &&
-            port.publish(port.host,3,&still_order,sizeof(still_order))) still_order = 0;
-        if (still_error || still_normalized) return;
-        try {
-            if (!still_normalizing) {
-                const auto input = still->preview();
-                if (!input) return;
-                const uint64_t shape[]{monitor_height,monitor_width,3};
-                const auto handle = nodus_tensor_create(NODUS_DTYPE_F32,3,shape);
-                struct Image { uint64_t id; ~Image() { if (id) nodus_tensor_destroy(id); } } image{handle};
-                const auto size = input->pixels.size()*sizeof(float);
-                if (!handle || nodus_tensor_write(handle,0,input->pixels.data(),size) != size)
-                    throw std::runtime_error("Cannot receive still preview on the HDR board");
-                scalar("camera_ev") = input->exposure;
-                scalar("peak") = input->peak;
-                still_revisions = {frames[0].revision,frames[1].revision};
-                receive_image(handle);
-                still_normalizing = true;
-            } else if (frames[0].revision > still_revisions[0] && frames[1].revision > still_revisions[1]) {
-                still->normalized({scalar("peak"),scalar("scale")},frames[0].revision,frames[1].revision);
-                still_normalized = true;
-            }
-        } catch (const std::exception& error) {
-            std::fprintf(stderr,"HDR machine capture: %s\n",error.what());
-            still_error = true;
+        if (still_output && !still_normalized && frames[0].revision>still_revisions[0] && frames[1].revision>still_revisions[1]) {
+            // shown on both monitors: the next screen frames after the board's answer carry the still
+            still->normalized(*still_output,frames[0].revision,frames[1].revision);
+            still_normalized=true;
         }
+        if (!still_previewed) if (const auto input=still->preview()) {
+            const uint64_t shape[]{monitor_height,monitor_width,3};
+            const auto handle=nodus_tensor_create(NODUS_DTYPE_F32,3,shape);
+            const auto size=input->pixels.size()*sizeof(float);
+            const studio::machines::HdrStillPreview preview{handle,input->peak,input->exposure};
+            if (handle && nodus_tensor_write(handle,0,input->pixels.data(),size)==size &&
+                nodus_headless_canvas_port_publish(canvas,"hdr_still_preview",&preview,sizeof(preview)))
+                still_previewed=true;
+            else if (handle) nodus_tensor_destroy(handle);
+        }
+    }
+    bool capture() {
+        if (!still_source || still) return false;
+        still=still_source();
+        if (!still) return false;
+        still_previewed=still_normalized=false;
+        still_output.reset();
+        auto order=tensor(NODUS_DTYPE_U8,still->request());
+        if (nodus_headless_canvas_port_publish(canvas,"hdr_capture",&order,sizeof(order))) return true;
+        nodus_tensor_destroy(order);
+        still.reset();
+        return false;
+    }
+    bool control(int32_t action,int32_t steps) {
+        const studio::machines::HdrControl c{action,steps};
+        return nodus_headless_canvas_port_publish(canvas,"hdr_controls",&c,sizeof(c))!=0;
+    }
+    void rethrow() const {
+        if (state.failed) throw std::runtime_error("HDR machine: "+std::string(state.message.data()));
     }
 };
 
-class StillExecPort final : public ITool {
-public:
-    explicit StillExecPort(int port) : port_(port) {}
-    ~StillExecPort() override { shutdown(); }
-    const char* id_cstr() const noexcept override { return still_ports[port_]; }
-    const char* name_cstr() const noexcept override { return id_cstr(); }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override { if (pending_) nodus_tensor_destroy(std::exchange(pending_,0)); }
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 1; }
-    ToolRowPort row_port(int32_t) const override {
-        return {port_ ? ToolPortKind::Return : ToolPortKind::Argument,float(port_),.5f,
-                port_ ? "receipt" : "order",8};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports || !context.stack.raw) return;
-        const auto& cable = *context.row_ports;
-        if (!port_) {
-            shutdown();
-            std::size_t bytes{};
-            if (cable.consume(cable.host,0,&pending_,sizeof(pending_),&bytes))
-                context.succeeded = bytes == sizeof(pending_) &&
-                    raw_stack_push_abstract_tensor(*context.stack.raw,{pending_});
-        } else {
-            if (!pending_) {
-                nodus::tensors::AbstractTensorHandle handle{};
-                if (raw_stack_pop_abstract_tensor(*context.stack.raw,handle)) pending_ = handle.id;
-            }
-            if (pending_ && cable.can_publish(cable.host,0,1) &&
-                cable.publish(cable.host,0,&pending_,sizeof(pending_))) pending_ = 0;
-        }
-    }
-private:
-    int port_;
-    uint64_t pending_{};
-};
-
-class HdrChip final : public ITool {
-public:
-    HdrChip(HdrCircuit& board, int chip) : board_(board), chip_(chip) {}
-    const char* id_cstr() const noexcept override { return hdr_tools[chip_]; }
-    const char* name_cstr() const noexcept override { return id_cstr(); }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return chip_ ? 1 : board_.still_source ? 6 : 3; }
-    ToolRowPort row_port(int32_t i) const override {
-        if (!i) return {ToolPortKind::Argument,0.f,.5f,chip_ ? "image" : "linear",8};
-        if (i == 3) return {ToolPortKind::Return,1.f,.9f,"still order",8};
-        if (i >= 4) return {ToolPortKind::Argument,0.f,i == 4 ? .25f : .75f,
-                            i == 4 ? "still receipt" : "capture",8};
-        return {ToolPortKind::Return,1.f,i == 1 ? .25f : .75f,i == 1 ? "accumulator" : "hdr",8};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports || board_.failure) return;
-        const auto& port = *context.row_ports;
-        struct Input {
-            uint64_t handle{};
-            ~Input() { if (handle) nodus_tensor_destroy(handle); }
-        } input;
-        try {
-            std::size_t bytes{};
-            if (port.consume(port.host,0,&input.handle,sizeof(input.handle),&bytes)) {
-                if (bytes != sizeof(input.handle) || !input.handle)
-                    throw std::runtime_error("Invalid HDR optical frame handle");
-                if (!chip_) board_.receive_image(input.handle);
-                else {
-                    NodusTensorDesc desc{};
-                    if (nodus_tensor_describe(input.handle,&desc) != NODUS_OK || desc.dtype != NODUS_DTYPE_U8 ||
-                        desc.rank != 3 || desc.shape[0] != monitor_height || desc.shape[1] != monitor_width ||
-                        desc.shape[2] != 3)
-                        throw std::runtime_error("HDR monitor received an invalid RGB frame");
-                    auto& frame = board_.frames[chip_-1];
-                    frame.pixels.resize(monitor_samples);
-                    if (nodus_tensor_read(input.handle,0,frame.pixels.data(),frame.pixels.size()) != frame.pixels.size())
-                        throw std::runtime_error("Cannot read HDR monitor input");
-                    ++frame.revision;
-                }
-            }
-            if (chip_) return;
-            try { board_.capture_tick(port); }
-            catch (const std::exception& error) {
-                std::fprintf(stderr,"HDR machine capture: %s\n",error.what());
-                board_.still.reset();
-                board_.capture() = -1;
-            }
-            if (std::exchange(board_.adjust,false) && !board_.preview.empty()) {
-                const auto scale = board_.normalization();
-                board_.scalar("scale") = scale;
-                board_.publish_preview(1,scale);
-            }
-            for (int layer = 0; layer < 2; ++layer) {
-                auto& pending = board_.pending[layer];
-                if (pending && port.can_publish(port.host,layer+1,1) &&
-                    port.publish(port.host,layer+1,&pending,sizeof(pending))) pending = 0;
-            }
-        } catch (...) {
-            board_.failure = std::current_exception();
-            context.succeeded = false;
-        }
-    }
-private:
-    HdrCircuit& board_;
-    int chip_;
-};
 } // namespace
 
 class ComputeRack {
@@ -2858,15 +2691,33 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             if (!chip && !nodus_headless_set_module_class(canvas,table,hdr_schema))
                 throw std::runtime_error("Cannot install HDR Normalizer class");
             hdr.registered[chip] = registry.register_tool({hdr_tools[chip],hdr_tools[chip],ToolCaps::None,{},
-                [&hdr,chip] { return ToolRegistry::Factory::result_type(
-                    new HdrChip(hdr,chip),[](ITool* instance) { delete instance; }); }});
+                [chip] { return ToolRegistry::Factory::result_type(
+                    chip ? studio::machines::make_hdr_monitor(hdr_tools[chip])
+                         : studio::machines::make_hdr_normalizer(hdr_tools[chip]),[](ITool* instance) { delete instance; }); }});
             hdr.rows[chip] = nodus_headless_bind_plugin_tool(canvas,table,hdr_tools[chip]);
             if (!hdr.registered[chip] || hdr.rows[chip] < 0)
                 throw std::runtime_error("Cannot bind exposure rack firmware");
             if (!chip) {
                 const auto input = nodus_headless_declare_canvas_port(canvas,"hdr_linear",1,1);
                 if (input < 0) throw std::runtime_error("Cannot expose HDR scene-linear input");
-                compute_wire(canvas,nodus_headless_canvas_root_module(canvas),input,table,board_port(hdr.rows[chip]),2);
+                const auto root = nodus_headless_canvas_root_module(canvas);
+                compute_wire(canvas,root,input,table,board_port(hdr.rows[chip]),2);
+                // The shell's ports: the camera's measure and the hands in; the answers, state and still progress out.
+                const auto shell_port=[&](const char* name,bool in,int pin,int32_t bytes,int slots,bool latest) {
+                    const auto contact=nodus_headless_declare_canvas_port(canvas,name,in?1:0,1);
+                    const GP_CanvasEdgeDesc ends=in ? GP_CanvasEdgeDesc{root,contact,table,board_port(hdr.rows[chip],pin)}
+                                                    : GP_CanvasEdgeDesc{table,board_port(hdr.rows[chip],pin),root,contact};
+                    const auto edge=contact<0?-1:nodus_headless_add_edge(canvas,&ends,0);
+                    const NodusHeadlessFifoConfig fifo{bytes,slots,latest?slots:0,-1,2,0,0};
+                    if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifo))
+                        throw std::runtime_error(std::string("Cannot wire the HDR board's ")+name);
+                };
+                shell_port("hdr_exposure",true,6,sizeof(studio::machines::HdrExposure),4,false);
+                shell_port("hdr_controls",true,7,sizeof(studio::machines::HdrControl),16,false);
+                shell_port("hdr_result",false,8,sizeof(studio::machines::HdrResult),1,true);
+                shell_port("hdr_state",false,9,sizeof(studio::machines::HdrState),1,true);
+                shell_port("hdr_still_preview",true,10,sizeof(studio::machines::HdrStillPreview),2,false);
+                shell_port("hdr_still_events",false,11,sizeof(studio::machines::HdrStillEvent),8,false);
                 if (hdr.still_source) {
                     const int process = add_table(canvas,board+" > Still capture");
                     if (process < 0 || !nodus_headless_set_module_stack_contract(canvas,process,2))
@@ -2874,7 +2725,7 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                     for (int index=0; index<2; ++index) {
                         hdr.still_registered[index] = registry.register_tool({still_ports[index],still_ports[index],ToolCaps::None,{},
                             [index] { return ToolRegistry::Factory::result_type(
-                                new StillExecPort(index),[](ITool* tool) { delete tool; }); }});
+                                studio::machines::make_still_contact(still_ports[index],index),[](ITool* tool) { delete tool; }); }});
                         if (!hdr.still_registered[index]) throw std::runtime_error("Cannot register the still table FIFO contacts");
                     }
                     const int order = nodus_headless_bind_plugin_tool(canvas,process,still_ports[0]);
@@ -3118,6 +2969,15 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             if (layer < 0 || hdr.wired[layer] || hdr.tables[layer+1] != to || link.input != "image")
                 throw std::runtime_error("Invalid exposure rack monitor fiber");
             wire(board_port(hdr.rows[0],layer+1),board_port(hdr.rows[layer+1]));
+            // The monitor's screen: its frame goes out to the shell, which lights the screen in the house.
+            const auto name="hdr_screen_"+std::to_string(layer);
+            const auto root=nodus_headless_canvas_root_module(canvas);
+            const auto contact=nodus_headless_declare_canvas_port(canvas,name.c_str(),0,1);
+            const GP_CanvasEdgeDesc ends{to,board_port(hdr.rows[layer+1],1),root,contact};
+            const auto edge=contact<0?-1:nodus_headless_add_edge(canvas,&ends,0);
+            const NodusHeadlessFifoConfig fifo{8,2,0,-1,2,0,0};
+            if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifo))
+                throw std::runtime_error("Cannot wire an HDR monitor's screen");
             hdr.wired[layer] = true;
             continue;
         }
@@ -3213,6 +3073,9 @@ HdrOutput ComputeRack::hdr_frame(NodusHeadlessGraph* root, const std::vector<flo
                                 int width, int height, double ev, std::optional<float> peak) {
     auto& hdr = *hdr_board;
     if (samples.size() != std::size_t(width)*height*3) throw std::runtime_error("Incomplete scene-linear image");
+    // The camera's measure goes ahead of its image on the board's exposure wire.
+    const studio::machines::HdrExposure exposure{ev,peak ? double(*peak) : -1.};
+    nodus_headless_canvas_port_publish(canvas,"hdr_exposure",&exposure,sizeof(exposure));
     const uint64_t shape[]{uint64_t(height),uint64_t(width),3};
     auto handle = nodus_tensor_create(NODUS_DTYPE_F32,3,shape);
     const auto bytes = samples.size()*sizeof(float);
@@ -3221,15 +3084,10 @@ HdrOutput ComputeRack::hdr_frame(NodusHeadlessGraph* root, const std::vector<flo
         if (handle) nodus_tensor_destroy(handle);
         throw std::runtime_error("Cannot send the Camera image to HDR");
     }
-    hdr.scalar("camera_ev") = ev;
-    hdr.scalar("peak") = peak.value_or(-1.f);
     // The board answers in a house tick; the tone map uses its latest answer, as an eye adapts.
-    hdr.full_output = true;
-    if (hdr.failure) std::rethrow_exception(hdr.failure);
-    if (hdr.result) {
-        hdr_latest = *std::exchange(hdr.result,std::nullopt);
-        hdr.full_output = false;
-    }
+    hdr.receive();
+    hdr.rethrow();
+    if (hdr.result) hdr_latest = *std::exchange(hdr.result,std::nullopt);
     if (hdr_latest) return *hdr_latest;
     const double measured = std::max<double>(peak.value_or(1.f),1e-6);
     return {measured,std::exp2(ev)/std::max(measured,1.)};
@@ -11178,17 +11036,11 @@ const HdrMonitorFrame* MapMachine::hdr_monitor(int layer) const {
 bool MapMachine::hdr_control(std::string_view action, int steps) {
     auto* hdr = compute ? compute->hdr() : nullptr;
     if (!hdr) return false;
-    if (action == "capture" && !steps) {
-        const uint64_t press = 1;
-        return hdr->still_source && nodus_headless_canvas_port_publish(hdr->canvas,"hdr_capture",&press,sizeof(press));
-    }
-    if (action == "manual" || action == "normalization") hdr->manual() = steps ? steps > 0 : !hdr->manual();
-    else if (action == "trim_ev" || action == "hdr_ev") {
-        auto& ev = hdr->scalar("trim_ev");
-        ev = std::clamp(ev+.25*(steps ? steps : 1),-6.,6.);
-    } else return false;
-    hdr->adjust = true;
-    return true;
+    if (action == "capture" && !steps) return hdr->capture();
+    if (action == "manual" || action == "normalization")
+        return hdr->control(studio::machines::HdrControl::manual,steps);
+    if (action == "trim_ev" || action == "hdr_ev") return hdr->control(studio::machines::HdrControl::trim,steps);
+    return false;
 }
 
 void MapMachine::install_still_source(std::function<std::unique_ptr<StudioStillJob>()> source) {
@@ -11197,14 +11049,14 @@ void MapMachine::install_still_source(std::function<std::unique_ptr<StudioStillJ
 
 int MapMachine::hdr_capture_status() const {
     const auto* hdr = compute ? compute->hdr() : nullptr;
-    return hdr && hdr->still_source ? static_cast<int>(hdr->capture()) : 0;
+    return hdr && hdr->still_source ? static_cast<int>(hdr->state.capture) : 0;
 }
 
 std::optional<double> MapMachine::hdr_position(std::string_view action) const {
     const auto* hdr = compute ? compute->hdr() : nullptr;
     if (!hdr) return std::nullopt;
-    if (action == "manual" || action == "normalization") return hdr->manual() ? 1. : 0.;
-    if (action == "trim_ev" || action == "hdr_ev") return .5 + hdr->scalar("trim_ev")/12.;
+    if (action == "manual" || action == "normalization") return hdr->state.manual ? 1. : 0.;
+    if (action == "trim_ev" || action == "hdr_ev") return .5 + hdr->state.trim_ev/12.;
     return std::nullopt;
 }
 
@@ -11241,8 +11093,10 @@ void MapMachine::frame(double dt) {
     receive_avatar();
     publish_sheet_motion();
     settle_programmer_target();
-    if (const auto* hdr = compute ? compute->hdr() : nullptr; hdr && hdr->failure)
-        std::rethrow_exception(hdr->failure);
+    if (auto* hdr = compute ? compute->hdr() : nullptr) {
+        hdr->receive();
+        hdr->rethrow();
+    }
 }
 
 bool MapMachine::light_control(std::string_view action, int steps) {
