@@ -8266,38 +8266,20 @@ constexpr char hal_frame_tool[]="nodus.studio.hal.frame";
 constexpr char hal_bus_tool[]="nodus.studio.hal.receiver";
 constexpr std::array hal_keys{"video","control","geometry","ethernet","fiber","clear","mode"};
 constexpr std::array hal_ports{"hal_video","hal_control","hal_geometry","hal_ethernet","hal_fiber"};
-class HalFrameTool final : public ITool {
-public:
-    using Run=std::function<void(ToolStackContext&)>;
-    HalFrameTool(bool receiver,Run run):receiver_(receiver),run_(std::move(run)) {}
-    const char* id_cstr() const noexcept override { return receiver_?hal_bus_tool:hal_frame_tool; }
-    const char* name_cstr() const noexcept override { return receiver_?"HAL NN input":"Frame multiplexer"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return receiver_?1:8; }
-    ToolRowPort row_port(int32_t pin) const override {
-        if (pin==7) return {ToolPortKind::Argument,7.f,.5f,"LED pins",sizeof(MapMachine::HalLampPins)};
-        const bool bus=receiver_ || pin==6;
-        return {pin==6?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,
-                bus?"DB25":pin?hal_ports[pin-1]:"Keys",uint32_t(bus?sizeof(MapMachine::HalPacket):
-                    pin?sizeof(MapMachine::HalSource):sizeof(int64_t))};
-    }
-    void execute_stack(ToolStackContext& ctx) override {
-        if (ctx.row_ports) { run_(ctx); ctx.succeeded=true; }
-    }
-private:
-    bool receiver_;
-    Run run_;
-};
 }
 
 void MapMachine::boot_hal(NodusHeadlessGraph* house) {
-    const auto mount=[&](bool receiver,const std::string& board,HalFrameTool::Run run) {
+    const auto mount=[&](bool receiver,const std::string& board) {
         const auto* id=receiver?hal_bus_tool:hal_frame_tool;
+        studio::machines::HalLampModes lamps;
+        lamps.fill(-1);
+        for (const auto& [key,encoding]:hal.led)
+            if (const auto at=std::ranges::find(hal_keys,key);at!=hal_keys.end())
+                lamps[std::size_t(at-hal_keys.begin())]=encoding=="hsl"?1:0;
+        const auto pins=hal.pins;
         if (!tool_registry_global().register_tool({id,receiver?"HAL NN receiver":"HAL source panel",ToolCaps::None,{},
-                [receiver,run] { return ToolRegistry::Factory::result_type(new HalFrameTool(receiver,run),
+                [id,receiver,lamps,pins] { return ToolRegistry::Factory::result_type(
+                    receiver?studio::machines::make_hal_receiver(id):studio::machines::make_hal_mux(id,lamps,pins),
                     [](ITool* tool){delete tool;}); }})) throw std::runtime_error("Cannot register HAL board");
         tone_tools.emplace_back(id);
         const int module=add_table(house,board);
@@ -8306,62 +8288,57 @@ void MapMachine::boot_hal(NodusHeadlessGraph* house) {
             throw std::runtime_error("Cannot mount "+board);
         return std::pair{module,row};
     };
-    const auto [sender,mux]=mount(false,hal.board,[this](ToolStackContext& ctx) {
-        const auto& ports=*ctx.row_ports;
-        std::size_t got{};
-        HalLampPins lamp{};
-        while (ports.consume(ports.host,7,&lamp,sizeof(lamp),&got)) {
-            if (!hal.powered || got!=sizeof(lamp) || lamp.key<0 || lamp.key>=int(hal.pins.size())) continue;
-            if (!std::ranges::all_of(lamp.values,[](double v){return std::isfinite(v);})) continue;
-            const auto mode=hal.led.find(hal_keys[lamp.key]);
-            if (mode==hal.led.end()) continue;
-            for (int i=0;i<3;++i) lamp.values[i]=std::clamp(lamp.values[i],0.,i==0 && mode->second=="hsl"?360.:1.);
-            hal.pins[lamp.key]=lamp.values;
-        }
-        int64_t key{};
-        while (ports.consume(ports.host,0,&key,sizeof(key),&got)) {
-            if (!hal.powered || got!=sizeof(key) || key<0 || key>6) continue;
-            if (key==6) hal.enabled=!hal.enabled && hal.connected;
-            else if (key==5) { hal.order.clear(); hal.latest={}; hal.enabled=false; }
-            else if (std::erase(hal.order,int(key))==0) hal.order.push_back(int(key));
-            ++hal.revision;
-            hal.received={};
-            hal.dirty=true;
-        }
-        for (int i=0;i<5;++i) {
-            HalSource frame{};
-            while (ports.consume(ports.host,1+i,&frame,sizeof(frame),&got)) {
-                if (got!=sizeof(frame) || !hal.powered || !frame.sequence ||
-                    !std::ranges::all_of(frame.values,[](double v){return std::isfinite(v);})) continue;
-                frame.channel=i;
-                hal.latest[i]=frame;
-                if (std::ranges::find(hal.order,i)!=hal.order.end()) hal.dirty=true;
-            }
-        }
-        if (!hal.dirty || !hal.connected || !hal.powered || hal.order.empty() ||
-            !ports.can_publish(ports.host,6,1)) return;
-        HalPacket packet{hal.revision};
-        for (const auto i:hal.order) {
-            if (!hal.latest[i].sequence) return;
-            packet.frames[packet.count++]=hal.latest[i];
-        }
-        if (ports.publish(ports.host,6,&packet,sizeof(packet))) hal.dirty=false;
-    });
+    const auto [sender,mux]=mount(false,hal.board);
     wire_control_input(house,sender,mux,7,"hal_led_pins",sizeof(HalLampPins));
     wire_control_input(house,sender,mux,0,"hal_keys",sizeof(int64_t));
     for (int i=0;i<5;++i) wire_control_input(house,sender,mux,1+i,hal_ports[i],sizeof(HalSource));
-    const auto [target,rx]=mount(true,resident_rack.resident_board+".nn_input",[this](ToolStackContext& ctx) {
-        const auto& ports=*ctx.row_ports;
-        HalPacket packet{};
-        std::size_t got{};
-        while (ports.consume(ports.host,0,&packet,sizeof(packet),&got))
-            if (hal.powered && hal.connected && got==sizeof(packet) && packet.revision==hal.revision)
-                hal.received=packet;
-    });
+    wire_control_input(house,sender,mux,8,"hal_supply",sizeof(studio::machines::HalSupply));
+    const auto [target,rx]=mount(true,resident_rack.resident_board+".nn_input");
+    wire_control_input(house,target,rx,1,"hal_rx_supply",sizeof(studio::machines::HalSupply));
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    for (const auto& [name,table_,pin,bytes]:{std::tuple{"hal_status",sender,board_port(mux,9),
+                                                         int32_t(sizeof(studio::machines::HalStatus))},
+                                             std::tuple{"hal_received",target,board_port(rx,2),int32_t(sizeof(HalPacket))}}) {
+        const auto port=nodus_headless_declare_canvas_port(house,name,0,1);
+        const GP_CanvasEdgeDesc wire{table_,pin,boundary,port};
+        const NodusHeadlessFifoConfig fifo{bytes,4,4,-1,2,0,0};
+        const auto edge=port<0?-1:nodus_headless_add_edge(house,&wire,0);
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error(std::string("Cannot wire the HAL panel's ")+name);
+    }
     auto& link=resident_rack.cables.at("hal_nn");
     link.contacts={sender,board_port(mux,6),target,board_port(rx)};
     link.bytes=sizeof(HalPacket);
     resident_wire(house,link.contacts,link.bytes);
+}
+
+// The panel's supply to its two boards, when it changes: the shell's bridge reads the racks' volts and the cable.
+void MapMachine::send_hal_supply() {
+    if (hal.board.empty() || !house_canvas) return;
+    const studio::machines::HalSupply supply{uint8_t(hal.powered),uint8_t(hal.connected),
+        uint8_t(hal.socket && installed_panel_boards()[*hal.socket])};
+    if (supply==hal.supply_sent) return;
+    if (nodus_headless_canvas_port_publish(house_canvas,"hal_supply",&supply,sizeof(supply)) &&
+        nodus_headless_canvas_port_publish(house_canvas,"hal_rx_supply",&supply,sizeof(supply)))
+        hal.supply_sent=supply;
+}
+
+void MapMachine::receive_hal_panel() {
+    if (hal.board.empty() || !house_canvas) return;
+    studio::machines::HalStatus status{};
+    std::size_t used{};
+    while (nodus_headless_canvas_port_consume(house_canvas,"hal_status",&status,sizeof(status),&used))
+        if (used==sizeof(status)) {
+            hal.revision=status.revision;
+            hal.enabled=status.enabled!=0;
+            hal.order.assign(status.order.begin(),status.order.begin()+std::clamp(status.count,0,5));
+            for (std::size_t i=0;i<5;++i) hal.latest[i].sequence=status.sequence[i];
+            hal.pins=status.pins;
+            if (status.sequence[2]) hal.geometry_posted=false;
+        }
+    HalPacket packet{};
+    while (nodus_headless_canvas_port_consume(house_canvas,"hal_received",&packet,sizeof(packet),&used))
+        if (used==sizeof(packet)) hal.received=packet;
 }
 
 bool MapMachine::hal_tensor(std::string_view source,uint64_t handle,std::string_view path) {
@@ -8522,14 +8499,16 @@ void MapMachine::feed_hal() {
         return !house_power_ || house_power_->rack_volts(board.substr(0,board.rfind('/'))).value_or(0.)>1.;
     };
     hal.powered=powered(hal.board) && powered(resident_rack.resident_board);
+    send_hal_supply();
+    receive_hal_panel();
     if (!hal.powered || !hal.connected || !installed_panel_boards()[*hal.socket]) {
-        if (hal.enabled) ++hal.revision;
-        hal.enabled=false;
         hal.received={};
-        if (!hal.powered) {hal.latest={};hal.order.clear();}
+        hal.geometry_posted=false;
         return;
     }
-    if (hal_active("geometry") && hal.geometry && hal.geometry->size()>=6 && !hal.latest[2].sequence) {
+    if (hal_active("geometry") && hal.geometry && hal.geometry->size()>=6 && !hal.latest[2].sequence &&
+        !hal.geometry_posted) {
+        hal.geometry_posted=true;
         HalSource geometry{};
         geometry.resource=hal.geometry_id;
         geometry.width=6;
@@ -8668,10 +8647,8 @@ void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, i
 void MapMachine::seat_resident_cable(std::string_view name, bool seated) {
     if (name=="hal_nn") {
         hal.connected=seated;
-        ++hal.revision;
         hal.received={};
-        hal.dirty=true;
-        if (!seated) hal.enabled=false;
+        send_hal_supply();
     }
     auto& cable = resident_rack.cables.find(name)->second;
     auto* graph = resident_rack.housing;
@@ -9353,6 +9330,7 @@ bool MapMachine::post_walk(const WalkCommand& command, std::function<void(int)> 
 
 void MapMachine::receive_walk() {
     receive_map_state();
+    receive_hal_panel();
     receive_terrain();
     receive_walk_state();
     WalkCollideTool::WalkReceipt receipt{};

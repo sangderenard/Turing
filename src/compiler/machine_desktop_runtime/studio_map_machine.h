@@ -13,6 +13,7 @@
 #include "machines/walk_signals.h"
 #include "machines/inventory.h"
 #include "machines/house_map.h"
+#include "machines/hal_panel.h"
 #include "machines/energy_link.h"
 #include "machines/heavens_ephemeris.h"
 #include "machines/heavens_atmosphere.h"
@@ -416,14 +417,9 @@ public:
     bool has_fabricator_pickups() const { return panel_order.offered != nullptr; }
     bool has_office_stock() const { return panel_order.stock; }
     bool learning_ready() const;
-    struct HalSource {
-        uint64_t sequence{}, resource{};
-        std::array<double,6> values{};
-        uint32_t width{},height{};
-        int channel{};
-    };
-    struct HalLampPins { int key{}; std::array<double,3> values{}; };
-    struct HalPacket { uint64_t revision{}; int count{}; std::array<HalSource,5> frames{}; };
+    using HalSource = studio::machines::HalSource;
+    using HalLampPins = studio::machines::HalLampPins;
+    using HalPacket = studio::machines::HalPacket;
     bool hal_input(int channel, HalSource frame);
     bool hal_tensor(std::string_view source, uint64_t handle, std::string_view path={});
     std::string hal_status() const;
@@ -591,7 +587,8 @@ private:
         std::array<HalSource,5> latest{};
         HalPacket received{};
         uint64_t geometry_id{}, serial{}, revision{1}, submitted{}, replies{}, motions{};
-        bool enabled{}, connected{true}, powered{}, dirty{};
+        bool enabled{}, connected{true}, powered{}, geometry_posted{};
+        studio::machines::HalSupply supply_sent{0xff};
         LearningRack policy;
     } hal;
     void mount_learning(LearningRack& machine,NodusHeadlessGraph* house,const std::filesystem::path& folder);
@@ -1043,6 +1040,8 @@ private:
     NodusHeadlessGraph* terrain_canvas{};
     void boot_terrain_fibers(NodusHeadlessGraph* house);
     void receive_terrain();
+    void receive_hal_panel();
+    void send_hal_supply();
     NodusHeadlessGraph* pond_wire{};   // nested in the house
     int64_t pond_contact{};
     std::string pond_clock_terminal{"Pond valve sequencer"}, pond_clock_source;
