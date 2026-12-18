@@ -1,5 +1,6 @@
 // The exposure rack's HDR boards. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "hdr_board.h"
+#include "screen_state.h"
 
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -262,7 +263,7 @@ private:
 
 class Monitor final : public ITool {
 public:
-    explicit Monitor(std::string id) : id_(std::move(id)) {}
+    Monitor(std::string id, std::uint32_t screen) : id_(std::move(id)), screen_(screen) {}
     ~Monitor() override {
         if (pending_) nodus_tensor_destroy(pending_);
         if (record_) nodus_tensor_destroy(record_);
@@ -294,15 +295,17 @@ public:
             }
             if (pending_) nodus_tensor_destroy(pending_);
             pending_ = input;   // the newest frame is the one the screen shows
-            // The Phong board's copy, numbered, when its wire is laid: the newest replaces one not yet taken.
+            // The screen's state on the screen bus, when it is laid: the newest replaces one not yet taken.
             if (port.connected && port.connected(port.host,2)) {
-                const std::uint64_t shape[1]{hdr_monitor_record};
+                ScreenStateHeader head{screen_,screen_rgb8,std::uint32_t(hdr_monitor_width),std::uint32_t(hdr_monitor_height),
+                                       ++sequence_};
+                const auto size = screen_state_bytes(head);
+                const std::uint64_t shape[1]{size};
                 const auto record = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
-                std::vector<std::uint8_t> bytes_out(hdr_monitor_record);
-                const auto sequence = ++sequence_;
-                std::memcpy(bytes_out.data(),&sequence,sizeof(sequence));
-                if (record && nodus_tensor_read(input,0,bytes_out.data()+sizeof(sequence),bytes_out.size()-sizeof(sequence)) ==
-                        std::int64_t(bytes_out.size()-sizeof(sequence)) &&
+                std::vector<std::uint8_t> bytes_out(size);
+                std::memcpy(bytes_out.data(),&head,sizeof(head));
+                if (record && nodus_tensor_read(input,0,bytes_out.data()+sizeof(head),bytes_out.size()-sizeof(head)) ==
+                        std::int64_t(bytes_out.size()-sizeof(head)) &&
                     nodus_tensor_write(record,0,bytes_out.data(),bytes_out.size()) == std::int64_t(bytes_out.size())) {
                     if (record_) nodus_tensor_destroy(record_);
                     record_ = record;
@@ -314,6 +317,7 @@ public:
     }
 private:
     std::string id_;
+    std::uint32_t screen_{};
     std::uint64_t pending_{}, record_{}, sequence_{};
 };
 
@@ -358,7 +362,7 @@ private:
 } // namespace
 
 ITool* make_hdr_normalizer(std::string id) { return new Normalizer(std::move(id)); }
-ITool* make_hdr_monitor(std::string id) { return new Monitor(std::move(id)); }
+ITool* make_hdr_monitor(std::string id, std::uint32_t screen) { return new Monitor(std::move(id), screen); }
 ITool* make_still_contact(std::string id, int port) { return new StillContact(std::move(id), port); }
 
 } // namespace studio::machines

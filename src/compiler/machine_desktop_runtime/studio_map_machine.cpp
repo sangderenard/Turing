@@ -21,6 +21,7 @@
 #include "machines/generator_link.h"
 #include "machines/field_mail.h"
 #include "machines/hdr_board.h"
+#include "machines/screen_state.h"
 #include "machines/light_board.h"
 #include "machines/phong_board.h"
 #include "machines/slime_rows.h"
@@ -1177,7 +1178,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                 throw std::runtime_error("Cannot install HDR Normalizer class");
             hdr.registered[chip] = registry.register_tool({hdr_tools[chip],hdr_tools[chip],ToolCaps::None,{},
                 [chip] { return ToolRegistry::Factory::result_type(
-                    chip ? studio::machines::make_hdr_monitor(hdr_tools[chip])
+                    chip ? studio::machines::make_hdr_monitor(hdr_tools[chip],chip == 1 ? studio::machines::screen_hdr_accumulator
+                                                                         : studio::machines::screen_hdr_monitor)
                          : studio::machines::make_hdr_normalizer(hdr_tools[chip]),[](ITool* instance) { delete instance; }); }});
             hdr.rows[chip] = nodus_headless_bind_plugin_tool(canvas,table,hdr_tools[chip]);
             if (!hdr.registered[chip] || hdr.rows[chip] < 0)
@@ -1376,7 +1378,7 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                 throw std::runtime_error("Cannot mount Phong stack table");
             const studio::machines::PhongAddresses addresses{MapMachine::phong_card,MapMachine::phong_frame,
                 MapMachine::phong_image,MapMachine::phong_slime,MapMachine::phong_view,MapMachine::phong_screens,512ull<<20,
-                MapMachine::phong_state};
+                MapMachine::phong_state,MapMachine::phong_screen_state};
             const auto glyphs = phong_glyphs;
             int rows[4];
             for (int i = 0; i < 4; ++i) {
@@ -1541,12 +1543,11 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             const NodusHeadlessFifoConfig fifo{8,2,0,-1,2,0,0};
             if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifo))
                 throw std::runtime_error("Cannot wire an HDR monitor's screen");
-            // Its numbered copy to the Phong board's input, which the draw reads from the library.
+            // Its screen's state onto the Phong board's screen bus, which the draw reads from the library.
             if (phong_board && phong_board->canvas == canvas) {
                 namespace m = studio::machines;
                 const GP_CanvasEdgeDesc copy{to,board_port(hdr.rows[layer+1],2),phong_board->table,
-                    board_port(phong_board->work_row,m::phong_state_pin+
-                        (layer ? m::phong_state_hdr_monitor : m::phong_state_hdr_accumulator))};
+                    board_port(phong_board->work_row,m::phong_screen_pin)};
                 const NodusHeadlessFifoConfig latest{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0};
                 const auto copy_edge=nodus_headless_add_edge(canvas,&copy,0);
                 if (copy_edge<0 || !nodus_headless_configure_edge_fifo(canvas,copy_edge,&latest))
