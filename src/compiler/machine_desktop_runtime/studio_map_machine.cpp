@@ -2285,9 +2285,7 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
     const auto rack_video=direct_wire(rack,local_mixer.holder,board_port(local_mixer.row,dt_video_matrix_->output_contact(0)),
         house_video,phong->table,board_port(dvi_row),{int32_t(sizeof(VideoFrame)),2,0,-1,2,0,0},"slime DVI");
     video_matrix_->attach_slime_dvi(house,rack_video,rack,*dt_video_matrix_);
-    // The slime scene fiber straight to the Phong board's auxiliary input.
-    direct_wire(rack,geometry_board,board_port(scene_row,1),house_video,phong->table,board_port(phong->work_row,4),
-                {8,4,0,-1,2,0,0},"slime_scene");
+    // The slime scene fiber to the Phong board's slime input is the house's (map_cable).
     if (!lab_vcr_board_.empty()) {
         BlueprintMachine::Endpoint receiver;
         add_canvas(house_video,lab_vcr_board_,empty_canvas,&receiver);

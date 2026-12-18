@@ -503,6 +503,11 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                 _package_static_file(origin/"slime"/name, out/"slime"/name)
             add("map_slime_core", quoted(core), quoted(geometry), quoted("slime/"+law["library"]),
                 quoted(law["entry"]), *law["ports"])
+            # The slime scene fiber to the Phong board's slime input.
+            phong = [placement for placement, machine in rack.get("boards", {}).items()
+                     if machine["name"] == "phong-renderer"]
+            if phong:
+                _cable(add, quoted, geometry, "slime_scene", phong[0], "slime", "bytes 8 slots 4 medium fiber")
             if particles := slime.get("particles"):
                 for key in ("library", "llvm"):
                     _package_static_file(origin/"slime"/particles[key], out/"slime"/Path(particles[key]).name)

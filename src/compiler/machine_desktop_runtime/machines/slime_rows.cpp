@@ -47,7 +47,7 @@ public:
         case scene: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"scene",sizeof(SlimeGeometry)}
                          : pin == 1 ? ToolRowPort{ToolPortKind::Return,1.f,at,"slime_scene",8}
                                     : ToolRowPort{ToolPortKind::Return,1.f,at,"geometry",sizeof(SlimeGeometry)};
-        case dvi: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"frame",sizeof(VideoSignal)}
+        case dvi: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"DVI in",sizeof(VideoSignal)}
                                   : ToolRowPort{ToolPortKind::Return,1.f,at,pin == 1 ? "DVI" : "VCR",sizeof(VideoSignal)};
         default: return pin == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,at,"rendered frame",sizeof(VideoSignal)}
                                  : ToolRowPort{ToolPortKind::Return,1.f,at,"DT mixer",sizeof(VideoSignal)};
