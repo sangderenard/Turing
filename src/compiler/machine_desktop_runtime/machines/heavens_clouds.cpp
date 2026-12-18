@@ -71,8 +71,8 @@ public:
         case 6: return {ToolPortKind::Return, 1.f, .6f, "weather", std::uint32_t(sizeof(SkyWeather))};
         case 7: return {ToolPortKind::Return, 1.f, .8f, "texture", std::uint32_t(sizeof(CloudTexture))};
         case 8: return {ToolPortKind::Return, 1.f, .9f, "garden weather", std::uint32_t(sizeof(SkyWeather))};
-        case 9: return {ToolPortKind::Return, 1.f, .95f, "sky to Phong", 8};
-        default: return {ToolPortKind::Return, 1.f, .97f, "texture to Phong", 8};
+        case 9: return {ToolPortKind::Return, 1.f, .95f, "sky to objects", 8};
+        default: return {ToolPortKind::Return, 1.f, .97f, "texture to objects", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {

@@ -37,7 +37,7 @@ public:
         case 4: return {ToolPortKind::Return, 1.f, .67f, "sunlight", std::uint32_t(sizeof(double))};
         case 5: return {ToolPortKind::Argument, 0.f, .95f, "weather", std::uint32_t(sizeof(SkyWeather))};
         case 6: return {ToolPortKind::Return, 1.f, .9f, "vane heading", std::uint32_t(sizeof(double))};
-        default: return {ToolPortKind::Return, 1.f, .95f, "sky to Phong", 8};
+        default: return {ToolPortKind::Return, 1.f, .95f, "sky to objects", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {

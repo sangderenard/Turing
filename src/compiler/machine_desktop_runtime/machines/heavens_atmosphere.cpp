@@ -40,8 +40,8 @@ public:
         case 0: return {ToolPortKind::Argument, 0.f, .5f, "sky", std::uint32_t(sizeof(SkyState))};
         case 1: return {ToolPortKind::Return, 1.f, .33f, "sky", std::uint32_t(sizeof(SkyState))};
         case 2: return {ToolPortKind::Return, 1.f, .67f, "texture", std::uint32_t(sizeof(SkyTexture))};
-        case 3: return {ToolPortKind::Return, 1.f, .8f, "sky to Phong", 8};
-        default: return {ToolPortKind::Return, 1.f, .9f, "texture to Phong", 8};
+        case 3: return {ToolPortKind::Return, 1.f, .8f, "sky to objects", 8};
+        default: return {ToolPortKind::Return, 1.f, .9f, "texture to objects", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {

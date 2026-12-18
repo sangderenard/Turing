@@ -948,6 +948,12 @@ private:
     struct ObjectClass { std::string maker; int objects{}, fields{}; int table{-1}, row{-1}; };
     struct ObjectName { int object_class{}, column{}; std::string path; };
     std::vector<ObjectClass> object_classes;
+public:
+    // The sky's object in the register (fed by the heavens): its class, and its fields' offsets in the object the
+    // Phong board keeps in the library (phong_objects + class). Class -1: the house has no heavens.
+    static inline const std::string sky_class_name = "heavens-sky";
+    struct SkyObject { int object_class{-1}; std::uint64_t sky{}, sky_texture{}, clouds{}; } sky_object;
+private:
     std::vector<ObjectName> object_names;
     NodusHeadlessGraph* objects_canvas{};
     int object_directory{-1}, object_store_row{-1};

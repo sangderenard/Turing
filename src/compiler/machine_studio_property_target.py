@@ -507,7 +507,7 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             phong = [placement for placement, machine in rack.get("boards", {}).items()
                      if machine["name"] == "phong-renderer"]
             if phong:
-                _cable(add, quoted, geometry, "slime_scene", phong[0], "slime", "bytes 8 slots 4 medium fiber")
+                _cable(add, quoted, geometry, "slime_scene", phong[0], "scene 2", "bytes 8 slots 4 medium fiber")
             if particles := slime.get("particles"):
                 for key in ("library", "llvm"):
                     _package_static_file(origin/"slime"/particles[key], out/"slime"/Path(particles[key]).name)
@@ -670,7 +670,9 @@ def _map_state_place(data):
 def _cable(add, quoted, source, output, sink, entrance, contract, name=None):
     """A cable the house declares: Nodus lays it by its ends' places and port names (nodus_headless_lay_cable).
     A named cable has a plug the house can pull and reseat."""
-    add("map_cable", quoted(f"{source}.*:{output} > {sink}.*:{entrance}"), quoted(contract),
+    def place(name):   # a table the shell mounts answers to its house name as its identity
+        return name if "|" in name else "@" + name
+    add("map_cable", quoted(f"{place(source)}.*:{output} > {place(sink)}.*:{entrance}"), quoted(contract),
         *((quoted(name),) if name else ()))
 
 
@@ -711,7 +713,7 @@ def _package_room_timing(data, source, out, add, quoted):
                     quoted((target / "nodus-row-tool-product.receipt").as_posix()))
 
 
-def _package_heavens(heavens, out, add, quoted, cloud_card, phong=None):
+def _package_heavens(heavens, out, add, quoted, cloud_card):
     """The heavens' ephemeris, atmosphere and cloud law tables, and the property's starting place on Earth."""
     from tempfile import TemporaryDirectory
     import atmosphere
@@ -731,12 +733,12 @@ def _package_heavens(heavens, out, add, quoted, cloud_card, phong=None):
         quoted(sunlight.relative_to(out).as_posix()), atmosphere.VIEW_STEPS)
     # The cloud board, and the roof station's cloud card it asks (a cabled socket, by its board's identity).
     add("map_heavens_clouds", quoted(cloud.relative_to(out).as_posix()), quoted(cloud_card), clouds.BASE_M)
-    if phong:
-        # The sky, its texture and the clouds to the Phong board's state inputs: the newest of each, invisible.
-        latest = "bytes 8 slots 2 keep 2 type abstract-tensor dtype 16 medium invisible"
-        _cable(add, quoted, "Heavens atmosphere", "texture to Phong", phong, "sky texture", latest)
-        _cable(add, quoted, "Heavens clouds", "sky to Phong", phong, "sky", latest)
-        _cable(add, quoted, "Heavens clouds", "texture to Phong", phong, "clouds", latest)
+    # The sky, its texture and the clouds into the sky's object in the house's register (the shell's 'heavens-sky'
+    # class), whose changes reach every machine that needs objects: the newest of each, invisible.
+    latest = "bytes 8 slots 2 keep 2 type abstract-tensor dtype 16 medium invisible"
+    _cable(add, quoted, "Heavens atmosphere", "texture to objects", "heavens-sky", "sky_texture", latest)
+    _cable(add, quoted, "Heavens clouds", "sky to objects", "heavens-sky", "sky", latest)
+    _cable(add, quoted, "Heavens clouds", "texture to objects", "heavens-sky", "clouds", latest)
     if face := heavens.get("vane_face"):
         add("weather_vane", *face, heavens["heading_deg"], heavens["latitude_deg"], heavens["longitude_deg"])
 
@@ -2128,9 +2130,7 @@ void main() {""")
             add("roof_weather", *access["bottom"], *access["top"], *access["from"], *access["to"],
                 *(quoted(boards[stage]) for stage in ("cloud","sun","season","moon")))
             if heavens := weather.get("heavens"):
-                phong = [placement for placement, machine in data.get("compute_rack", {}).get("boards", {}).items()
-                         if machine["name"] == "phong-renderer"]
-                _package_heavens(heavens, out, add, quoted, boards["cloud"], phong[0] if phong else None)
+                _package_heavens(heavens, out, add, quoted, boards["cloud"])
     if data.get("map_machine") and not standalone_walk:
         terrain_links = [fiber for fiber in data.get("fiber_backbone", ()) if fiber.get("updates")]
         if terrain_links:

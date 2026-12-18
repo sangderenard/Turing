@@ -39,10 +39,7 @@ enum PhongStateInput : int {
     phong_state_camera,   // the Player Camera's status (machines::camera_status), F64 values
     phong_state_lighting, // Light's lighting: a LightState, then its source mix (F64, 3 per source)
     phong_state_importance, // the emissive groups in importance order (F64 group ids, [-1] when none)
-    phong_state_sky,      // the heavens' SkyState: the outdoor light's direction, strength and colour
-    phong_state_sky_texture, // the atmosphere's SkyTexture
-    phong_state_clouds,   // the cloud board's CloudTexture
-    phong_state_inputs
+    phong_state_inputs    // the sky is an object (the register's sky object), on the objects input
 };
 inline constexpr int phong_state_pin = 11;
 // The object store's changes (machines/object_store.h) come in on the pin after the state inputs.

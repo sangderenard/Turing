@@ -3708,26 +3708,31 @@ private:
             for (const auto g : groups) if (g >= 0.) order.push_back(std::size_t(g));
             in.importance = std::move(order);
         }
-        {
+        // The sky: the register's sky object, as the Phong board keeps it from the objects' changes.
+        if (const auto* map = graphics_.scene ? graphics_.scene->map_machine.get() : nullptr;
+            map && map->sky_object.object_class >= 0) {
             namespace m = studio::machines;
-            const auto record=[&](int input,auto& into) {
+            const auto& at = map->sky_object;
+            const auto loan = library_.borrow_cpu(MapMachine::phong_card,
+                                                  MapMachine::phong_objects+std::uint64_t(at.object_class),false);
+            const auto* object = loan ? static_cast<const std::uint8_t*>(loan.data()) : nullptr;
+            const auto fits = [&](std::uint64_t offset, std::size_t bytes) { return object && offset+bytes <= loan.bytes(); };
+            const auto record=[&](std::uint64_t offset,auto& into) {
                 using T = typename std::decay_t<decltype(into)>::element_type;
-                const auto loan = library_.borrow_cpu(MapMachine::phong_card,MapMachine::phong_state+input,false);
-                if (!loan || loan.bytes() != sizeof(T)) return;
+                if (!fits(offset,sizeof(T))) return;
                 double revision{};
-                std::memcpy(&revision,loan.data(),sizeof(revision));
-                if (into && into->revision == revision) return;
+                std::memcpy(&revision,object+offset,sizeof(revision));
+                if (revision == 0. || (into && into->revision == revision)) return;
                 auto next = std::make_shared<T>();
-                std::memcpy(next.get(),loan.data(),sizeof(T));
+                std::memcpy(next.get(),object+offset,sizeof(T));
                 into = std::move(next);
             };
-            record(m::phong_state_sky_texture,in.sky_texture);
-            record(m::phong_state_clouds,in.clouds);
-            if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
-                    MapMachine::phong_state+m::phong_state_sky,false); loan && loan.bytes() == sizeof(m::SkyState)) {
+            record(at.sky_texture,in.sky_texture);
+            record(at.clouds,in.clouds);
+            if (fits(at.sky,sizeof(m::SkyState))) {
                 m::SkyState sky{};
-                std::memcpy(&sky,loan.data(),sizeof(sky));
-                in.sky = sky;
+                std::memcpy(&sky,object+at.sky,sizeof(sky));
+                if (sky.revision != 0.) in.sky = sky;
             }
         }
         if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,

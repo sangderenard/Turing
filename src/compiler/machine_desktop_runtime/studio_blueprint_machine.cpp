@@ -37,7 +37,10 @@ int module(NodusHeadlessGraph* graph, const std::string& name) {
     desc.w = 470;
     desc.h = 220;
     std::snprintf(desc.label, sizeof(desc.label), "%s", name.c_str());
-    return nodus_headless_add_module(graph, &desc);
+    const auto table = nodus_headless_add_module(graph, &desc);
+    if (table >= 0 && !nodus_headless_set_module_identity(graph, table, name.c_str()))
+        throw std::runtime_error("Two tables of one canvas are both " + name);
+    return table;
 }
 
 int connect_fifo(NodusHeadlessGraph* graph,int from,int output,int to,int input,NodusHeadlessFifoConfig fifo) {

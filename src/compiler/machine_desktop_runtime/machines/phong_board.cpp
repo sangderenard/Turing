@@ -87,16 +87,16 @@ public:
             case 1: return {ToolPortKind::Argument,0.f,.3f,"image 2",8};
             case 2: return {ToolPortKind::Argument,0.f,.6f,"image 3",8};
             case 3: return {ToolPortKind::Argument,0.f,.9f,"frame",sizeof(PhongRequest)};
-            case 4: return {ToolPortKind::Argument,0.f,.75f,"slime",8};
+            case 4: return {ToolPortKind::Argument,0.f,.75f,"scene 2",8};
             case 5: return {ToolPortKind::Argument,0.f,.6f,"linear",8};
-            case 6: return {ToolPortKind::Argument,0.f,.15f,"projector",sizeof(PhongScreen)};
-            case 7: return {ToolPortKind::Argument,0.f,.3f,"lab tv",sizeof(PhongScreen)};
+            case 6: return {ToolPortKind::Argument,0.f,.15f,"screen 1",sizeof(PhongScreen)};
+            case 7: return {ToolPortKind::Argument,0.f,.3f,"screen 2",sizeof(PhongScreen)};
             case 8: return {ToolPortKind::Argument,0.f,.95f,"shell gpu",sizeof(NodusShellGpu)};
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
             case phong_objects_pin: return {ToolPortKind::Argument,0.f,.97f,"objects",8};
             default: {
-                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","scene importance","sky","sky texture","clouds"};
+                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","scene importance"};
                 const int k = i-phong_state_pin;
                 return {ToolPortKind::Argument,0.f,.2f+.04f*float(k),names[k],8};
             }

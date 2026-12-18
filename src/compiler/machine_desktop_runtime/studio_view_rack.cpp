@@ -30,7 +30,8 @@ int add_table(NodusHeadlessGraph* canvas, const std::string& identity) {
     module.h = 220;
     std::snprintf(module.label, sizeof(module.label), "%s", identity.c_str());
     const auto table = nodus_headless_add_module(canvas, &module);
-    if (table < 0) throw std::runtime_error("Cannot mount view rack board " + identity);
+    if (table < 0 || !nodus_headless_set_module_identity(canvas, table, identity.c_str()))
+        throw std::runtime_error("Cannot mount view rack board " + identity);
     return table;
 }
 

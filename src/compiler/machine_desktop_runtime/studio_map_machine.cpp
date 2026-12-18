@@ -128,7 +128,11 @@ int add_table(NodusHeadlessGraph* graph, const std::string& name) {
     desc.w = 420;
     desc.h = 320;
     std::snprintf(desc.label, sizeof(desc.label), "%s", name.c_str());
-    return nodus_headless_add_module(graph, &desc);
+    const auto table = nodus_headless_add_module(graph, &desc);
+    // The house's name is the table's identity: its cables find it by that, never by a label two tables share.
+    if (table >= 0 && !nodus_headless_set_module_identity(graph, table, name.c_str()))
+        throw std::runtime_error("Two tables of one canvas are both " + name);
+    return table;
 }
 
 NodusHeadlessGraph* add_canvas(NodusHeadlessGraph* parent, const std::string& name, const std::string& contents,
@@ -3020,6 +3024,34 @@ void MapMachine::boot_objects(const std::filesystem::path& folder, NodusHeadless
                 }}) ||
             (cls.row = nodus_headless_bind_plugin_tool(objects_canvas,cls.table,id.c_str())) < 0)
             throw std::runtime_error("Cannot bind object class " + cls.maker);
+    }
+    // The sky: the heavens' object, its three fields fed by the heavens' boards (their cables are the house's).
+    if (!heavens_.table_file.empty()) {
+        namespace m = studio::machines;
+        const auto index = std::uint32_t(object_classes.size());
+        auto& cls = object_classes.emplace_back(ObjectClass{sky_class_name,1,3});
+        const auto text = "nodus.table-class.v1\nclass " + cls.maker + "\nfield sky uint8 " + std::to_string(sizeof(m::SkyState)) +
+            "\nfield sky_texture uint8 " + std::to_string(sizeof(m::SkyTexture)) + "\nfield clouds uint8 " +
+            std::to_string(sizeof(m::CloudTexture)) + "\n";
+        nodus::TableClass layout;
+        std::string why;
+        cls.table = add_table(objects_canvas,cls.maker);
+        if (!nodus::parse_table_class(text,&layout,&why) || cls.table < 0 ||
+            !nodus_headless_set_module_class(objects_canvas,cls.table,text.c_str()))
+            throw std::runtime_error("Cannot lay out the sky's object: " + why);
+        std::vector<m::ObjectField> fields;
+        for (const auto& f : layout.fields) fields.push_back({f.name,f.count,f.itemsize,f.offset,true});
+        sky_object = {int(index),fields[0].offset,fields[1].offset,fields[2].offset};
+        const auto& id = object_class_tools.emplace_back(object_store_tool + ".class." + std::to_string(index));
+        const auto bytes = layout.bytes;
+        if (!tool_registry_global().register_tool({id,"Object class " + cls.maker,ToolCaps::None,{},
+                [id,index,fields,bytes] {
+                    return std::unique_ptr<ITool,std::function<void(ITool*)>>(
+                        m::make_object_class_row(id.c_str(),index,fields,bytes),[](ITool* row) { delete row; });
+                }}) ||
+            (cls.row = nodus_headless_bind_plugin_tool(objects_canvas,cls.table,id.c_str())) < 0)
+            throw std::runtime_error("Cannot bind the sky's object");
+        object_names.push_back({int(index),0,sky_class_name + "/sky"});
     }
     // The directory: each object's class, its column there, and its path.
     std::string names;

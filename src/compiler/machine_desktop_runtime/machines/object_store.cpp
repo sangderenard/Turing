@@ -23,17 +23,21 @@ std::uint64_t publish_bytes(const ToolRowPortAccess& ports, int pin, const std::
 class ObjectClassRow final : public ITool {
 public:
     ObjectClassRow(const char* id, std::uint32_t object_class, std::vector<ObjectField> fields, std::uint64_t bytes)
-        : id_(id), class_(object_class), fields_(std::move(fields)), bytes_(bytes) {}
+        : id_(id), class_(object_class), fields_(std::move(fields)), bytes_(bytes) {
+        for (std::size_t f = 0; f < fields_.size(); ++f) if (fields_[f].fed) fed_.push_back(f);
+    }
     const char* id_cstr() const noexcept override { return id_; }
     const char* name_cstr() const noexcept override { return "Object class"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return 2+int32_t(fed_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument,0.f,.5f,"orders",sizeof(ObjectOrder)};
-        return {ToolPortKind::Return,1.f,.5f,"changes",sizeof(std::uint64_t)};
+        if (pin == 1) return {ToolPortKind::Return,1.f,.5f,"changes",sizeof(std::uint64_t)};
+        const auto at = .6f+.35f*float(pin-2)/float(fed_.size());
+        return {ToolPortKind::Argument,0.f,at,fields_[fed_[std::size_t(pin-2)]].name.c_str(),sizeof(std::uint64_t)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -71,6 +75,19 @@ public:
                 ++value;
                 std::memcpy(at,&value,sizeof(value));
                 runs.emplace_back(r.offset+order.column*r.itemsize,r.itemsize);
+            }
+        }
+        // A fed field's whole value, from the machine that owns the object; the newest one stands.
+        for (std::size_t k = 0; k < fed_.size(); ++k) {
+            const auto& field = fields_[fed_[k]];
+            const auto want = field.count*field.itemsize;
+            for (std::uint64_t handle{}; ports.consume(ports.host,2+int32_t(k),&handle,sizeof(handle),&used);) {
+                if (used != sizeof(handle) || !handle) continue;
+                NodusTensorDesc desc{};
+                if (nodus_tensor_describe(handle,&desc) == NODUS_OK && desc.total_bytes == want &&
+                    nodus_tensor_read(handle,0,bases_[fed_[k]],want) == std::int64_t(want))
+                    runs.emplace_back(field.offset,want);
+                nodus_tensor_destroy(handle);
             }
         }
         if (runs.empty() || !ports.can_publish(ports.host,1,1)) {
@@ -119,6 +136,7 @@ private:
     std::vector<ObjectField> fields_;
     std::uint64_t bytes_;
     std::vector<std::uint8_t*> bases_;
+    std::vector<std::size_t> fed_;
     std::vector<std::pair<std::uint64_t,std::uint64_t>> pending_;
     int texture_{-1}, revision_{-1};
     bool sent_{};

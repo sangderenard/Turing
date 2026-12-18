@@ -21,14 +21,16 @@ struct ObjectOrder {
 // class lays it out (table_object.h), so a receiver keeps the object without reading the class.
 struct ObjectChanges { std::uint32_t object_class{}, entries{}; std::uint64_t object_bytes{}; };
 struct ObjectRun { std::uint64_t offset{}, bytes{}; };
-// A field of a class as the table lays it out.
-struct ObjectField { std::string name; std::uint64_t count{}, itemsize{}, offset{}; };
+// A field of a class as the table lays it out. A fed field has an input of its own, named as the field: the machine that
+// owns the object puts the field's whole value on it (a tensor whose bytes are the field's), as the heavens put the sky.
+struct ObjectField { std::string name; std::uint64_t count{}, itemsize{}, offset{}; bool fed{}; };
 // What the store adds to every class, after its parts: the picture an object shows (a tensor handle, which the
 // receiver of the changes takes) and its revision, which moves with every new picture.
 inline constexpr const char* object_texture_field = "@texture";
 inline constexpr const char* object_texture_revision_field = "@texture_revision";
 
-// A class table's row: 0 orders in (ObjectOrder), 1 changes out. Its first turn sends the whole object.
+// A class table's row: 0 orders in (ObjectOrder), 1 changes out, then one input for each fed field, in field order. Its
+// first turn sends the whole object.
 ITool* make_object_class_row(const char* id, std::uint32_t object_class, std::vector<ObjectField> fields,
                              std::uint64_t object_bytes);
 // The interior design layer's row: 0 class changes in (every class's own cable), 1 the reference copy's deltas out.
