@@ -143,14 +143,9 @@ struct WalkActor {
     std::vector<Collider::Side> contacts;
 };
 
-struct WalkWorld : WalkActor {
-    void load_physics(const std::filesystem::path& file, const std::string& entry);
-    void input(const char* name, double value);
-    Vec heading() const;
-    Vec eye() const;
-    int apply(const WalkCommand& command);
-    int apply(WalkActor& actor, const WalkCommand& command);
-
+// The walker's world as data: what Walk / Collide owns and what it sends on its state wire. Copyable, so a reader
+// keeps its own mirror; the physics law it was loaded with is named so a copy can load its own.
+struct WalkState : WalkActor {
     Vec minimum, maximum, spawn, start_direction;
     double move_speed{}, run_multiplier{}, jump_speed{}, sensitivity{};
     static constexpr double radius = .25;
@@ -166,12 +161,28 @@ struct WalkWorld : WalkActor {
     std::vector<Support> surfaces;
     std::map<std::string, std::size_t> physics_in, physics_out;
     std::vector<double> inputs, outputs;
-    // The doors and curtains move by the time the walker's tick is given.
-    bool move_doors(double dt);
     // The weather vane's cross and arrow: one pose turned about the mast from the heading they were built at.
     int vane_pose{};
     Vec vane_pivot{};
     double vane_built_heading{}, vane_heading{};
+    std::filesystem::path physics_file;
+    std::string physics_entry;
+};
+
+struct WalkWorld : WalkState {
+    WalkWorld() = default;
+    // A walker of its own from a world's data, with its own copy of the physics law.
+    explicit WalkWorld(const WalkState& state) : WalkState(state) {
+        if (!physics_file.empty()) load_physics(physics_file, physics_entry);
+    }
+    void load_physics(const std::filesystem::path& file, const std::string& entry);
+    void input(const char* name, double value);
+    Vec heading() const;
+    Vec eye() const;
+    int apply(const WalkCommand& command);
+    int apply(WalkActor& actor, const WalkCommand& command);
+    // The doors and curtains move by the time the walker's tick is given.
+    bool move_doors(double dt);
     bool turn_vane(double heading_deg);
 
 private:

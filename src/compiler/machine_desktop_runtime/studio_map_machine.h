@@ -10,6 +10,7 @@
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
 #include "machines/machine_signals.h"
+#include "machines/walk_signals.h"
 #include "machines/energy_link.h"
 #include "machines/heavens_ephemeris.h"
 #include "machines/heavens_atmosphere.h"
@@ -785,8 +786,10 @@ private:
     void boot_resident_rack(NodusHeadlessGraph* house, int map_holder, int map_row,const std::filesystem::path& folder);
     void wire_resident_walk(int row);
     void seat_resident_cable(std::string_view name, bool seated);
-    std::array<double,8> run_resident(const std::array<double,6>& order);
-    void project_resident(const std::array<double,8>& pose);
+    std::array<double,8> run_resident(const std::array<double,6>& order, WalkWorld& world);
+    void project_resident(const std::array<double,8>& pose, WalkWorld& world);
+    void walk_edit(const studio::machines::WalkEdit& edit);
+    void receive_walk_state();
     std::string occupant_identity(std::size_t slot) const;
     std::int64_t occupant_slot(std::string_view identity) const;
     double* occupant_feet() const;
@@ -912,7 +915,8 @@ private:
     ViewRack::Fibers view_fibers;
     std::map<std::size_t,std::string> view_plugs;
     std::unique_ptr<ViewRack> view_rack;
-    std::shared_ptr<WalkWorld> walk_world;
+    // The mirror of Walk / Collide's world, refreshed from its state wire; held while the scene walks itself.
+    std::shared_ptr<WalkWorld> walk_world, held_walk;
     struct CurtainCard {
         NodusHeadlessGraph* graph{};
         int table{-1};
@@ -941,6 +945,8 @@ private:
         NodusHeadlessGraph* graph{};
         NodusHeadlessGraph* housing{};
         int resident_holder{-1}, resident_row{-1}, projector_holder{-1}, projector_row{-1};
+        NodusHeadlessGraph* projector_canvas{};
+        int projector_table{-1}, projector_chip{-1};
         std::map<std::string,Cable,std::less<>> cables;
         std::map<std::size_t,std::string> plugs;
         WalkActor actor;
@@ -959,10 +965,7 @@ private:
     int game_io_table{-1};
     int64_t* joystick_select{};
     // Walk / Collide's player input, applied in its tick; what the main thread does with it after the tick.
-    std::mutex player_lock;
-    std::vector<WalkCommand> player_echo, player_routed;
-    double player_walked_dt{};
-    void player_control(const PlayerControl& control, double dt);
+    std::array<double,2> player_gate_sent{-1.,-1.};
     void wire_player_controls(int walk_table, int walk_row);
     void receive_player();
     std::int64_t* ai_walk_sequence{};

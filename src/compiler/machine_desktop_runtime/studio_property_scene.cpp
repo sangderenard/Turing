@@ -1559,6 +1559,8 @@ bool Scene::step_house_power(double) {
 }
 
 void WalkWorld::load_physics(const std::filesystem::path& file, const std::string& entry) {
+    physics_file = file;
+    physics_entry = entry;
     const auto path = file.u8string();
     library.reset(SDL_LoadObject(reinterpret_cast<const char*>(path.c_str())));
     if (!library) throw std::runtime_error(SDL_GetError());

@@ -4,6 +4,8 @@
 #include "studio_view_rack.h"
 #include "studio_direct_wire.h"
 #include "machines/board_timing_card.h"
+#include "machines/walk_signals.h"
+#include "machines/avatar_projector.h"
 #include "machines/tone_sample_clock.h"
 #include "machines/estate_backbone.h"
 #include "machines/house_power_core.h"
@@ -614,9 +616,12 @@ class WalkCollideTool final : public ITool {
 public:
     using Order = std::array<double,6>;
     using Receipt = std::array<double,8>;
-    using Resident = std::function<Receipt(const Order&)>;
-    using Player = std::function<void(const PlayerControl&,double)>;
+    // The Resident's walk on the world Walk / Collide holds (the map's occupant table is still the shell's: DEFECT).
+    using Resident = std::function<Receipt(const Order&,WalkWorld&)>;
     struct WalkOrder { int64_t ticket{}; WalkCommand command{}; };
+    // A player command Walk / Collide applied, or routed to the Resident when the receivers are swapped.
+    struct PlayerCommand { uint32_t routed{}; uint32_t reserved{}; WalkCommand command{}; };
+    using Edit = studio::machines::WalkEdit;
     // A curtain card fitted in or pulled from its slot: the hand's order to the walker, which drives the card.
     struct CurtainSeat { int32_t curtain{}, seated{}; };
     // The curtains Walk / Collide drives through their spring fabric cards: one cable out with each command and one
@@ -629,10 +634,11 @@ public:
         bool seated{}, discard{};
     };
     struct WalkReceipt { int64_t ticket{}, result{}; };
-    WalkCollideTool(std::weak_ptr<WalkWorld> world, Resident resident, Resident controller, Player player={},
-                    std::vector<std::size_t> curtains={})
+    // Walk / Collide owns its world: nothing outside reads or writes it; the world's state leaves on its state wire.
+    WalkCollideTool(std::shared_ptr<WalkWorld> world, Resident resident, Resident controller, bool player,
+                    int avatar_pose, std::vector<std::size_t> curtains={})
         : world_(std::move(world)), resident_(std::move(resident)), controller_(std::move(controller)),
-          player_(std::move(player)) {
+          player_(player), avatar_pose_(avatar_pose) {
         for (const auto curtain : curtains) drives_.push_back({curtain});
     }
     ~WalkCollideTool() override { for (auto& drive : drives_) if (drive.pending) nodus_tensor_destroy(drive.pending); }
@@ -642,7 +648,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    static constexpr int32_t first_drive=14;
+    static constexpr int32_t state_pin=14, edit_pin=15, player_pin=16, avatar_pin=17, first_drive=18;
     int32_t row_port_count() const override { return first_drive+2*int32_t(drives_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin>=first_drive) {
@@ -650,6 +656,10 @@ public:
             return {answer?ToolPortKind::Argument:ToolPortKind::Return,answer?0.f:1.f,.95f,
                     answer?"curtain answer":"curtain command",sizeof(uint64_t)};
         }
+        if (pin==avatar_pin) return {ToolPortKind::Argument,0.f,.04f,"avatar pose",sizeof(Edit)};
+        if (pin==player_pin) return {ToolPortKind::Return,1.f,.04f,"player commands",sizeof(PlayerCommand)};
+        if (pin==edit_pin) return {ToolPortKind::Argument,0.f,.01f,"edits",sizeof(Edit)};
+        if (pin==state_pin) return {ToolPortKind::Return,1.f,.01f,"walk state",sizeof(uint64_t)};
         if (pin==13) return {ToolPortKind::Return,1.f,.02f,"door openings",sizeof(uint64_t)};
         if (pin==12) return {ToolPortKind::Return,1.f,.03f,"walker place",sizeof(studio::machines::WalkerPlace)};
         if (pin==11) return {ToolPortKind::Argument,0.f,.03f,"door to open",sizeof(int32_t)};
@@ -666,8 +676,19 @@ public:
                 pin == 2 ? .7f : .3f, names[pin], pin ? sizeof(Receipt) : sizeof(Order)};
     }
     void execute_stack(ToolStackContext& context) override {
-        const auto world = world_.lock();
+        const auto world = world_;
         if (!world || !context.object) return;
+        if (const auto* ports = context.row_ports) {
+            std::size_t used{};
+            for (Edit edit{}; ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
+                if (used==sizeof(edit)) apply(*world,edit);
+            // The Avatar Projector's pose for the Resident's body.
+            for (Edit edit{}; ports->consume(ports->host,avatar_pin,&edit,sizeof(edit),&used);)
+                if (used==sizeof(edit) && edit.kind==Edit::pose && avatar_pose_>0) {
+                    edit.index=avatar_pose_;
+                    apply(*world,edit);
+                }
+        }
         if (resident_ && context.row_ports) {
             const auto& ports = *context.row_ports;
             Order order{};
@@ -675,7 +696,7 @@ public:
             if (ports.can_publish(ports.host,1,1) && ports.can_publish(ports.host,2,1) &&
                 ports.consume(ports.host,0,&order,sizeof(order),&size)) {
                 if (size != sizeof(order)) throw std::runtime_error("Invalid Resident walk order");
-                const auto receipt = resident_(order);
+                const auto receipt = resident_(order,*world);
                 if (!ports.publish(ports.host,1,&receipt,sizeof(receipt)) ||
                     !ports.publish(ports.host,2,&receipt,sizeof(receipt)))
                     throw std::runtime_error("Cannot publish the Resident walk receipt");
@@ -695,7 +716,8 @@ public:
                     throw std::runtime_error("Cannot publish the walk receipt");
             }
         }
-        // The Game I/O's control frames for this tick: the latest movement, every look added.
+        // The Game I/O's control frames for this tick: the latest movement, every look added. Look, then walk, on
+        // the player's world; each command goes out on the player wire, or there alone when it belongs to the Resident.
         if (const auto* ports=context.row_ports; ports && player_) {
             PlayerControl control{};
             std::size_t used{};
@@ -703,7 +725,20 @@ public:
                 if (used!=sizeof(frame)) throw std::runtime_error("Invalid player control frame");
                 control=merge_control(control,frame);
             }
-            if (control[7]!=0.) player_(control,context.dt);
+            if (control[7]!=0. && !frozen_) {
+                const double dt=context.dt, sensitivity=world->sensitivity>0.?world->sensitivity:1.;
+                const WalkCommand look{WalkOperation::look,{control[2]+control[4]/sensitivity,
+                                                            control[3]+control[5]/sensitivity}};
+                const WalkCommand walk{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],control[6]}};
+                for (const auto* command:{&look,&walk}) {
+                    if (command==&look && !look.parameters[0] && !look.parameters[1]) continue;
+                    if (command==&walk && dt<=0.) continue;
+                    if (!swapped_) world->apply(*command);
+                    const PlayerCommand sent{swapped_?1u:0u,0u,*command};
+                    if (ports->can_publish(ports->host,player_pin,1))
+                        ports->publish(ports->host,player_pin,&sent,sizeof(sent));
+                }
+            }
         }
         // The doors and curtains move in the walker's own tick, by the time it is given.
         if (context.dt>0.) world->move_doors(context.dt);
@@ -742,7 +777,7 @@ public:
                 if (motion.resident && controller_) {
                     Order order{0.,static_cast<double>(motion.command.operation)};
                     std::copy(motion.command.parameters.begin(),motion.command.parameters.end(),order.begin()+2);
-                    const auto receipt=controller_(order);
+                    const auto receipt=controller_(order,*world);
                     if (!ports->publish(ports->host,2,&receipt,sizeof(receipt)))
                         throw std::runtime_error("Cannot update the Resident Avatar Projector");
                 } else if (!motion.resident) world->apply(motion.command);
@@ -781,8 +816,93 @@ public:
             auto signal=tensor(NODUS_DTYPE_F64,walker);
             if (!ports->publish(ports->host,7,&signal,sizeof(signal))) nodus_tensor_destroy(signal);
         }
+        if (const auto* ports=context.row_ports) send_state(*world,*ports);
     }
 private:
+    void apply(WalkWorld& world,const Edit& edit) {
+        const auto& v=edit.values;
+        switch (edit.kind) {
+        case Edit::pose:
+            if (edit.index>=0 && std::size_t(edit.index)<world.poses.size()) {
+                auto& pose=world.poses[std::size_t(edit.index)];
+                for (int i=0;i<16;++i) pose[i]=float(v[i]);
+                for (auto& box:world.colliders) if (box.pose==edit.index) box.update(pose);
+            }
+            break;
+        case Edit::terrain_bottom: world.minimum[1]=std::min(world.minimum[1],v[0]); break;
+        case Edit::actor:
+            world.position={v[0],v[1],v[2]};
+            world.yaw=v[3];
+            world.pitch=v[4];
+            world.eye_level=v[5];
+            world.velocity={};
+            world.vertical_velocity=0.;
+            break;
+        case Edit::door:
+            if (edit.index>=0 && std::size_t(edit.index)<world.doors.size()) {
+                auto& door=world.doors[std::size_t(edit.index)];
+                door.value=v[0];
+                door.target=v[1];
+                door.locked=v[2]!=0.;
+                door.update(0.,world.poses);
+                ++world.motion_revision;
+            }
+            break;
+        case Edit::player_gate:
+            frozen_=v[0]!=0.;
+            swapped_=v[1]!=0.;
+            break;
+        }
+    }
+    // The world's state on its wire whenever it differs from what was last sent; a curtain's cloth only when it changed.
+    void send_state(const WalkWorld& world,const ToolRowPortAccess& ports) {
+        namespace w=studio::machines::walk_state;
+        state_.assign(w::header,0.);
+        for (int i=0;i<3;++i) state_[w::position+i]=world.position[i];
+        state_[w::yaw]=world.yaw;
+        state_[w::pitch]=world.pitch;
+        state_[w::eye_level]=world.eye_level;
+        state_[w::lean]=world.lean_distance;
+        state_[w::velocity]=world.velocity[0];
+        state_[w::velocity+1]=world.velocity[1];
+        state_[w::vertical_velocity]=world.vertical_velocity;
+        state_[w::grounded]=world.grounded;
+        state_[w::motion_revision]=double(world.motion_revision);
+        state_[w::override_revision]=double(world.geometry_override_revision);
+        state_[w::minimum_y]=world.minimum[1];
+        state_[w::vane_heading]=world.vane_heading;
+        state_[w::poses]=double(world.poses.size());
+        state_[w::doors]=double(world.doors.size());
+        state_[w::curtains]=double(world.curtains.size());
+        state_[w::overrides]=double(world.geometry_override.size());
+        for (const auto& pose:world.poses) state_.insert(state_.end(),pose.begin(),pose.end());
+        for (const auto& door:world.doors) state_.insert(state_.end(),{door.value,door.target,double(door.locked)});
+        for (const auto& curtain:world.curtains)
+            state_.insert(state_.end(),{curtain.frame,double(curtain.target_open),curtain.level,
+                                        curtain.dial_frame?double(*curtain.dial_frame):-1.,double(curtain.live_revision)});
+        state_.insert(state_.end(),world.geometry_override.begin(),world.geometry_override.end());
+        cloth_sent_.resize(world.curtains.size(),~std::uint64_t{});
+        std::vector<std::size_t> cloths;
+        for (std::size_t i=0;i<world.curtains.size();++i)
+            if (world.curtains[i].live_revision!=cloth_sent_[i] && !world.curtains[i].positions.empty()) cloths.push_back(i);
+        if ((state_==sent_ && cloths.empty()) || !ports.can_publish(ports.host,state_pin,1)) return;
+        auto packet=state_;
+        packet[w::cloths]=double(cloths.size());
+        for (const auto i:cloths) {
+            const auto& cloth=world.curtains[i].positions;
+            packet.push_back(double(i));
+            packet.push_back(double(cloth.size()));
+            packet.insert(packet.end(),cloth.begin(),cloth.end());
+        }
+        auto signal=tensor(NODUS_DTYPE_F64,packet);
+        if (!ports.publish(ports.host,state_pin,&signal,sizeof(signal))) {
+            nodus_tensor_destroy(signal);
+            return;
+        }
+        sent_.swap(state_);
+        for (const auto i:cloths) cloth_sent_[i]=world.curtains[i].live_revision;
+    }
+
     // Each curtain's spring fabric card: its configuration once fitted, its substeps, then a tick per walker tick
     // carrying the rails where the curtain's track has moved them. One command in flight per card; its answer is the
     // card's fabric positions, which become the curtain's cloth.
@@ -883,45 +1003,19 @@ private:
         }
     }
 
-    std::weak_ptr<WalkWorld> world_;
+    std::shared_ptr<WalkWorld> world_;
     Resident resident_;
     Resident controller_;
-    Player player_;
+    bool player_{}, frozen_{}, swapped_{};
+    int avatar_pose_{};
+    std::vector<double> state_, sent_;
+    std::vector<std::uint64_t> cloth_sent_;
     std::vector<CurtainDrive> drives_;
     studio::machines::WalkerPlace place_{std::nan(""),0.,0.,0.};
     std::vector<double> openings_;
 };
 
 constexpr char avatar_projector_tool[] = "nodus.studio.avatar_projector";
-
-class AvatarProjectorTool final : public ITool {
-public:
-    explicit AvatarProjectorTool(std::function<void(const WalkCollideTool::Receipt&)> project)
-        : project_(std::move(project)) {}
-    const char* id_cstr() const noexcept override { return avatar_projector_tool; }
-    const char* name_cstr() const noexcept override { return "Avatar Projector"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 1; }
-    ToolRowPort row_port(int32_t) const override {
-        return {ToolPortKind::Argument,0.f,.5f,"pose",sizeof(WalkCollideTool::Receipt)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports) return;
-        const auto& ports = *context.row_ports;
-        WalkCollideTool::Receipt pose{};
-        std::size_t size{};
-        while (ports.consume(ports.host,0,&pose,sizeof(pose),&size)) {
-            if (size != sizeof(pose)) throw std::runtime_error("Invalid Avatar Projector input");
-            project_(pose);
-        }
-        context.succeeded = true;
-    }
-private:
-    std::function<void(const WalkCollideTool::Receipt&)> project_;
-};
 
 constexpr std::array<const char*, 12> map_console_pins{
     "seek", "freeze", "mute", "ban", "teleport", "floor", "follow", "zoom",
@@ -5918,9 +6012,17 @@ void MapMachine::translate_inventory_pose(int pose, const Vec& offset) {
 
 void MapMachine::set_inventory_pose(int pose, const Mat& transform) {
     if (!walk_world) return;
+    // The hand's move goes to Walk / Collide as an edit; the mirror shows it until the walker's state confirms it.
     walk_world->poses.at(pose) = transform;
     for (auto& box : walk_world->colliders)
         if (box.pose == pose) box.update(transform);
+    studio::machines::WalkEdit edit{studio::machines::WalkEdit::pose,pose};
+    std::copy(transform.begin(),transform.end(),edit.values.begin());
+    walk_edit(edit);
+}
+
+void MapMachine::walk_edit(const studio::machines::WalkEdit& edit) {
+    if (walk_table>=0) nodus_headless_canvas_port_publish(canvas,"walk_edit",&edit,sizeof(edit));
 }
 
 bool MapMachine::select_inventory_slot(int number) {
@@ -8249,7 +8351,9 @@ const TerrainGeometry* MapMachine::terrain_geometry(TerrainReceiver receiver,con
 }
 
 void MapMachine::extend_terrain_depth(double bottom) {
-    if (walk_world) walk_world->minimum[1]=std::min(walk_world->minimum[1],bottom);
+    if (!walk_world) return;
+    walk_world->minimum[1]=std::min(walk_world->minimum[1],bottom);
+    walk_edit({studio::machines::WalkEdit::terrain_bottom,0,0,{bottom}});
 }
 
 void MapMachine::boot(const std::filesystem::path& folder) {
@@ -8833,11 +8937,14 @@ void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, i
     auto* avatar = add_canvas(house,rack.projector_board,empty_canvas,&projector);
     rack.registered = tool_registry_global().register_tool({avatar_projector_tool,"Avatar Projector",ToolCaps::None,{},[this] {
         return ToolRegistry::Factory::result_type(
-            new AvatarProjectorTool([this](const auto& pose){ project_resident(pose); }),[](ITool* tool){ delete tool; });
+            studio::machines::make_avatar_projector(avatar_projector_tool),[](ITool* tool){ delete tool; });
     }});
     const auto display = add_table(avatar,"Avatar Projector board");
     const auto chip = display < 0 ? -1 : nodus_headless_bind_plugin_tool(avatar,display,avatar_projector_tool);
     if (!rack.registered || chip < 0) throw std::runtime_error("Cannot mount the Avatar Projector board");
+    rack.projector_canvas = avatar;
+    rack.projector_table = display;
+    rack.projector_chip = chip;
     const auto pose = resident_contact(avatar,"pose",true);
     resident_wire(avatar,{nodus_headless_canvas_root_module(avatar),pose,display,board_port(chip)},
                   sizeof(WalkCollideTool::Receipt));
@@ -8954,6 +9061,10 @@ void MapMachine::wire_resident_walk(int row) {
         sizeof(WalkCollideTool::Receipt));
     lay("resident_avatar",canvas,walk_table,board_port(row,2),house,rack.projector_holder,
         board_port(rack.projector_row,0),sizeof(WalkCollideTool::Receipt));
+    // The projector's pose for the Resident's body back to Walk / Collide.
+    direct_wire(rack.projector_canvas,rack.projector_table,board_port(rack.projector_chip,1),canvas,walk_table,
+                board_port(row,WalkCollideTool::avatar_pin),{int32_t(sizeof(studio::machines::WalkEdit)),4,0,-1,2,0,0},
+                "resident_avatar_pose");
 }
 
 bool MapMachine::resident_submit(const WalkCommand& command) {
@@ -9000,9 +9111,9 @@ std::optional<std::string> MapMachine::resident_service_reply() {
     return std::string(packet.begin(),std::find(packet.begin(),packet.end(),'\0'));
 }
 
-WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& order) {
+WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& order,WalkWorld& world) {
     const auto slot = occupant_slot("Resident");
-    if (slot < 0 || !walk_world) return {order[0],-3.};
+    if (slot < 0) return {order[0],-3.};
     const auto count = occupant_capacity;
     const auto flags = field("occupant_flags",count)[slot];
     auto& room = field("occupant_room",count)[slot];
@@ -9013,7 +9124,7 @@ WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& 
     if (dot(delta,delta) > 1e-12 || order[0] == 0.) {
         actor = {};
         actor.position = feet+Vec{0,actor.height(),0};
-        actor.yaw = walk_world->yaw;
+        actor.yaw = world.yaw;
     }
     int result = -2;
     WalkCommand command{};
@@ -9033,7 +9144,7 @@ WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& 
                  std::hypot(p[1],p[2]) <= 1.000001 && p[3] >= 0. && p[3] <= 15. && p[3] == std::floor(p[3]))
             command.operation = WalkOperation::walk;
         if (command.operation != WalkOperation{}) {
-            result = walk_world->apply(actor,command);
+            result = world.apply(actor,command);
             if (const auto crossing = walk_crossing(room,actor.position,actor.height())) room = crossing->target;
             const auto next = actor.position-Vec{0,actor.height(),0};
             std::copy(next.begin(),next.end(),stored_feet);
@@ -9158,11 +9269,13 @@ void MapMachine::receive_avatar() {
     link.current.reset();
 }
 
-void MapMachine::project_resident(const WalkCollideTool::Receipt& pose) {
-    if (!walk_world || !resident_rack.avatar_pose || pose[1] == -3.) return;
+// At boot, before Walk / Collide runs: the Resident's body where its first receipt puts it. After that the Avatar
+// Projector sends the pose to Walk / Collide on its wire.
+void MapMachine::project_resident(const WalkCollideTool::Receipt& pose,WalkWorld& world) {
+    if (!resident_rack.avatar_pose || pose[1] == -3.) return;
     // The authored body's front is +Z. Apply heading and stance in its existing instance transform.
     const float c = static_cast<float>(std::sin(pose[6])), s = -static_cast<float>(std::cos(pose[6]));
-    auto& matrix = walk_world->poses.at(resident_rack.avatar_pose);
+    auto& matrix = world.poses.at(resident_rack.avatar_pose);
     matrix = {c,0,s,0, 0,static_cast<float>(pose[7]/WalkWorld::eye_height),0,0, -s,0,c,0,
               static_cast<float>(pose[3]),static_cast<float>(pose[4]),static_cast<float>(pose[5]),1};
 }
@@ -9242,27 +9355,31 @@ void MapMachine::seat_curtain_cards() {
 bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     if (walk_board.empty()) return false;
     if (walk_tool != "nodus.studio.walk_collide") throw std::runtime_error("Unexpected Walk / Collide firmware");
-    walk_world = std::move(world);
+    // Walk / Collide owns the world from here; the shell keeps a mirror its state wire refreshes.
+    const auto owned = std::move(world);
+    walk_world = std::make_shared<WalkWorld>();
+    static_cast<WalkState&>(*walk_world) = *owned;
     boot_curtain_cards();
     std::vector<std::size_t> driven;
     for (std::size_t i=0;i<curtain_cards.size();++i) if (curtain_cards[i].graph) driven.push_back(i);
-    const auto weak = std::weak_ptr<WalkWorld>(walk_world);
     resident_rack.avatar_pose = avatar_pose;
-    if (resident_installed()) project_resident(run_resident({}));
-    walk_registered = tool_registry_global().register_tool({walk_tool, "Walk / Collide", ToolCaps::None, {}, [this,weak,driven] {
+    if (resident_installed()) {
+        project_resident(run_resident({},*owned),*owned);
+        static_cast<WalkState&>(*walk_world) = *owned;
+    }
+    walk_registered = tool_registry_global().register_tool({walk_tool, "Walk / Collide", ToolCaps::None, {},
+        [this,owned,driven,avatar_pose] {
         WalkCollideTool::Resident resident,controller;
-        if (resident_installed()) resident = [this](const auto& order) { return run_resident(order); };
-        if (resident && has_ai_receivers()) controller=[this](auto order) {
+        if (resident_installed()) resident = [this](const auto& order,WalkWorld& world) { return run_resident(order,world); };
+        if (resident && has_ai_receivers()) controller=[this](auto order,WalkWorld& world) {
             order[0]=++resident_rack.sequence;
-            const auto receipt=run_resident(order);
+            const auto receipt=run_resident(order,world);
             ai_resident_receipt=receipt;
             return receipt;
         };
-        WalkCollideTool::Player player;
-        if (!joystick_reader_board.empty())
-            player=[this](const PlayerControl& control,double dt) { player_control(control,dt); };
         return std::unique_ptr<ITool, std::function<void(ITool*)>>(
-            new WalkCollideTool(weak,std::move(resident),std::move(controller),std::move(player),driven),
+            new WalkCollideTool(owned,std::move(resident),std::move(controller),!joystick_reader_board.empty(),
+                                avatar_pose,driven),
             [](ITool* tool) { delete tool; });
     }});
     if (!walk_registered) throw std::runtime_error("Cannot register Walk / Collide firmware");
@@ -9286,6 +9403,21 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
         if (a < 0 || b < 0 || !nodus_headless_configure_edge_fifo(canvas,a,&order_fifo) ||
             !nodus_headless_configure_edge_fifo(canvas,b,&receipt_fifo))
             throw std::runtime_error("Cannot wire the Walk / Collide order and receipt edges");
+        // The world's state out to the shell's mirror, the shell's edits in, the player's applied commands out.
+        const auto state=nodus_headless_declare_canvas_port(canvas,"walk_state",0,1);
+        const auto edits=nodus_headless_declare_canvas_port(canvas,"walk_edit",1,1);
+        const auto player=nodus_headless_declare_canvas_port(canvas,"walk_player",0,1);
+        const GP_CanvasEdgeDesc wires[]{{walk_table,board_port(walk_row,WalkCollideTool::state_pin),boundary,state},
+                                        {boundary,edits,walk_table,board_port(walk_row,WalkCollideTool::edit_pin)},
+                                        {walk_table,board_port(walk_row,WalkCollideTool::player_pin),boundary,player}};
+        const NodusHeadlessFifoConfig fifos[]{{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0},
+                                              {int32_t(sizeof(studio::machines::WalkEdit)),256,0,-1,2,0,0},
+                                              {int32_t(sizeof(WalkCollideTool::PlayerCommand)),256,0,-1,2,0,0}};
+        for (int k=0;k<3;++k) {
+            const auto edge=(state<0||edits<0||player<0)?-1:nodus_headless_add_edge(canvas,&wires[k],0);
+            if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifos[k]))
+                throw std::runtime_error("Cannot wire the Walk / Collide state, edits and player commands");
+        }
     }
     if (resident_installed()) wire_resident_walk(walk_row);
     // Each curtain's card: a cable from the walker to the card's command contact and one back from its answer;
@@ -9462,35 +9594,28 @@ void MapMachine::wire_antenna_transmitter() {
     video_matrix_->route_window(canvas,"sdl_video");
 }
 
-// In Walk / Collide's tick: look, then walk, on the player's world. The bookkeeping that belongs to the main
-// thread (the HAL copy, the Resident when the receivers are swapped, the map's observation) waits for the tick.
-void MapMachine::player_control(const PlayerControl& control,double dt) {
-    if (!walk_world || player_frozen()) return;
-    const double sensitivity=walk_world->sensitivity>0.?walk_world->sensitivity:1.;
-    const WalkCommand look{WalkOperation::look,{control[2]+control[4]/sensitivity,control[3]+control[5]/sensitivity}};
-    const WalkCommand walk{WalkOperation::walk,{std::clamp(dt,1e-4,.1),control[0],control[1],control[6]}};
-    std::lock_guard lock(player_lock);
-    for (const auto* command:{&look,&walk}) {
-        if (command==&look && !look.parameters[0] && !look.parameters[1]) continue;
-        if (command==&walk && dt<=0.) continue;
-        if (ai_receivers_swapped) {
-            player_routed.push_back(*command);
-            continue;
-        }
-        walk_world->apply(*command);
-        player_echo.push_back(*command);
-        if (command==&walk) player_walked_dt+=walk.parameters[0];
-    }
-}
-
+// The player's commands Walk / Collide applied (or routed to the Resident), off its player wire; the gate it walks
+// the player by (frozen, swapped to the Resident) goes to it as an edit when it changes.
 void MapMachine::receive_player() {
+    if (walk_table<0) return;
+    const std::array<double,2> gate{double(player_frozen()),double(ai_receivers_swapped)};
+    if (gate!=player_gate_sent) {
+        studio::machines::WalkEdit edit{studio::machines::WalkEdit::player_gate};
+        edit.values[0]=gate[0];
+        edit.values[1]=gate[1];
+        if (nodus_headless_canvas_port_publish(canvas,"walk_edit",&edit,sizeof(edit))) player_gate_sent=gate;
+    }
     std::vector<WalkCommand> echo, routed;
     double walked{};
-    {
-        std::lock_guard lock(player_lock);
-        echo.swap(player_echo);
-        routed.swap(player_routed);
-        walked=std::exchange(player_walked_dt,0.);
+    std::size_t used{};
+    for (WalkCollideTool::PlayerCommand sent{};
+         nodus_headless_canvas_port_consume(canvas,"walk_player",&sent,sizeof(sent),&used);) {
+        if (used!=sizeof(sent)) continue;
+        if (sent.routed) routed.push_back(sent.command);
+        else {
+            echo.push_back(sent.command);
+            if (sent.command.operation==WalkOperation::walk) walked+=sent.command.parameters[0];
+        }
     }
     for (auto command:routed) {
         if (command.operation==WalkOperation::walk) {
@@ -9636,6 +9761,7 @@ bool MapMachine::post_walk(const WalkCommand& command, std::function<void(int)> 
 }
 
 void MapMachine::receive_walk() {
+    receive_walk_state();
     WalkCollideTool::WalkReceipt receipt{};
     std::size_t used{};
     while (nodus_headless_canvas_port_consume(canvas,"walk_receipt",&receipt,sizeof(receipt),&used)) {
@@ -9693,12 +9819,103 @@ std::optional<int> MapMachine::walk(const WalkCommand& command,bool route_receiv
     return moved;
 }
 
+// The walker's world copied out of the mirror for the scene to walk itself (safety mode, or Walk / Collide failed);
+// Walk / Collide keeps its own and is handed the scene's walker and doors back on resume, as edits.
 std::shared_ptr<WalkWorld> MapMachine::release_walk() {
-    return std::move(walk_world);
+    if (!walk_world) return {};
+    auto local = std::make_shared<WalkWorld>(static_cast<const WalkState&>(*walk_world));
+    held_walk = std::move(walk_world);
+    return local;
 }
 
 void MapMachine::resume_walk(std::shared_ptr<WalkWorld> state) {
-    walk_world = std::move(state);
+    if (!state) return;
+    walk_world = held_walk ? std::move(held_walk) : std::make_shared<WalkWorld>();
+    using studio::machines::WalkEdit;
+    walk_edit({WalkEdit::actor,0,0,{state->position[0],state->position[1],state->position[2],state->yaw,state->pitch,
+                                    state->eye_level}});
+    for (std::size_t i=0;i<state->doors.size() && i<walk_world->doors.size();++i) {
+        const auto& door=state->doors[i];
+        const auto& seen=walk_world->doors[i];
+        if (door.value!=seen.value || door.target!=seen.target || door.locked!=seen.locked)
+            walk_edit({WalkEdit::door,int32_t(i),0,{door.value,door.target,double(door.locked)}});
+    }
+    static_cast<WalkState&>(*walk_world) = *state;
+}
+
+// The mirror the shell reads: Walk / Collide's newest state off its wire.
+void MapMachine::receive_walk_state() {
+    namespace w=studio::machines::walk_state;
+    std::uint64_t signal{};
+    std::size_t used{};
+    while (walk_table>=0 && nodus_headless_canvas_port_consume(canvas,"walk_state",&signal,sizeof(signal),&used)) {
+        NodusTensorDesc desc{};
+        std::vector<double> v;
+        if (used==sizeof(signal) && nodus_tensor_describe(signal,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_F64 &&
+            desc.rank==1 && desc.shape[0]>=std::uint64_t(w::header)) {
+            v.resize(desc.shape[0]);
+            if (nodus_tensor_read(signal,0,v.data(),int64_t(v.size()*sizeof(double)))!=int64_t(v.size()*sizeof(double)))
+                v.clear();
+        }
+        if (used==sizeof(signal)) nodus_tensor_destroy(signal);
+        auto* view=walk_world.get();
+        if (v.empty() || !view || std::size_t(v[w::poses])!=view->poses.size() ||
+            std::size_t(v[w::doors])!=view->doors.size() || std::size_t(v[w::curtains])!=view->curtains.size())
+            continue;
+        const auto overrides=std::size_t(v[w::overrides]);
+        const auto body=std::size_t(w::header)+view->poses.size()*16+view->doors.size()*w::door_values+
+                        view->curtains.size()*w::curtain_values+overrides;
+        if (v.size()<body) continue;
+        view->position={v[w::position],v[w::position+1],v[w::position+2]};
+        view->yaw=v[w::yaw];
+        view->pitch=v[w::pitch];
+        view->eye_level=v[w::eye_level];
+        view->lean_distance=v[w::lean];
+        view->velocity={v[w::velocity],v[w::velocity+1]};
+        view->vertical_velocity=v[w::vertical_velocity];
+        view->grounded=v[w::grounded]!=0.;
+        view->motion_revision=std::uint64_t(v[w::motion_revision]);
+        view->geometry_override_revision=std::uint64_t(v[w::override_revision]);
+        view->minimum[1]=v[w::minimum_y];
+        view->vane_heading=v[w::vane_heading];
+        const double* at=v.data()+w::header;
+        std::vector<char> moved(view->poses.size());
+        for (std::size_t i=0;i<view->poses.size();++i,at+=16) {
+            Mat pose;
+            for (int k=0;k<16;++k) pose[k]=float(at[k]);
+            if (pose!=view->poses[i]) {
+                view->poses[i]=pose;
+                moved[i]=1;
+            }
+        }
+        for (auto& box:view->colliders)
+            if (box.pose>=0 && std::size_t(box.pose)<moved.size() && moved[std::size_t(box.pose)])
+                box.update(view->poses[std::size_t(box.pose)]);
+        for (auto& door:view->doors) {
+            door.value=at[0];
+            door.target=at[1];
+            door.locked=at[2]!=0.;
+            at+=w::door_values;
+        }
+        for (auto& curtain:view->curtains) {
+            curtain.frame=at[0];
+            curtain.target_open=at[1]!=0.;
+            curtain.level=at[2];
+            curtain.dial_frame=at[3]<0.?std::nullopt:std::optional<int>(int(at[3]));
+            curtain.live_revision=std::uint64_t(at[4]);
+            at+=w::curtain_values;
+        }
+        view->geometry_override.assign(at,at+overrides);
+        at+=overrides;
+        const double* end=v.data()+v.size();
+        for (std::size_t k=0;k<std::size_t(v[w::cloths]) && at+2<=end;++k) {
+            const auto index=std::size_t(at[0]), count=std::size_t(at[1]);
+            at+=2;
+            if (at+count>end) break;
+            if (index<view->curtains.size()) view->curtains[index].positions.assign(at,at+count);
+            at+=count;
+        }
+    }
 }
 
 const WalkWorld& MapMachine::walking() const { return *walk_world; }
