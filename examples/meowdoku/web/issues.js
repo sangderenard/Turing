@@ -63,6 +63,18 @@ function latestTicketLink(id) {
 
 const reopenAdvice = 'Use “Open latest ticket” above to check History and Ticket team. Apply only missing changes in the new tab.';
 let activeEditor = null;
+function warnBeforeLeaving(event) {
+  if (!activeEditor?.hasChanges()) return;
+  event.preventDefault();
+  event.returnValue = true;
+}
+function syncLeaveWarning() {
+  if (activeEditor?.hasChanges()) window.addEventListener("beforeunload", warnBeforeLeaving);
+  else window.removeEventListener("beforeunload", warnBeforeLeaving);
+}
+byId("detail").addEventListener("input", syncLeaveWarning);
+byId("detail").addEventListener("change", syncLeaveWarning);
+
 function keepEditor(id) {
   if (activeEditor?.id !== id || !activeEditor.hasChanges()) return false;
   status("List refreshed. Ticket details kept to protect your edits. Use “Open latest ticket” above the description to check the saved version in a new tab.");
@@ -101,13 +113,15 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       event.preventDefault(); if (updating) return;
       // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
       if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
-      updating = true; save.disabled = true; select.disabled = true; note.disabled = true;
+      updating = true;
+      syncLeaveWarning();
+      save.disabled = true; select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
         if (generation === detailGeneration) await show(id, null, { readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
-      finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; }
+      finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; syncLeaveWarning(); }
     };
     const team = document.createElement("section"); team.className = "team";
     team.append(el("h3", "Ticket team"));
@@ -155,7 +169,9 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         teamForm.append(count, saveTeam, teamFeedback);
         teamForm.onsubmit = async event => {
           event.preventDefault(); if (assigning) return;
-          assigning = true; saveTeam.disabled = true;
+          assigning = true;
+          syncLeaveWarning();
+          saveTeam.disabled = true;
           for (const checkbox of checkboxes) checkbox.disabled = true;
           try {
             await request(`/api/issues/${id}/assignments`, {
@@ -165,7 +181,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
             if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
             await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
-          finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; }
+          finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; syncLeaveWarning(); }
         };
         team.append(teamForm);
       } catch (error) { team.append(el("p", error.message)); }
@@ -205,6 +221,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     }
     activeEditor = { id, hasChanges: () => updating || assigning || note.value !== "" ||
       select.value !== ticket.status || currentTeamDraft?.() };
+    syncLeaveWarning();
     byId("detail").replaceChildren(heading, meta, latest, description, details, team, form, history);
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
@@ -228,6 +245,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       return;
     }
     activeEditor = null;
+    syncLeaveWarning();
     if (statusSave) {
       byId("detail").replaceChildren(el("p", `Status and note saved, but the ticket could not reload. ${error.message}`), latestTicketLink(id));
       return;
