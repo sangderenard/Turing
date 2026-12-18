@@ -1,6 +1,5 @@
 // The Phong board's chips. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "phong_board.h"
-#include "screen_state.h"
 #include "phong_view_packet.h"
 
 #include "tool_api.h"
@@ -68,7 +67,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
-        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_screen_pin+1 : 5;
+        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_state_pin+phong_state_inputs : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
@@ -93,8 +92,7 @@ public:
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
             default: {
-                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","importance","sky","sky texture","clouds"};
-                if (i == phong_screen_pin) return {ToolPortKind::Argument,0.f,.1f,"screens",8};
+                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","importance","sky","sky texture","clouds","hdr accumulator","hdr monitor"};
                 const int k = i-phong_state_pin;
                 return {ToolPortKind::Argument,0.f,.2f+.04f*float(k),names[k],8};
             }
@@ -203,32 +201,6 @@ private:
             for (std::size_t feed = 0; feed < 3; ++feed) write_view(feed,views_[feed]);
             for (int k = 0; k < phong_state_inputs; ++k)
                 if (!states_[k].empty()) send(8,a_.state+std::uint64_t(k),states_[k].data(),states_[k].size());
-            for (std::uint32_t k = 0; k < screen_objects; ++k)
-                if (!screens_[k].empty()) send(8,a_.screen_state+k,screens_[k].data(),screens_[k].size());
-        }
-        // The screen bus: each screen's newest state becomes its own library entry, written when its revision moves.
-        for (std::uint64_t signal{}; port.consume(port.host,phong_screen_pin,&signal,sizeof(signal),&bytes);) {
-            if (bytes != sizeof(signal) || !signal) continue;
-            NodusTensorDesc desc{};
-            std::vector<std::uint8_t> record;
-            if (nodus_tensor_describe(signal,&desc) == NODUS_OK && desc.rank == 1 &&
-                desc.total_bytes >= sizeof(ScreenStateHeader) && desc.total_bytes <= (64u<<20)) {
-                record.resize(desc.total_bytes);
-                if (nodus_tensor_read(signal,0,record.data(),record.size()) != std::int64_t(record.size())) record.clear();
-            }
-            nodus_tensor_destroy(signal);
-            if (record.empty()) continue;
-            ScreenStateHeader head{};
-            std::memcpy(&head,record.data(),sizeof(head));
-            if (screen_state_bytes(head) != record.size()) continue;
-            auto& kept = screens_[head.object];
-            if (!kept.empty()) {
-                ScreenStateHeader old{};
-                std::memcpy(&old,kept.data(),sizeof(old));
-                if (old.revision == head.revision) continue;
-            }
-            kept = std::move(record);
-            if (device_.device) send(8,a_.screen_state+head.object,kept.data(),kept.size());
         }
         // The draw's state inputs: the newest record on each wire becomes its library input.
         for (int k = 0; k < phong_state_inputs; ++k) {
@@ -487,7 +459,6 @@ private:
     std::array<std::vector<double>,3> views_;
     std::deque<std::uint64_t> outbox_;
     std::array<std::vector<std::uint8_t>,phong_state_inputs> states_;
-    std::array<std::vector<std::uint8_t>,screen_objects> screens_;
     std::uint64_t held_image_{}, slime_frame_{}, slime_seen_{}, slime_ordered_{};
     bool image_next_{};
     // panel

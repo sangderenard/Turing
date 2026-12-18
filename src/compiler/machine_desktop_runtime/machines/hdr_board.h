@@ -37,9 +37,10 @@ struct HdrStillEvent { std::int32_t kind{}; std::int32_t ok{}; double peak{}, sc
 // out, 4 still receipt in, 5 still order in (the request text as a U8 tensor), 6 exposure in, 7 controls in,
 // 8 result out, 9 state out, 10 still preview in, 11 still events out.
 ITool* make_hdr_normalizer(std::string id);
-// Monitor pins: 0 image in (U8 [360,640,3] tensor), 1 the same frame out, to the screen it lights, 2 its screen's state
-// on the screen bus (machines/screen_state.h): screen object `screen`, an RGB raster, a new revision each frame.
-ITool* make_hdr_monitor(std::string id, std::uint32_t screen);
+// Monitor pins: 0 image in (U8 [360,640,3] tensor), 1 the same frame out, to the screen it lights, 2 the frame as the
+// Phong board's draw reads it (hdr_monitor_record): a U8 tensor holding its sequence, then the pixels.
+inline constexpr std::size_t hdr_monitor_record = sizeof(std::uint64_t)+std::size_t(hdr_monitor_width)*hdr_monitor_height*3;
+ITool* make_hdr_monitor(std::string id);
 // The still table's FIFO contacts: port 0 pushes an order tensor onto the table's stack, port 1 sends the stack's
 // tensor out as the receipt.
 ITool* make_still_contact(std::string id, int port);

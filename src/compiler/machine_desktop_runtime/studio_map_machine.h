@@ -187,8 +187,6 @@ public:
     static constexpr std::uint64_t phong_screens = 1080;
     // The draw's state inputs: record k (machines::PhongStateInput) at phong_state + k.
     static constexpr std::uint64_t phong_state = 1100;
-    // Each screen's state (machines::ScreenObject k) at phong_screen_state + k.
-    static constexpr std::uint64_t phong_screen_state = 1200;
     static constexpr int projector_screen = 0, lab_tv_screen = 1;
     // A screen input as the resolve chip last stored it; empty before the render job exists.
     VideoFrame phong_screen(int screen) const;
