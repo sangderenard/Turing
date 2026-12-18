@@ -3,6 +3,7 @@
 #error "Machine code cannot include studio_blueprint_machine.h: a machine reads its pins, its own table and the system calls it drives, never the shell."
 #endif
 
+#include "machines/blueprint_rows.h"
 #include <deque>
 #include "studio_property_scene.h"
 #include "nodus_headless_abi.h"
@@ -192,6 +193,10 @@ private:
     bool video_tx_registered_{}, video_rx_registered_{};
     NodusHeadlessGraph* video_buffer_{};
     int video_buffer_edge_{-1};
-    std::int64_t& field(const char* name) const;
+    NodusHeadlessGraph* sink_{}, *video_{};
+    mutable machines::BlueprintStatus status_{};
+public:
+    // Drains the Blueprint's status, deliveries and projector picture into the shell's view.
+    void receive() const;
 };
 } // namespace studio

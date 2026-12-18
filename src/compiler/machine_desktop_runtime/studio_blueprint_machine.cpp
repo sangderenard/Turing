@@ -1,5 +1,6 @@
 #include "studio_blueprint_machine.h"
 #include "studio_direct_wire.h"
+#include "machines/blueprint_rows.h"
 
 #include "tool_registry.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -18,10 +19,12 @@
 
 namespace studio {
 namespace {
-constexpr char publish_id[] = "nodus.studio.blueprint.publish";
-constexpr char receive_id[] = "nodus.studio.blueprint.receive";
-constexpr char video_tx_id[] = "nodus.studio.blueprint.video_tx";
-constexpr char video_rx_id[] = "nodus.studio.blueprint.video_rx";
+using machines::blueprint_publish_tool, machines::blueprint_receive_tool, machines::blueprint_video_tx_tool,
+      machines::blueprint_video_rx_tool;
+constexpr const char* publish_id = blueprint_publish_tool;
+constexpr const char* receive_id = blueprint_receive_tool;
+constexpr const char* video_tx_id = blueprint_video_tx_tool;
+constexpr const char* video_rx_id = blueprint_video_rx_tool;
 constexpr char state_schema[] =
     "nodus.table-class.v1\nclass BlueprintState\n"
     "field channel int64 1\nfield reference int64 1\nfield cards int64 1\n"
@@ -76,13 +79,6 @@ struct Tensor {
     }
 };
 
-struct FiberTool : ITool {
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double, HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 1; }
-};
 } // namespace
 
 VideoRecorder::VideoRecorder(std::filesystem::path directory) : directory_(std::move(directory)) {}
@@ -525,11 +521,40 @@ struct BlueprintMachine::Transport {
         if (!send_error.empty()) throw std::runtime_error(send_error);
         if (!receive_error.empty()) throw std::runtime_error(receive_error);
     }
-    struct Publisher;
-    struct Receiver;
-    struct VideoOut;
-    struct VideoIn;
+    // One packet from the receiver's delivery wire: the manifest, a mesh or slide block, or the receiver's error.
+    void take(uint64_t id);
 };
+
+void BlueprintMachine::Transport::take(uint64_t id) {
+    Tensor token{id};
+    NodusTensorDesc desc{};
+    uint8_t kind{};
+    if (nodus_tensor_describe(token.id, &desc) != NODUS_OK || desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 ||
+        desc.shape[0] < 2 || nodus_tensor_read(token.id, 0, &kind, 1) != 1)
+        throw std::runtime_error("Invalid Blueprint delivery");
+    const auto payload = desc.shape[0]-1;
+    if (kind == 'E') {
+        receive_error.assign(payload, '\0');
+        nodus_tensor_read(token.id, 1, receive_error.data(), payload);
+    } else if (kind == 'M') {
+        std::string message(payload, '\0');
+        if (nodus_tensor_read(token.id, 1, message.data(), payload) != int64_t(payload))
+            throw std::runtime_error("Incomplete Blueprint map packet");
+        metadata(message);
+        received = slide_received = 0;
+    } else if (kind == 'G' && received <= mesh_bytes && payload <= mesh_bytes-received) {
+        if (geometry.size()*sizeof(float) != mesh_bytes) geometry.resize(mesh_bytes/sizeof(float));
+        auto* target = reinterpret_cast<uint8_t*>(geometry.data()) + received;
+        if (nodus_tensor_read(token.id, 1, target, payload) != int64_t(payload))
+            throw std::runtime_error("Incomplete Blueprint mesh block");
+        received += payload;
+    } else if (kind == 'S' && slide_received <= slide_bytes && payload <= slide_bytes-slide_received) {
+        if (slide.size() != slide_bytes) slide.resize(slide_bytes);
+        if (nodus_tensor_read(token.id, 1, slide.data()+slide_received, payload) != int64_t(payload))
+            throw std::runtime_error("Incomplete Blueprint slide block");
+        slide_received += payload;
+    } else receive_error = "Unexpected Blueprint fiber payload";
+}
 
 void BlueprintMachine::Transport::metadata(std::string_view bytes) {
     std::istringstream input{std::string(bytes)};
@@ -565,161 +590,6 @@ void BlueprintMachine::Transport::metadata(std::string_view bytes) {
     revision = next_revision;
 }
 
-struct BlueprintMachine::Transport::Publisher final : FiberTool {
-    explicit Publisher(Transport& t) : data(t) {}
-    const char* id_cstr() const noexcept override { return publish_id; }
-    const char* name_cstr() const noexcept override { return "Blueprint LC transmitter"; }
-    ToolRowPort row_port(int32_t) const override { return {ToolPortKind::Return, 1.f, .5f, "fiber", 8}; }
-    void execute_stack(ToolStackContext& context) override {
-        try { execute(context); }
-        catch (const std::exception& e) { data.send_error = e.what(); context.succeeded = false; }
-    }
-    void execute(ToolStackContext& context) {
-        if (!context.object || !context.row_ports || !data.send_error.empty()) return;
-        const auto scalar = [&](const char* key) -> int64_t& {
-            uint64_t n{}; const char* storage{};
-            return *static_cast<int64_t*>(context.object->field(context.object->host, key, &n, &storage));
-        };
-        // The control slot is a mailbox of up to eight presses, one per byte, in order; all are taken each run.
-        auto& presses = scalar("control");
-        auto& revision = scalar("revision");
-        for (auto box = static_cast<uint64_t>(presses); box; box >>= 8) {
-            const auto command = static_cast<int>(box & 0xff);
-            if (command == 1 || command == 2) scalar("channel") = command-1;
-            if (command == 3 || command == 4) {
-                auto& selected = scalar("reference");
-                const auto count = scalar("cards");
-                if (count) selected = (selected + (command == 4 ? 1 : count-1)) % count;
-            }
-            if (command == 5) ++revision;
-            if (command == 6) scalar("wall") = !scalar("wall");
-        }
-        presses = 0;
-        const auto& fiber = *context.row_ports;
-        // Send for as long as the fiber accepts packets. A refused packet stays pending for the next run.
-        while (fiber.can_publish && fiber.can_publish(fiber.host, 0, 1)) {
-            if (pending.id) pending.send(fiber, bytes);
-            else if (scalar("published") != revision) {
-                std::ifstream input(data.folder/"blueprint-map.txt", std::ios::binary);
-                if (!input) throw std::runtime_error("Cannot open Blueprint map data");
-                const std::string text{std::istreambuf_iterator<char>(input), {}};
-                if (text.size() > block_bytes) throw std::runtime_error("Blueprint map manifest exceeds one fiber packet");
-                const auto header = "nodus.blueprint.map.v1\n" + std::to_string(revision) + " ";
-                bytes.assign(1, 'M');
-                bytes.insert(bytes.end(), header.begin(), header.end());
-                bytes.insert(bytes.end(), text.begin(), text.end());
-                pending.send(fiber, bytes);
-                scalar("published") = revision;
-            } else if (block(mesh, "geometry.f32", 'G') || block(slide, "blueprint-projection.bmp", 'S'))
-                pending.send(fiber, bytes);
-            else return;
-            if (pending.id) return;
-        }
-    }
-    bool block(std::ifstream& file, const char* asset, uint8_t kind) {
-        if (!file.is_open()) {
-            file.open(data.folder/asset, std::ios::binary);
-            if (!file) throw std::runtime_error("Cannot open Blueprint fiber asset");
-        }
-        if (file.eof()) return false;
-        bytes.resize(1+block_bytes);
-        bytes.front() = kind;
-        file.read(reinterpret_cast<char*>(bytes.data()+1), block_bytes);
-        const auto n = file.gcount();
-        if (file.bad()) throw std::runtime_error("Cannot read Blueprint fiber asset");
-        bytes.resize(1+n);
-        return n > 0;
-    }
-    Transport& data;
-    Tensor pending;
-    std::vector<uint8_t> bytes;
-    std::ifstream mesh, slide;
-};
-
-struct BlueprintMachine::Transport::Receiver final : FiberTool {
-    explicit Receiver(Transport& t) : data(t) {}
-    const char* id_cstr() const noexcept override { return receive_id; }
-    const char* name_cstr() const noexcept override { return "Walk / Collide LC receiver"; }
-    ToolRowPort row_port(int32_t) const override { return {ToolPortKind::Argument, 0.f, .5f, "fiber", 8}; }
-    void execute_stack(ToolStackContext& context) override {
-        try { execute(context); }
-        catch (const std::exception& e) { data.receive_error = e.what(); context.succeeded = false; }
-    }
-    void execute(ToolStackContext& context) {
-        if (!context.row_ports || !data.receive_error.empty()) return;
-        const auto& fiber = *context.row_ports;
-        // Take every packet the fiber holds, in order.
-        for (;;) {
-            Tensor token;
-            std::size_t n{};
-            if (!fiber.consume(fiber.host, 0, &token.id, sizeof(token.id), &n)) return;
-            NodusTensorDesc desc{};
-            uint8_t kind{};
-            if (n != sizeof(token.id) || nodus_tensor_describe(token.id, &desc) != NODUS_OK ||
-                desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 || desc.shape[0] < 2 || desc.shape[0] > 1+block_bytes ||
-                nodus_tensor_read(token.id, 0, &kind, 1) != 1)
-                throw std::runtime_error("Invalid Blueprint fiber packet");
-            const auto payload = desc.shape[0]-1;
-            if (kind == 'M') {
-                std::string message(payload, '\0');
-                if (nodus_tensor_read(token.id, 1, message.data(), payload) != int64_t(payload))
-                    throw std::runtime_error("Incomplete Blueprint map packet");
-                data.metadata(message);
-            } else if (kind == 'G' && data.received <= data.mesh_bytes && payload <= data.mesh_bytes-data.received) {
-                auto* target = reinterpret_cast<uint8_t*>(data.geometry.data()) + data.received;
-                if (nodus_tensor_read(token.id, 1, target, payload) != int64_t(payload))
-                    throw std::runtime_error("Incomplete Blueprint mesh block");
-                data.received += payload;
-            } else if (kind == 'S' && data.slide_received <= data.slide_bytes &&
-                       payload <= data.slide_bytes-data.slide_received) {
-                if (nodus_tensor_read(token.id, 1, data.slide.data()+data.slide_received, payload) != int64_t(payload))
-                    throw std::runtime_error("Incomplete Blueprint slide block");
-                data.slide_received += payload;
-            } else throw std::runtime_error("Unexpected Blueprint fiber payload");
-        }
-    }
-    Transport& data;
-};
-
-struct BlueprintMachine::Transport::VideoOut final : FiberTool {
-    explicit VideoOut(Transport& t) : data(t) {}
-    const char* id_cstr() const noexcept override { return video_tx_id; }
-    const char* name_cstr() const noexcept override { return "Blueprint DVI-D output"; }
-    ToolRowPort row_port(int32_t) const override { return {ToolPortKind::Return, 1.f, .5f, "frame", 8}; }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports || data.video_source.empty()) return;
-        const auto& cable = *context.row_ports;
-        if (!cable.can_publish(cable.host, 0, 1)) return;
-        pending.send(cable, data.video_source);
-        if (!pending.id) data.video_source.clear();
-    }
-    Transport& data;
-    Tensor pending;
-};
-
-struct BlueprintMachine::Transport::VideoIn final : FiberTool {
-    explicit VideoIn(Transport& t) : data(t) {}
-    const char* id_cstr() const noexcept override { return video_rx_id; }
-    const char* name_cstr() const noexcept override { return "Ceiling projector DVI-D input"; }
-    ToolRowPort row_port(int32_t) const override { return {ToolPortKind::Argument, 0.f, .5f, "frame", 8}; }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports) return;
-        const auto& cable = *context.row_ports;
-        Tensor frame;
-        std::size_t n{};
-        if (!cable.consume(cable.host, 0, &frame.id, sizeof(frame.id), &n)) return;
-        NodusTensorDesc desc{};
-        if (n != sizeof(frame.id) || nodus_tensor_describe(frame.id, &desc) != NODUS_OK ||
-            desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 || !desc.shape[0] || desc.shape[0] > 64*1024*1024)
-            throw std::runtime_error("Invalid DVI-D frame");
-        data.video_sink.resize(desc.shape[0]);
-        if (nodus_tensor_read(frame.id, 0, data.video_sink.data(), desc.shape[0]) != int64_t(desc.shape[0]))
-            throw std::runtime_error("Incomplete DVI-D frame");
-        ++data.video_frames;
-    }
-    Transport& data;
-};
-
 BlueprintMachine::BlueprintMachine(std::string board) : packet_(std::make_unique<Transport>()), board_(std::move(board)) {}
 
 BlueprintMachine::~BlueprintMachine() {
@@ -729,13 +599,22 @@ BlueprintMachine::~BlueprintMachine() {
     if (video_rx_registered_) tool_registry_global().unregister_tool(video_rx_id);
 }
 
-int64_t& BlueprintMachine::field(const char* name) const {
-    uint64_t count{};
-    const char* type{};
-    auto* value = nodus_headless_module_object_field(canvas_, table_, name, &count, &type);
-    if (!value || count != 1 || !type || std::string_view(type) != "int64")
-        throw std::runtime_error("Blueprint state field unavailable");
-    return *static_cast<int64_t*>(value);
+// What the Blueprint's boards sent the shell's view: the transmitter's panel, the fiber's packets, the projector's picture.
+void BlueprintMachine::receive() const {
+    std::size_t size{};
+    for (machines::BlueprintStatus status{}; canvas_ &&
+         nodus_headless_canvas_port_consume(canvas_,"blueprint_status",&status,sizeof(status),&size);)
+        if (size == sizeof(status)) status_ = status;
+    for (uint64_t id{}; sink_ && nodus_headless_canvas_port_consume(sink_,"blueprint_delivery",&id,sizeof(id),&size);)
+        if (size == sizeof(id) && id) packet_->take(id);
+    for (uint64_t id{}; video_ && nodus_headless_canvas_port_consume(video_,"projector_picture",&id,sizeof(id),&size);) {
+        Tensor frame{id};
+        NodusTensorDesc desc{};
+        if (size != sizeof(id) || nodus_tensor_describe(frame.id,&desc) != NODUS_OK) continue;
+        packet_->video_sink.resize(desc.shape[0]);
+        if (nodus_tensor_read(frame.id,0,packet_->video_sink.data(),desc.shape[0]) == int64_t(desc.shape[0]))
+            ++packet_->video_frames;
+    }
 }
 
 void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Endpoint source, Endpoint sink,
@@ -755,11 +634,24 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
         while (input >> std::quoted(detail)) card.details.push_back(detail);
     }
     if (cards_.empty()) throw std::runtime_error("Empty Blueprint reference library");
+    // The map's files are read once, here; the transmitter sends them from its own copy.
+    auto assets = std::make_shared<machines::BlueprintAssets>();
+    const auto read = [&](const char* asset) {
+        std::ifstream input(folder/asset, std::ios::binary);
+        if (!input) throw std::runtime_error(std::string("Cannot open Blueprint fiber asset ")+asset);
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(input), {});
+    };
+    assets->manifest = read("blueprint-map.txt");
+    if (assets->manifest.size() > machines::blueprint_block_bytes)
+        throw std::runtime_error("Blueprint map manifest exceeds one fiber packet");
+    assets->mesh = read("geometry.f32");
+    assets->slide = read("blueprint-projection.bmp");
     auto& registry = tool_registry_global();
+    const auto cards = int64_t(cards_.size());
     publisher_registered_ = registry.register_tool({publish_id, "Blueprint LC transmitter", ToolCaps::None, {},
-        [this] { return row(new Transport::Publisher(*packet_)); }});
+        [assets,cards] { return row(machines::make_blueprint_publisher(assets,cards)); }});
     receiver_registered_ = registry.register_tool({receive_id, "Walk / Collide LC receiver", ToolCaps::None, {},
-        [this] { return row(new Transport::Receiver(*packet_)); }});
+        [] { return row(machines::make_blueprint_receiver()); }});
     if (!publisher_registered_ || !receiver_registered_) throw std::runtime_error("Cannot register Blueprint circuit");
     table_ = module(canvas_, board_);
     const int receiver = module(sink.canvas, "Walk / Collide LC receiver");
@@ -773,17 +665,35 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
     nodus_headless_row_canvas(house, sink.holder, sink.row);
     // The Blueprint fiber straight from the publisher to the Walk / Collide LC receiver.
     direct_wire(canvas_, table_, port(tx), sink.canvas, receiver, port(rx), signal_fifo(), "Blueprint fiber");
+    // The panel's presses in and its status out; the fiber's deliveries out to Walk / Collide's view.
+    sink_ = sink.canvas;
+    const auto boundary = [](NodusHeadlessGraph* g) { return nodus_headless_canvas_root_module(g); };
+    const auto presses = nodus_headless_declare_canvas_port(canvas_,"blueprint_press",1,1);
+    const auto status = nodus_headless_declare_canvas_port(canvas_,"blueprint_status",0,1);
+    const auto delivery = nodus_headless_declare_canvas_port(sink.canvas,"blueprint_delivery",0,1);
+    if (presses < 0 || status < 0 || delivery < 0) throw std::runtime_error("Cannot declare the Blueprint's ports");
+    connect_fifo(canvas_,boundary(canvas_),presses,table_,port(tx,1),{8,32,0,-1,2,0,0});
+    connect_fifo(canvas_,table_,port(tx,2),boundary(canvas_),status,
+                 {int32_t(sizeof(machines::BlueprintStatus)),2,2,-1,2,0,0});
+    join(sink.canvas,receiver,port(rx,1),boundary(sink.canvas),delivery,8);
     if (video.canvas) {
         video_tx_registered_ = registry.register_tool({video_tx_id, "Blueprint DVI-D output", ToolCaps::None, {},
-            [this] { return row(new Transport::VideoOut(*packet_)); }});
+            [] { return row(machines::make_blueprint_video_out()); }});
         video_rx_registered_ = registry.register_tool({video_rx_id, "Ceiling projector DVI-D input", ToolCaps::None, {},
-            [this] { return row(new Transport::VideoIn(*packet_)); }});
+            [] { return row(machines::make_blueprint_video_in()); }});
         if (!video_tx_registered_ || !video_rx_registered_) throw std::runtime_error("Cannot register DVI-D circuit");
         const int projector = module(video.canvas, video_board);
         if (projector < 0) throw std::runtime_error("Cannot mount ceiling projector input board");
         const int video_tx = nodus_headless_bind_plugin_tool(canvas_, table_, video_tx_id);
         const int video_rx = nodus_headless_bind_plugin_tool(video.canvas, projector, video_rx_id);
         if (video_tx < 0 || video_rx < 0) throw std::runtime_error("Cannot wire DVI-D ports");
+        // The shell's picture for the Blueprint's screen in; the projector's picture out to the shell's view.
+        video_ = video.canvas;
+        const auto picture_in = nodus_headless_declare_canvas_port(canvas_,"blueprint_video",1,1);
+        const auto picture_out = nodus_headless_declare_canvas_port(video.canvas,"projector_picture",0,1);
+        if (picture_in < 0 || picture_out < 0) throw std::runtime_error("Cannot declare the DVI-D ports");
+        join(canvas_,nodus_headless_canvas_root_module(canvas_),picture_in,table_,port(video_tx,1),2);
+        join(video.canvas,projector,port(video_rx,1),nodus_headless_canvas_root_module(video.canvas),picture_out,2);
         nodus_headless_row_canvas(house, video.holder, video.row);
         if (buffer.canvas) {
             const auto frame_in = nodus_headless_declare_canvas_port(buffer.canvas,"frame_in",1,1);
@@ -802,13 +712,12 @@ void BlueprintMachine::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house,
                         "Blueprint DVI-D");
         }
     }
-    field("cards") = cards_.size();
-    field("revision") = 1;
     // Boot only wires. The map, the geometry and the slide cross the fiber on
     // the house's ordinary frame ticks; delivered() says when they have all arrived.
 }
 
 bool BlueprintMachine::delivered() const {
+    receive();
     packet_->check();
     return packet_->complete();
 }
@@ -841,9 +750,9 @@ std::vector<uint8_t> BlueprintMachine::take_slide() {
     if (!packet_->complete()) return {};
     return std::move(packet_->slide);
 }
-int BlueprintMachine::channel() const { return static_cast<int>(field("channel")); }
-std::size_t BlueprintMachine::reference() const { return static_cast<std::size_t>(field("reference")); }
-bool BlueprintMachine::wall_enabled() const { return field("wall") != 0; }
+int BlueprintMachine::channel() const { receive(); return static_cast<int>(status_.channel); }
+std::size_t BlueprintMachine::reference() const { receive(); return static_cast<std::size_t>(status_.reference); }
+bool BlueprintMachine::wall_enabled() const { receive(); return status_.wall != 0; }
 
 void BlueprintMachine::verify_video_buffer(std::ostream& receipt) {
     NodusHeadlessFifoConfig fifo{};
@@ -884,34 +793,38 @@ const std::vector<uint8_t>& BlueprintMachine::send_video(std::vector<uint8_t> pi
     // The DVI transmitter carries the frame on the house's own ticks; the
     // projector shows whatever frame last arrived.
     const auto size = pixels.size();
-    packet_->video_source = std::move(pixels);
+    const uint64_t shape[]{size};
+    Tensor frame{nodus_tensor_create(NODUS_DTYPE_U8,1,shape)};
+    if (frame.id && nodus_tensor_write(frame.id,0,pixels.data(),size) == int64_t(size) &&
+        nodus_headless_canvas_port_publish(canvas_,"blueprint_video",&frame.id,sizeof(frame.id))) frame.id = 0;
+    receive();
     if (packet_->video_sink.size() != size) packet_->video_sink.assign(size,0);
     return packet_->video_sink;
 }
 
 void BlueprintMachine::control(int command) {
-    // Append the press to the control mailbox; the transmitter takes every press in its next run.
-    auto& box = field("control");
-    for (int shift = 0; shift < 64; shift += 8)
-        if (!((static_cast<uint64_t>(box) >> shift) & 0xff)) {
-            box = static_cast<int64_t>(static_cast<uint64_t>(box) | (static_cast<uint64_t>(command & 0xff) << shift));
-            return;
-        }
+    // The press goes on the panel's wire; the transmitter takes it on its next run.
+    const int64_t press = command;
+    nodus_headless_canvas_port_publish(canvas_,"blueprint_press",&press,sizeof(press));
 }
 
 void BlueprintMachine::verify(std::ostream& receipt, const std::function<void()>& frame) {
-    control(2);
-    if (channel() != 1) throw std::runtime_error("Blueprint reference channel did not switch");
+    // Each press crosses the panel's wire on the house's own ticks.
+    const auto press = [&](int command, const std::function<bool()>& applied) {
+        control(command);
+        for (int i = 0; i < 24 && !applied(); ++i) frame();
+        return applied();
+    };
+    if (!press(2,[&] { return channel() == 1; })) throw std::runtime_error("Blueprint reference channel did not switch");
     const auto selected = reference();
-    control(4);
-    if (reference() != (selected+1)%card_count())
+    if (!press(4,[&] { return reference() == (selected+1)%card_count(); }))
         throw std::runtime_error("Blueprint did not advance to the next reference card");
-    control(3);
-    if (reference() != selected) throw std::runtime_error("Blueprint did not return to the selected reference card");
-    control(1);
+    if (!press(3,[&] { return reference() == selected; }))
+        throw std::runtime_error("Blueprint did not return to the selected reference card");
+    press(1,[&] { return channel() == 0; });
     const auto previous = packet_->revision;
     control(5);
-    for (int i = 0; i < 24 && packet_->revision == previous; ++i) frame();
+    for (int i = 0; i < 24 && (receive(), packet_->revision == previous); ++i) frame();
     if (channel() != 0 || packet_->revision != previous + 1)
         throw std::runtime_error("Blueprint map revision did not cross the fiber");
     receipt << "Blueprint " << board_ << ", LC map " << packet_->map << ", revision " << packet_->revision
