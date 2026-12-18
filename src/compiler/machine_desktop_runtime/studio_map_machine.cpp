@@ -17,6 +17,7 @@
 #include "machines/hdr_board.h"
 #include "machines/light_board.h"
 #include "machines/phong_board.h"
+#include "machines/slime_rows.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -2863,14 +2864,9 @@ struct LawMetrics {
     double peak_speed{};
     bool advanced{}, reset{};
 };
-struct SlimeParticle { double x{}, y{}, vx{}, vy{}, radius{}; };
-struct SlimeState {
-    SlimeParticle strand;
-    double rest_length{};
-    std::array<SlimeParticle,SlimeGeometry::drops> drops;
-    std::uint64_t revision{};
-    SlimeCloud cloud;
-};
+using SlimeParticle = studio::machines::SlimeParticle;
+using SlimeState = studio::machines::SlimeState;
+static_assert(sizeof(studio::machines::VideoSignal) == sizeof(VideoFrame));
 
 class SlimeRow final : public ITool {
 public:
@@ -3436,69 +3432,6 @@ struct MapMachine::Slime {
         } else if (order.dial==int(dials.size()+1)) reset();
     }
 
-    static void model(const SlimeState& sample,SlimeGeometry& result) {
-        result.revision=sample.revision;
-        result.cloud.count=sample.cloud.count;
-        if (sample.cloud.count) {
-            std::copy_n(sample.cloud.points.begin(),sample.cloud.count,result.cloud.points.begin());
-            return;
-        }
-        result.poses[0]=studio::identity;
-        const auto ring = [](const Vec& center,const Vec& tangent,double radius) {
-            const auto right=unit(cross(Vec{0.,0.,1.},tangent));
-            const auto depth=cross(right,tangent);
-            auto pose=studio::identity;
-            for (std::size_t axis=0;axis<3;++axis) {
-                pose[axis]=float(right[axis]*radius);
-                pose[4+axis]=float(tangent[axis]*radius);
-                pose[8+axis]=float(depth[axis]*radius);
-                pose[12+axis]=float(center[axis]);
-            }
-            return pose;
-        };
-        const auto& strand=sample.strand;
-        constexpr double pixels_per_unit=120.;
-        const auto strand_y=std::max(strand.y,.6*strand.radius);
-        std::array<Vec,SlimeGeometry::body_rings> centers{}, tangents{};
-        std::array<double,SlimeGeometry::body_rings> arc{};
-        for (std::size_t i=0;i<centers.size();++i) {
-            const auto t=double(i)/(centers.size()-1);
-            const double phase=t*std::numbers::pi;
-            centers[i]=Vec{strand.x*t*t,330.-strand_y*t,5.*std::sin(phase)}*(1./pixels_per_unit);
-            tangents[i]=unit(Vec{2.*strand.x*t,-strand_y,5.*std::numbers::pi*std::cos(phase)});
-            if (i) {
-                const auto delta=centers[i]-centers[i-1];
-                arc[i]=arc[i-1]+std::sqrt(dot(delta,delta));
-            }
-        }
-        const double rest=sample.rest_length/pixels_per_unit;
-        // Hold cross-sectional area times centerline length roughly constant
-        // in tension. Compression keeps the authored maximum thickness.
-        const double stretch=std::max(1.,arc.back()/rest);
-        const double thickness=strand.radius/(pixels_per_unit*std::sqrt(stretch));
-        for (std::size_t i=0;i<centers.size();++i) {
-            const auto t=arc[i]/arc.back();
-            const auto radius=thickness*(.65+.35*t*t*(3.-2.*t));
-            result.poses[1+SlimeGeometry::cap_rings+i]=ring(centers[i],tangents[i],radius);
-        }
-        for (std::size_t i=0;i<SlimeGeometry::cap_rings;++i) {
-            const auto angle=SlimeGeometry::cap_angle(i);
-            const auto root_radius=.65*thickness;
-            result.poses[1+i]=ring(centers.front()-tangents.front()*(root_radius*std::sin(angle)),
-                                   tangents.front(),root_radius);
-            result.poses[SlimeGeometry::tube_rings-i]=ring(
-                centers.back()+tangents.back()*(thickness*std::sin(angle)),tangents.back(),thickness);
-        }
-        for (std::size_t i=0;i<sample.drops.size();++i) {
-            const auto& drop=sample.drops[i];
-            auto pose=studio::identity;
-            pose[0]=pose[5]=pose[10]=float(drop.radius/pixels_per_unit);
-            pose[12]=float(drop.x/pixels_per_unit);
-            pose[13]=float((330.-drop.y)/pixels_per_unit);
-            pose[14]=float((drop.radius ? 17. : 10000.)/pixels_per_unit);
-            result.poses[1+SlimeGeometry::tube_rings+i]=pose;
-        }
-    }
 };
 
 struct MapMachine::RoomTiming {
@@ -3904,46 +3837,23 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
         slime_send(context,core.state);
         core.dirty=false;
     });
-    const auto geometry_row=mount(1,rack,geometry_board,{{"state",in,sizeof(SlimeState)},{"scene",out,sizeof(SlimeGeometry)}},
-        [sample=std::make_shared<SlimeState>(),shape=std::make_shared<SlimeGeometry>()](auto& context) {
-            bool received=false;
-            while (slime_receive(context,*sample)) received=true;
-            if (received && context.row_ports->can_publish(context.row_ports->host,1,1)) {
-                Slime::model(*sample,*shape);
-                slime_send(context,*shape);
-            }
-        });
-    // The scene row keeps the newest slime geometry and announces its revision on the Phong board's slime input,
-    // where the board orders the slime's frame as its own job.
-    const auto scene_row=mount(2,rack,geometry_board,{{"scene",in,sizeof(SlimeGeometry)},
-        {"slime_scene",out,sizeof(std::uint64_t)}},[&core,announced=std::uint64_t{}](auto& context) mutable {
-        while (slime_receive(context,core.frame)) {}
-        const auto& ports=*context.row_ports;
-        if (core.frame.revision>announced && ports.can_publish(ports.host,1,1)) {
-            slime_send(context,core.frame.revision);
-            announced=core.frame.revision;
-        }
-    });
-    const auto dvi_row=mount(3,compute_rack.canvas,phong->table,{{"frame",in,sizeof(VideoFrame)},
-        {"DVI",out,sizeof(VideoFrame)},{"VCR",out,sizeof(VideoFrame)}},[](auto& context) {
-        VideoFrame frame{}, latest{};
-        while (slime_receive(context,frame)) latest=frame;
-        if (!latest.sequence) return;
-        // The two DVI jacks use separate row ports. Each port publishes on
-        // its own edge so unplugging one receiver leaves the other live.
-        for (int output:{1,2})
-            if (context.row_ports->can_publish(context.row_ports->host,output,1))
-                slime_send(context,latest,output);
-    });
-    const auto video_row=mount(5,rack,geometry_board,{{"rendered frame",in,sizeof(VideoFrame)},
-        {"DT mixer",out,sizeof(VideoFrame)}},[](auto& context) {
-        const auto& ports=*context.row_ports;
-        if (!ports.can_publish(ports.host,1,1)) return;
-        VideoFrame frame{};
-        if (!slime_receive(context,frame)) return;
-        frame.feed=0;
-        ports.publish(ports.host,1,&frame,sizeof(frame));
-    });
+    // The geometry, scene, DVI and video rows are machine rows (machines/slime_rows): they read only their pins.
+    const auto seat=[&](std::size_t kind,NodusHeadlessGraph* graph,int table,ITool* (*make)(const char*)) {
+        const auto* id=slime_rows[kind];
+        auto& registry=tool_registry_global();
+        core.registered[kind]=registry.register_tool({id,id,ToolCaps::None,{},[id,make] {
+            return ToolRegistry::Factory::result_type(make(id),[](ITool* tool) { delete tool; });
+        }});
+        const auto chip=core.registered[kind] && table>=0 ? nodus_headless_bind_plugin_tool(graph,table,id) : -1;
+        if (chip<0) throw std::runtime_error("Cannot mount "+std::string(id));
+        return chip;
+    };
+    const auto geometry_row=seat(1,rack,geometry_board,studio::machines::make_slime_geometry);
+    // The scene row hands the newest frame to the Phong board's slime input, where the board orders the slime's
+    // frame as its own job, and shows it on the rack's slime_geometry port.
+    const auto scene_row=seat(2,rack,geometry_board,studio::machines::make_slime_scene);
+    const auto dvi_row=seat(3,compute_rack.canvas,phong->table,studio::machines::make_slime_dvi);
+    const auto video_row=seat(5,rack,geometry_board,studio::machines::make_slime_video);
     const auto dt_row=mount(4,rack,dt_board,{{"controls",in,sizeof(SlimeCommand)},
         {"step",out,sizeof(LawStep)},{"metrics",in,sizeof(LawMetrics)},{"room turn",in,sizeof(RoomTurn)},
         {"room clock",in,sizeof(RoomClockSample)}},[&core](auto& context) {
@@ -3955,15 +3865,17 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
     subscribe_room_clock(dt_rack_identity_+"/dt",rack,dt_board,dt_row,4);
     const auto commands=nodus_headless_declare_canvas_port(rack,"slime_command",1,1);
     const auto frames=nodus_headless_declare_canvas_port(rack,"slime_frame",1,1);
+    const auto shown=nodus_headless_declare_canvas_port(rack,"slime_geometry",0,1);
     const auto dt_commands=nodus_headless_declare_canvas_port(rack,"dt_command",1,1);
     const auto boundary=nodus_headless_canvas_root_module(rack);
-    if (boundary<0 || commands<0 || frames<0 || dt_commands<0)
+    if (boundary<0 || commands<0 || frames<0 || dt_commands<0 || shown<0)
         throw std::runtime_error("Cannot expose Slime and DT contacts");
     slime_wire(rack,{boundary,commands,core_board,board_port(core_row)},sizeof(SlimeCommand),false);
     slime_wire(rack,{boundary,dt_commands,dt_board,board_port(dt_row)},sizeof(SlimeCommand),false);
     core.fibers[0].ends={core_board,board_port(core_row,1),geometry_board,board_port(geometry_row)};
     core.fibers[0].bytes=sizeof(SlimeState);
     slime_wire(rack,{geometry_board,board_port(geometry_row,1),geometry_board,board_port(scene_row)},sizeof(SlimeGeometry),true,2);
+    slime_wire(rack,{geometry_board,board_port(scene_row,2),boundary,shown},sizeof(SlimeGeometry),true,1);
     core.fibers[1].ends={geometry_board,board_port(video_row,1),local_mixer.holder,board_port(local_mixer.row,0)};
     core.fibers[1].bytes=sizeof(VideoFrame);
     core.fibers[1].latest=false;
@@ -3987,7 +3899,7 @@ void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::En
     video_matrix_->attach_slime_dvi(house,rack_video,rack,*dt_video_matrix_);
     // The slime scene fiber straight to the Phong board's auxiliary input.
     direct_wire(rack,geometry_board,board_port(scene_row,1),house_video,phong->table,board_port(phong->work_row,4),
-                {int32_t(sizeof(std::uint64_t)),2,2,-1,2,0,0},"slime_scene");
+                {8,4,0,-1,2,0,0},"slime_scene");
     if (!lab_vcr_board_.empty()) {
         BlueprintMachine::Endpoint receiver;
         add_canvas(house_video,lab_vcr_board_,empty_canvas,&receiver);
@@ -10637,6 +10549,9 @@ void MapMachine::frame(double dt) {
     }
     if (auto* light = compute ? compute->light() : nullptr) light->receive();
     if (auto* phong = compute ? compute->phong() : nullptr) phong->receive();
+    if (slime_ && slime_->rack)
+        for (std::size_t bytes{}; nodus_headless_canvas_port_consume(slime_->rack,"slime_geometry",&slime_->frame,
+                                                                     sizeof(SlimeGeometry),&bytes);) {}
     if (auto* panel = compute ? compute->light_controls() : nullptr) panel->receive();
 }
 

@@ -1,0 +1,16 @@
+#pragma once
+// The DT rack's stateless slime rows. Each reads only its pins.
+//  geometry: 0 core state in, 1 geometry out.
+//  scene:    0 geometry in, 1 frame out (a U8 tensor of the geometry, to the Phong board's slime input, when its
+//            revision is new), 2 geometry out (the newest, for whoever watches).
+//  dvi:      0 rendered frame in, 1 DVI out, 2 VCR out (the newest frame on each jack).
+//  video:    0 rendered frame in, 1 DT mixer out (feed 0).
+#include "slime_frame.h"
+#include "tool_api.h"
+
+namespace studio::machines {
+ITool* make_slime_geometry(const char* id);
+ITool* make_slime_scene(const char* id);
+ITool* make_slime_dvi(const char* id);
+ITool* make_slime_video(const char* id);
+} // namespace studio::machines

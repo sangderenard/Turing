@@ -3558,6 +3558,7 @@ public:
 
 private:
     std::map<std::string,int> image_catalogue_;
+    std::unique_ptr<SlimeGeometry> slime_frame_;   // the slime frame of the order in hand
 
     void run(const std::array<uint64_t,4>& ticket) {
         auto& scene = *graphics_.scene;
@@ -3607,7 +3608,14 @@ private:
             return;
         }
         if (ticket[1] == MapMachine::phong_slime) {
-            // The slime's own order: only its feed is drawn, at the slime's pace.
+            // The slime's own order: its frame is the input the board wrote ahead of it; only its feed is drawn, at
+            // the slime's pace.
+            {
+                const auto state = library_.borrow_cpu(ticket[0],ticket[1],false);
+                if (!state || state.bytes()!=sizeof(SlimeGeometry)) throw std::runtime_error("Invalid Phong slime frame");
+                if (!slime_frame_) slime_frame_ = std::make_unique<SlimeGeometry>();
+                std::memcpy(slime_frame_.get(),state.data(),sizeof(SlimeGeometry));
+            }
             if (graphics_.buffered && scene.map_machine->video_matrix())
                 run_video({},*scene.map_machine->video_matrix(),true);
             return;
@@ -3715,7 +3723,7 @@ private:
             const bool slime = feed == VideoMatrix::slime_feed;
             // The slime feed is drawn only on its own orders; a player order draws the other feeds.
             if (slime != slime_order) continue;
-            const auto* geometry = slime ? scene.map_machine->slime_geometry() : nullptr;
+            const auto* geometry = slime && slime_frame_ && slime_frame_->revision ? slime_frame_.get() : nullptr;
             if (slime && (!matrix.slime_routed() || !geometry || graphics_.sent_slime==geometry->revision))
                 continue;
             if (console) {

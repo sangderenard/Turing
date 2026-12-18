@@ -57,6 +57,7 @@ public:
         : chip_(chip), a_(addresses), glyphs_(glyphs) {}
     ~PhongChip() override {
         for (const auto h : outbox_) nodus_tensor_destroy(h);
+        if (slime_frame_) nodus_tensor_destroy(slime_frame_);
     }
     const char* id_cstr() const noexcept override { return phong_chip_ids[chip_]; }
     const char* name_cstr() const noexcept override { return phong_chip_ids[chip_]; }
@@ -79,7 +80,7 @@ public:
             case 1: return {ToolPortKind::Argument,0.f,.3f,"image 2",8};
             case 2: return {ToolPortKind::Argument,0.f,.6f,"image 3",8};
             case 3: return {ToolPortKind::Argument,0.f,.9f,"frame",sizeof(PhongRequest)};
-            case 4: return {ToolPortKind::Argument,0.f,.75f,"slime",sizeof(std::uint64_t)};
+            case 4: return {ToolPortKind::Argument,0.f,.75f,"slime",8};
             case 5: return {ToolPortKind::Argument,0.f,.6f,"linear",8};
             case 6: return {ToolPortKind::Argument,0.f,.15f,"projector",sizeof(PhongScreen)};
             case 7: return {ToolPortKind::Argument,0.f,.3f,"lab tv",sizeof(PhongScreen)};
@@ -183,8 +184,6 @@ private:
             send(8,a_.image,&image,sizeof(image));
             const std::array<double,4> frame{};
             send(8,a_.frame,frame.data(),sizeof(frame));
-            const std::uint64_t slime{};
-            send(8,a_.slime,&slime,sizeof(slime));
             for (int screen : {0,1}) write_screen(screen);
             for (std::size_t feed = 0; feed < 3; ++feed) write_view(feed,views_[feed]);
         }
@@ -215,8 +214,21 @@ private:
                 if (bytes == sizeof(next)) { work_.screens[screen] = next; arrived = true; }
             if (arrived && device_.device) write_screen(screen);
         }
-        for (std::uint64_t revision{}; port.consume(port.host,4,&revision,sizeof(revision),&bytes);)
-            if (bytes == sizeof(revision)) slime_seen_ = std::max(slime_seen_,revision);
+        // The slime's newest frame (its revision is its first word); an older one waiting is dropped.
+        for (std::uint64_t frame{}; port.consume(port.host,4,&frame,sizeof(frame),&bytes);) {
+            if (bytes != sizeof(frame) || !frame) continue;
+            NodusTensorDesc desc{};
+            std::uint64_t revision{};
+            if (nodus_tensor_describe(frame,&desc) != NODUS_OK || desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 ||
+                desc.shape[0] < sizeof(revision) || nodus_tensor_read(frame,0,&revision,sizeof(revision)) != sizeof(revision) ||
+                revision <= slime_seen_) {
+                nodus_tensor_destroy(frame);
+                continue;
+            }
+            if (slime_frame_) nodus_tensor_destroy(slime_frame_);
+            slime_frame_ = frame;
+            slime_seen_ = revision;
+        }
         if (!held_image_)
             for (int lane : {1,2}) {
                 std::uint64_t image{};
@@ -256,10 +268,20 @@ private:
                 address = a_.frame;
             }
         }
-        if (!address && slime_seen_ > slime_ordered_) {
-            send(8,a_.slime,&slime_seen_,sizeof(slime_seen_));
+        if (!address && slime_frame_ && slime_seen_ > slime_ordered_) {
+            NodusTensorDesc desc{};
+            std::vector<std::uint8_t> frame;
+            if (nodus_tensor_describe(slime_frame_,&desc) == NODUS_OK) {
+                frame.resize(desc.shape[0]);
+                if (nodus_tensor_read(slime_frame_,0,frame.data(),frame.size()) != std::int64_t(frame.size())) frame.clear();
+            }
+            nodus_tensor_destroy(slime_frame_);
+            slime_frame_ = 0;
             slime_ordered_ = slime_seen_;
-            address = a_.slime;
+            if (!frame.empty()) {
+                send(8,a_.slime,frame.data(),frame.size());
+                address = a_.slime;
+            }
         }
         if (!address && images) {
             send(8,a_.image,&held_image_,sizeof(held_image_));
@@ -352,7 +374,7 @@ private:
     PhongWorkState work_{};
     std::array<std::vector<double>,3> views_;
     std::deque<std::uint64_t> outbox_;
-    std::uint64_t held_image_{}, slime_seen_{}, slime_ordered_{};
+    std::uint64_t held_image_{}, slime_frame_{}, slime_seen_{}, slime_ordered_{};
     bool image_next_{};
     // panel
     PhongPanelState panel_{};

@@ -4,7 +4,7 @@ find_package(OpenGL REQUIRED)
 
 # The machines: every row the house runs. Built apart from the shell with STUDIO_MACHINE_ROW, under which every shell
 # header refuses to open, so a machine can only read its pins, its own table and the system calls it drives.
-add_library(studio_machines OBJECT machines/game_io_rows.cpp machines/board_timing_card.cpp machines/tone_sample_clock.cpp machines/estate_backbone.cpp machines/house_power_core.cpp machines/plant_coupling.cpp machines/energy_link.cpp machines/heavens_ephemeris.cpp machines/heavens_atmosphere.cpp machines/heavens_clouds.cpp machines/garden_irrigation.cpp machines/pond_fountain.cpp machines/pond_ground.cpp machines/card_asker.cpp machines/board_controls.cpp machines/generator_link.cpp machines/field_mail.cpp machines/hdr_board.cpp machines/light_board.cpp machines/phong_board.cpp)
+add_library(studio_machines OBJECT machines/game_io_rows.cpp machines/board_timing_card.cpp machines/tone_sample_clock.cpp machines/estate_backbone.cpp machines/house_power_core.cpp machines/plant_coupling.cpp machines/energy_link.cpp machines/heavens_ephemeris.cpp machines/heavens_atmosphere.cpp machines/heavens_clouds.cpp machines/garden_irrigation.cpp machines/pond_fountain.cpp machines/pond_ground.cpp machines/card_asker.cpp machines/board_controls.cpp machines/generator_link.cpp machines/field_mail.cpp machines/hdr_board.cpp machines/light_board.cpp machines/phong_board.cpp machines/slime_rows.cpp)
 target_compile_definitions(studio_machines PRIVATE STUDIO_MACHINE_ROW=1 NODUS_HEADLESS_BUILD=1 NOMINMAX)
 target_link_libraries(studio_machines PRIVATE canvas_tables_static nodus_runtime)
 target_compile_features(studio_machines PRIVATE cxx_std_20)

@@ -47,7 +47,8 @@ inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 //  scene   (0): 0 view in, 1 importance in, 2 context out (to shade), 3 importance out (F64 tensor of group ids).
 //  shade   (1): 0 context in, 1 linear out (to resolve).
 //  resolve (2): 0 work out (request packets and work orders, to the library), 1/2 image in (local, Ethernet),
-//               3 frame request in, 4 slime revision in, 5 linear in, 6/7 projector / lab TV screen in,
+//               3 frame request in, 4 slime frame in (a U8 tensor whose first word is its revision; written
+//               to the slime input ahead of the slime's own order), 5 linear in, 6/7 projector / lab TV screen in,
 //               8 device in, 9 settled in (from the library), 10 work state out.
 //  panel   (3): 0 profile in, 1 controls in, 2 panel state out.
 ITool* make_phong_chip(int chip, const PhongAddresses& addresses, const std::array<int,10>& glyphs);
