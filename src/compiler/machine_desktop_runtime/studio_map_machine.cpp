@@ -2989,11 +2989,12 @@ void MapMachine::verify_slime(std::ostream& receipt,
     receipt << "Nodus observed live step requests and measured replies on the separate timing rack's lossless links.\n";
 }
 
-void MapMachine::boot_objects(const std::filesystem::path& folder) {
+void MapMachine::boot_objects(const std::filesystem::path& folder, NodusHeadlessGraph* blueprint) {
     if (object_classes.empty()) return;
-    if (object_store_board.empty()) throw std::runtime_error("The house's objects have no object store board");
-    // The object store board holds the Objects canvas.
-    objects_canvas = add_canvas(canvas,object_store_board,empty_canvas);
+    if (object_store_board.empty() || !blueprint)
+        throw std::runtime_error("The house's objects have no interior design layer on the Blueprint");
+    // The Blueprint's interior design layer holds the Objects canvas, beside the geometry it sources.
+    objects_canvas = add_canvas(blueprint,object_store_board,empty_canvas);
     const auto column = [&](int table, const std::string& name, std::uint64_t count, std::string_view storage) {
         std::uint64_t have{};
         const char* kind{};
@@ -3057,17 +3058,14 @@ void MapMachine::boot_objects(const std::filesystem::path& folder) {
             }}) ||
         (object_store_row = nodus_headless_bind_plugin_tool(objects_canvas,object_directory,object_store_tool.c_str())) < 0)
         throw std::runtime_error("Cannot bind the object store");
-    // Each class's private pair of cables with the store: its orders out, its changes back. The store's faculty over
-    // every class of the house: invisible, they exist and carry, and are never drawn.
-    const auto orders="bytes "+std::to_string(sizeof(studio::machines::ObjectOrder))+" slots 64 medium invisible";
+    // Each class announces its changes on its own cable to the reference copy: the layer's faculty over every class of
+    // the house, invisible: they exist and carry, and are never drawn. Orders reach a class from the machines that move
+    // its objects, not from the layer.
     const auto changes="bytes 8 slots 8 type "+std::to_string(nodus_headless_abstract_tensor_type_id())+
                        " dtype 16 medium invisible";
     auto* top = tree_of(objects_canvas);
     for (std::uint32_t k = 0; k < classes; ++k) {
         const auto& cls = object_classes[k];
-        lay_cable(top,cable_end(objects_canvas,object_directory,object_store_row,
-                                std::to_string(studio::machines::object_store_first_class+int(k))),
-                  cable_end(objects_canvas,cls.table,cls.row,"orders"),orders);
         lay_cable(top,cable_end(objects_canvas,cls.table,cls.row,"changes"),
                   cable_end(objects_canvas,object_directory,object_store_row,"class changes"),changes);
     }
@@ -7587,7 +7585,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     }
     *field("edge_count") = static_cast<int64_t>(crossings.size());
     *field("node_count") = static_cast<int64_t>(places.size());
-    boot_objects(folder);
+    boot_objects(folder,producer.canvas);
     for (const auto& [path, column] : reads) (void)field(column.c_str());
     boot_estate_backbone(house,folder);
     boot_house_power(house);

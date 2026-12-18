@@ -297,9 +297,6 @@ def _package_map_machine(data, out: Path, origin: Path | None, product: Path | N
         quoted("map-machine/Traversal.canvas"), quoted("map-machine/MapState.table-class.txt"),
         quoted("map-machine/product/nodus-row-tool-product.receipt"),
         quoted(route["interface"]["ip"]), route["game_port"], quoted(loopback))
-    store = [part for card in circuit["boards"] if card["name"] == "object_store" for part in card["chips"]]
-    if store:
-        add("map_object_store", quoted(f"{board.rsplit('/', 1)[0]}/object_store_board"), quoted(store[0]["source"]))
     if items := data.get("inventory_parts"):
         from .abstract_ui_tools import EntityInventory, Hotbar
 
@@ -1382,6 +1379,11 @@ void main() {""")
                 not link["to"].startswith(data["map_machine"]["board"].rsplit("/", 1)[0] + "/")):
                 raise ValueError("Blueprint fiber must connect the actual Blueprint and Walk / Collide machines")
             add("map_blueprint", quoted(blueprint["board"]), quoted(data["living_map"]["identity"]))
+            interior = [chip for card in blueprint["circuit"]["boards"] for chip in card["chips"]
+                        if chip["name"] == "interior_design"]
+            if interior:
+                add("map_object_store", quoted(f"{blueprint['board'].rsplit('/', 1)[0]}/interior_design"),
+                    quoted(interior[0]["source"]))
             if projector:
                 if (projector["format"] != "DVI-D" or
                     not projector["from"].startswith(blueprint["board"].removesuffix(".main") + ".dvi.") or

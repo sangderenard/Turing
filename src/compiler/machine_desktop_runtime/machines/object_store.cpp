@@ -128,38 +128,26 @@ class ObjectStoreRow final : public ITool {
 public:
     ObjectStoreRow(const char* id, std::uint32_t classes) : id_(id), classes_(classes) {}
     const char* id_cstr() const noexcept override { return id_; }
-    const char* name_cstr() const noexcept override { return "Object store"; }
+    const char* name_cstr() const noexcept override { return "Interior design"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return object_store_first_class+int32_t(classes_); }
+    int32_t row_port_count() const override { return 2; }
     ToolRowPort row_port(int32_t pin) const override {
-        if (pin == 0) return {ToolPortKind::Argument,0.f,.3f,"orders",sizeof(ObjectOrder)};
-        if (pin == 1) return {ToolPortKind::Return,1.f,.3f,"changes",sizeof(std::uint64_t)};
-        if (pin == 2) return {ToolPortKind::Argument,0.f,.7f,"class changes",sizeof(std::uint64_t)};
-        return {ToolPortKind::Return,1.f,.5f,"class orders",sizeof(ObjectOrder)};
+        if (pin == 0) return {ToolPortKind::Argument,0.f,.3f,"class changes",sizeof(std::uint64_t)};
+        return {ToolPortKind::Return,1.f,.7f,"changes",sizeof(std::uint64_t)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
         std::size_t used{};
-        // Each order to its class's wire; one its wire cannot take waits for the next turn.
-        while (!held_.empty() && ports.can_publish(ports.host,object_store_first_class+int(held_.front().object_class),1) &&
-               ports.publish(ports.host,object_store_first_class+int(held_.front().object_class),&held_.front(),sizeof(ObjectOrder)))
-            held_.erase(held_.begin());
-        for (ObjectOrder order{}; ports.consume(ports.host,0,&order,sizeof(order),&used);) {
-            if (used != sizeof(order) || order.object_class >= classes_) continue;
-            const int pin = object_store_first_class+int(order.object_class);
-            if (!held_.empty() || !ports.can_publish(ports.host,pin,1) || !ports.publish(ports.host,pin,&order,sizeof(order)))
-                held_.push_back(order);
-        }
-        // Every class's changes, out on the one wire, in the order they came.
+        // Each class's announcement is the reference copy's next delta, in the order they came.
         while (!changes_.empty() && ports.can_publish(ports.host,1,1) &&
                ports.publish(ports.host,1,&changes_.front(),sizeof(std::uint64_t)))
             changes_.erase(changes_.begin());
-        for (std::uint64_t handle{}; ports.consume(ports.host,2,&handle,sizeof(handle),&used);) {
+        for (std::uint64_t handle{}; ports.consume(ports.host,0,&handle,sizeof(handle),&used);) {
             if (used != sizeof(handle) || !handle) continue;
             if (!changes_.empty() || !ports.can_publish(ports.host,1,1) || !ports.publish(ports.host,1,&handle,sizeof(handle)))
                 changes_.push_back(handle);
@@ -169,7 +157,6 @@ public:
 private:
     const char* id_;
     std::uint32_t classes_;
-    std::vector<ObjectOrder> held_;
     std::vector<std::uint64_t> changes_;
 };
 } // namespace

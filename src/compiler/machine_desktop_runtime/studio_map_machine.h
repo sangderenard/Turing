@@ -953,7 +953,7 @@ private:
     int object_directory{-1}, object_store_row{-1}, object_store_wire{-1};
     std::string object_store_board, object_store_tool;
     std::vector<std::string> object_class_tools;
-    void boot_objects(const std::filesystem::path& folder);
+    void boot_objects(const std::filesystem::path& folder, NodusHeadlessGraph* blueprint);
     void wire_objects_to_phong();
     std::optional<PondSeed> pond_seed_;
     int pond_table_{-1};

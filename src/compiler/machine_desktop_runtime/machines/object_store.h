@@ -1,8 +1,9 @@
 #pragma once
-// The object store (bulletin object-register-2026-12-17): the house's objects, one table per class on the Objects
-// canvas the House Map Server's object store board holds. Each class table's object holds every instance of the class
-// as columns; its row applies orders addressed by identity and sends only what changed. The board's own row takes
-// every order on one input, routes each to its class, and sends every class's changes on one output.
+// The house's objects (bulletin object-register-2026-12-17): one table per class on the Objects canvas the Blueprint's
+// interior design layer holds, beside the geometry it sources. Each class table's object holds every instance of the
+// class as columns; its row takes orders from the machines that move its objects and announces only what changed, on
+// the class's own cable. The layer's row holds the reference copy: each class's announcement makes a new one, and it
+// goes on as a delta to the machines that need objects. Nobody edits the reference copy; it only hears its objects.
 #include "tool_api.h"
 #include <cstdint>
 #include <string>
@@ -30,7 +31,6 @@ inline constexpr const char* object_texture_revision_field = "@texture_revision"
 // A class table's row: 0 orders in (ObjectOrder), 1 changes out. Its first turn sends the whole object.
 ITool* make_object_class_row(const char* id, std::uint32_t object_class, std::vector<ObjectField> fields,
                              std::uint64_t object_bytes);
-// The board's row: 0 orders in, 1 changes out, 2 changes in (every class's), then one order output per class.
+// The interior design layer's row: 0 class changes in (every class's own cable), 1 the reference copy's deltas out.
 ITool* make_object_store_row(const char* id, std::uint32_t classes);
-inline constexpr int object_store_first_class = 3;
 } // namespace studio::machines
