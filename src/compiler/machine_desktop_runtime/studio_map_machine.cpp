@@ -1418,7 +1418,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                 }
             }
             for (const auto& [from,out,to,in] : {std::array{rows[0],2,rows[1],0},std::array{rows[1],1,rows[2],5},
-                    std::array{rows[3],3,rows[2],studio::machines::phong_state_pin+studio::machines::phong_state_panel}}) {
+                    std::array{rows[3],3,rows[2],studio::machines::phong_state_pin+studio::machines::phong_state_panel},
+                    std::array{rows[0],4,rows[2],studio::machines::phong_state_pin+studio::machines::phong_state_importance}}) {
                 const GP_CanvasEdgeDesc trace{table,board_port(from,out),table,board_port(to,in)};
                 const NodusHeadlessFifoConfig config{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
                 const auto edge = nodus_headless_add_edge(canvas,&trace,0);
@@ -1502,6 +1503,15 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
         const auto edge = nodus_headless_add_edge(canvas,&settled,0);
         if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
             throw std::runtime_error("Cannot wire the tensor library's settled pin to the Phong board");
+    }
+    if (phong_board && light_board) {
+        // Light's lighting to the Phong board's lighting input: the draw's light mix, limits, hull and temperatures.
+        const GP_CanvasEdgeDesc lighting{light_board->table,board_port(light_board->row,12),phong_board->table,
+            board_port(phong_board->work_row,studio::machines::phong_state_pin+studio::machines::phong_state_lighting)};
+        const NodusHeadlessFifoConfig config{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0};
+        const auto edge = nodus_headless_add_edge(canvas,&lighting,0);
+        if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
+            throw std::runtime_error("Cannot wire Light's lighting to the Phong board");
     }
     std::set<std::string> dispatch_fibers, return_fibers;
     for (const auto& link : links) {
@@ -9187,23 +9197,83 @@ void MapMachine::set_light_catalog(std::span<const Light> sources) {
     light->source_lists[1].assign(groups.begin(),groups.end());
 }
 
-LightMixValue MapMachine::light_mix(std::string_view profile, std::string_view group) const {
-    const auto* light = compute ? compute->light() : nullptr;
-    if (!light || profile.empty()) return {};
-    const auto it = std::lower_bound(light->sources.begin(),light->sources.end(),
+LightMixValue LightReading::value(std::string_view profile, std::string_view group) const {
+    if (!sources || profile.empty()) return {};
+    const auto it = std::lower_bound(sources->begin(),sources->end(),
         std::pair{profile,group},[](const auto& source,const auto& key) {
             return std::pair<std::string_view,std::string_view>{source.first,source.second} < key;
         });
-    if (it == light->sources.end() || it->first != profile || it->second != group) return {};
-    const auto at = std::size_t(3*(it-light->sources.begin()));
-    if (at+2 >= light->mix.size()) return {};
-    const auto* value = light->mix.data()+at;
-    return {value[0],value[1],value[2]};
+    if (it == sources->end() || it->first != profile || it->second != group) return {};
+    const auto at = std::size_t(3*(it-sources->begin()));
+    if (at+2 >= mix.size()) return {};
+    const auto* v = mix.data()+at;
+    return {v[0],v[1],v[2]};
+}
+
+uint64_t LightReading::revision() const { return sources && !sources->empty() ? uint64_t(state.selection[4]) : 0; }
+
+LightMixDisplay LightReading::display() const {
+    LightMixDisplay result;
+    if (!sources || sources->empty() || !source_lists) return result;
+    const auto* selection = state.selection;
+    result.grouped = selection[1] != 0;
+    result.priority = selection[2] != 0;
+    result.all = selection[3] != 0;
+    result.revision = uint64_t(selection[4]);
+    const auto& list = (*source_lists)[result.grouped];
+    for (std::size_t i=0; i<list.size(); ++i) {
+        LightMixRow row{list[i],{},false,!result.all && std::size_t(selection[0]) == i};
+        bool first = true;
+        for (const auto& [profile,group] : *sources) {
+            if ((result.grouped ? group : profile) != row.name) continue;
+            const auto v = value(profile,group);
+            if (first) row.value = v;
+            else if (v.intensity != row.value.intensity || v.priority != row.value.priority ||
+                     v.falloff != row.value.falloff) row.mixed = true;
+            first = false;
+        }
+        result.rows.push_back(std::move(row));
+    }
+    return result;
+}
+
+LightBudget LightReading::budget() const {
+    return {light_scene_limits.at(std::size_t(std::clamp<std::int64_t>(state.light_limit,0,light_scene_limits.size()-1))),
+            light_exposure_limits.at(std::size_t(std::clamp<std::int64_t>(state.exposure_limit,0,light_exposure_limits.size()-1)))};
+}
+
+LightSurface LightReading::surface() const {
+    LightSurface result;
+    result.gain = float(state.settings[light_gain]);
+    result.hull_amount = float(state.settings[light_hull]);
+    std::copy_n(state.hull.data(),3,result.hull.begin());
+    std::transform(state.temperature.begin(),state.temperature.end(),result.temperature.begin(),
+                   [](double kelvin) { return float(kelvin); });
+    return result;
+}
+
+bool LightReading::read(std::span<const std::uint8_t> record) {
+    if (record.size() < sizeof(state) || (record.size()-sizeof(state))%sizeof(double)) return false;
+    std::memcpy(&state,record.data(),sizeof(state));
+    mix.resize((record.size()-sizeof(state))/sizeof(double));
+    if (!mix.empty()) std::memcpy(mix.data(),record.data()+sizeof(state),mix.size()*sizeof(double));
+    return true;
+}
+
+std::optional<LightReading> MapMachine::light_reading() const {
+    const auto* light = compute ? compute->light() : nullptr;
+    if (!light) return std::nullopt;
+    return LightReading{&light->sources,&light->source_lists,light->state,light->mix};
+}
+
+LightMixValue MapMachine::light_mix(std::string_view profile, std::string_view group) const {
+    const auto reading = light_reading();
+    return reading ? reading->value(profile,group) : LightMixValue{};
 }
 
 uint64_t MapMachine::light_mix_revision() const {
-    const auto* light = compute ? compute->light() : nullptr;
-    return light && !light->sources.empty() ? uint64_t(light->state.selection[4]) : 0;
+    const auto reading = light_reading();
+    return reading ? reading->revision() : 0;
 }
 
 std::vector<std::size_t> MapMachine::phong_emissive_order() const {
@@ -9213,36 +9283,13 @@ std::vector<std::size_t> MapMachine::phong_emissive_order() const {
 }
 
 LightMixDisplay MapMachine::light_mix_display() const {
-    LightMixDisplay result;
-    const auto* light = compute ? compute->light() : nullptr;
-    if (!light || light->sources.empty()) return result;
-    const auto* selection = light->state.selection;
-    result.grouped = selection[1] != 0;
-    result.priority = selection[2] != 0;
-    result.all = selection[3] != 0;
-    result.revision = uint64_t(selection[4]);
-    const auto& list = light->source_lists[result.grouped];
-    for (std::size_t i=0; i<list.size(); ++i) {
-        LightMixRow row{list[i],{},false,!result.all && std::size_t(selection[0]) == i};
-        bool first = true;
-        for (const auto& [profile,group] : light->sources) {
-            if ((result.grouped ? group : profile) != row.name) continue;
-            const auto value = light_mix(profile,group);
-            if (first) row.value = value;
-            else if (value.intensity != row.value.intensity || value.priority != row.value.priority ||
-                     value.falloff != row.value.falloff) row.mixed = true;
-            first = false;
-        }
-        result.rows.push_back(std::move(row));
-    }
-    return result;
+    const auto reading = light_reading();
+    return reading ? reading->display() : LightMixDisplay{};
 }
 
 LightBudget MapMachine::light_budget() const {
-    const auto* light = compute ? compute->light() : nullptr;
-    if (!light) return {};
-    return {light_scene_limits.at(std::size_t(light->state.light_limit)),
-            light_exposure_limits.at(std::size_t(light->state.exposure_limit))};
+    const auto reading = light_reading();
+    return reading ? reading->budget() : LightBudget{};
 }
 
 double MapMachine::light_rate() const {
@@ -9268,15 +9315,9 @@ std::optional<double> MapMachine::light_position(std::string_view action) const 
 }
 
 std::optional<LightSurface> MapMachine::light_surface() const {
-    const auto* light = compute ? compute->light() : nullptr;
-    if (!light) return std::nullopt;
-    LightSurface surface;
-    surface.gain = float(light->settings()[light_gain]);
-    surface.hull_amount = float(light->settings()[light_hull]);
-    std::copy_n(light->state.hull.data(),3,surface.hull.begin());
-    const auto& temperature = light->state.temperature;
-    std::transform(temperature.begin(),temperature.end(),surface.temperature.begin(),[](double kelvin) { return float(kelvin); });
-    return surface;
+    const auto reading = light_reading();
+    if (!reading) return std::nullopt;
+    return reading->surface();
 }
 
 void MapMachine::reset() {

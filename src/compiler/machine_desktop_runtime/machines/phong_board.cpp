@@ -66,14 +66,15 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
-        return chip_ == 0 ? 4 : chip_ == 1 ? 2 : chip_ == 2 ? phong_state_pin+phong_state_inputs : 4;
+        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_state_pin+phong_state_inputs : 4;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
             case 0: return {ToolPortKind::Argument,0.f,.5f,"view",8};
             case 1: return {ToolPortKind::Argument,0.f,.7f,"importance",8};
             case 2: return {ToolPortKind::Return,1.f,.5f,"context",8};
-            default: return {ToolPortKind::Return,1.f,.7f,"importance out",8};
+            case 3: return {ToolPortKind::Return,1.f,.7f,"importance out",8};
+            default: return {ToolPortKind::Return,1.f,.9f,"importance to resolve",8};
         }
         if (chip_ == 1) return i == 0 ? ToolRowPort{ToolPortKind::Argument,0.f,.5f,"context",8}
                                       : ToolRowPort{ToolPortKind::Return,1.f,.5f,"linear",8};
@@ -90,7 +91,7 @@ public:
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
             default: {
-                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera"};
+                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","importance"};
                 const int k = i-phong_state_pin;
                 return {ToolPortKind::Argument,0.f,.2f+.05f*float(k),names[k],8};
             }
@@ -135,6 +136,8 @@ private:
             if (packet.empty()) packet.push_back(-1.);   // an empty order is sent as [-1]
             const auto out = make_tensor(NODUS_DTYPE_F64,packet.data(),packet.size(),sizeof(double));
             if (out && !port.publish(port.host,3,&out,sizeof(out))) nodus_tensor_destroy(out);
+            const auto trace = make_tensor(NODUS_DTYPE_F64,packet.data(),packet.size(),sizeof(double));
+            if (trace && !port.publish(port.host,4,&trace,sizeof(trace))) nodus_tensor_destroy(trace);
         }
         while (port.consume(port.host,0,&handle,sizeof(handle),&size)) {
             if (size != sizeof(handle)) continue;

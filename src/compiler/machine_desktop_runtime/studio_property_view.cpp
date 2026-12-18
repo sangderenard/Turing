@@ -699,6 +699,9 @@ std::optional<PhongViewContext> job_view(nodus::gpu::TensorStateLibraryTool& lib
 struct PhongDrawInputs {
     std::optional<PhongPanelSettings> panel;
     studio::machines::PhongRouting routing{};
+    // Light's lighting and the emissive groups' importance, once the board has put them.
+    std::optional<LightReading> lighting;
+    std::optional<std::vector<std::size_t>> importance;
     // The Player Camera's status: present once it has sent one.
     struct Camera {
         bool present{}, sampled{}, high_detail{true};
@@ -768,6 +771,15 @@ struct Renderer {
     PhongPanelSettings panel_settings;
     // Set by a Phong job for its draw: the inputs its ticket read from the library.
     const PhongDrawInputs* job_inputs{};
+    // Light's reading: the job's lighting input, else (the shell's own draws) the map machine's mirror.
+    std::optional<LightReading> lighting() const {
+        if (job_inputs && job_inputs->lighting) return job_inputs->lighting;
+        return scene.map_machine ? scene.map_machine->light_reading() : std::nullopt;
+    }
+    std::vector<std::size_t> emissive_order() const {
+        if (job_inputs && job_inputs->importance) return *job_inputs->importance;
+        return scene.map_machine ? scene.map_machine->phong_emissive_order() : std::vector<std::size_t>{};
+    }
     std::span<const Mat> walker_poses() const {
         return job_inputs && !job_inputs->poses.empty() ? std::span<const Mat>(job_inputs->poses)
                                                         : std::span<const Mat>(scene.walking().poses);
@@ -1077,7 +1089,8 @@ void Renderer::upload_console_video(GLuint texture) {
 }
 
 void Renderer::update_light_profiles() {
-    const auto display = scene.map_machine ? scene.map_machine->light_mix_display() : LightMixDisplay{};
+    const auto lit = lighting();
+    const auto display = lit ? lit->display() : LightMixDisplay{};
     if (light_profile_revision == display.revision) return;
     light_profile_revision = display.revision;
     auto* canvas = light_profiles.canvas.get();
@@ -1553,8 +1566,9 @@ Renderer::LiveShadows Renderer::prepare_live_shadows(bool changed,const PhongVie
     frame.sun = changed || frame.seek != last_seek || hull_changed || density_changed || direction_changed;
     frame.wall = frame.projector && (frame.sun || !wall_shadow_ready);
     const auto* map = scene.map_machine.get();
-    const auto limit = std::min<std::size_t>(studio_light_slots,map ? map->light_budget().lights : studio_light_slots);
-    const auto revision = map ? map->light_mix_revision() : 0;
+    const auto lit = lighting();
+    const auto limit = std::min<std::size_t>(studio_light_slots,lit ? lit->budget().lights : studio_light_slots);
+    const auto revision = lit ? lit->revision() : 0;
     const auto& candidates = scene.lights.size() > limit && !scene.grouped_lights.empty()
         ? scene.grouped_lights : scene.lights;
     const auto fixed=std::min(candidates.size(),std::size_t(wall ? 2 : 1));
@@ -1563,10 +1577,10 @@ Renderer::LiveShadows Renderer::prepare_live_shadows(bool changed,const PhongVie
         const auto points=std::span(candidates).subspan(fixed);
         std::vector<LightMixValue> mixes;
         mixes.reserve(points.size());
-        for (const auto& source:points) mixes.push_back(map->light_mix(source.profile,source.group));
+        for (const auto& source:points) mixes.push_back(lit ? lit->value(source.profile,source.group) : LightMixValue{});
         influence=map->views()->live_light_mask(points,mixes,view,.055,175.);
     }
-    auto importance = map && candidates.size() > limit ? map->phong_emissive_order() : std::vector<std::size_t>{};
+    auto importance = candidates.size() > limit ? emissive_order() : std::vector<std::size_t>{};
     const bool sun_power_changed=!preview_lights.empty() && !candidates.empty() &&
         preview_lights.front().intensity!=candidates.front().intensity;
     if (preview_mix_revision != revision || preview_light_limit != limit || preview_emissive_order != importance ||
@@ -1583,7 +1597,7 @@ Renderer::LiveShadows Renderer::prepare_live_shadows(bool changed,const PhongVie
         }
         const auto first_point = selected.begin()+fixed;
         for (auto light = first_point; light != selected.end(); ++light)
-            light->priority = map ? map->light_mix(light->profile,light->group).priority : 0.;
+            light->priority = lit ? lit->value(light->profile,light->group).priority : 0.;
         std::map<std::string_view,std::size_t> rank;
         if (map && map->views()) {
             const auto groups = map->views()->geometry_groups();
@@ -2236,7 +2250,8 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
 
 bool Renderer::upload_light(const StillSettings* still) {
     const auto next = still ? (still->has_light ? std::optional(still->light) : std::nullopt) :
-        scene.map_machine ? scene.map_machine->light_surface() :
+        scene.map_machine ? [&]{ const auto lit = lighting();
+                                 return lit ? std::optional(lit->surface()) : std::nullopt; }() :
         scene.safety_mode() ? std::optional(LightSurface{.gain=0.f,.hull_amount=0.f}) : std::nullopt;
     if (!next || next == light_surface) return false;
     const bool changed = !light_surface || light_surface->hull != next->hull ||
@@ -2288,11 +2303,12 @@ std::size_t Renderer::upload_lights(const Mat& view, bool project_wall, std::spa
     const auto count = fixed.size()+mesh.size();
     if (count > light_fields.size()) throw std::runtime_error("Studio Phong light batch exceeds the shader array");
     phong.integer("uNumLights",int(count));
+    const auto lit = lighting();
     std::size_t active{};
     for (std::size_t i = 0; i < count; ++i) {
         const auto& light = i < fixed.size() ? fixed[i] : mesh[i-fixed.size()];
         auto mix = !captured_mix && scene.map_machine
-            ? scene.map_machine->light_mix(light.profile,light.group)
+            ? (lit ? lit->value(light.profile,light.group) : LightMixValue{})
             : LightMixValue{light.intensity_gain,light.priority,light.falloff};
         if (!captured_mix && scene.map_machine) mix.intensity *= light.intensity_gain;
         const auto& fields = light_fields[i];
@@ -2473,7 +2489,8 @@ CaptureTimings Renderer::hdr(const StudioHdrCapture& request, CapturePath path, 
     const bool rack_hdr = (request.rack_output || path != CapturePath::sdl) && scene.map_machine->has_hdr();
     if ((request.rack_output || (benchmark && path != CapturePath::sdl)) && !rack_hdr)
         throw std::runtime_error("This capture requires the placed HDR normalization board");
-    const auto budget = still ? still->settings.budget : scene.map_machine->light_budget();
+    const auto lit = lighting();
+    const auto budget = still ? still->settings.budget : lit ? lit->budget() : LightBudget{};
     const int fixed = wall ? 2 : 1;
     const int point_slots = studio_light_slots-fixed;
     auto selected = scene.light_sources(std::min(budget.lights,budget.exposures*point_slots));
@@ -2482,7 +2499,7 @@ CaptureTimings Renderer::hdr(const StudioHdrCapture& request, CapturePath path, 
     for (std::size_t i=0; i<selected.size(); ++i) {
         auto& source = selected[i];
         const auto mix = still && !still->light_mix.empty() ? still->light_mix[i] :
-            scene.map_machine->light_mix(source.profile,source.group);
+            (lit ? lit->value(source.profile,source.group) : LightMixValue{});
         source.intensity_gain = mix.intensity *
             (still && !still->light_mix.empty() ? 1. : source.intensity_gain);
         source.priority = mix.priority;
@@ -3280,6 +3297,9 @@ struct PhongWorkerGraphics {
     CaptureTimings capture_timings;
     // The Lab VCR's recorder: the slime frames the worker draws for it are read back and written there.
     VideoRecorder* recorder{};
+    // Light's sources, fixed at boot: what the lighting record's mix is read against.
+    std::vector<LightReading::Source> light_sources;
+    std::array<std::vector<std::string>,2> light_source_lists;
     // The Phong jobs' shared residence on this worker (PhongShaderJob).
     std::shared_ptr<struct PhongResidence> residence;
 
@@ -3640,6 +3660,22 @@ private:
             loan && loan.bytes()==sizeof(in.routing))
             std::memcpy(&in.routing,loan.data(),sizeof(in.routing));
         if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
+                MapMachine::phong_state+studio::machines::phong_state_lighting,false); loan && loan.bytes()) {
+            LightReading lit{&graphics_.light_sources,&graphics_.light_source_lists};
+            if (lit.read({static_cast<const std::uint8_t*>(loan.data()),loan.bytes()}) &&
+                lit.mix.size() == 3*graphics_.light_sources.size())
+                in.lighting = std::move(lit);
+        }
+        if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
+                MapMachine::phong_state+studio::machines::phong_state_importance,false);
+            loan && loan.bytes() && loan.bytes()%sizeof(double)==0) {
+            std::vector<double> groups(loan.bytes()/sizeof(double));
+            std::memcpy(groups.data(),loan.data(),loan.bytes());
+            std::vector<std::size_t> order;
+            for (const auto g : groups) if (g >= 0.) order.push_back(std::size_t(g));
+            in.importance = std::move(order);
+        }
+        if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
                 MapMachine::phong_state+studio::machines::phong_state_camera,false);
             loan && loan.bytes() && loan.bytes()%sizeof(double)==0) {
             namespace c = studio::machines::camera_status;
@@ -3802,7 +3838,8 @@ private:
         if (const auto* blueprint = machine.blueprint())
             key.insert(key.end(),{double(blueprint->channel()),double(blueprint->reference())});
         if (settings.narrow_redraw) return key;
-        key.insert(key.end(),{double(machine.light_mix_revision()),double(views.group_revision),
+        key.insert(key.end(),{double(residence_->drawn.lighting ? residence_->drawn.lighting->revision() : 0),
+                              double(views.group_revision),
                               settings.exposure_trim,settings.shadow_radius,double(settings.full_shadows),
                               double(settings.samples)});
         const auto& walk = scene.walking();
@@ -14181,6 +14218,10 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
               const std::filesystem::path& editions, WallPressReload& reload, bool resume) {
     worker.buffered = scene.map_machine && scene.map_machine->video_matrix();
     if (worker.buffered) worker.recorder = scene.map_machine->video_matrix()->recorder();
+    if (const auto lit = scene.map_machine ? scene.map_machine->light_reading() : std::nullopt; lit && lit->sources) {
+        worker.light_sources = *lit->sources;
+        worker.light_source_lists = *lit->source_lists;
+    }
     std::unique_ptr<Renderer> local;
     std::unique_ptr<RackPage> manual;
     std::unique_ptr<NotebookPage> notebook;

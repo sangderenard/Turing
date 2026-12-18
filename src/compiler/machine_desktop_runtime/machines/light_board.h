@@ -54,7 +54,8 @@ struct LightConfig {
 
 // Pins: 0 ray in, 1 ray work out (tensors), 2 route order out, 3 route reply in, 4 panel in (LightPanelOut),
 // 5 rate in (double), 6 hold in (uint8), 7 link in (uint8), 8 seed in (uint32), 9 limits in (LightLimitControl),
-// 10 state out (LightState), 11 source mix out (F64 [3*sources] tensor, when it changes).
+// 10 state out (LightState), 11 source mix out (F64 [3*sources] tensor, when it changes),
+// 12 lighting out to the Phong board (U8 tensor: the LightState, then the source mix), when either changes.
 ITool* make_light(std::string id, LightConfig config);
 
 struct LightPanelKnob { double low{}, high{}, initial{}, step{}; };

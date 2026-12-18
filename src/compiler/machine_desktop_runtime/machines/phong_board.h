@@ -28,6 +28,8 @@ enum PhongStateInput : int {
     phong_state_poses,    // the walker's poses, 16 floats each, from Walk / Collide
     phong_state_routing,  // PhongRouting, the video matrix's routing
     phong_state_camera,   // the Player Camera's status (machines::camera_status), F64 values
+    phong_state_lighting, // Light's lighting: a LightState, then its source mix (F64, 3 per source)
+    phong_state_importance, // the emissive groups in importance order (F64 group ids, [-1] when none)
     phong_state_inputs
 };
 inline constexpr int phong_state_pin = 11;
@@ -82,7 +84,8 @@ struct PhongPanelState {
 inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 
 // Chip pins.
-//  scene   (0): 0 view in, 1 importance in, 2 context out (to shade), 3 importance out (F64 tensor of group ids).
+//  scene   (0): 0 view in, 1 importance in, 2 context out (to shade), 3 importance out (F64 tensor of group ids),
+//               4 importance out to the resolve chip.
 //  shade   (1): 0 context in, 1 linear out (to resolve).
 //  resolve (2): 0 work out (request packets and work orders, to the library), 1/2 image in (local, Ethernet),
 //               3 frame request in, 4 slime frame in (a U8 tensor whose first word is its revision; written

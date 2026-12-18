@@ -39,7 +39,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 12; }
+    int32_t row_port_count() const override { return 13; }
     ToolRowPort row_port(int32_t i) const override {
         switch (i) {
         case 0: return {ToolPortKind::Argument,0.f,.5f,"ray_in",8};
@@ -53,7 +53,8 @@ public:
         case 8: return {ToolPortKind::Argument,0.f,.3f,"seed",sizeof(std::uint32_t)};
         case 9: return {ToolPortKind::Argument,0.f,.35f,"limits",sizeof(LightLimitControl)};
         case 10: return {ToolPortKind::Return,1.f,.3f,"state",sizeof(LightState)};
-        default: return {ToolPortKind::Return,1.f,.35f,"source mix",8};
+        case 11: return {ToolPortKind::Return,1.f,.35f,"source mix",8};
+        default: return {ToolPortKind::Return,1.f,.4f,"lighting",8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -128,6 +129,8 @@ public:
                 if (reply_) state.reply = *reply_;
                 state.revision = ++revision_;
                 port.publish(port.host,10,&state,sizeof(state));
+                lit_state_ = state;
+                lighting_due_ = true;
             }
             if (!c_.sources.empty() && mix_due_ && port.can_publish(port.host,11,1)) {
                 const auto n = 3*c_.sources.size();
@@ -135,7 +138,21 @@ public:
                 auto handle = nodus_tensor_create(NODUS_DTYPE_F64,1,shape);
                 const auto* values = columns<double>(table,"source_mix",n);
                 if (handle && nodus_tensor_write(handle,0,values,n*sizeof(double)) == std::int64_t(n*sizeof(double)) &&
-                    port.publish(port.host,11,&handle,sizeof(handle))) mix_due_ = false;
+                    port.publish(port.host,11,&handle,sizeof(handle))) {
+                    mix_due_ = false;
+                    lit_mix_.assign(values,values+n);
+                    lighting_due_ = true;
+                }
+                else if (handle) nodus_tensor_destroy(handle);
+            }
+            // The draw's lighting: the newest state and mix as one record to the Phong board.
+            if (lighting_due_ && lit_state_.revision && port.can_publish(port.host,12,1)) {
+                const std::uint64_t shape[]{sizeof(LightState)+lit_mix_.size()*sizeof(double)};
+                auto handle = nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+                if (handle && nodus_tensor_write(handle,0,&lit_state_,sizeof(LightState)) == std::int64_t(sizeof(LightState)) &&
+                    (lit_mix_.empty() || nodus_tensor_write(handle,sizeof(LightState),lit_mix_.data(),
+                        lit_mix_.size()*sizeof(double)) == std::int64_t(lit_mix_.size()*sizeof(double))) &&
+                    port.publish(port.host,12,&handle,sizeof(handle))) lighting_due_ = false;
                 else if (handle) nodus_tensor_destroy(handle);
             }
         } catch (const std::exception&) {
@@ -242,7 +259,9 @@ private:
     std::optional<LightKnobs> panel_;
     std::int64_t sequence_{};
     std::uint64_t revision_{};
-    bool started_{}, mix_due_{};
+    bool started_{}, mix_due_{}, lighting_due_{};
+    LightState lit_state_{};
+    std::vector<double> lit_mix_;
 };
 
 class Panel final : public ITool {

@@ -11,6 +11,7 @@
 #include "machine_table.h"
 #include "machines/machine_signals.h"
 #include "machines/phong_board.h"
+#include "machines/light_board.h"
 #include "machines/walk_signals.h"
 #include "machines/inventory.h"
 #include "machines/house_map.h"
@@ -141,6 +142,23 @@ struct LightMixDisplay {
     std::vector<LightMixRow> rows;
     bool all{}, grouped{}, priority{};
     uint64_t revision{};
+};
+
+// What Light says: its state and source mix, read against its sources (fixed at boot). The map machine reads
+// its mirror into one; a Phong job reads the lighting record the board put in the library into one.
+struct LightReading {
+    using Source = std::pair<std::string,std::string>;
+    const std::vector<Source>* sources{};
+    const std::array<std::vector<std::string>,2>* source_lists{};
+    studio::machines::LightState state{};
+    std::vector<double> mix;
+    LightMixValue value(std::string_view profile, std::string_view group) const;
+    uint64_t revision() const;
+    LightMixDisplay display() const;
+    LightBudget budget() const;
+    LightSurface surface() const;
+    // The lighting record (a LightState, then the mix): false if it does not fit the sources.
+    bool read(std::span<const std::uint8_t> record);
 };
 
 class MapMachine {
@@ -492,6 +510,8 @@ public:
     LightMixDisplay light_mix_display() const;
     uint64_t light_mix_revision() const;
     std::vector<std::size_t> phong_emissive_order() const;
+    // Light's reading from the shell's mirror; its sources for reading the board's lighting record.
+    std::optional<LightReading> light_reading() const;
     std::optional<LightSurface> light_surface() const;
     double light_phase() const;
     double light_rate() const;
