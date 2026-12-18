@@ -3,9 +3,6 @@
 // only its pin (its room's clock) and its own table (the board's time step field), and runs its compiled card law on
 // its own fields. On a turn its gate grants, it writes the clock's seconds since the board last ran into the step
 // field ("dt" on a socketed board, "period_s" on a panel card) and lets the chip run; any other turn skips the board.
-// Its divisor is not counted here: it is the board table's own Nodus skip count (Nodus docs/TIME_AND_DT.md), which
-// the card sets through its canvas's hook port (pins 1 hooks out, 2 results in), so Nodus runs the board once every
-// divisor ticks and the card's law sees a divisor of one.
 #include <cstdint>
 #include <string>
 #include <utility>
