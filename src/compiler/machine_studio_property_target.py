@@ -74,6 +74,75 @@ def _fault_tint(records, base, stride, table):
     return record
 
 
+def object_address(part: str) -> tuple[str, str, str]:
+    """A part's object, its object's class (the maker) and its field in that class, read from the part's own name.
+
+    The house names every part by its nesting, place/object/maker.part (``office/desk_chair/desk-chair.frame``):
+    the segment holding the maker's dot ends the object, and what follows the dot is the part. This reads that
+    order and adds none. A name with no maker's dot is a part of its parent, whose last segment is its class."""
+    segments = part.split("/")
+    for k in range(len(segments)-1, -1, -1):
+        if "." in segments[k]:
+            maker, head = segments[k].split(".", 1)
+            return "/".join(segments[:k]), maker, "/".join([head, *segments[k+1:]])
+    if len(segments) < 2:
+        return "", segments[0], segments[0]
+    return "/".join(segments[:-1]), segments[-2], segments[-1]
+
+
+def _class_field_name(name: str) -> str:
+    """A field name as a table class document writes it: quoted when it holds whitespace or a quote."""
+    if not any(ch.isspace() or ch in '"\\' for ch in name):
+        return name
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+class ObjectRegister:
+    """The house's objects as class tables: one table class per maker, each field a part, its column the instance
+    record of that part in every object of the class (-1 where an object has no such part). Classes, fields and
+    objects keep the order the house first names them in."""
+
+    def __init__(self):
+        self.classes: dict[str, tuple[dict[str, int], dict[str, dict[str, int]]]] = {}
+
+    def place(self, part: str, instance: int) -> None:
+        obj, maker, field = object_address(part)
+        fields, objects = self.classes.setdefault(maker, ({}, {}))
+        parts = objects.setdefault(obj, {})
+        name, again = field, 1
+        while name in parts:  # the same part placed again in one object: its next placement, in order
+            again += 1
+            name = f"{field}#{again}"
+        if any(ch.isspace() for ch in maker):
+            raise ValueError(f"Object part {part!r} has whitespace in its class")
+        fields.setdefault(name, len(fields))
+        parts[name] = instance
+
+    def table_class(self, maker: str) -> str:
+        fields, objects = self.classes[maker]
+        return "\n".join(["nodus.table-class.v1", f"class {maker}",
+                          *(f"field {_class_field_name(name)} int32 {len(objects)}" for name in fields)]) + "\n"
+
+    def columns(self, maker: str):
+        import numpy as np
+        fields, objects = self.classes[maker]
+        table = np.full((len(fields), len(objects)), -1, dtype="<i4")
+        for column, parts in enumerate(objects.values()):
+            for name, instance in parts.items():
+                table[fields[name], column] = instance
+        return table
+
+    def write(self, out, add, quoted) -> None:
+        folder = out / "objects"
+        folder.mkdir(exist_ok=True)
+        for index, (maker, (fields, objects)) in enumerate(self.classes.items()):
+            (folder / f"{index}.class").write_text(self.table_class(maker), encoding="utf-8", newline="\n")
+            self.columns(maker).tofile(folder / f"{index}.i32")
+            add("object_class", index, quoted(maker), len(objects), len(fields))
+            for column, obj in enumerate(objects):
+                add("object", index, column, quoted(obj))
+
+
 def _package_emissive_lights(placements, coordinates, assets, add):
     """Run Marble Studio's mesh-light registration on the placed triangles."""
     import numpy as np
@@ -2284,6 +2353,8 @@ void main() {""")
     print_parts = data.get("printer_meshes",{})
     inventory_placements = {index for selection in inventory_images for index in selection}
     image_ranges = {}
+    register = ObjectRegister()
+    instance_records = 0
     with (out / "geometry.f32").open("wb") as geometry_out:
         def mesh_range(offset, count, *, reservation=0, owner=None):
             nonlocal vertex_count
@@ -2334,6 +2405,8 @@ void main() {""")
             add("instance", first, count // 3, material, owners.get(part, 0),
                 int(opaque), *center, *translation,
                 *(value for axis in axes for value in axis), *readout[:2])
+            register.place(part, instance_records)
+            instance_records += 1
             if part in handles:
                 add("transfer_throw",quoted(handles[part]))
             if part in keys:
@@ -2478,6 +2551,7 @@ void main() {""")
                         bounds.append([*mid,float(np.linalg.norm(world-mid,axis=1).max()),1.])
                         visibility_layout.append([first,count,0,0,0,material,*at,
                                                   *(lane for axis in axes for lane in axis)])
+    register.write(out, add, quoted)
     for selection, path in inventory_images.items():
         target = out / path
         target.parent.mkdir(parents=True, exist_ok=True)
