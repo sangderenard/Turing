@@ -6,8 +6,7 @@
 # Every row listed here is DEFECTIVE: it reaches beyond its own wires, which a KPN node never does.
 # In the house these are machines with outdated, unsupported firmware: the packager marks every machine whose chip
 # runs one of these tools as faulted (machine_studio_property_target.py). A tool id ending in "." names its family.
-WalkCollideTool                             tools=nodus.studio.walk_collide  calls into the map machine for the Resident's and AI walks (the occupant table is the map's)
-MapConsoleTool                              tools=nodus.studio.map_console  built in the shell file; not yet audited
+WalkCollideTool                             tools=nodus.studio.walk_collide  reads only its pins; still built in the shell file on the shell's walker type
 GameEventTool                               tools=nodus.studio.game.events,nodus.studio.game.ai_receiver,nodus.studio.ai.control,nodus.studio.pond.  calls a signal sink the map machine gives it
 TerrainGeometryTool                         tools=nodus.studio.terrain.  calls a receive function the map machine gives it
 SpeakToMeBridgeIo                           tools=nodus.studio.speaktome_bridge.fiber  built in the shell file; not yet audited

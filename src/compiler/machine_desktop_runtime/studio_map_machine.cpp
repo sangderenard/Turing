@@ -6,6 +6,7 @@
 #include "machines/board_timing_card.h"
 #include "machines/walk_signals.h"
 #include "machines/inventory.h"
+#include "machines/house_map.h"
 #include "machines/avatar_projector.h"
 #include "machines/tone_sample_clock.h"
 #include "machines/estate_backbone.h"
@@ -285,8 +286,8 @@ class WalkCollideTool final : public ITool {
 public:
     using Order = std::array<double,6>;
     using Receipt = std::array<double,8>;
-    // The Resident's walk on the world Walk / Collide holds (the map's occupant table is still the shell's: DEFECT).
-    using Resident = std::function<Receipt(const Order&,WalkWorld&)>;
+    // Which place the walker's feet put it in when it leaves `room`: the map's crossings, a fixed part of its build.
+    using Crossing = std::function<std::optional<int64_t>(int64_t room,const Vec& position,double height)>;
     struct WalkOrder { int64_t ticket{}; WalkCommand command{}; };
     // A player command Walk / Collide applied, or routed to the Resident when the receivers are swapped.
     struct PlayerCommand { uint32_t routed{}; uint32_t reserved{}; WalkCommand command{}; };
@@ -304,9 +305,9 @@ public:
     };
     struct WalkReceipt { int64_t ticket{}, result{}; };
     // Walk / Collide owns its world: nothing outside reads or writes it; the world's state leaves on its state wire.
-    WalkCollideTool(std::shared_ptr<WalkWorld> world, Resident resident, Resident controller, bool player,
+    WalkCollideTool(std::shared_ptr<WalkWorld> world, bool resident, bool controller, Crossing crossing, bool player,
                     int avatar_pose, std::vector<std::size_t> curtains={})
-        : world_(std::move(world)), resident_(std::move(resident)), controller_(std::move(controller)),
+        : world_(std::move(world)), resident_(resident), controller_(controller), crossing_(std::move(crossing)),
           player_(player), avatar_pose_(avatar_pose) {
         for (const auto curtain : curtains) drives_.push_back({curtain});
     }
@@ -317,7 +318,8 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    static constexpr int32_t state_pin=14, edit_pin=15, player_pin=16, avatar_pin=17, first_drive=18;
+    static constexpr int32_t state_pin=14, edit_pin=15, player_pin=16, avatar_pin=17, resident_place_pin=18,
+                             resident_move_pin=19, ai_receipt_pin=20, first_drive=21;
     int32_t row_port_count() const override { return first_drive+2*int32_t(drives_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin>=first_drive) {
@@ -325,6 +327,10 @@ public:
             return {answer?ToolPortKind::Argument:ToolPortKind::Return,answer?0.f:1.f,.95f,
                     answer?"curtain answer":"curtain command",sizeof(uint64_t)};
         }
+        if (pin==ai_receipt_pin) return {ToolPortKind::Return,1.f,.06f,"AI receipt",sizeof(Receipt)};
+        if (pin==resident_move_pin) return {ToolPortKind::Return,1.f,.05f,"Resident move",sizeof(studio::machines::MapOrder)};
+        if (pin==resident_place_pin)
+            return {ToolPortKind::Argument,0.f,.05f,"Resident place",sizeof(studio::machines::ResidentPlace)};
         if (pin==avatar_pin) return {ToolPortKind::Argument,0.f,.04f,"avatar pose",sizeof(Edit)};
         if (pin==player_pin) return {ToolPortKind::Return,1.f,.04f,"player commands",sizeof(PlayerCommand)};
         if (pin==edit_pin) return {ToolPortKind::Argument,0.f,.01f,"edits",sizeof(Edit)};
@@ -360,12 +366,20 @@ public:
         }
         if (resident_ && context.row_ports) {
             const auto& ports = *context.row_ports;
-            Order order{};
             std::size_t size{};
+            // The Resident's entry from the House Map: adopted unless it is the echo of a move not yet applied there.
+            for (studio::machines::ResidentPlace place{};
+                 ports.consume(ports.host,resident_place_pin,&place,sizeof(place),&size);)
+                if (size==sizeof(place) && int64_t(place.tag)>=move_tag_) resident_place_=place;
+            if (!avatar_placed_ && resident_place_.present && ports.can_publish(ports.host,2,1)) {
+                const auto receipt=run_resident({},*world,ports);
+                avatar_placed_=ports.publish(ports.host,2,&receipt,sizeof(receipt))!=0;
+            }
+            Order order{};
             if (ports.can_publish(ports.host,1,1) && ports.can_publish(ports.host,2,1) &&
                 ports.consume(ports.host,0,&order,sizeof(order),&size)) {
                 if (size != sizeof(order)) throw std::runtime_error("Invalid Resident walk order");
-                const auto receipt = resident_(order,*world);
+                const auto receipt = run_resident(order,*world,ports);
                 if (!ports.publish(ports.host,1,&receipt,sizeof(receipt)) ||
                     !ports.publish(ports.host,2,&receipt,sizeof(receipt)))
                     throw std::runtime_error("Cannot publish the Resident walk receipt");
@@ -444,11 +458,13 @@ public:
             if (ports && (!controller_ || ports->can_publish(ports->host,2,1)) &&
                 ports->consume(ports->host,3,&motion,sizeof(motion),&used) && used==sizeof(motion)) {
                 if (motion.resident && controller_) {
-                    Order order{0.,static_cast<double>(motion.command.operation)};
+                    Order order{double(++ai_sequence_),static_cast<double>(motion.command.operation)};
                     std::copy(motion.command.parameters.begin(),motion.command.parameters.end(),order.begin()+2);
-                    const auto receipt=controller_(order,*world);
+                    const auto receipt=run_resident(order,*world,*ports);
                     if (!ports->publish(ports->host,2,&receipt,sizeof(receipt)))
                         throw std::runtime_error("Cannot update the Resident Avatar Projector");
+                    if (ports->can_publish(ports->host,ai_receipt_pin,1))
+                        ports->publish(ports->host,ai_receipt_pin,&receipt,sizeof(receipt));
                 } else if (!motion.resident) world->apply(motion.command);
                 if (auto* sequence=static_cast<int64_t*>(object.field(object.host,"ai_sequence",&count,&storage)))
                     ++*sequence;
@@ -488,6 +504,55 @@ public:
         if (const auto* ports=context.row_ports) send_state(*world,*ports);
     }
 private:
+    // The Resident's walk: its own walker on this world, its feet and room back to the House Map as a move.
+    Receipt run_resident(const Order& order,WalkWorld& world,const ToolRowPortAccess& ports) {
+        namespace map=studio::machines::map_console;
+        const auto& place=resident_place_;
+        if (!place.present) return {order[0],-3.};
+        const Vec feet{place.feet[0],place.feet[1],place.feet[2]};
+        auto& actor=resident_actor_;
+        const auto delta=feet-(actor.position-Vec{0,actor.height(),0});
+        if (dot(delta,delta)>1e-12 || order[0]==0.) {
+            actor={};
+            actor.position=feet+Vec{0,actor.height(),0};
+            actor.yaw=world.yaw;
+        }
+        int result=-2;
+        auto room=int64_t(place.room);
+        WalkCommand command{};
+        std::copy(order.begin()+2,order.end(),command.parameters.begin());
+        auto& p=command.parameters;
+        const double op=order[1];
+        const auto flags=int64_t(place.flags);
+        const bool allowed=!(flags & (map::frozen | map::banned));
+        auto next=feet;
+        if (allowed && std::all_of(p.begin(),p.end(),[](double value) { return std::isfinite(value); })) {
+            if (op==0.) result=0;   // Read the authoritative pose without advancing it.
+            else if (op==static_cast<double>(WalkOperation::look) && std::abs(p[0])<=8192. && std::abs(p[1])<=8192.)
+                command.operation=WalkOperation::look;
+            else if (op==static_cast<double>(WalkOperation::use)) command.operation=WalkOperation::use;
+            else if (op==static_cast<double>(WalkOperation::dial) && p[0]>=0. && p[0]==std::floor(p[0]) &&
+                     p[1]>=0. && p[1]<=1.) command.operation=WalkOperation::dial;
+            else if (op==static_cast<double>(WalkOperation::stop)) command.operation=WalkOperation::stop;
+            else if (op==static_cast<double>(WalkOperation::walk) && p[0]>0. && p[0]<=1./30. &&
+                     std::hypot(p[1],p[2])<=1.000001 && p[3]>=0. && p[3]<=15. && p[3]==std::floor(p[3]))
+                command.operation=WalkOperation::walk;
+            if (command.operation!=WalkOperation{}) {
+                result=world.apply(actor,command);
+                if (const auto target=crossing_(room,actor.position,actor.height())) room=*target;
+                next=actor.position-Vec{0,actor.height(),0};
+                studio::machines::MapOrder move{studio::machines::MapOrder::occupant,0,room,0,++move_tag_};
+                move.feet={next[0],next[1],next[2]};
+                std::ranges::copy(std::string_view("Resident"),move.identity.begin());
+                if (ports.can_publish(ports.host,resident_move_pin,1))
+                    ports.publish(ports.host,resident_move_pin,&move,sizeof(move));
+                resident_place_.room=double(room);
+                resident_place_.feet={next[0],next[1],next[2]};
+            }
+        }
+        return {order[0],static_cast<double>(result),static_cast<double>(room),next[0],next[1],next[2],actor.yaw,
+                actor.height()};
+    }
     void apply(WalkWorld& world,const Edit& edit) {
         const auto& v=edit.values;
         switch (edit.kind) {
@@ -673,8 +738,12 @@ private:
     }
 
     std::shared_ptr<WalkWorld> world_;
-    Resident resident_;
-    Resident controller_;
+    bool resident_{}, controller_{};
+    Crossing crossing_;
+    WalkActor resident_actor_;
+    studio::machines::ResidentPlace resident_place_{};
+    int64_t move_tag_{}, ai_sequence_{};
+    bool avatar_placed_{};
     bool player_{}, frozen_{}, swapped_{};
     int avatar_pose_{};
     std::vector<double> state_, sent_;
@@ -691,127 +760,7 @@ constexpr std::array<const char*, 12> map_console_pins{
     "pan_left", "pan_right", "pan_up", "pan_down"};
 static_assert(map_console_pins.size() == static_cast<int64_t>(MapConsoleAction::pan_down));
 
-class MapConsoleTool final : public ITool {
-public:
-    explicit MapConsoleTool(int64_t player_slot) : local_(player_slot) {}
-    const char* id_cstr() const noexcept override { return "nodus.studio.map_console"; }
-    const char* name_cstr() const noexcept override { return "Map console controls"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double, HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return static_cast<int32_t>(map_console_pins.size()); }
-    ToolRowPort row_port(int32_t pin) const override {
-        return {ToolPortKind::Argument,0.f,.5f,map_console_pins.at(pin),sizeof(int64_t)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.object) return;
-        const auto& object = *context.object;
-        auto& command = *column<int64_t>(object, "panel_command");
-        auto& value = *column<int64_t>(object, "panel_value");
-        if (!command && context.row_ports) {
-            const auto& ports = *context.row_ports;
-            for (int pin = 0; pin < row_port_count(); ++pin) {
-                int64_t input{};
-                std::size_t size{};
-                if (ports.consume(ports.host,pin,&input,sizeof(input),&size) && size == sizeof(input)) {
-                    command = pin + 1;
-                    value = input;
-                    break;
-                }
-            }
-        }
-        if (!command) return;
-        *column<int64_t>(object, "panel_result") = execute(object,static_cast<MapConsoleAction>(command),value);
-        command = 0;
-    }
-private:
-    template<class T>
-    static T* column(const ToolTableObject& object, const char* name) {
-        uint64_t count{};
-        const char* storage{};
-        return static_cast<T*>(object.field(object.host, name, &count, &storage));
-    }
-    bool execute(const ToolTableObject& object, MapConsoleAction action, int64_t value) const;
-    int64_t local_;
-};
 
-bool MapConsoleTool::execute(const ToolTableObject& o, MapConsoleAction action, int64_t value) const {
-    auto& selected = *column<int64_t>(o, "occupant_selected");
-    const auto count = *column<int64_t>(o, "occupant_count");
-    auto* flags = column<int64_t>(o, "occupant_flags");
-    const auto active = [&](int64_t slot) {
-        return slot >= 0 && slot < count && !(flags[slot] & MapOccupant::banned);
-    };
-    auto& follow = *column<int64_t>(o, "monitor_follow");
-    auto& zoom = *column<int64_t>(o, "monitor_zoom");
-    auto& pan_x = *column<int64_t>(o, "monitor_pan_x");
-    auto& pan_y = *column<int64_t>(o, "monitor_pan_y");
-    switch (action) {
-    case MapConsoleAction::seek: {
-        std::vector<int64_t> entries;
-        for (int64_t i = 0; i < count; ++i) if (active(i)) entries.push_back(i);
-        if (entries.empty() || !value) return false;
-        const int64_t size = static_cast<int64_t>(entries.size());
-        const auto current = std::find(entries.begin(), entries.end(), selected);
-        const int64_t index = current == entries.end() ? (value > 0 ? -1 : 0) : current - entries.begin();
-        selected = entries[(index + value % size + size) % size];
-        auto& angle = *column<int64_t>(o, "occupant_seek");
-        angle = (angle + value % 24) % 24;
-        return true;
-    }
-    case MapConsoleAction::select:
-        if (!active(value)) return false;
-        selected = value;
-        return true;
-    case MapConsoleAction::floor: {
-        const int64_t n = *column<int64_t>(o, "monitor_floors") + 1;
-        auto& floor = *column<int64_t>(o, "monitor_floor");
-        floor = (floor + 1 + value % n + n) % n - 1;
-        follow = pan_x = pan_y = 0;
-        return true;
-    }
-    case MapConsoleAction::follow:
-        follow = value == 0 ? !follow : value > 0;
-        return true;
-    case MapConsoleAction::zoom:
-        zoom = std::clamp(zoom + std::clamp<int64_t>(value, -8, 8), int64_t{0}, int64_t{8});
-        if (!zoom) pan_x = pan_y = 0;
-        return true;
-    case MapConsoleAction::pan_left:
-    case MapConsoleAction::pan_right:
-    case MapConsoleAction::pan_up:
-    case MapConsoleAction::pan_down:
-        if (follow) zoom = std::max<int64_t>(zoom, 2);
-        follow = 0;
-        if (!zoom) zoom = 1;
-        if (action == MapConsoleAction::pan_left) pan_x = std::max<int64_t>(pan_x - 1, -12);
-        if (action == MapConsoleAction::pan_right) pan_x = std::min<int64_t>(pan_x + 1, 12);
-        if (action == MapConsoleAction::pan_up) pan_y = std::max<int64_t>(pan_y - 1, -12);
-        if (action == MapConsoleAction::pan_down) pan_y = std::min<int64_t>(pan_y + 1, 12);
-        return true;
-    default: break;
-    }
-    if (!active(selected)) return false;
-    switch (action) {
-    case MapConsoleAction::freeze: flags[selected] ^= MapOccupant::frozen; return true;
-    case MapConsoleAction::mute: flags[selected] ^= MapOccupant::muted; return true;
-    case MapConsoleAction::ban:
-        if (selected == local_) return false;
-        flags[selected] |= MapOccupant::banned;
-        selected = local_;
-        return true;
-    case MapConsoleAction::teleport: {
-        if (!active(local_) || selected == local_) return false;
-        auto* feet = column<double>(o, "occupant_feet");
-        std::copy_n(feet + 3*local_, 3, feet + 3*selected);
-        auto* rooms = column<int64_t>(o, "occupant_room");
-        rooms[selected] = rooms[local_];
-        return true;
-    }
-    default: return false;
-    }
-}
 } // namespace
 
 namespace {
@@ -3394,7 +3343,7 @@ void MapMachine::verify_room_timing(std::ostream& report) {
         throw std::runtime_error("Room timing verification needs the House Clock, DT rack and Geometry Filter");
     auto& board=*room_timing_;
     const auto& dt=slime_->timing;
-    const auto original_player=*field("at");
+    const auto original_player=map_view.at;
     const auto room=std::size_t(board.destination);
     const double window=dt.window, cap=dt.limit, frequency=board.slime_gate.frequency;
     const auto skip=[&] {
@@ -3438,7 +3387,8 @@ void MapMachine::verify_room_timing(std::ostream& report) {
         throw std::runtime_error("The card gate did not return two turns out of three at the same room rate");
     report << "Card gate 1/3 returned " << gated[1] << " of " << gated[2] << " opportunities. "
            << gated[0] << " deadlines in six reference seconds at 0.5x.\n";
-    *field("at")=place("bright_studio");
+    map_view.at=place("bright_studio");
+    map_order({studio::machines::MapOrder::place,0,map_view.at});
     toggle_room_priority();
     advance(0.,8);
     const auto distance=board.distances[room];
@@ -3483,7 +3433,8 @@ void MapMachine::verify_room_timing(std::ostream& report) {
                   "Fitted native chips stayed idle between work orders and solved a 1.2 load ratio and 0.2 damage.\n";
     }
     knob(frequency);
-    *field("at")=original_player;
+    map_view.at=original_player;
+    map_order({studio::machines::MapOrder::place,0,original_player});
     board.order({studio::machines::HouseClockOrder::release_reference});
     idle(0.);
 }
@@ -8300,7 +8251,12 @@ void MapMachine::seed_occupants() {
             panel_tool != "nodus.studio.map_console")
             throw std::runtime_error("Invalid house occupant capacity");
         (void)field("occupant_flags", occupant_capacity);
-        *field("occupant_selected") = -1;
+        if (map_view.flags.size() != occupant_capacity) {
+            map_view.flags.assign(occupant_capacity,0);
+            map_view.rooms.assign(occupant_capacity,0);
+            map_view.feet.assign(occupant_capacity*3,0.);
+            map_view.identities.assign(occupant_capacity,{});
+        }
         for (const auto& actor : occupant_spawns) {
             const auto feet = actor.eye - Vec{0, WalkWorld::eye_height, 0};
             if (!update_occupant(actor.identity, feet, actor.room))
@@ -8312,18 +8268,36 @@ void MapMachine::seed_occupants() {
         }
         const auto local = occupant_slot(player);
         if (local < 0) throw std::runtime_error("No local player in the house's MapState");
-        *field("occupant_selected") = local;
-        *field("monitor_floor") = -1;
-        *field("monitor_floors") = monitor_floors;
-        panel_registered = tool_registry_global().register_tool({panel_tool, "Map console controls", ToolCaps::None, {}, [local] {
+        map_view.selected = local;
+        map_view.floor = -1;
+        map_view.floors = int64_t(monitor_floors);
+        map_order({studio::machines::MapOrder::seed,0,local,int64_t(monitor_floors)});
+        const auto capacity = occupant_capacity, bytes = identity_bytes;
+        panel_registered = tool_registry_global().register_tool({panel_tool, "Map console controls", ToolCaps::None, {},
+            [id=panel_tool,local,capacity,bytes] {
             return std::unique_ptr<ITool, std::function<void(ITool*)>>(
-                new MapConsoleTool(local), [](ITool* firmware) { delete firmware; });
+                studio::machines::make_house_map(id.c_str(),local,capacity,bytes), [](ITool* firmware) { delete firmware; });
         }});
-        const int panel_row = panel_registered ? nodus_headless_bind_plugin_tool(canvas, table, panel_tool.c_str()) : -1;
-        if (panel_row < 0)
+        map_row = panel_registered ? nodus_headless_bind_plugin_tool(canvas, table, panel_tool.c_str()) : -1;
+        if (map_row < 0)
             throw std::runtime_error("Cannot boot the map console front-panel board");
         for (int pin = 0; pin < static_cast<int>(map_console_pins.size()); ++pin)
-            wire_control_input(canvas,table,panel_row,pin,map_console_pins[pin],sizeof(int64_t));
+            wire_control_input(canvas,table,map_row,pin,map_console_pins[pin],sizeof(int64_t));
+        // The shell's orders in, the register's state out to the shell's mirror.
+        const auto orders = nodus_headless_declare_canvas_port(canvas,"map_order",1,1);
+        const auto state = nodus_headless_declare_canvas_port(canvas,"map_state",0,1);
+        const auto boundary = nodus_headless_canvas_root_module(canvas);
+        const GP_CanvasEdgeDesc in{boundary,orders,table,board_port(map_row,studio::machines::map_console::pins)};
+        const GP_CanvasEdgeDesc out{table,board_port(map_row,studio::machines::map_console::pins+1),boundary,state};
+        const NodusHeadlessFifoConfig order_fifo{int32_t(sizeof(studio::machines::MapOrder)),256,0,-1,2,0,0};
+        const NodusHeadlessFifoConfig state_fifo{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0};
+        const auto a = orders<0?-1:nodus_headless_add_edge(canvas,&in,0);
+        const auto b = state<0?-1:nodus_headless_add_edge(canvas,&out,0);
+        if (a<0 || b<0 || !nodus_headless_configure_edge_fifo(canvas,a,&order_fifo) ||
+            !nodus_headless_configure_edge_fifo(canvas,b,&state_fifo))
+            throw std::runtime_error("Cannot wire the House Map's orders and state");
+        for (const auto& order : std::exchange(pending_map_orders,{})) map_order(order);
+        wire_resident_map();
         occupant_spawns.clear();
     }
 }
@@ -8815,8 +8789,14 @@ std::optional<std::array<double,8>> MapMachine::resident_receipt() {
     WalkCollideTool::Receipt result{};
     std::size_t size{};
     if (!resident_installed() ||
-        !nodus_headless_canvas_port_consume(resident_rack.graph,"local_receipt",&result,sizeof(result),&size))
-        return std::exchange(ai_resident_receipt,std::nullopt);
+        !nodus_headless_canvas_port_consume(resident_rack.graph,"local_receipt",&result,sizeof(result),&size)) {
+        // The receipt of the AI's last Resident command, off Walk / Collide's AI receipt wire.
+        std::optional<std::array<double,8>> latest;
+        while (walk_table>=0 &&
+               nodus_headless_canvas_port_consume(canvas,"walk_ai_receipt",&result,sizeof(result),&size))
+            if (size==sizeof(result)) latest=result;
+        return latest;
+    }
     if (size != sizeof(result)) throw std::runtime_error("Invalid Resident receipt");
     return result;
 }
@@ -8846,48 +8826,6 @@ std::optional<std::string> MapMachine::resident_service_reply() {
     return std::string(packet.begin(),std::find(packet.begin(),packet.end(),'\0'));
 }
 
-WalkCollideTool::Receipt MapMachine::run_resident(const WalkCollideTool::Order& order,WalkWorld& world) {
-    const auto slot = occupant_slot("Resident");
-    if (slot < 0) return {order[0],-3.};
-    const auto count = occupant_capacity;
-    const auto flags = field("occupant_flags",count)[slot];
-    auto& room = field("occupant_room",count)[slot];
-    auto* stored_feet = occupant_feet()+3*slot;
-    const Vec feet{stored_feet[0],stored_feet[1],stored_feet[2]};
-    auto& actor = resident_rack.actor;
-    const auto delta = feet-(actor.position-Vec{0,actor.height(),0});
-    if (dot(delta,delta) > 1e-12 || order[0] == 0.) {
-        actor = {};
-        actor.position = feet+Vec{0,actor.height(),0};
-        actor.yaw = world.yaw;
-    }
-    int result = -2;
-    WalkCommand command{};
-    std::copy(order.begin()+2,order.end(),command.parameters.begin());
-    auto& p = command.parameters;
-    const double op = order[1];
-    const bool allowed = !(flags & (MapOccupant::frozen | MapOccupant::banned));
-    if (allowed && std::all_of(p.begin(),p.end(),[](double value) { return std::isfinite(value); })) {
-        if (op == 0.) result = 0; // Read the authoritative pose without advancing it.
-        else if (op == static_cast<double>(WalkOperation::look) && std::abs(p[0]) <= 8192. &&
-                 std::abs(p[1]) <= 8192.) command.operation = WalkOperation::look;
-        else if (op == static_cast<double>(WalkOperation::use)) command.operation = WalkOperation::use;
-        else if (op == static_cast<double>(WalkOperation::dial) && p[0] >= 0. && p[0] == std::floor(p[0]) &&
-                 p[1] >= 0. && p[1] <= 1.) command.operation = WalkOperation::dial;
-        else if (op == static_cast<double>(WalkOperation::stop)) command.operation = WalkOperation::stop;
-        else if (op == static_cast<double>(WalkOperation::walk) && p[0] > 0. && p[0] <= 1./30. &&
-                 std::hypot(p[1],p[2]) <= 1.000001 && p[3] >= 0. && p[3] <= 15. && p[3] == std::floor(p[3]))
-            command.operation = WalkOperation::walk;
-        if (command.operation != WalkOperation{}) {
-            result = world.apply(actor,command);
-            if (const auto crossing = walk_crossing(room,actor.position,actor.height())) room = crossing->target;
-            const auto next = actor.position-Vec{0,actor.height(),0};
-            std::copy(next.begin(),next.end(),stored_feet);
-        }
-    }
-    return {order[0],static_cast<double>(result),static_cast<double>(room),stored_feet[0],stored_feet[1],
-            stored_feet[2],actor.yaw,actor.height()};
-}
 
 namespace {
 std::string json_text(std::string_view text) {
@@ -9004,16 +8942,6 @@ void MapMachine::receive_avatar() {
     link.current.reset();
 }
 
-// At boot, before Walk / Collide runs: the Resident's body where its first receipt puts it. After that the Avatar
-// Projector sends the pose to Walk / Collide on its wire.
-void MapMachine::project_resident(const WalkCollideTool::Receipt& pose,WalkWorld& world) {
-    if (!resident_rack.avatar_pose || pose[1] == -3.) return;
-    // The authored body's front is +Z. Apply heading and stance in its existing instance transform.
-    const float c = static_cast<float>(std::sin(pose[6])), s = -static_cast<float>(std::cos(pose[6]));
-    auto& matrix = world.poses.at(resident_rack.avatar_pose);
-    matrix = {c,0,s,0, 0,static_cast<float>(pose[7]/WalkWorld::eye_height),0,0, -s,0,c,0,
-              static_cast<float>(pose[3]),static_cast<float>(pose[4]),static_cast<float>(pose[5]),1};
-}
 
 void MapMachine::verify_resident_bridge(std::ostream& report) {
     if (!resident_installed() || !rest_route) throw std::runtime_error("The Resident bridge is missing");
@@ -9098,22 +9026,17 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     std::vector<std::size_t> driven;
     for (std::size_t i=0;i<curtain_cards.size();++i) if (curtain_cards[i].graph) driven.push_back(i);
     resident_rack.avatar_pose = avatar_pose;
-    if (resident_installed()) {
-        project_resident(run_resident({},*owned),*owned);
-        static_cast<WalkState&>(*walk_world) = *owned;
-    }
+    // The map's crossings travel with Walk / Collide as part of its build.
+    WalkCollideTool::Crossing crossing=[places=places,crossings=crossings](int64_t at,const Vec& position,double height)
+        -> std::optional<int64_t> {
+        if (const auto found=find_crossing(places,crossings,at,position,height)) return found->target;
+        return std::nullopt;
+    };
     walk_registered = tool_registry_global().register_tool({walk_tool, "Walk / Collide", ToolCaps::None, {},
-        [this,owned,driven,avatar_pose] {
-        WalkCollideTool::Resident resident,controller;
-        if (resident_installed()) resident = [this](const auto& order,WalkWorld& world) { return run_resident(order,world); };
-        if (resident && has_ai_receivers()) controller=[this](auto order,WalkWorld& world) {
-            order[0]=++resident_rack.sequence;
-            const auto receipt=run_resident(order,world);
-            ai_resident_receipt=receipt;
-            return receipt;
-        };
+        [this,owned,driven,avatar_pose,crossing] {
+        const bool resident=resident_installed();
         return std::unique_ptr<ITool, std::function<void(ITool*)>>(
-            new WalkCollideTool(owned,std::move(resident),std::move(controller),!joystick_reader_board.empty(),
+            new WalkCollideTool(owned,resident,resident && has_ai_receivers(),crossing,!joystick_reader_board.empty(),
                                 avatar_pose,driven),
             [](ITool* tool) { delete tool; });
     }});
@@ -9139,6 +9062,14 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
             !nodus_headless_configure_edge_fifo(canvas,b,&receipt_fifo))
             throw std::runtime_error("Cannot wire the Walk / Collide order and receipt edges");
         // The world's state out to the shell's mirror, the shell's edits in, the player's applied commands out.
+        if (resident_installed() && has_ai_receivers()) {
+            const auto ai=nodus_headless_declare_canvas_port(canvas,"walk_ai_receipt",0,1);
+            const GP_CanvasEdgeDesc wire{walk_table,board_port(walk_row,WalkCollideTool::ai_receipt_pin),boundary,ai};
+            const NodusHeadlessFifoConfig fifo{int32_t(sizeof(WalkCollideTool::Receipt)),4,4,-1,2,0,0};
+            const auto edge=ai<0?-1:nodus_headless_add_edge(canvas,&wire,0);
+            if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifo))
+                throw std::runtime_error("Cannot wire Walk / Collide's AI receipts");
+        }
         const auto state=nodus_headless_declare_canvas_port(canvas,"walk_state",0,1);
         const auto edits=nodus_headless_declare_canvas_port(canvas,"walk_edit",1,1);
         const auto player=nodus_headless_declare_canvas_port(canvas,"walk_player",0,1);
@@ -9155,6 +9086,8 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
         }
     }
     if (resident_installed()) wire_resident_walk(walk_row);
+    walk_row_ = walk_row;
+    wire_resident_map();
     // Each curtain's card: a cable from the walker to the card's command contact and one back from its answer;
     // the hand's seat orders on the walker's canvas port.
     if (!driven.empty()) {
@@ -9496,6 +9429,7 @@ bool MapMachine::post_walk(const WalkCommand& command, std::function<void(int)> 
 }
 
 void MapMachine::receive_walk() {
+    receive_map_state();
     receive_walk_state();
     WalkCollideTool::WalkReceipt receipt{};
     std::size_t used{};
@@ -10066,31 +10000,84 @@ void MapMachine::reset() {
     if (blueprint_machine) {
         for (const auto& point : blueprint_machine->spawns()) if (point.local) spawn = point.room;
     }
-    *field("at") = place(spawn);
-    *field("revision") = 0;
-    *field("step_pending") = 0;
+    map_view.at = place(spawn);
+    map_view.revision = map_view.step_pending = 0;
+    map_order({studio::machines::MapOrder::place,0,map_view.at,1});
 }
 
-double* MapMachine::occupant_feet() const {
-    return static_cast<double*>(field_storage("occupant_feet", occupant_capacity * 3, "float64"));
+// The Resident's entry from the House Map to Walk / Collide, and its moves back: once both boards are in.
+void MapMachine::wire_resident_map() {
+    if (resident_map_wired || !resident_installed() || map_row<0 || walk_table<0 || walk_row_<0) return;
+    namespace m=studio::machines::map_console;
+    direct_wire(canvas,table,board_port(map_row,m::pins+2),canvas,walk_table,
+                board_port(walk_row_,WalkCollideTool::resident_place_pin),
+                {int32_t(sizeof(studio::machines::ResidentPlace)),4,0,-1,2,0,0},"resident_place");
+    direct_wire(canvas,walk_table,board_port(walk_row_,WalkCollideTool::resident_move_pin),canvas,table,
+                board_port(map_row,m::pins+3),{int32_t(sizeof(studio::machines::MapOrder)),64,0,-1,2,0,0},
+                "resident_move");
+    resident_map_wired=true;
+}
+
+void MapMachine::map_order(const studio::machines::MapOrder& order) {
+    if (!panel_registered) { pending_map_orders.push_back(order); return; }
+    if (!nodus_headless_canvas_port_publish(canvas,"map_order",&order,sizeof(order)))
+        throw std::runtime_error("The House Map's order wire is full");
+}
+
+void MapMachine::receive_map_state() {
+    namespace m=studio::machines::map_state;
+    std::uint64_t signal{};
+    std::size_t used{};
+    while (panel_registered && nodus_headless_canvas_port_consume(canvas,"map_state",&signal,sizeof(signal),&used)) {
+        NodusTensorDesc desc{};
+        std::vector<double> v;
+        if (used==sizeof(signal) && nodus_tensor_describe(signal,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_F64 &&
+            desc.rank==1 && desc.shape[0]>=std::uint64_t(m::header)) {
+            v.resize(desc.shape[0]);
+            if (nodus_tensor_read(signal,0,v.data(),int64_t(v.size()*sizeof(double)))!=int64_t(v.size()*sizeof(double)))
+                v.clear();
+        }
+        if (used==sizeof(signal)) nodus_tensor_destroy(signal);
+        if (v.empty()) continue;
+        const auto capacity=std::size_t(v[m::capacity]), bytes=std::size_t(v[m::identity_bytes]);
+        if (v.size()!=m::header+capacity*(m::slot_values+bytes)) continue;
+        auto& view=map_view;
+        view.at=int64_t(v[m::at]);
+        view.revision=int64_t(v[m::revision]);
+        view.step_pending=int64_t(v[m::step_pending]);
+        view.count=int64_t(v[m::count]);
+        view.selected=int64_t(v[m::selected]);
+        view.seek=int64_t(v[m::seek]);
+        view.floor=int64_t(v[m::floor]);
+        view.floors=int64_t(v[m::floors]);
+        view.zoom=int64_t(v[m::zoom]);
+        view.pan_x=int64_t(v[m::pan_x]);
+        view.pan_y=int64_t(v[m::pan_y]);
+        view.follow=int64_t(v[m::follow]);
+        view.flags.assign(capacity,0);
+        view.rooms.assign(capacity,0);
+        view.feet.assign(capacity*3,0.);
+        view.identities.assign(capacity,{});
+        const double* at=v.data()+m::header;
+        for (std::size_t i=0;i<capacity;++i) {
+            view.flags[i]=int64_t(at[0]);
+            view.rooms[i]=int64_t(at[1]);
+            std::copy_n(at+2,3,view.feet.begin()+std::ptrdiff_t(3*i));
+            at+=m::slot_values;
+            for (std::size_t k=0;k<bytes && at[k]!=0.;++k) view.identities[i]+=char(int(at[k]));
+            at+=bytes;
+        }
+    }
 }
 
 std::string MapMachine::occupant_identity(std::size_t slot) const {
-    const auto* first = field("occupant_identity", occupant_capacity * identity_bytes) + slot * identity_bytes;
-    const auto* end = std::find(first, first + identity_bytes, 0);
-    std::string name;
-    name.reserve(end - first);
-    for (; first != end; ++first) name += static_cast<char>(*first);
-    return name;
+    return slot < map_view.identities.size() ? map_view.identities[slot] : std::string{};
 }
 
 std::int64_t MapMachine::occupant_slot(std::string_view identity) const {
     if (!occupant_capacity) return -1;
-    const auto count = *field("occupant_count");
-    if (count < 0 || static_cast<std::uint64_t>(count) > occupant_capacity)
-        throw std::runtime_error("Invalid MapState occupant count");
-    for (int64_t i = 0; i < count; ++i)
-        if (occupant_identity(i) == identity) return i;
+    for (int64_t i = 0; i < map_view.count; ++i)
+        if (occupant_identity(std::size_t(i)) == identity) return i;
     return -1;
 }
 
@@ -10098,33 +10085,32 @@ bool MapMachine::update_occupant(std::string_view identity, const Vec& feet, std
     if (!occupant_capacity || identity.empty() || identity.size() >= identity_bytes ||
         identity.find('\0') != std::string_view::npos ||
         std::any_of(feet.begin(), feet.end(), [](double value) { return !std::isfinite(value); })) return false;
+    // The House Map's register applies the same rule; the mirror shows the result until its state arrives.
+    auto& view = map_view;
     auto slot = occupant_slot(identity);
-    auto* count = field("occupant_count");
-    auto* flags = field("occupant_flags", occupant_capacity);
-    if (slot >= 0 && (flags[slot] & (MapOccupant::banned | MapOccupant::frozen))) return false;
+    if (slot >= 0 && (view.flags[std::size_t(slot)] & (MapOccupant::banned | MapOccupant::frozen))) return false;
     const auto region = place(std::string(room_name));
     if (slot < 0) {
-        if (static_cast<std::uint64_t>(*count) == occupant_capacity) return false;
-        slot = *count;
-        auto* bytes = field("occupant_identity", occupant_capacity * identity_bytes) + slot * identity_bytes;
-        std::fill_n(bytes, identity_bytes, 0);
-        for (std::size_t i = 0; i < identity.size(); ++i) bytes[i] = static_cast<unsigned char>(identity[i]);
-        ++*count;
+        if (static_cast<std::uint64_t>(view.count) == occupant_capacity) return false;
+        slot = view.count++;
+        view.identities[std::size_t(slot)] = std::string(identity);
     }
-    field("occupant_room", occupant_capacity)[slot] = region;
-    std::copy(feet.begin(), feet.end(), occupant_feet() + 3 * slot);
+    view.rooms[std::size_t(slot)] = region;
+    std::copy(feet.begin(), feet.end(), view.feet.begin() + 3 * slot);
+    studio::machines::MapOrder order{studio::machines::MapOrder::occupant,0,region};
+    order.feet = {feet[0],feet[1],feet[2]};
+    std::ranges::copy(identity, order.identity.begin());
+    map_order(order);
     return true;
 }
 
 std::vector<MapOccupant> MapMachine::occupants() const {
     if (!occupant_capacity) return {};
-    const auto count = *field("occupant_count");
-    if (count < 0 || static_cast<uint64_t>(count) > occupant_capacity)
-        throw std::runtime_error("Invalid MapState occupant count");
-    const auto selected = *field("occupant_selected");
-    const auto* flags = field("occupant_flags", occupant_capacity);
-    const auto* rooms = field("occupant_room", occupant_capacity);
-    const auto* feet = occupant_feet();
+    const auto count = map_view.count;
+    const auto selected = map_view.selected;
+    const auto* flags = map_view.flags.data();
+    const auto* rooms = map_view.rooms.data();
+    const auto* feet = map_view.feet.data();
     std::vector<MapOccupant> snapshot;
     for (int64_t i = 0; i < count; ++i) {
         if (flags[i] & MapOccupant::banned) continue;
@@ -10140,28 +10126,23 @@ void MapMachine::sync_player(const Vec& eye, double eye_height) {
 
 bool MapMachine::player_frozen() const {
     const auto slot = occupant_slot(player);
-    return slot >= 0 && (field("occupant_flags", occupant_capacity)[slot] & MapOccupant::frozen);
+    return slot >= 0 && (map_view.flags[std::size_t(slot)] & MapOccupant::frozen);
 }
 
 int MapMachine::seek_turn() const {
-    return occupant_capacity ? static_cast<int>(*field("occupant_seek")) : 0;
+    return occupant_capacity ? static_cast<int>(map_view.seek) : 0;
 }
 
 MapDisplaySettings MapMachine::display_settings() const {
     if (!occupant_capacity) return {};
-    return {static_cast<int>(*field("monitor_floor")), static_cast<int>(*field("monitor_zoom")),
-            static_cast<int>(*field("monitor_pan_x")), static_cast<int>(*field("monitor_pan_y")),
-            *field("monitor_follow") != 0};
+    return {static_cast<int>(map_view.floor), static_cast<int>(map_view.zoom), static_cast<int>(map_view.pan_x),
+            static_cast<int>(map_view.pan_y), map_view.follow != 0};
 }
 
 bool MapMachine::console_action(MapConsoleAction action, int value) {
     if (!occupant_capacity) return false;
-    // One command slot, read by the map chip on the house's next tick. A second
-    // turn of the same control before then adds to it; a different one waits.
-    auto& command = *field("panel_command");
-    if (command && command != static_cast<int64_t>(action)) return false;
-    *field("panel_value") = command ? *field("panel_value")+value : value;
-    command = static_cast<int64_t>(action);
+    // The House Map's one command slot takes it on its next turn; a second turn of the same control adds to it.
+    map_order({studio::machines::MapOrder::console,0,static_cast<int64_t>(action),value});
     return true;
 }
 
@@ -10173,7 +10154,7 @@ bool MapMachine::console_panel_input(const std::string& pin, int steps) {
 }
 
 const std::string& MapMachine::room() const {
-    return places.at(static_cast<std::size_t>(*field("at"))).name;
+    return places.at(static_cast<std::size_t>(map_view.at)).name;
 }
 
 std::optional<int64_t> MapMachine::read_rest(std::string_view address, int port, std::string_view path) {
@@ -10211,6 +10192,15 @@ void MapMachine::observe(const Vec& position, double height, double dt, bool alr
 
 std::optional<MapMachine::WalkCrossing> MapMachine::walk_crossing(
         int64_t at, const Vec& position, double height) const {
+    return find_crossing(places,crossings,at,position,height);
+}
+
+std::optional<MapMachine::WalkCrossing> MapMachine::find_crossing(const std::vector<Place>& places,
+        const std::vector<Crossing>& crossings, int64_t at, const Vec& position, double height) {
+    const auto place=[&](const std::string& name) {
+        const auto found=std::ranges::find_if(places,[&](const Place& p) { return p.name==name; });
+        return found==places.end()?int64_t(-1):int64_t(found-places.begin());
+    };
     const auto on = [&](const Place& p) {
         return std::any_of(p.surfaces.begin(), p.surfaces.end(), [&](const Support& s) {
             return std::abs(position[1] - height - s.origin[1]) < .075 && s.contains(position[0], position[2]);
@@ -10238,13 +10228,10 @@ std::optional<MapMachine::WalkCrossing> MapMachine::walk_crossing(
 }
 
 void MapMachine::traverse(const Vec& position, double height, double dt, bool already_stepped) {
-    if (*field("step_pending")) return;   // the previous crossing has not run yet
-    const auto crossing = walk_crossing(*field("at"),position,height);
+    if (map_view.step_pending) return;   // the previous crossing has not run yet
+    const auto crossing = walk_crossing(map_view.at,position,height);
     if (!crossing) return;
-    *field("target") = crossing->target;
-    *field("relationship") = crossing->index;
-    *field("outgoing") = crossing->outgoing;
-    *field("expected_revision") = *field("revision");
-    *field("step_pending") = 1;
+    map_view.step_pending = 1;
+    map_order({studio::machines::MapOrder::crossing,0,crossing->target,crossing->index,int64_t(crossing->outgoing)});
 }
 } // namespace studio

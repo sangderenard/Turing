@@ -12,6 +12,7 @@
 #include "machines/machine_signals.h"
 #include "machines/walk_signals.h"
 #include "machines/inventory.h"
+#include "machines/house_map.h"
 #include "machines/energy_link.h"
 #include "machines/heavens_ephemeris.h"
 #include "machines/heavens_atmosphere.h"
@@ -784,16 +785,30 @@ private:
     int64_t place(const std::string& name) const;
     void traverse(const Vec& position, double height, double dt, bool already_stepped);
     std::optional<WalkCrossing> walk_crossing(std::int64_t at, const Vec& position, double height) const;
+    static std::optional<WalkCrossing> find_crossing(const std::vector<Place>& places,
+                                                     const std::vector<Crossing>& crossings, std::int64_t at,
+                                                     const Vec& position, double height);
+    // The mirror of the House Map's register, from its state wire; the shell's changes go to it as orders.
+    struct MapView {
+        std::int64_t at{}, revision{}, step_pending{}, count{}, selected{-1}, seek{}, floor{-1}, floors{}, zoom{},
+                     pan_x{}, pan_y{}, follow{};
+        std::vector<std::int64_t> flags, rooms;
+        std::vector<double> feet;
+        std::vector<std::string> identities;
+    } map_view;
+    void map_order(const studio::machines::MapOrder& order);
+    void receive_map_state();
+    void wire_resident_map();
+    std::vector<studio::machines::MapOrder> pending_map_orders;
+    int map_row{-1}, walk_row_{-1};
+    bool resident_map_wired{};
     void boot_resident_rack(NodusHeadlessGraph* house, int map_holder, int map_row,const std::filesystem::path& folder);
     void wire_resident_walk(int row);
     void seat_resident_cable(std::string_view name, bool seated);
-    std::array<double,8> run_resident(const std::array<double,6>& order, WalkWorld& world);
-    void project_resident(const std::array<double,8>& pose, WalkWorld& world);
     void walk_edit(const studio::machines::WalkEdit& edit);
     void receive_walk_state();
     std::string occupant_identity(std::size_t slot) const;
     std::int64_t occupant_slot(std::string_view identity) const;
-    double* occupant_feet() const;
     std::string machine, placement, chip, topology, schema, receipt, ip, loopback, spawn;
     int service_port{};
     std::vector<Place> places;
@@ -971,7 +986,6 @@ private:
     void receive_player();
     std::int64_t* ai_walk_sequence{};
     bool ai_walk_registered{}, ai_receiver_registered{}, ai_receivers_swapped{};
-    std::optional<std::array<double,8>> ai_resident_receipt;
     struct AvatarLink {
         struct Order { std::int64_t id{}; std::string from; int op{}; double seconds{}; std::array<double,4> p{}; };
         bool checked{}, enabled{}, waiting{}, order_out{};
