@@ -47,12 +47,22 @@ async function load(append = false) {
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
 
-async function show(id, statusDraft = null, statusSave = null) {
+let activeEditor = null;
+function keepEditor(id) {
+  if (activeEditor?.id !== id || !activeEditor.hasChanges()) return false;
+  status("List refreshed. Ticket details kept to protect your edits. Save first, or reopen the ticket to discard changes.");
+  return true;
+}
+
+async function show(id, statusDraft = null, statusSave = null, refresh = null) {
   selected = id;
-  const generation = ++detailGeneration;
+  // A manual refresh must leave the visible form's save handlers current until replacement.
+  if (refresh !== null && keepEditor(id)) return;
+  let generation = refresh === null ? ++detailGeneration : detailGeneration;
+  const superseded = () => generation !== detailGeneration || (refresh !== null && refresh !== listGeneration);
   try {
     const { ticket, can_assign, max_assignees } = await request(`/api/issues/${encodeURIComponent(id)}`);
-    if (generation !== detailGeneration) return;
+    if (superseded()) return;
     const heading = el("h2", ticket.title), description = el("p", ticket.description);
     const meta = el("p", `${ticket.status} · Ticket ${ticket.id} · version ${ticket.version}`); meta.className = "muted";
     const details = document.createElement("details"); details.append(el("summary", "Submitted diagnostics"), el("pre", JSON.stringify(ticket.diagnostics, null, 2)));
@@ -65,7 +75,7 @@ async function show(id, statusDraft = null, statusSave = null) {
     const save = el("button", "Save status and note"); save.type = "submit";
     const feedback = el("p", "Resolving preserves the report and its history; it does not delete the ticket."); feedback.setAttribute("role", "status");
     form.append(label, select, noteLabel, note, save, feedback);
-    let updating = false, currentTeamDraft = null;
+    let updating = false, assigning = false, currentTeamDraft = null;
     form.onsubmit = async event => {
       event.preventDefault(); if (updating) return;
       // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
@@ -86,7 +96,7 @@ async function show(id, statusDraft = null, statusSave = null) {
     if (can_assign) {
       try {
         const roster = await request("/api/issues/operators");
-        if (generation !== detailGeneration) return;
+        if (superseded()) return;
         const teamForm = document.createElement("form");
         const checkboxes = [];
         const assigned = new Set((ticket.assignees || []).map(person => person.id));
@@ -122,7 +132,6 @@ async function show(id, statusDraft = null, statusSave = null) {
         const saveTeam = el("button", "Save ticket team"); saveTeam.type = "submit";
         saveTeam.disabled = roster.operators.length === 0;
         teamForm.append(count, saveTeam, teamFeedback);
-        let assigning = false;
         teamForm.onsubmit = async event => {
           event.preventDefault(); if (assigning) return;
           assigning = true; saveTeam.disabled = true;
@@ -158,7 +167,7 @@ async function show(id, statusDraft = null, statusSave = null) {
       } catch (error) { historyFeedback.textContent = `${error.message}. Try Load older history again.`; }
       finally { older.disabled = false; }
     };
-    if (generation !== detailGeneration) return;
+    if (superseded()) return;
     // Read the other form after both requests so typing during the refresh survives.
     const pendingTeam = statusSave?.readTeamDraft?.();
     if (pendingTeam && !restoreTeam?.(pendingTeam)) {
@@ -168,6 +177,12 @@ async function show(id, statusDraft = null, statusSave = null) {
       note.value = statusDraft.note.value;
       if (statusDraft.select.value !== statusDraft.original) select.value = statusDraft.select.value;
     }
+    if (refresh !== null) {
+      if (keepEditor(id)) return;
+      generation = ++detailGeneration;
+    }
+    activeEditor = { id, hasChanges: () => updating || assigning || note.value !== "" ||
+      select.value !== ticket.status || currentTeamDraft?.() };
     byId("detail").replaceChildren(heading, meta, description, details, team, form, history);
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
@@ -175,7 +190,11 @@ async function show(id, statusDraft = null, statusSave = null) {
       window.history.replaceState(window.history.state, "", url);
     }
   } catch (error) {
-    if (generation !== detailGeneration) return;
+    if (superseded()) return;
+    if (refresh !== null) {
+      status(`Ticket details could not refresh. ${error.message}`);
+      return;
+    }
     if (statusDraft) {
       statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} Copy your draft before refreshing.`;
       return;
@@ -185,6 +204,7 @@ async function show(id, statusDraft = null, statusSave = null) {
       draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} Record your team selections before refreshing.`;
       return;
     }
+    activeEditor = null;
     if (statusSave) {
       byId("detail").replaceChildren(el("p", `Status and note saved, but the ticket could not reload. ${error.message} Use Refresh to see the saved ticket.`));
       return;
@@ -248,7 +268,7 @@ byId("refresh").onclick = async () => {
   const refreshedList = await load();
   if (refreshedList !== listGeneration) return;
   // A later selection may already have an unsaved note, even for the same ID.
-  if (selected && detailGeneration === detailAtRefresh) await show(selected);
+  if (selected && detailGeneration === detailAtRefresh) await show(selected, null, null, refreshedList);
 };
 byId("scope").onchange = byId("filter").onchange = () => {
   // A failed first page must not leave another filter's rows or offset available.
