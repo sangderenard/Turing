@@ -36,7 +36,14 @@ async function load(append = false) {
       const row = el("button", ticket.title); row.type = "button"; row.className = "row";
       const team = (ticket.assignees || []).map(person => person.username).join(", ") || "unassigned";
       row.append(el("small", `${ticket.status} · ${team} · ${new Date(ticket.updated_at * 1000).toLocaleString()}`));
-      row.onclick = () => show(ticket.id);
+      row.onclick = () => {
+        // Even a clean editor can acquire a draft while a redundant read is pending.
+        if (selected === ticket.id && activeEditor?.id === ticket.id) {
+          status("This ticket is already open. Use Refresh to check for updates or Open latest ticket to compare in a new tab.");
+          return;
+        }
+        return show(ticket.id);
+      };
       byId("list").append(row);
     }
     if (!append && !result.tickets.length) byId("list").append(el("p", "No matching tickets."));
