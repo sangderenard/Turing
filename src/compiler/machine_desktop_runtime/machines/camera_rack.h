@@ -80,7 +80,7 @@ enum : int { geometry_bounds, geometry_pose, camera_view, camera_plan, camera_ba
 namespace camera_order {
 enum : int {
     lens = 1,        // field of view, lamps
-    buffered,        // 0 or 1: plan the two video feeds in turn
+    buffered,        // 0 or 1: plan every video feed on every turn
     guidance,        // 0 or 1
     occlusion,       // 0 or 1
     detail,          // steps (0 toggles)

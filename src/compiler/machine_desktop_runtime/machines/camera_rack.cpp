@@ -611,21 +611,32 @@ private:
             const double aspect = width/height;
             const auto poses = s_->sampled_visibility && sampled_on_ ? std::span<const RackMat>(walker_poses_)
                                                                      : std::span<const RackMat>{};
-            int planned = -1;
-            const CameraPlan* made{};
-            if (!buffered_) made = &plan_view(eye,heading,lens_fov_,aspect,exposure,lamps_,poses,int(width),int(height),
-                                              nullptr,object);
-            else {
-                for (int feed = 0; feed < 2; ++feed) feed_views_[feed] = video_camera(eye,heading,lens_fov_,aspect,feed);
-                planned = feed_views_[next_feed_] ? next_feed_ : 0;
-                next_feed_ = feed_views_[1] ? 1-planned : 0;
-                feed_plans_[planned] = plan_view(eye,heading,lens_fov_,aspect,exposure,lamps_,poses,int(width),
-                                                 int(height),&*feed_views_[planned],object);
-                made = &*feed_plans_[planned];
+            // Every view due is planned on this turn: the walker's alone, or each video feed the camera has.
+            const auto send = [&](int feed, const CameraPlan& made) {
+                auto packet = encode_camera_view(feed,made,rendered_revision_,++phong_sequence_);
+                if (s_->has_phong) phong_views_.push_back(packet);
+                planned_views_.push_back(std::move(packet));
+            };
+            if (!buffered_) send(-1,plan_view(eye,heading,lens_fov_,aspect,exposure,lamps_,poses,int(width),int(height),
+                                              nullptr,object));
+            else for (int feed = 0; feed < 2; ++feed) {
+                feed_views_[feed] = video_camera(eye,heading,lens_fov_,aspect,feed);
+                if (!feed_views_[feed]) continue;
+                feed_plans_[feed] = plan_view(eye,heading,lens_fov_,aspect,exposure,lamps_,poses,int(width),
+                                              int(height),&*feed_views_[feed],object);
+                send(feed,*feed_plans_[feed]);
             }
-            // The view just planned goes to the Phong board, and to the shell's view, on this tick.
-            planned_view_ = encode_camera_view(planned,*made,rendered_revision_,++phong_sequence_);
-            if (s_->has_phong) phong_view_ = planned_view_;
+            // A view the wire could not yet take is superseded by a newer one of the same feed.
+            const auto newest = [](std::deque<std::vector<double>>& queue) {
+                for (std::size_t i = 0; i < queue.size(); ++i)
+                    for (std::size_t k = i+1; k < queue.size(); ++k)
+                        if (queue[k][phong_view_feed] == queue[i][phong_view_feed]) {
+                            queue.erase(queue.begin()+std::ptrdiff_t(i--));
+                            break;
+                        }
+            };
+            newest(phong_views_);
+            newest(planned_views_);
         }
         // The camera's geometry poses go to the Walk / Collide pose output board, its plan floor first.
         const auto send_pose = [&](std::vector<double>& source) {
@@ -645,8 +656,8 @@ private:
     }
 
     void collect(const ToolRowPortAccess& ports, const ToolTableObject* object) {
-        if (!phong_view_.empty() && publish(ports,3,phong_view_)) phong_view_.clear();
-        if (!planned_view_.empty() && publish(ports,15,planned_view_)) planned_view_.clear();
+        while (!phong_views_.empty() && publish(ports,3,phong_views_.front())) phong_views_.pop_front();
+        while (!planned_views_.empty() && publish(ports,15,planned_views_.front())) planned_views_.pop_front();
         if (receive(ports,8,importance_phong_) && importance_phong_.back() != phong_emissive_importance)
             throw std::runtime_error("Invalid emissive importance on Camera fiber");
         if (s_->has_phong && !importance_phong_.empty() && publish(ports,9,importance_phong_)) importance_phong_.clear();
@@ -784,12 +795,12 @@ private:
     std::vector<RackMat> walker_poses_, last_rendered_poses_;
     std::array<std::optional<CameraStill>,2> feed_views_;
     std::array<std::optional<CameraPlan>,2> feed_plans_;
-    int next_feed_{};
     std::uint64_t phong_sequence_{}, request_{}, minimum_plan_{}, filter_revision_{}, rendered_revision_{};
     std::uint64_t shadow_serial_{};
     std::map<int,Vec> pending_geometry_, current_geometry_;
     std::vector<double> last_pose_, last_view_, pose_source_, view_source_, rendered_poses_source_;
-    std::vector<double> plan_frame_, backup_, phong_view_, planned_view_, importance_phong_;
+    std::vector<double> plan_frame_, backup_, importance_phong_;
+    std::deque<std::vector<double>> phong_views_, planned_views_;   // views planned, each feed's newest, for the wires
     std::vector<double> shadow_request_, shadow_reply_, light_request_, light_reply_;
     std::vector<double> status_sent_;
     std::vector<Shot> shots_;
