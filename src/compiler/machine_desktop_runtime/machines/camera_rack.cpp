@@ -215,6 +215,45 @@ std::vector<std::size_t> occluded_instances(std::span<const double> bounds, std:
 }
 
 // A board: its pins, its step, and a last pin that carries the reason it stopped.
+// The pins the house names on each board (its fibers' flanges, engine_toy's view rack), so its cables are declared by
+// machine and pin: the geometry index, the walker's pose output, the Player Camera, the Geometry Filter.
+const char* board_pin_name(int kind, int32_t pin) {
+    switch (kind) {
+    case 0: return pin == 0 ? "bounds" : pin == 1 ? "backup" : nullptr;
+    case 1: return pin == 0 ? "view_pose" : pin == 1 ? "geometry_override" : pin == 2 ? "camera_pose" : nullptr;
+    case 2: switch (pin) {
+        case 0: return "view";
+        case 1: return "plan";
+        case 2: return "backup";
+        case 3: return "phong";
+        case 5: return "groups";
+        case 6: return "shadow_views";
+        case 7: return "shadow_masks";
+        case 8: return "importance";
+        case 9: return "phong_importance";
+        case 10: return "display";
+        case 12: return "geometry_pose";
+        case 17: return "status";
+        case 18: return "frame_orders";
+        default: return nullptr;
+        }
+    case 3: switch (pin) {
+        case 0: return "bounds";
+        case 1: return "pose";
+        case 2: return "view";
+        case 3: return "plan";
+        case 4: return "override";
+        case 7: return "group_mask";
+        case 8: return "shadow_views";
+        case 9: return "shadow_masks";
+        case 10: return "importance";
+        case 11: return "room_proximity";
+        default: return nullptr;
+        }
+    default: return nullptr;
+    }
+}
+
 class Board : public ITool {
 public:
     Board(int kind, int pins) : kind_(kind), pins_(pins) {}
@@ -228,7 +267,8 @@ public:
     ToolRowPort row_port(int32_t pin) const override {
         const bool input = is_input(pin);
         return {input ? ToolPortKind::Argument : ToolPortKind::Return, input ? 0.f : 1.f, .05f+.9f*float(pin)/float(pins_),
-                pin == pins_-1 ? "fault" : "fiber", uint32_t(pin_bytes(pin))};
+                pin == pins_-1 ? "fault" : board_pin_name(kind_,pin) ? board_pin_name(kind_,pin) : "fiber",
+                uint32_t(pin_bytes(pin))};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;

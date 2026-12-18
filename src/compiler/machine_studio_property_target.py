@@ -662,9 +662,11 @@ def _map_state_place(data):
     return f"{circuit['name']}|{chip['name']}"
 
 
-def _cable(add, quoted, source, output, sink, entrance, contract):
-    """A cable the house declares: Nodus lays it by its ends' places and port names (nodus_headless_lay_cable)."""
-    add("map_cable", quoted(f"{source}.*:{output} > {sink}.*:{entrance}"), quoted(contract))
+def _cable(add, quoted, source, output, sink, entrance, contract, name=None):
+    """A cable the house declares: Nodus lays it by its ends' places and port names (nodus_headless_lay_cable).
+    A named cable has a plug the house can pull and reseat."""
+    add("map_cable", quoted(f"{source}.*:{output} > {sink}.*:{entrance}"), quoted(contract),
+        *((quoted(name),) if name else ()))
 
 
 def _package_room_timing(data, source, out, add, quoted):
@@ -1486,6 +1488,9 @@ void main() {""")
             desk, walk_box, camera, filter_box = (board.rsplit("/", 1)[0]+"/" for board in boards)
             fiber = {x["jacket"].split("/")[-1]: x for x in data["fiber_backbone"]}
             leads = {part["part"]: part for part in data["inventory_parts"] if part.get("lead")}
+            # The boards' places, as the shell's view rack names their tables (studio_view_rack.cpp).
+            places = {desk: desk + "geometry_index", walk_box: walk_box + "pose_output",
+                      camera: view_rack["camera"], filter_box: view_rack["geometry-filter"]}
 
             def view_fiber(line, tx, out_pin, rx, in_pin):
                 link = fiber[line]
@@ -1500,6 +1505,9 @@ void main() {""")
                         fifo["keep"] != int(latest)):
                     raise ValueError(f"Incorrect resident rack optical link {line}")
                 add("map_view_fiber", quoted(line), quoted(plug), fifo["slots"], fifo["keep"])
+                _cable(add, quoted, places[tx], out_pin, places[rx], in_pin,
+                       f"bytes 8 slots {fifo['slots']} keep {fifo['keep']} type abstract-tensor dtype 16 medium fiber",
+                       line)
 
             view_fiber("geometry_bounds", desk, "bounds", filter_box, "bounds")
             view_fiber("geometry_pose", walk_box, "view_pose", filter_box, "pose")
@@ -1511,6 +1519,9 @@ void main() {""")
             view_fiber("shadow_views", camera, "shadow_views", filter_box, "shadow_views")
             view_fiber("shadow_masks", filter_box, "shadow_masks", camera, "shadow_masks")
             view_fiber("emissive_importance", filter_box, "importance", camera, "importance")
+            # The poses the filter answers, back to the walker's pose output: pose data, no jacket of its own.
+            _cable(add, quoted, places[camera], "geometry_pose", places[walk_box], "camera_pose",
+                   "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
@@ -1537,8 +1548,13 @@ void main() {""")
                     not any(link["to"] == board.removesuffix(".main")+".view.flange" for board in rack["boards"])):
                     raise ValueError("The Camera fiber must terminate on the placed Phong renderer")
                 renderer = link["to"].rsplit(".", 2)[0] + "."
+                places[renderer] = next(board for board in rack["boards"]
+                                        if link["to"] == board.removesuffix(".main")+".view.flange")
                 view_fiber("phong_view", camera, "phong", renderer, "view")
                 view_fiber("phong_importance", camera, "phong_importance", renderer, "importance")
+                # The camera's status to the Phong board's camera input (machines/phong_board.cpp's state pins).
+                _cable(add, quoted, places[camera], "status", places[renderer], "camera",
+                       "bytes 8 slots 2 type abstract-tensor dtype 16 medium fiber")
                 add("map_compute_phong_glyphs", *phong_glyphs)
                 images = [(route, endpoint) for route in data.get("rest_routes", ())
                           for endpoint in route["manifest"]["endpoints"]

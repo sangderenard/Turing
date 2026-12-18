@@ -96,7 +96,7 @@ public:
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
             case phong_objects_pin: return {ToolPortKind::Argument,0.f,.97f,"objects",8};
             default: {
-                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","importance","sky","sky texture","clouds"};
+                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","scene importance","sky","sky texture","clouds"};
                 const int k = i-phong_state_pin;
                 return {ToolPortKind::Argument,0.f,.2f+.04f*float(k),names[k],8};
             }

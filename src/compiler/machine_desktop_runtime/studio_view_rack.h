@@ -38,6 +38,11 @@ public:
               const std::filesystem::path& folder, const std::string& camera_board, const std::string& filter_board,
               BlueprintMachine::Endpoint phong, int phong_table, int scene_row, int phong_work_row,
               const Fibers& fibers);
+    // The house's names for the Blueprint's geometry index and the walker's pose output boards, set before boot: the
+    // places its declared fibers end at.
+    std::string geometry_index_board, pose_output_board;
+    // A fiber the house declared, laid by Nodus: its wire, so its plug can be pulled and reseated.
+    void adopt_cable(const std::string& name, int wire);
     const Plan& update(const ViewPose& walk, double fov, double aspect, double exposure, std::size_t lights,
                        std::span<const Mat> poses = {}, int width = 0, int height = 0,
                        const StillCamera* still = nullptr);

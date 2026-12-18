@@ -506,7 +506,9 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     };
 
     const BlueprintMachine::Endpoint endpoints[]{desk,walk,camera,filter};
-    const std::string boards[]{"Blueprint geometry index", "Walk / Collide pose output", camera_board, filter_board};
+    if (geometry_index_board.empty() || pose_output_board.empty())
+        throw std::runtime_error("The view rack needs the house's geometry index and pose output boards");
+    const std::string boards[]{geometry_index_board, pose_output_board, camera_board, filter_board};
     int tables[4], rows[4];
     for (int i = 0; i < 4; ++i) {
         enrol(i);
@@ -573,30 +575,9 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
         c.has_importance = true;
     }
     c.mount_heads();
-    const auto patch = [&](Port tx, Port rx, const char* name) {
-        const auto& policy = fibers.at(name);
-        c.links.emplace(name,Circuit::Link{optical_fiber(house,tx,rx,policy,name),policy,true});
-    };
-    const auto wire = [&](int source, int out, int sink, int in, const char* name) {
-        patch({endpoints[source],tables[source],rows[source],out},
-              {endpoints[sink],tables[sink],rows[sink],in},name);
-    };
-    wire(0,0,3,0,"geometry_bounds");
-    wire(1,0,3,1,"geometry_pose");
-    wire(2,0,3,2,"camera_view");
-    wire(3,3,2,1,"camera_plan");
-    wire(0,1,2,2,"camera_backup");
-    wire(3,4,1,1,"walk_override");
-    wire(2,5,3,7,"camera_groups");
-    wire(2,6,3,8,"shadow_views");
-    wire(3,9,2,7,"shadow_masks");
-    wire(3,10,2,8,"emissive_importance");
-    {
-        // Camera geometry_pose -> Walk / Collide pose output camera_pose: the poses the filter answers.
-        const ViewRack::Fiber policy{"camera_pose",8,0};
-        const Port tx{endpoints[2],tables[2],rows[2],12}, rx{endpoints[1],tables[1],rows[1],2};
-        optical_fiber(house,tx,rx,policy,"camera_pose");
-    }
+    // The rack's fibers are the house's cables: Nodus lays them by machine and pin (map_cable), and the map machine
+    // hands each one's wire here (adopt_cable) so its plug can be pulled and reseated.
+    for (const auto& [name,policy] : fibers) c.links.emplace(name,Circuit::Link{-1,policy,false});
     if (c.has_chip && !nodus_headless_set_module_exec_mode(filter.canvas,tables[3],3))
         throw std::runtime_error("Cannot set the placed Geometry Filter table to Free");
     {
@@ -609,15 +590,15 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
             !nodus_headless_set_edge_on_change(camera.canvas,display,1))
             throw std::runtime_error("Cannot wire the Player Camera's display input");
     }
-    if (c.setup->has_phong) {
-        patch({camera,tables[2],rows[2],3},{phong,phong_table,scene_row,0},"phong_view");
-        patch({camera,tables[2],rows[2],9},{phong,phong_table,scene_row,1},"phong_importance");
-        if (phong_work_row < 0) throw std::runtime_error("The Phong board has no resolve chip for the camera's status");
-        // The camera's status to the Phong board's camera input: the draw's groups and detail, from the library.
-        direct_wire(camera.canvas,tables[2],contact(rows[2],17),phong.canvas,phong_table,
-                    contact(phong_work_row,studio::machines::phong_state_pin+studio::machines::phong_state_camera),
-                    tensor_fifo(2),"camera status to Phong");
-    }
+    (void)phong; (void)phong_table; (void)scene_row; (void)phong_work_row;
+}
+
+void ViewRack::adopt_cable(const std::string& name, int wire) {
+    auto& c = *circuit_;
+    const auto found = c.links.find(name);
+    if (found == c.links.end()) return;
+    found->second.wire = wire;
+    found->second.seated = true;
 }
 
 bool ViewRack::connected(const std::string& name) const {

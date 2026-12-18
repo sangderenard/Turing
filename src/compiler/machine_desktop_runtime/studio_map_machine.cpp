@@ -3068,13 +3068,19 @@ void MapMachine::boot_objects(const std::filesystem::path& folder, NodusHeadless
 // its machines stand. A cable whose machine has not booted yet waits for the next call; the last call lays every one
 // that is left or throws its reason.
 void MapMachine::lay_declared_cables(NodusHeadlessGraph* any, bool last) {
-    std::vector<std::pair<std::string,std::string>> waiting;
-    for (auto& [pair,contract] : declared_cables) {
+    std::vector<DeclaredCable> waiting;
+    for (auto& cable : declared_cables) {
         char error[256]{};
         int32_t kind{};
-        if (nodus_headless_lay_cable(tree_of(any),pair.c_str(),contract.c_str(),&kind,error,sizeof(error)) >= 0) continue;
-        if (last) throw std::runtime_error("Cannot lay the house's cable " + pair + ": " + error);
-        waiting.emplace_back(std::move(pair),std::move(contract));
+        const auto made = nodus_headless_lay_cable(tree_of(any),cable.pair.c_str(),cable.contract.c_str(),&kind,error,
+                                                   sizeof(error));
+        if (made >= 0) {
+            // A named cable has a plug: the machine that pulls and reseats it holds its wire.
+            if (!cable.name.empty() && kind == 1 && view_rack) view_rack->adopt_cable(cable.name,made);
+            continue;
+        }
+        if (last) throw std::runtime_error("Cannot lay the house's cable " + cable.pair + ": " + error);
+        waiting.push_back(std::move(cable));
     }
     declared_cables = std::move(waiting);
 }
@@ -3113,8 +3119,9 @@ void MapMachine::record(const std::string& key, std::istream& row) {
             throw std::runtime_error("Invalid map object");
     } else if (key == "map_cable") {
         auto& cable = declared_cables.emplace_back();
-        if (!(row >> std::quoted(cable.first) >> std::quoted(cable.second)))
+        if (!(row >> std::quoted(cable.pair) >> std::quoted(cable.contract)))
             throw std::runtime_error("Invalid declared cable");
+        if (row >> std::ws && !row.eof()) row >> std::quoted(cable.name);
     } else if (key == "map_blueprint") {
         std::string board;
         row >> std::quoted(board) >> std::quoted(blueprint_map);
@@ -7640,6 +7647,9 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             add_canvas(house, filter_board.substr(0, filter_board.rfind('/')), empty_canvas, &filter);
             view_rack = std::make_unique<ViewRack>();
             view_rack->attach_video_matrix(video_matrix_ != nullptr);
+            // The house names these boards (machine_studio_property_target.py, view_fiber's places).
+            view_rack->geometry_index_board = desk_owner + "/geometry_index";
+            view_rack->pose_output_board = walk_board.substr(0,walk_board.rfind('/')) + "/pose_output";
             const auto* phong = compute ? compute->phong() : nullptr;
             view_rack->boot(root.get(), house, producer, walk_endpoint, camera, filter, folder, camera_board, filter_board,
                             compute_endpoint, phong ? phong->table : -1, phong ? phong->scene_row : -1,

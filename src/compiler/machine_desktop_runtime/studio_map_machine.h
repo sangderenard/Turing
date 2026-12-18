@@ -955,7 +955,9 @@ private:
     std::vector<std::string> object_class_tools;
     void boot_objects(const std::filesystem::path& folder, NodusHeadlessGraph* blueprint);
     // The cables the house declares (map_cable): a port pair and its contract, laid by Nodus at the end of boot.
-    std::vector<std::pair<std::string,std::string>> declared_cables;
+    // A named cable has a plug the house can pull and reseat.
+    struct DeclaredCable { std::string pair, contract, name; };
+    std::vector<DeclaredCable> declared_cables;
     void lay_declared_cables(NodusHeadlessGraph* any, bool last);
     void wire_objects_to_phong();
     std::optional<PondSeed> pond_seed_;
