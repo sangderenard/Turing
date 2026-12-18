@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 struct ITool;
@@ -19,6 +20,7 @@ struct HouseClockConfig {
     std::vector<std::vector<std::size_t>> neighbors;   // the map's crossings, by place
     std::int64_t destination{-1}, desk_room{-1};        // the room card's room, the desk timers' room
     std::vector<std::int64_t> board_rooms;              // each board pin's room, -1: game time
+    std::vector<std::string> board_names;               // each board pin's port: "clock <board>"
 };
 struct HouseClockOrder {
     enum Kind : std::uint32_t { rate, priority, advance, reference, release_reference, set_seconds };

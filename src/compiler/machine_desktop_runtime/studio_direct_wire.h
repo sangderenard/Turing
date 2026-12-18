@@ -22,6 +22,33 @@ inline int direct_wire(NodusHeadlessGraph* from, int from_module, int from_conta
     return wire;
 }
 
+// The top of the tree a canvas is in.
+inline NodusHeadlessGraph* tree_of(NodusHeadlessGraph* canvas) {
+    while (canvas)
+        if (auto* up = nodus_headless_canvas_parent(canvas, nullptr, nullptr)) canvas = up;
+        else break;
+    return canvas;
+}
+
+// One end of a declared cable: the table's place in its tree, its row, its port (a declared name or an index).
+inline std::string cable_end(NodusHeadlessGraph* canvas, int table, int row, const std::string& port) {
+    char place[512]{};
+    if (nodus_headless_place_of(canvas, table, place, sizeof(place)) <= 0)
+        throw std::runtime_error("A cable end has no place in its tree");
+    return std::string(place) + "." + std::to_string(row) + ":" + port;
+}
+
+// A cable the house declares, laid by Nodus (nodus_headless_lay_cable): "<end> > <end>" and its whole contract as text.
+// Returns the edge or wire Nodus made.
+inline int lay_cable(NodusHeadlessGraph* tree, const std::string& from, const std::string& to, const std::string& contract) {
+    char error[256]{};
+    int32_t kind{};
+    const auto pair = from + " > " + to;
+    const int made = nodus_headless_lay_cable(tree, pair.c_str(), contract.c_str(), &kind, error, sizeof(error));
+    if (made < 0) throw std::runtime_error("Cannot lay the cable " + pair + ": " + error);
+    return made;
+}
+
 // A cable on a direct wire pulled or reseated. `tree` is any canvas of the wire's tree.
 inline void seat_direct_wire(NodusHeadlessGraph* tree, int wire, bool seated, const std::string& name) {
     if (!nodus_headless_set_wire_plugged(tree, wire, seated ? 1 : 0) ||

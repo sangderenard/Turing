@@ -2487,6 +2487,7 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
     for (auto& [_,board]:timing.board_clocks) {
         board.pin=studio::machines::house_clock_board_pin+int(config.board_rooms.size());
         config.board_rooms.push_back(board.room);
+        config.board_names.push_back("clock "+_);
     }
     const auto clock=mount(house,owner,"nodus.studio.house_clock",[config] {
         return studio::machines::make_house_clock("nodus.studio.house_clock",config);
@@ -2508,9 +2509,12 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
         if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
             throw std::runtime_error("Cannot wire the House Clock's status");
     }
+    // Every board's clock: one private cable from the House Clock to the board's timing card, the house's time faculty
+    // fanned out to all of them. Invisible: they exist and carry, and are never drawn.
+    const auto clock_contract="bytes "+std::to_string(sizeof(RoomClockSample))+" slots 4 keep 4 medium invisible";
     for (auto& [identity,board]:timing.board_clocks)
-        direct_wire(house,owner,board_port(clock,board.pin),board.graph,board.table,board_port(board.row,board.input),
-                    {int32_t(sizeof(RoomClockSample)),4,4,-1,2,0,0},("board_clock "+identity).c_str());
+        lay_cable(tree_of(house),cable_end(house,owner,clock,"clock "+identity),
+                  cable_end(board.graph,board.table,board.row,std::to_string(board.input)),clock_contract);
 
     const auto location=mount(map.canvas,table,"nodus.studio.map.clock_location",[] {
         return studio::machines::make_clock_location("nodus.studio.map.clock_location");

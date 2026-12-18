@@ -45,7 +45,11 @@ public:
         case 4: return {ToolPortKind::Return,1.f,at,"breakage_clock",sample};
         case 5: return {ToolPortKind::Argument,0.f,at,"orders",sizeof(HouseClockOrder)};
         case 6: return {ToolPortKind::Return,1.f,at,"status",sizeof(std::uint64_t)};
-        default: return {ToolPortKind::Return,1.f,at,"board_clock",sample};
+        default: {
+            const auto board = std::size_t(pin - house_clock_board_pin);
+            return {ToolPortKind::Return,1.f,at,
+                    board < config_.board_names.size() ? config_.board_names[board].c_str() : "board_clock",sample};
+        }
         }
     }
     void execute_stack(ToolStackContext& context) override {
