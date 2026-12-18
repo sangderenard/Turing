@@ -21,7 +21,6 @@
 #include "machines/generator_link.h"
 #include "machines/field_mail.h"
 #include "machines/hdr_board.h"
-#include "machines/screen_state.h"
 #include "machines/light_board.h"
 #include "machines/phong_board.h"
 #include "machines/slime_rows.h"
@@ -1178,8 +1177,7 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                 throw std::runtime_error("Cannot install HDR Normalizer class");
             hdr.registered[chip] = registry.register_tool({hdr_tools[chip],hdr_tools[chip],ToolCaps::None,{},
                 [chip] { return ToolRegistry::Factory::result_type(
-                    chip ? studio::machines::make_hdr_monitor(hdr_tools[chip],chip == 1 ? studio::machines::screen_hdr_accumulator
-                                                                         : studio::machines::screen_hdr_monitor)
+                    chip ? studio::machines::make_hdr_monitor(hdr_tools[chip])
                          : studio::machines::make_hdr_normalizer(hdr_tools[chip]),[](ITool* instance) { delete instance; }); }});
             hdr.rows[chip] = nodus_headless_bind_plugin_tool(canvas,table,hdr_tools[chip]);
             if (!hdr.registered[chip] || hdr.rows[chip] < 0)
@@ -1378,7 +1376,7 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                 throw std::runtime_error("Cannot mount Phong stack table");
             const studio::machines::PhongAddresses addresses{MapMachine::phong_card,MapMachine::phong_frame,
                 MapMachine::phong_image,MapMachine::phong_slime,MapMachine::phong_view,MapMachine::phong_screens,512ull<<20,
-                MapMachine::phong_state,MapMachine::phong_screen_state};
+                MapMachine::phong_state};
             const auto glyphs = phong_glyphs;
             int rows[4];
             for (int i = 0; i < 4; ++i) {
@@ -8399,16 +8397,7 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     if (auto* phong = compute ? compute->phong() : nullptr)
         direct_wire(canvas,walk_table,board_port(walk_row,WalkCollideTool::poses_pin),phong->canvas,phong->table,
                     board_port(phong->work_row,studio::machines::phong_state_pin+studio::machines::phong_state_poses),
-                    {8,8,0,nodus_headless_abstract_tensor_type_id(),2,16,0},"walker poses");
-    // Each HDR monitor's screen state to its screen's jack on the world: a texture is pose data.
-    if (auto* hdr = compute ? compute->hdr() : nullptr)
-        for (int layer = 0; layer < 2; ++layer)
-            if (hdr->wired[layer])
-                direct_wire(hdr->canvas,hdr->tables[layer+1],board_port(hdr->rows[layer+1],2),canvas,walk_table,
-                            board_port(walk_row,WalkCollideTool::first_screen+int(layer ? studio::machines::screen_hdr_monitor
-                                                                               : studio::machines::screen_hdr_accumulator)),
-                            {8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0},
-                            layer ? "HDR monitor screen" : "accumulator monitor screen");
+                    {8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0},"walker poses");
     wire_resident_map();
     // Each curtain's card: a cable from the walker to the card's command contact and one back from its answer;
     // the hand's seat orders on the walker's canvas port.

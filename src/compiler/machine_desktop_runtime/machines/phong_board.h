@@ -20,15 +20,12 @@ struct PhongAddresses {
     // The draw's other inputs: state record k (phong_state_*) lives at state + k, written whenever its wire brings a
     // new one. The draw jobs read them from the library under their ticket.
     std::uint64_t state{};
-    // Each screen's state (machines::ScreenObject k) at screen_state + k, as the poses wire last brought it.
-    std::uint64_t screen_state{};
 };
 // The draw's state inputs, one wire each into the resolve chip (pins phong_state_pin + k). Each signal is a U8 tensor
 // holding the record; the library keeps the newest.
 enum PhongStateInput : int {
     phong_state_panel,    // PhongPanelState, from the panel chip
-    phong_state_poses,    // the world's part state from Walk / Collide: its poses (16 floats each), and each screen's
-                          // state (machines/screen_state.h), each record tagged with its PartRecord
+    phong_state_poses,    // the walker's poses, 16 floats each, from Walk / Collide
     phong_state_routing,  // PhongRouting, the video matrix's routing
     phong_state_camera,   // the Player Camera's status (machines::camera_status), F64 values
     phong_state_lighting, // Light's lighting: a LightState, then its source mix (F64, 3 per source)

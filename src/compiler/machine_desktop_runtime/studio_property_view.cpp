@@ -4,7 +4,6 @@
 #include "studio_property_scene.h"
 #include "studio_route_trace.h"
 #include "studio_view_rack.h"
-#include "machines/screen_state.h"
 #include "tensor_state_library_tool.h"
 #include "thread_manager.h"
 
@@ -708,12 +707,6 @@ struct PhongDrawInputs {
     std::optional<studio::machines::SkyState> sky;
     std::shared_ptr<studio::machines::SkyTexture> sky_texture;
     std::shared_ptr<studio::machines::CloudTexture> clouds;
-    // Each screen's newest state, as the world sent it with the poses (machines::ScreenObject order).
-    struct Screen {
-        studio::machines::ScreenStateHeader head{};
-        std::vector<std::uint8_t> pixels;
-    };
-    std::array<std::shared_ptr<const Screen>,studio::machines::screen_objects> screens;
     // The Player Camera's status: present once it has sent one.
     struct Camera {
         bool present{}, sampled{}, high_detail{true};
@@ -1970,25 +1963,12 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
     }
     if (scene.map_machine) for (int i = 0; i < 2; ++i) {
         if (!hdr_textures[i]) continue;
-        // The draw job takes the monitor screen's state from the world; the shell's own draws take the shell's copy.
-        const std::uint8_t* pixels{};
-        std::uint64_t revision{};
-        if (job_inputs) {
-            const auto& screen = job_inputs->screens[studio::machines::screen_hdr_accumulator+std::size_t(i)];
-            if (screen && screen->head.content == studio::machines::screen_rgb8 &&
-                screen->head.width == unsigned(HdrMonitorFrame::width) && screen->head.height == unsigned(HdrMonitorFrame::height)) {
-                pixels = screen->pixels.data();
-                revision = screen->head.revision;
-            }
-        } else if (const auto* frame = scene.map_machine->hdr_monitor(i)) {
-            pixels = frame->pixels.data();
-            revision = frame->revision;
-        }
-        if (!pixels || revision == hdr_revisions[i]) continue;
+        const auto* frame = scene.map_machine->hdr_monitor(i);
+        if (!frame || frame->revision == hdr_revisions[i]) continue;
         gl.ActiveTexture(GL_TEXTURE19+i);
         glBindTexture(GL_TEXTURE_2D,hdr_textures[i]);
-        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,HdrMonitorFrame::width,HdrMonitorFrame::height,GL_RGB,GL_UNSIGNED_BYTE,pixels);
-        hdr_revisions[i] = revision;
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,frame->width,frame->height,GL_RGB,GL_UNSIGNED_BYTE,frame->pixels.data());
+        hdr_revisions[i] = frame->revision;
     }
     const PhongView active_view = plan ? PhongView{plan->eye,plan->direction,plan->fov,plan->aspect,plan->exposure}
         : PhongView{scene.view_pose().eye,scene.view_pose().heading,scene.fov,double(width)/height,exposure};
@@ -3736,21 +3716,6 @@ private:
             };
             record(m::phong_state_sky_texture,in.sky_texture);
             record(m::phong_state_clouds,in.clouds);
-            // Each screen's state: a new revision is a new picture.
-            for (std::uint32_t object = 0; object < m::screen_objects; ++object) {
-                const auto loan = library_.borrow_cpu(MapMachine::phong_card,MapMachine::phong_screen_state+object,false);
-                if (!loan || loan.bytes() < sizeof(m::ScreenStateHeader)) continue;
-                m::ScreenStateHeader head{};
-                std::memcpy(&head,loan.data(),sizeof(head));
-                if (head.object != object || m::screen_state_bytes(head) != loan.bytes()) continue;
-                auto& screen = in.screens[object];
-                if (screen && screen->head.revision == head.revision) continue;
-                auto next = std::make_shared<PhongDrawInputs::Screen>();
-                next->head = head;
-                next->pixels.assign(static_cast<const std::uint8_t*>(loan.data())+sizeof(head),
-                                    static_cast<const std::uint8_t*>(loan.data())+loan.bytes());
-                screen = std::move(next);
-            }
             if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
                     MapMachine::phong_state+m::phong_state_sky,false); loan && loan.bytes() == sizeof(m::SkyState)) {
                 m::SkyState sky{};
@@ -3918,7 +3883,8 @@ private:
         if (residence_->drawn.routing.present)
             key.insert(key.end(),{double(screen_sequence(MapMachine::projector_screen)),
                                  double(screen_sequence(MapMachine::lab_tv_screen))});
-        for (const auto& screen : residence_->drawn.screens) key.push_back(screen ? double(screen->head.revision) : 0.);
+        for (int layer = 0; layer < 2; ++layer)
+            if (const auto* monitor = machine.hdr_monitor(layer)) key.push_back(double(monitor->revision));
         if (const auto* blueprint = machine.blueprint())
             key.insert(key.end(),{double(blueprint->channel()),double(blueprint->reference())});
         if (settings.narrow_redraw) return key;

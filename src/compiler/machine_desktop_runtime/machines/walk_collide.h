@@ -1,7 +1,6 @@
 #pragma once
 // Walk / Collide: the walker's world, its walk, the Resident's walk, the doors and curtains and the curtains'
 // fabric cards, all in its own tick. It reads only its pins; its state leaves on its state wire.
-#include "screen_state.h"
 #include "walk_world.h"
 #include "walk_signals.h"
 #include "machine_signals.h"
@@ -87,9 +86,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     static constexpr int32_t state_pin=14, edit_pin=15, player_pin=16, avatar_pin=17, resident_place_pin=18,
-                             resident_move_pin=19, ai_receipt_pin=20, poses_pin=21,
-                             // One jack per screen object (machines::ScreenObject): its state, from its machine.
-                             first_screen=22, first_drive=first_screen+int32_t(studio::machines::screen_objects);
+                             resident_move_pin=19, ai_receipt_pin=20, poses_pin=21, first_drive=22;
     int32_t row_port_count() const override { return first_drive+2*int32_t(drives_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin>=first_drive) {
@@ -97,7 +94,6 @@ public:
             return {answer?ToolPortKind::Argument:ToolPortKind::Return,answer?0.f:1.f,.95f,
                     answer?"curtain answer":"curtain command",sizeof(uint64_t)};
         }
-        if (pin>=first_screen) return {ToolPortKind::Argument,0.f,.12f+.01f*float(pin-first_screen),"screen",sizeof(uint64_t)};
         if (pin==ai_receipt_pin) return {ToolPortKind::Return,1.f,.06f,"AI receipt",sizeof(Receipt)};
         if (pin==poses_pin) return {ToolPortKind::Return,1.f,.08f,"poses",sizeof(uint64_t)};
         if (pin==resident_move_pin) return {ToolPortKind::Return,1.f,.05f,"Resident move",sizeof(studio::machines::MapOrder)};
@@ -129,13 +125,6 @@ public:
             std::size_t used{};
             for (Edit edit{}; ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
                 if (used==sizeof(edit)) apply(*world,edit);
-            // Each screen's state, on its jack: the newest is the screen's picture.
-            for (std::uint32_t object=0;object<studio::machines::screen_objects;++object)
-                for (uint64_t signal{}; ports->consume(ports->host,first_screen+int32_t(object),&signal,sizeof(signal),&used);) {
-                    if (used!=sizeof(signal) || !signal) continue;
-                    take_screen(object,signal);
-                    nodus_tensor_destroy(signal);
-                }
             // The Avatar Projector's pose for the Resident's body.
             for (Edit edit{}; ports->consume(ports->host,avatar_pin,&edit,sizeof(edit),&used);)
                 if (used==sizeof(edit) && edit.kind==Edit::pose && avatar_pose_>0) {
@@ -368,26 +357,12 @@ private:
     }
     // The world's state on its wire whenever it differs from what was last sent; a curtain's cloth only when it changed.
     void send_state(const WalkWorld& world,const ToolRowPortAccess& ports) {
-        // The poses, for the Phong board's draw: a U8 record (part_poses, then 16 floats each), sent when they move.
+        // The poses alone, for the Phong board's draw: a U8 record of 16 floats each, sent when they move.
         if (world.poses!=sent_poses_ && ports.can_publish(ports.host,poses_pin,1)) {
-            const uint64_t tag=studio::machines::part_poses;
-            const uint64_t shape[]{sizeof(tag)+world.poses.size()*sizeof(Mat)};
+            const uint64_t shape[]{world.poses.size()*sizeof(Mat)};
             const auto record=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
-            if (record && nodus_tensor_write(record,0,&tag,sizeof(tag))==int64_t(sizeof(tag)) &&
-                nodus_tensor_write(record,sizeof(tag),world.poses.data(),int64_t(shape[0]-sizeof(tag)))==int64_t(shape[0]-sizeof(tag)) &&
+            if (record && nodus_tensor_write(record,0,world.poses.data(),int64_t(shape[0]))==int64_t(shape[0]) &&
                 ports.publish(ports.host,poses_pin,&record,sizeof(record))) sent_poses_=world.poses;
-            else if (record) nodus_tensor_destroy(record);
-        }
-        // Each screen's picture with them, when its revision moved: part_screen, then its state.
-        for (std::uint32_t object=0;object<studio::machines::screen_objects;++object) {
-            auto& screen=screens_[object];
-            if (screen.empty() || screen_sent_[object] || !ports.can_publish(ports.host,poses_pin,1)) continue;
-            const uint64_t tag=studio::machines::part_screen;
-            const uint64_t shape[]{sizeof(tag)+screen.size()};
-            const auto record=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
-            if (record && nodus_tensor_write(record,0,&tag,sizeof(tag))==int64_t(sizeof(tag)) &&
-                nodus_tensor_write(record,sizeof(tag),screen.data(),int64_t(screen.size()))==int64_t(screen.size()) &&
-                ports.publish(ports.host,poses_pin,&record,sizeof(record))) screen_sent_[object]=true;
             else if (record) nodus_tensor_destroy(record);
         }
         namespace w=studio::machines::walk_state;
@@ -540,26 +515,6 @@ private:
 
     std::shared_ptr<WalkWorld> world_;
     std::vector<Mat> sent_poses_;
-    // Each screen's newest state (machines/screen_state.h), and whether the poses wire has carried it.
-    std::array<std::vector<std::uint8_t>,studio::machines::screen_objects> screens_;
-    std::array<bool,studio::machines::screen_objects> screen_sent_{};
-    void take_screen(std::uint32_t object,uint64_t signal) {
-        NodusTensorDesc desc{};
-        if (nodus_tensor_describe(signal,&desc)!=NODUS_OK || desc.rank!=1 ||
-            desc.total_bytes<sizeof(studio::machines::ScreenStateHeader) || desc.total_bytes>(64u<<20)) return;
-        std::vector<std::uint8_t> record(desc.total_bytes);
-        if (nodus_tensor_read(signal,0,record.data(),record.size())!=int64_t(record.size())) return;
-        studio::machines::ScreenStateHeader head{};
-        std::memcpy(&head,record.data(),sizeof(head));
-        if (head.object!=object || studio::machines::screen_state_bytes(head)!=record.size()) return;
-        if (!screens_[object].empty()) {
-            studio::machines::ScreenStateHeader old{};
-            std::memcpy(&old,screens_[object].data(),sizeof(old));
-            if (old.revision==head.revision) return;
-        }
-        screens_[object]=std::move(record);
-        screen_sent_[object]=false;
-    }
     bool resident_{}, controller_{};
     Crossing crossing_;
     WalkActor resident_actor_;
