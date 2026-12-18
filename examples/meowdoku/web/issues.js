@@ -37,12 +37,18 @@ async function load(append = false) {
       const team = (ticket.assignees || []).map(person => person.username).join(", ") || "unassigned";
       row.append(el("small", `${ticket.status} · ${team} · ${new Date(ticket.updated_at * 1000).toLocaleString()}`));
       row.onclick = () => {
+        if (activeEditor?.saving()) {
+          status("Wait for the ticket save to finish before switching tickets.");
+          return;
+        }
+        // Cancel older reads without disabling the visible form's save handlers.
+        activeEditor?.beginSwitch();
         // Even a clean editor can acquire a draft while a redundant read is pending.
         if (selected === ticket.id && activeEditor?.id === ticket.id) {
           status("This ticket is already open. Use Refresh to check for updates or Open latest ticket to compare in a new tab.");
           return;
         }
-        return show(ticket.id);
+        return show(ticket.id, null, null, { switching: !!activeEditor });
       };
       byId("list").append(row);
     }
@@ -86,10 +92,10 @@ function keepEditor(id) {
   return true;
 }
 
-async function show(id, statusDraft = null, statusSave = null, { refresh, submission } = {}) {
+async function show(id, statusDraft = null, statusSave = null, { refresh, submission, switching } = {}) {
   // Background reads leave the visible editor and its save handlers current until replacement.
   const automatic = submission !== undefined;
-  const background = automatic || refresh !== undefined;
+  const background = switching || automatic || refresh !== undefined;
   const protectDraft = () => automatic ? activeEditor?.hasChanges() : refresh !== undefined && keepEditor(id);
   if (protectDraft()) return;
   if (!background) selected = id;
@@ -219,13 +225,26 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       note.value = statusDraft.note.value;
       if (statusDraft.select.value !== statusDraft.original) select.value = statusDraft.select.value;
     }
+    if (switching) {
+      // A save or a new draft may have started during either read.
+      if (activeEditor.saving()) {
+        status("Wait for the ticket save to finish before switching tickets.");
+        return;
+      }
+      if (activeEditor.hasChanges() && !window.confirm("Discard unsaved ticket changes and open the selected ticket?")) return;
+    }
     if (background) {
       if (protectDraft()) return;
       selected = id;
       generation = ++detailGeneration;
     }
-    activeEditor = { id, hasChanges: () => updating || assigning || note.value !== "" ||
-      select.value !== ticket.status || currentTeamDraft?.() };
+    activeEditor = {
+      id,
+      beginSwitch() { generation = ++detailGeneration; },
+      saving: () => updating || assigning,
+      hasChanges: () => updating || assigning || note.value !== "" ||
+        select.value !== ticket.status || currentTeamDraft?.(),
+    };
     syncLeaveWarning();
     byId("detail").replaceChildren(heading, meta, latest, description, details, team, form, history);
     const url = new URL(location.href);
@@ -235,6 +254,10 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     }
   } catch (error) {
     if (superseded()) return;
+    if (switching) {
+      status(`Could not open the selected ticket. ${error.message}`);
+      return;
+    }
     if (automatic) return { openError: error.message };
     if (refresh !== undefined) {
       status(`Ticket details could not refresh. ${error.message}`);
