@@ -1944,6 +1944,7 @@ struct MapMachine::RoomTiming {
         NodusHeadlessGraph* graph{};
         int table{-1}, pin{-1};    // the board's table and the house clock's pin that feeds it
         int row{}, input{};        // the row and its pin the clock is wired to (a card: its first row, pin 0)
+        bool card{};               // a board timing card: it also sets its table's skip count through a hook port
     };
     // The card's compiled law, loaded once for every card in the house (the room card's, the desk timers', each
     // board's): read from the packaged card table.
@@ -2483,6 +2484,19 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
     for (auto& [identity,board]:timing.board_clocks)
         lay_cable(tree_of(house),cable_end(house,owner,clock,"clock "+identity),
                   cable_end(board.graph,board.table,board.row,std::to_string(board.input)),clock_contract);
+    // Each board timing card sets its own table's skip count (its divisor) through a hook port of the board's canvas.
+    for (auto& [identity,board]:timing.board_clocks) {
+        if (!board.card) continue;
+        const auto port=nodus_headless_declare_canvas_port(board.graph,("timing "+identity).c_str(),GP_CANVAS_PORT_HOOK,0);
+        const auto root=nodus_headless_canvas_root_module(board.graph);
+        const NodusHeadlessFifoConfig fifo{8,8,0,nodus_headless_abstract_tensor_type_id(),2,0,0};
+        for (const GP_CanvasEdgeDesc ends:{GP_CanvasEdgeDesc{board.table,board_port(board.row,1),root,port},
+                                           GP_CanvasEdgeDesc{root,port,board.table,board_port(board.row,2)}}) {
+            const auto edge=port<0 || root<0 ? -1 : nodus_headless_add_edge(board.graph,&ends,0);
+            if (edge<0 || !nodus_headless_configure_edge_fifo(board.graph,edge,&fifo))
+                throw std::runtime_error(identity+": cannot wire its timing card to its canvas's hook port");
+        }
+    }
 
     mount(map.canvas,table,"nodus.studio.map.clock_location",[] {
         return studio::machines::make_clock_location("nodus.studio.map.clock_location");
@@ -5652,6 +5666,7 @@ void MapMachine::subscribe_room_clock(const std::string& identity,NodusHeadlessG
 std::string MapMachine::fit_timing_card(const std::string& identity,NodusHeadlessGraph* graph,int table,
                                         const std::filesystem::path& folder,const char* step_field) {
     subscribe_room_clock(identity,graph,table);
+    room_timing_->board_clocks[identity].card=true;
     room_timing_->load_card_law(folder);
     const auto id="nodus.studio.board_timing."+identity;
     if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},
