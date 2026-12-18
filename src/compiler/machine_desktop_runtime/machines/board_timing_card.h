@@ -19,6 +19,7 @@ struct TimingCardLayout {
     std::vector<double> initial;                // each slot's value when the card is fitted
     std::vector<std::pair<int,int>> retained;   // (state slot, its next slot): carried after each decision
     int clock{-1}, opportunity{-1}, run{-1}, elapsed{-1};
+    int frequency{-1}, divisor{-1}, due{-1}, give_back{-1};   // a gate card's knobs and its turn's verdicts
 };
 // A clock reading on the card's pin: the seconds of the board's room clock, and the turn it was offered on.
 struct ClockSample { double seconds{}, opportunity{}; };

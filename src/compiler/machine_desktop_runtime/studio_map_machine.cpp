@@ -19,6 +19,8 @@
 #include "machines/phong_board.h"
 #include "machines/slime_rows.h"
 #include "machines/slime_core.h"
+#include "machines/house_clock.h"
+#include "machines/timing_gates.h"
 
 #include "canvas_row_tool.h"
 #include "contract_negotiator_registry.h"
@@ -2839,33 +2841,6 @@ using SlimeParticle = studio::machines::SlimeParticle;
 using SlimeState = studio::machines::SlimeState;
 static_assert(sizeof(studio::machines::VideoSignal) == sizeof(VideoFrame));
 
-class SlimeRow final : public ITool {
-public:
-    struct Port { const char* name; ToolPortKind kind; std::uint32_t bytes; };
-    using Run = std::function<void(ToolStackContext&)>;
-    SlimeRow(const char* id, std::vector<Port> ports, Run run)
-        : id_(id), ports_(std::move(ports)), run_(std::move(run)) {}
-    const char* id_cstr() const noexcept override { return id_; }
-    const char* name_cstr() const noexcept override { return id_; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return static_cast<int32_t>(ports_.size()); }
-    ToolRowPort row_port(int32_t pin) const override {
-        const auto& port=ports_.at(pin);
-        return {port.kind,port.kind==ToolPortKind::Return ? 1.f : 0.f,
-                .22f+.18f*pin,port.name,port.bytes};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (context.row_ports) run_(context);
-        context.succeeded = true;
-    }
-private:
-    const char* id_;
-    std::vector<Port> ports_;
-    Run run_;
-};
 
 template<class T> bool slime_receive(ToolStackContext& context,T& packet,int input=0) {
     const auto& ports = *context.row_ports;
@@ -2979,40 +2954,24 @@ struct MapMachine::RoomTiming {
     std::string clock_board,card,room,product;
     BlueprintMachine::Endpoint room_canvas,rack;
     NodusHeadlessGraph* graph{};
-    std::span<double> seconds, rates;
-    std::span<int64_t> distances;
     std::vector<std::vector<std::size_t>> neighbors;
     std::vector<std::string> registered;
-    std::optional<double> reference_fixture,last_reference;
-    int64_t player{-1}, destination{-1};
+    int64_t destination{-1};
     int dt_row{-1},clock_owner{-1},clock_row{-1};
-    bool priority{},proximity_dirty{};
+    // What the House Clock and the gates say on their status pins.
+    std::vector<double> seconds, rates;
+    std::vector<int64_t> distances;
+    std::optional<double> last_reference;
+    double game_seconds{};
+    bool priority{};
+    studio::machines::GateStatus slime_gate;
+    std::array<studio::machines::GateStatus,2> desk_gates{};
+    NodusHeadlessGraph* desk_canvas{};
 
     using GateLaw=void (*)(void**, const int32_t*);
-    struct Gate {
-        std::vector<void*> buffers;
-        std::vector<std::pair<double*,const double*>> retained;
-        double *sample_time{},*opportunity{},*frequency{},*divisor{},*due{},*give_back{},*run{},*elapsed{};
-        std::uint64_t grants{};
-        bool ready{};
-        bool evaluate(GateLaw law,const RoomClockSample& sample) {
-            *sample_time=sample.seconds;
-            *opportunity=sample.opportunity;
-            const int32_t scalar_extent{};
-            law(buffers.data(),&scalar_extent);
-            for (const auto& [at,next]:retained) *at=*next;
-            if (*run!=0.) {
-                ++grants;
-                ready=true;
-            }
-            return *run!=0.;
-        }
-    };
     std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
     GateLaw law{};
     nodus::machine::MachineTable design;
-    Gate slime_gate;
-    std::array<Gate,2> desk_gates;
     // A board's own timing card (its first row, machines/board_timing_card): its room's clock arrives on a wire from
     // the house clock, and on a turn the card grants, the card writes the clock's seconds since the board last ran
     // into the board's "dt".
@@ -3037,7 +2996,8 @@ struct MapMachine::RoomTiming {
             throw std::runtime_error("Cannot load the placed timing card's scalar LLVM gate");
     }
     // Where a board card's law columns live in its own fields.
-    studio::machines::TimingCardLayout card_layout() const {
+    studio::machines::TimingCardLayout card_layout() const { return card_layout(design,law); }
+    static studio::machines::TimingCardLayout card_layout(const nodus::machine::MachineTable& design,GateLaw law) {
         studio::machines::TimingCardLayout layout;
         layout.law=law;
         const auto& stage=design.stages.front();
@@ -3067,12 +3027,17 @@ struct MapMachine::RoomTiming {
         layout.opportunity=named("opportunity_index");
         layout.run=named("run");
         layout.elapsed=named("elapsed");
+        const auto optional=[&](const char* name) {
+            const auto at=std::ranges::find(names,name);
+            return at==names.end() ? -1 : int(at-names.begin());
+        };
+        layout.frequency=optional("frequency_hz");
+        layout.divisor=optional("gate_divisor");
+        layout.due=optional("due");
+        layout.give_back=optional("give_back");
         return layout;
     }
     std::map<std::string,BoardClock,std::less<>> board_clocks;
-    double game_seconds{};
-    std::mutex advance_mutex;
-    std::map<int64_t,double> advances;   // verification's clock moves, by place (-1: game time), for the next tick
     std::array<std::string,2> desk_boards;
     std::array<double,2> desk_periods{};
     std::string desk_room_name;
@@ -3081,106 +3046,55 @@ struct MapMachine::RoomTiming {
         for (const auto& tool:registered) tool_registry_global().unregister_tool(tool);
     }
 
-    void select_player(int64_t place) {
-        if (place<0 || std::size_t(place)>=neighbors.size() || place==player) return;
-        player=place;
-        proximity_dirty=true;
-        std::ranges::fill(distances,-1);
-        distances[place]=0;
-        std::deque<std::size_t> queue{std::size_t(place)};
-        while (!queue.empty()) {
-            const auto at=queue.front();
-            queue.pop_front();
-            for (const auto next:neighbors[at]) {
-                if (distances[next]>=0) continue;
-                distances[next]=distances[at]+1;
-                queue.push_back(next);
-            }
-        }
-    }
-
     double rate(std::size_t room) const {
+        if (room>=rates.size()) return 1.;
         return priority && distances[room]>=0 ? std::ldexp(rates[room],-int(distances[room])) : rates[room];
     }
 
-    void tick_clock(ToolStackContext& context) {
-        int64_t at{};
-        while (slime_receive(context,at)) select_player(at);
-        // Game time advances by the tick the house clock is given; each room's clock is game time times the room's
-        // modifier (its rate knob, halved per room between it and the player). A verification fixture replaces it.
-        double elapsed=std::max(0.,context.dt);
-        if (reference_fixture) {
-            elapsed=last_reference ? std::max(0.,*reference_fixture-*last_reference) : 0.;
-            last_reference=reference_fixture;
-        }
-        game_seconds+=elapsed;
-        for (std::size_t room=0;room<seconds.size();++room) seconds[room]+=elapsed*rate(room);
-        {
-            std::lock_guard lock(advance_mutex);
-            for (const auto& [room,moved]:std::exchange(advances,{})) {
-                if (room<0) game_seconds+=moved;
-                else if (std::size_t(room)<seconds.size()) seconds[std::size_t(room)]+=moved;
-            }
-        }
-        const auto& ports=*context.row_ports;
-        if (ports.can_publish(ports.host,1,1))
-            slime_send(context,RoomClockSample{seconds[destination],double(context.tick_id)});
-        if (desk_room>=0) {
-            for (int pin:{3,4})
-                if (ports.can_publish(ports.host,pin,1))
-                    slime_send(context,RoomClockSample{seconds[desk_room],double(context.tick_id)},pin);
-        }
-        for (const auto& [_,board]:board_clocks)
-            if (board.pin>=0 && ports.can_publish(ports.host,board.pin,1))
-                slime_send(context,RoomClockSample{board.room>=0 ? seconds[std::size_t(board.room)] : game_seconds,
-                                                   double(context.tick_id)},board.pin);
-        if (proximity_dirty && ports.can_publish(ports.host,2,1)) {
-            const std::vector<double> values(distances.begin(),distances.end());
-            const auto handle=tensor(NODUS_DTYPE_F64,values);
-            if (ports.publish(ports.host,2,&handle,sizeof(handle))) proximity_dirty=false;
-            else nodus_tensor_destroy(handle);
-        }
-    }
-
-    void tick_card(ToolStackContext& context) {
-        const auto& ports=*context.row_ports;
-        RoomClockSample sample;
-        while (ports.can_publish(ports.host,1,1) && slime_receive(context,sample)) {
-            slime_gate.evaluate(law,sample);
-            slime_send(context,RoomTurn{*slime_gate.due,*slime_gate.give_back,*slime_gate.run});
-        }
-    }
-
-    void bind_gate(Gate& gate,NodusHeadlessGraph* canvas,int module) { bind_gate(gate,canvas,module,design); }
-    static void bind_gate(Gate& gate,NodusHeadlessGraph* canvas,int module,const nodus::machine::MachineTable& design) {
+    // The card's authored table on its holder (its fields are the card's own; the gate row keeps their values).
+    static void mount_card(NodusHeadlessGraph* canvas,int module,const nodus::machine::MachineTable& design) {
         if (module<0 || !nodus_headless_set_module_class(canvas,module,design.class_text.c_str()))
             throw std::runtime_error("Cannot mount the timing card's compiled table");
-        const auto field=[&](const std::string& name) {
-            std::uint64_t count{};
-            const char* storage{};
-            auto* value=nodus_headless_module_object_field(canvas,module,name.c_str(),&count,&storage);
-            if (!value || count!=1 || !storage || std::string_view(storage)!="float64")
-                throw std::runtime_error("Timing gate field differs from its compiled contract: "+name);
-            return static_cast<double*>(value);
-        };
-        const auto& stage=design.stages.front();
-        for (const auto& [name,value]:design.values) *field(name)=value;
-        gate.buffers.resize(stage.inputs.size()+stage.outputs.size());
-        for (const auto* columns:{&stage.inputs,&stage.outputs})
-            for (const auto& item:*columns) gate.buffers.at(item.buffer)=field(item.name);
-        if (std::ranges::find(gate.buffers,nullptr)!=gate.buffers.end())
-            throw std::runtime_error("The timing gate has an unbound native column");
-        for (const auto& [next,state]:stage.state)
-            gate.retained.emplace_back(static_cast<double*>(gate.buffers.at(state)),
-                                       static_cast<const double*>(gate.buffers.at(next)));
-        gate.sample_time=field("clock_seconds");
-        gate.opportunity=field("opportunity_index");
-        gate.frequency=field("frequency_hz");
-        gate.divisor=field("gate_divisor");
-        gate.due=field("due");
-        gate.give_back=field("give_back");
-        gate.run=field("run");
-        gate.elapsed=field("elapsed");
+    }
+    // The House Clock's newest word, and the gates'.
+    void receive() {
+        if (!graph) return;
+        std::size_t got{};
+        for (std::uint64_t h{}; nodus_headless_canvas_port_consume(graph,"house_clock_status",&h,sizeof(h),&got);) {
+            NodusTensorDesc desc{};
+            std::vector<double> values;
+            if (h && nodus_tensor_describe(h,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_F64 && desc.rank==1) {
+                values.resize(desc.shape[0]);
+                if (nodus_tensor_read(h,0,values.data(),values.size()*sizeof(double))!=std::int64_t(values.size()*sizeof(double)))
+                    values.clear();
+            }
+            if (h) nodus_tensor_destroy(h);
+            const auto rooms=neighbors.size();
+            if (values.size()!=4+3*rooms) continue;
+            game_seconds=values[0];
+            priority=values[1]!=0.;
+            last_reference=std::isnan(values[3]) ? std::nullopt : std::optional<double>(values[3]);
+            seconds.resize(rooms);
+            rates.resize(rooms);
+            distances.resize(rooms);
+            for (std::size_t room=0;room<rooms;++room) {
+                seconds[room]=values[4+3*room];
+                rates[room]=values[5+3*room];
+                distances[room]=int64_t(values[6+3*room]);
+            }
+        }
+        if (rack.canvas)
+            for (std::size_t bytes{}; nodus_headless_canvas_port_consume(rack.canvas,"room_gate_status",&slime_gate,
+                                                                         sizeof(slime_gate),&bytes);) {}
+        if (desk_canvas) {
+            constexpr std::array names{"structural_timer_status","breakage_timer_status"};
+            for (std::size_t timer=0;timer<names.size();++timer)
+                for (std::size_t bytes{}; nodus_headless_canvas_port_consume(desk_canvas,names[timer],&desk_gates[timer],
+                                                                             sizeof(desk_gates[timer]),&bytes);) {}
+        }
+    }
+    bool order(const studio::machines::HouseClockOrder& order) const {
+        return graph && nodus_headless_canvas_port_publish(graph,"house_clock_order",&order,sizeof(order));
     }
 };
 
@@ -3193,26 +3107,8 @@ struct MapMachine::RenderTiming {
     nodus::machine::MachineTable design;
     std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)> library{nullptr,SDL_UnloadObject};
     RoomTiming::GateLaw law{};
-    RoomTiming::Gate gate;
-    std::optional<PhongRequest> held;
     bool registered{};
     ~RenderTiming() { if (registered) tool_registry_global().unregister_tool(row_id); }
-
-    void tick(ToolStackContext& context) {
-        PhongRequest request;
-        while (slime_receive(context,request)) {
-            // A merged request keeps any redraw it absorbed and the newest sequence.
-            if (held) request[2]=std::max(request[2],(*held)[2]);
-            held=request;
-        }
-        const auto& ports=*context.row_ports;
-        if (!held || !ports.can_publish(ports.host,1,1)) return;
-        using Clock=std::chrono::steady_clock;
-        const auto seconds=std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
-        if (!gate.evaluate(law,RoomClockSample{seconds,double(context.tick_id)})) return;
-        slime_send(context,*held);
-        held.reset();
-    }
 };
 
 void MapMachine::boot_render_timing(const std::filesystem::path& folder) {
@@ -3233,12 +3129,12 @@ void MapMachine::boot_render_timing(const std::filesystem::path& folder) {
         throw std::runtime_error("Cannot load the render timing card's scalar LLVM gate");
     auto* canvas=phong->canvas;
     const auto card=add_table(canvas,timing.card);
-    RoomTiming::bind_gate(timing.gate,canvas,card,timing.design);
-    constexpr auto input=ToolPortKind::Argument, output=ToolPortKind::Return;
-    if (!tool_registry_global().register_tool({RenderTiming::row_id,RenderTiming::row_id,ToolCaps::None,{},[&timing] {
-            return ToolRegistry::Factory::result_type(new SlimeRow(RenderTiming::row_id,
-                {{"request",input,sizeof(PhongRequest)},{"frame",output,sizeof(PhongRequest)}},
-                [&timing](auto& context){timing.tick(context);}),[](ITool* tool){delete tool;});
+    RoomTiming::mount_card(canvas,card,timing.design);
+    static_assert(sizeof(PhongRequest)==sizeof(studio::machines::FrameRequest));
+    if (!tool_registry_global().register_tool({RenderTiming::row_id,RenderTiming::row_id,ToolCaps::None,{},
+            [layout=RoomTiming::card_layout(timing.design,timing.law)] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_render_timing_card(RenderTiming::row_id,layout),
+                                                      [](ITool* tool){delete tool;});
         }})) throw std::runtime_error("Cannot register the render timing card");
     timing.registered=true;
     const auto row=nodus_headless_bind_plugin_tool(canvas,card,RenderTiming::row_id);
@@ -3581,81 +3477,73 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
         timing.neighbors.at(a).push_back(b);
         timing.neighbors.at(b).push_back(a);
     }
-    const auto mount=[&](NodusHeadlessGraph* graph,int holder,const char* id,
-                         std::vector<SlimeRow::Port> ports,SlimeRow::Run run) {
-        if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},
-            [id,ports=std::move(ports),run=std::move(run)] {
-                return ToolRegistry::Factory::result_type(new SlimeRow(id,ports,run),[](ITool* tool){delete tool;});
+    const auto mount=[&](NodusHeadlessGraph* graph,int holder,const char* id,std::function<ITool*()> make) {
+        if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},[make=std::move(make)] {
+                return ToolRegistry::Factory::result_type(make(),[](ITool* tool){delete tool;});
             }})) throw std::runtime_error(std::string("Cannot register ")+id);
         timing.registered.emplace_back(id);
         const auto row=nodus_headless_bind_plugin_tool(graph,holder,id);
         if (row<0) throw std::runtime_error(std::string("Cannot mount ")+id);
         return row;
     };
-    const auto column=[](NodusHeadlessGraph* graph,int module,const std::string& name,
-                         const char* type,std::size_t width) {
-        std::uint64_t count{};
-        const char* storage{};
-        auto* value=nodus_headless_module_object_field(graph,module,name.c_str(),&count,&storage);
-        if (!value || count!=width || !storage || std::string_view(storage)!=type)
-            throw std::runtime_error("Room timing board field differs from its contract: "+name);
-        return value;
-    };
-    constexpr auto input=ToolPortKind::Argument, output=ToolPortKind::Return;
     timing.graph=house;
     const auto owner=add_table(house,timing.clock_board);
-    const auto count=std::to_string(places.size());
-    const auto clock_class=std::string("nodus.table-class.v1\nclass HouseClock\nfield room_seconds float64 ")+count+
-        "\nfield room_rate float64 "+count+"\nfield player_distance int64 "+count+"\n";
-    if (owner<0 || !nodus_headless_set_module_class(house,owner,clock_class.c_str()))
-        throw std::runtime_error("Cannot mount the House Clock PCB");
-    timing.seconds={static_cast<double*>(column(house,owner,"room_seconds","float64",places.size())),places.size()};
-    timing.rates={static_cast<double*>(column(house,owner,"room_rate","float64",places.size())),places.size()};
-    timing.distances={static_cast<int64_t*>(column(house,owner,"player_distance","int64",places.size())),places.size()};
-    std::ranges::fill(timing.rates,1.);
-    std::ranges::fill(timing.distances,-1);
-    std::vector<SlimeRow::Port> clock_ports{{"player_place",input,sizeof(int64_t)},
-        {"room_realtime",output,sizeof(RoomClockSample)},{"room_proximity",output,sizeof(uint64_t)},
-        {"structural_clock",output,sizeof(RoomClockSample)},{"breakage_clock",output,sizeof(RoomClockSample)}};
+    if (owner<0) throw std::runtime_error("Cannot mount the House Clock PCB");
+    studio::machines::HouseClockConfig config;
+    config.neighbors=timing.neighbors;
+    config.destination=timing.destination;
+    config.desk_room=timing.desk_room;
     // One pin per board timing card: the clock of the board's room.
     for (auto& [_,board]:timing.board_clocks) {
-        board.pin=int(clock_ports.size());
-        clock_ports.push_back({"board_clock",output,sizeof(RoomClockSample)});
+        board.pin=studio::machines::house_clock_board_pin+int(config.board_rooms.size());
+        config.board_rooms.push_back(board.room);
     }
-    const auto clock=mount(house,owner,"nodus.studio.house_clock",std::move(clock_ports),
-        [&timing](auto& context){timing.tick_clock(context);});
+    const auto clock=mount(house,owner,"nodus.studio.house_clock",[config] {
+        return studio::machines::make_house_clock("nodus.studio.house_clock",config);
+    });
     timing.clock_owner=owner;
     timing.clock_row=clock;
+    timing.seconds.assign(places.size(),0.);
+    timing.rates.assign(places.size(),1.);
+    timing.distances.assign(places.size(),-1);
+    const auto orders=nodus_headless_declare_canvas_port(house,"house_clock_order",1,1);
+    const auto status=nodus_headless_declare_canvas_port(house,"house_clock_status",0,1);
+    const auto boundary=nodus_headless_canvas_root_module(house);
+    if (orders<0 || status<0 || boundary<0) throw std::runtime_error("Cannot expose the House Clock's ports");
+    slime_wire(house,{boundary,orders,owner,board_port(clock,5)},sizeof(studio::machines::HouseClockOrder),false,16);
+    {
+        const GP_CanvasEdgeDesc ends{owner,board_port(clock,6),boundary,status};
+        const auto edge=nodus_headless_add_edge(house,&ends,0);
+        const NodusHeadlessFifoConfig fifo{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+        if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
+            throw std::runtime_error("Cannot wire the House Clock's status");
+    }
     for (auto& [identity,board]:timing.board_clocks)
         direct_wire(house,owner,board_port(clock,board.pin),board.graph,board.table,board_port(board.row,board.input),
                     {int32_t(sizeof(RoomClockSample)),4,4,-1,2,0,0},("board_clock "+identity).c_str());
 
-    const auto location=mount(map.canvas,table,"nodus.studio.map.clock_location",{{"player_place",output,sizeof(int64_t)}},
-        [previous=int64_t{-1}](auto& context) mutable {
-            const auto& fields=*context.object;
-            uint64_t count{};
-            const char* storage{};
-            auto* at=static_cast<const int64_t*>(fields.field(fields.host,"at",&count,&storage));
-            if (!at || count!=1 || *at==previous) return;
-            const auto& ports=*context.row_ports;
-            if (ports.can_publish(ports.host,0,1)) {
-                slime_send(context,*at,0);
-                previous=*at;
-            }
-        });
+    const auto location=mount(map.canvas,table,"nodus.studio.map.clock_location",[] {
+        return studio::machines::make_clock_location("nodus.studio.map.clock_location");
+    });
     direct_wire(map.canvas,table,board_port(location),house,owner,board_port(clock),
                 {int32_t(sizeof(int64_t)),4,0,-1,2,0,0},"clock_player_place");
     const auto& rack=timing.rack;
 
     timing.load_card_law(folder);
     const auto card=add_table(rack.canvas,timing.card);
-    timing.bind_gate(timing.slime_gate,rack.canvas,card);
-    const auto gate=mount(rack.canvas,card,"nodus.studio.room_timing_card",
-        {{"room_realtime",input,sizeof(RoomClockSample)},{"turn",output,sizeof(RoomTurn)}},
-        [&timing](auto& context){timing.tick_card(context);});
+    RoomTiming::mount_card(rack.canvas,card,timing.design);
+    const auto gate=mount(rack.canvas,card,"nodus.studio.room_timing_card",[layout=timing.card_layout()] {
+        return studio::machines::make_room_timing_card("nodus.studio.room_timing_card",layout);
+    });
     direct_wire(house,owner,board_port(clock,1),rack.canvas,card,board_port(gate),
                 {int32_t(sizeof(RoomClockSample)),4,0,-1,2,0,0},"room_realtime");
     slime_wire(rack.canvas,{card,board_port(gate,1),slime_->dt_module,board_port(timing.dt_row,3)},sizeof(RoomTurn),false,4);
+    const auto knob=nodus_headless_declare_canvas_port(rack.canvas,"room_gate_knob",1,1);
+    const auto shown=nodus_headless_declare_canvas_port(rack.canvas,"room_gate_status",0,1);
+    const auto rack_boundary=nodus_headless_canvas_root_module(rack.canvas);
+    if (knob<0 || shown<0 || rack_boundary<0) throw std::runtime_error("Cannot expose the room timing card's ports");
+    slime_wire(rack.canvas,{rack_boundary,knob,card,board_port(gate,2)},sizeof(studio::machines::GateKnob),false,8);
+    slime_wire(rack.canvas,{card,board_port(gate,3),rack_boundary,shown},sizeof(studio::machines::GateStatus),true,1);
 }
 
 void MapMachine::boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& desk) {
@@ -3663,25 +3551,17 @@ void MapMachine::boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachi
     auto& timing=*room_timing_;
     constexpr std::array ids{"nodus.studio.structure.timer","nodus.studio.breakage.timer"};
     constexpr std::array names{"structural_clock","breakage_clock"};
+    constexpr std::array statuses{"structural_timer_status","breakage_timer_status"};
+    timing.desk_canvas=desk.canvas;
+    const auto desk_boundary=nodus_headless_canvas_root_module(desk.canvas);
     for (std::size_t index=0;index<ids.size();++index) {
         const auto* id=ids[index];
-        auto& gate=timing.desk_gates[index];
         const auto table=add_table(desk.canvas,timing.desk_boards[index]);
-        timing.bind_gate(gate,desk.canvas,table);
-        *gate.frequency=1./timing.desk_periods[index];
-        const auto step=[&timing,&gate](ToolStackContext& context) {
-            RoomClockSample sample;
-            while (slime_receive(context,sample)) gate.evaluate(timing.law,sample);
-            // A granted turn goes on the timer's wire to the machine it paces (the pond ground).
-            const auto& ports=*context.row_ports;
-            const std::uint8_t pulse=1;
-            if (gate.ready && ports.can_publish(ports.host,1,1) && ports.publish(ports.host,1,&pulse,sizeof(pulse)))
-                gate.ready=false;
-        };
-        if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},[id,step] {
-            return ToolRegistry::Factory::result_type(new SlimeRow(id,
-                {{"room_realtime",ToolPortKind::Argument,sizeof(RoomClockSample)},
-                 {"turn",ToolPortKind::Return,1}},step),[](ITool* tool){delete tool;});
+        RoomTiming::mount_card(desk.canvas,table,timing.design);
+        if (!tool_registry_global().register_tool({id,id,ToolCaps::None,{},
+                [id,layout=timing.card_layout(),frequency=1./timing.desk_periods[index]] {
+            return ToolRegistry::Factory::result_type(studio::machines::make_desk_timer(id,layout,frequency),
+                                                      [](ITool* tool){delete tool;});
         }})) throw std::runtime_error(std::string("Cannot register ")+id);
         timing.registered.emplace_back(id);
         const auto row=nodus_headless_bind_plugin_tool(desk.canvas,table,id);
@@ -3689,6 +3569,9 @@ void MapMachine::boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachi
         desk_turns_[index]={desk.canvas,table,row};
         direct_wire(house,timing.clock_owner,board_port(timing.clock_row,3+int(index)),desk.canvas,table,board_port(row),
                     {int32_t(sizeof(RoomClockSample)),4,0,-1,2,0,0},names[index]);
+        const auto shown=nodus_headless_declare_canvas_port(desk.canvas,statuses[index],0,1);
+        if (shown<0 || desk_boundary<0) throw std::runtime_error("Cannot expose a Blueprint Desk timer's status");
+        slime_wire(desk.canvas,{table,board_port(row,2),desk_boundary,shown},sizeof(studio::machines::GateStatus),true,1);
     }
 }
 
@@ -3715,14 +3598,13 @@ bool MapMachine::adjust_room_clock(std::string_view room,int steps) {
     if (!room_timing_) return false;
     const auto index=place(std::string(room));
     if (index<0) return false;
-    auto& rate=room_timing_->rates[std::size_t(index)];
-    rate=std::clamp(std::ldexp(rate,steps),1./64.,16.);
-    return true;
+    return room_timing_->order({studio::machines::HouseClockOrder::rate,index,double(steps)});
 }
 
 bool MapMachine::toggle_room_priority() {
     if (!room_timing_) return false;
-    return room_timing_->priority=!room_timing_->priority;
+    if (!room_timing_->order({studio::machines::HouseClockOrder::priority})) return room_timing_->priority;
+    return !room_timing_->priority;
 }
 
 bool MapMachine::toggle_room_scheduling() {
@@ -3734,13 +3616,12 @@ bool MapMachine::toggle_room_scheduling() {
 
 bool MapMachine::room_priority_enabled() const { return room_timing_ && room_timing_->priority; }
 bool MapMachine::room_scheduling_enabled() const { return slime_ && slime_->timing.room_scheduled; }
-int MapMachine::room_gate_ratio() const { return room_timing_ ? int(*room_timing_->slime_gate.divisor) : 0; }
+int MapMachine::room_gate_ratio() const { return room_timing_ ? int(room_timing_->slime_gate.divisor) : 0; }
 
 bool MapMachine::adjust_room_gate(int steps) {
-    if (!room_timing_) return false;
-    auto& divisor=*room_timing_->slime_gate.divisor;
-    divisor=std::clamp(divisor+steps,1.,1024.);
-    return true;
+    if (!room_timing_ || !room_timing_->rack.canvas) return false;
+    const studio::machines::GateKnob knob{0.,double(steps)};
+    return nodus_headless_canvas_port_publish(room_timing_->rack.canvas,"room_gate_knob",&knob,sizeof(knob))!=0;
 }
 
 std::uint64_t MapMachine::scheduled_toy_steps() const { return slime_ ? slime_->status.steps : 0; }
@@ -3752,7 +3633,7 @@ void MapMachine::verify_room_timing(std::ostream& report) {
     const auto& dt=slime_->timing;
     const auto original_player=*field("at");
     const auto room=std::size_t(board.destination);
-    const double window=dt.window, cap=dt.limit, frequency=*board.slime_gate.frequency;
+    const double window=dt.window, cap=dt.limit, frequency=board.slime_gate.frequency;
     const auto skip=[&] {
         int value{};
         if (!gp_canvas_get_module_exec_skip_count(nodus_headless_canvas_context(slime_->rack),slime_->dt_module,&value))
@@ -3765,13 +3646,17 @@ void MapMachine::verify_room_timing(std::ostream& report) {
     const auto advance=[&](double seconds,int turns) {
         const auto due=dt.clock_due, returned=dt.clock_returned, offers=dt.clock_offers;
         for (int turn=0;turn<turns;++turn) {
-            board.reference_fixture=(reference+=seconds);
+            board.order({studio::machines::HouseClockOrder::reference,-1,reference+=seconds});
             idle(0.);
         }
         return std::array{dt.clock_due-due,dt.clock_returned-returned,dt.clock_offers-offers};
     };
-    *board.slime_gate.frequency=1.;
-    board.seconds[room]=0.;
+    const auto knob=[&](double frequency) {
+        const studio::machines::GateKnob order{frequency,0.};
+        nodus_headless_canvas_port_publish(board.rack.canvas,"room_gate_knob",&order,sizeof(order));
+    };
+    knob(1.);
+    board.order({studio::machines::HouseClockOrder::set_seconds,int64_t(room),0.});
     advance(0.,8);
     const auto normal=advance(.25,16);
     if (!adjust_room_clock(board.room,-1)) throw std::runtime_error("Cannot slow the laboratory room clock");
@@ -3834,10 +3719,9 @@ void MapMachine::verify_room_timing(std::ostream& report) {
         report << "Blueprint Desk Structural Analysis and Breakage each offered two turns in twenty room seconds. "
                   "Fitted native chips stayed idle between work orders and solved a 1.2 load ratio and 0.2 damage.\n";
     }
-    *board.slime_gate.frequency=frequency;
+    knob(frequency);
     *field("at")=original_player;
-    board.reference_fixture.reset();
-    board.last_reference.reset();
+    board.order({studio::machines::HouseClockOrder::release_reference});
     idle(0.);
 }
 
@@ -6588,8 +6472,7 @@ void MapMachine::advance_room_clock(std::string_view owner,double seconds) {
     if (!room_timing_ || !(seconds>0.)) return;
     const auto rack_room=house_power_?house_power_->rack_room(owner):std::string_view{};
     const auto room=place(std::string(rack_room.empty()?power_room(owner):rack_room));
-    std::lock_guard lock(room_timing_->advance_mutex);
-    room_timing_->advances[room]+=seconds;
+    room_timing_->order({studio::machines::HouseClockOrder::advance,room,seconds});
 }
 
 void MapMachine::refresh_socketed_boards() {
@@ -10058,6 +9941,7 @@ void MapMachine::frame(double dt) {
     if (auto* phong = compute ? compute->phong() : nullptr) phong->receive();
     if (slime_ && slime_->rack) {
         slime_->receive();
+        if (room_timing_) room_timing_->receive();
         // DEFECT: the seated card is read from the inventory's table in the shell and relayed on the rack's card
         // port. It leaves when the inventory is a machine that sends its seats on wires.
         if (slime_->card_socket) {
