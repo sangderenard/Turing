@@ -58,6 +58,7 @@
 #include <span>
 #include <stdexcept>
 #include <thread>
+#include "table_object.h"
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -2997,6 +2998,52 @@ void MapMachine::verify_slime(std::ostream& receipt,
     receipt << "Nodus observed live step requests and measured replies on the separate timing rack's lossless links.\n";
 }
 
+void MapMachine::boot_objects(const std::filesystem::path& folder) {
+    if (object_classes.empty()) return;
+    objects_canvas = add_canvas(canvas,"Objects",empty_canvas);
+    const auto column = [&](int table, const std::string& name, std::uint64_t count, std::string_view storage) {
+        std::uint64_t have{};
+        const char* kind{};
+        auto* data = nodus_headless_module_object_field(objects_canvas,table,name.c_str(),&have,&kind);
+        if (!data || have != count || !kind || storage != kind)
+            throw std::runtime_error("Object table field " + name + " is not laid out as its class says");
+        return data;
+    };
+    for (std::size_t index = 0; index < object_classes.size(); ++index) {
+        auto& cls = object_classes[index];
+        const auto text = read_file(packaged_file(folder,"objects/" + std::to_string(index) + ".class"));
+        const auto cells = read_file(packaged_file(folder,"objects/" + std::to_string(index) + ".i32"));
+        nodus::TableClass layout;
+        std::string why;
+        if (!nodus::parse_table_class(text,&layout,&why) || layout.identity != cls.maker ||
+            static_cast<int>(layout.fields.size()) != cls.fields ||
+            cells.size() != std::size_t(cls.fields)*std::size_t(cls.objects)*sizeof(std::int32_t))
+            throw std::runtime_error("Object class " + cls.maker + " does not match its record: " + why);
+        cls.table = add_table(objects_canvas,cls.maker);
+        if (cls.table < 0 || !nodus_headless_set_module_class(objects_canvas,cls.table,text.c_str()))
+            throw std::runtime_error("Cannot lay out object class " + cls.maker);
+        for (int f = 0; f < cls.fields; ++f)
+            std::memcpy(column(cls.table,layout.fields[f].name,cls.objects,"int32"),
+                        cells.data()+std::size_t(f)*cls.objects*sizeof(std::int32_t),cls.objects*sizeof(std::int32_t));
+    }
+    // The directory: each object's class, its column there, and its path.
+    std::string names;
+    std::vector<std::int64_t> at{0};
+    for (const auto& name : object_names) { names += name.path; at.push_back(static_cast<std::int64_t>(names.size())); }
+    const auto count = object_names.size();
+    const auto text = "nodus.table-class.v1\nclass object-directory\nfield class int32 " + std::to_string(count) +
+        "\nfield column int32 " + std::to_string(count) + "\nfield name_at int64 " + std::to_string(count+1) +
+        "\nfield names uint8 " + std::to_string(std::max<std::size_t>(names.size(),1)) + "\n";
+    object_directory = add_table(objects_canvas,"Object directory");
+    if (object_directory < 0 || !nodus_headless_set_module_class(objects_canvas,object_directory,text.c_str()))
+        throw std::runtime_error("Cannot lay out the object directory");
+    auto* classes = static_cast<std::int32_t*>(column(object_directory,"class",count,"int32"));
+    auto* columns = static_cast<std::int32_t*>(column(object_directory,"column",count,"int32"));
+    for (std::size_t i = 0; i < count; ++i) { classes[i] = object_names[i].object_class; columns[i] = object_names[i].column; }
+    std::memcpy(column(object_directory,"name_at",count+1,"int64"),at.data(),at.size()*sizeof(std::int64_t));
+    std::memcpy(column(object_directory,"names",std::max<std::size_t>(names.size(),1),"uint8"),names.data(),names.size());
+}
+
 void MapMachine::record(const std::string& key, std::istream& row) {
     const auto vector = [&](Vec& v) { row >> v[0] >> v[1] >> v[2]; };
     if (key.starts_with("map_compute_")) {
@@ -3005,6 +3052,18 @@ void MapMachine::record(const std::string& key, std::istream& row) {
     } else if (key.starts_with("map_rest_")) {
         if (!rest_route) rest_route = std::make_unique<RestRouteService>();
         rest_route->record(key,row);
+    } else if (key == "map_object_class") {
+        auto& cls = object_classes.emplace_back();
+        int index{};
+        if (!(row >> index >> std::quoted(cls.maker) >> cls.objects >> cls.fields) ||
+            index != static_cast<int>(object_classes.size())-1 || cls.objects <= 0 || cls.fields <= 0)
+            throw std::runtime_error("Invalid map object class");
+    } else if (key == "map_object") {
+        auto& name = object_names.emplace_back();
+        if (!(row >> name.object_class >> name.column >> std::quoted(name.path)) || name.object_class < 0 ||
+            name.object_class >= static_cast<int>(object_classes.size()) || name.column < 0 ||
+            name.column >= object_classes[name.object_class].objects)
+            throw std::runtime_error("Invalid map object");
     } else if (key == "map_blueprint") {
         std::string board;
         row >> std::quoted(board) >> std::quoted(blueprint_map);
@@ -7491,6 +7550,7 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     }
     *field("edge_count") = static_cast<int64_t>(crossings.size());
     *field("node_count") = static_cast<int64_t>(places.size());
+    boot_objects(folder);
     for (const auto& [path, column] : reads) (void)field(column.c_str());
     boot_estate_backbone(house,folder);
     boot_house_power(house);

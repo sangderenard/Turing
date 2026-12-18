@@ -138,9 +138,9 @@ class ObjectRegister:
         for index, (maker, (fields, objects)) in enumerate(self.classes.items()):
             (folder / f"{index}.class").write_text(self.table_class(maker), encoding="utf-8", newline="\n")
             self.columns(maker).tofile(folder / f"{index}.i32")
-            add("object_class", index, quoted(maker), len(objects), len(fields))
+            add("map_object_class", index, quoted(maker), len(objects), len(fields))
             for column, obj in enumerate(objects):
-                add("object", index, column, quoted(obj))
+                add("map_object", index, column, quoted(obj))
 
 
 def _package_emissive_lights(placements, coordinates, assets, add):

@@ -940,6 +940,16 @@ private:
     std::optional<studio::machines::IrrigationModel> irrigation_seed_;
     int irrigation_table_{-1};
     void boot_irrigation(NodusHeadlessGraph* house);
+    // The house's objects (bulletin object-register-2026-12-17): one table per class on the Objects canvas under
+    // the map, each field a part and its column the part's instance record in every object of the class; and the
+    // directory naming every object by its own path.
+    struct ObjectClass { std::string maker; int objects{}, fields{}; int table{-1}; };
+    struct ObjectName { int object_class{}, column{}; std::string path; };
+    std::vector<ObjectClass> object_classes;
+    std::vector<ObjectName> object_names;
+    NodusHeadlessGraph* objects_canvas{};
+    int object_directory{-1};
+    void boot_objects(const std::filesystem::path& folder);
     std::optional<PondSeed> pond_seed_;
     int pond_table_{-1};
     std::array<std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)>,4> pond_objects_{{
