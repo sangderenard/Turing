@@ -329,7 +329,7 @@ private:
 
 class Camera final : public Board {
 public:
-    explicit Camera(std::shared_ptr<const CameraRackSetup> setup) : Board(2,18), s_(std::move(setup)) {
+    explicit Camera(std::shared_ptr<const CameraRackSetup> setup) : Board(2,19), s_(std::move(setup)) {
         instances_ = s_->instances;
         seated_.fill(true);
         overrides_.assign(s_->group_defaults.size(),-1);
@@ -756,7 +756,11 @@ private:
         status.insert(status.end(),group_mask_.begin(),group_mask_.end());
         status.push_back(double(overrides_.size()));
         status.insert(status.end(),overrides_.begin(),overrides_.end());
-        if (status != status_sent_ && publish(p,14,status)) status_sent_ = std::move(status);
+        if (status != status_sent_ && publish(p,14,status)) {
+            // The same status to the Phong board, whose draw reads the groups and the detail from the library.
+            publish(p,17,status);
+            status_sent_ = std::move(status);
+        }
     }
 
     std::shared_ptr<const CameraRackSetup> s_;

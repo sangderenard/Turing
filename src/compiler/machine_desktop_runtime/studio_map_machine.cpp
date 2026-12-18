@@ -7500,7 +7500,8 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             view_rack->attach_video_matrix(video_matrix_ != nullptr);
             const auto* phong = compute ? compute->phong() : nullptr;
             view_rack->boot(root.get(), house, producer, walk_endpoint, camera, filter, folder, camera_board, filter_board,
-                            compute_endpoint, phong ? phong->table : -1, phong ? phong->scene_row : -1, view_fibers);
+                            compute_endpoint, phong ? phong->table : -1, phong ? phong->scene_row : -1,
+                            phong ? phong->work_row : -1, view_fibers);
             if (room_timing_) {
                 std::vector<std::string> names;
                 for (const auto& room:places) names.push_back(room.name);

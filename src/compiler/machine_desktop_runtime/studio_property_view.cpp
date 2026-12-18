@@ -699,6 +699,12 @@ std::optional<PhongViewContext> job_view(nodus::gpu::TensorStateLibraryTool& lib
 struct PhongDrawInputs {
     std::optional<PhongPanelSettings> panel;
     studio::machines::PhongRouting routing{};
+    // The Player Camera's status: present once it has sent one.
+    struct Camera {
+        bool present{}, sampled{}, high_detail{true};
+        std::uint64_t request{}, group_revision{};
+        std::vector<double> group_mask;
+    } camera;
     std::array<int,30> digits{};
     std::vector<Mat> poses;
 };
@@ -1648,10 +1654,10 @@ void Renderer::update_live_shadows(const LiveShadows& frame, std::size_t first_v
 const ViewRack::Plan* Renderer::update_view(int width, int height, double exposure, std::size_t lights,
                                            std::span<const Mat> poses, const ViewRack::StillCamera* still) {
     auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
-    if (!rack) return nullptr;
     // A live view is the render job's view input: the Player Camera's view signal, carried across the Phong
     // board's scene, shade and resolve chips into the library. Only offline stills (no feed) still ask the camera.
     const bool live = inputs && (!still || live_feed >= 0);
+    if (!live && !rack) return nullptr;
     if (live) {
         context_view = job_view(inputs->library,live_feed);
         if (!context_view) return nullptr;
@@ -1690,11 +1696,13 @@ void Renderer::select_mesh_detail(bool high) {
 }
 
 void Renderer::sync_geometry_groups(bool use_filter) {
-    const auto* rack = use_filter && scene.map_machine ? scene.map_machine->views() : nullptr;
-    const auto revision = rack ? rack->geometry_group_revision() : 0;
+    const auto* rack = use_filter && !job_inputs && scene.map_machine ? scene.map_machine->views() : nullptr;
+    const bool camera = use_filter && job_inputs && job_inputs->camera.present;
+    const auto revision = camera ? job_inputs->camera.group_revision : rack ? rack->geometry_group_revision() : 0;
     if (revision == group_revision) return;
     group_revision = revision;
-    const auto mask = rack ? rack->geometry_group_mask() : std::span<const double>{};
+    const auto mask = camera ? std::span<const double>(job_inputs->camera.group_mask)
+                    : rack ? rack->geometry_group_mask() : std::span<const double>{};
     const auto rebuild = [&](auto& output,const auto& source) {
         output.clear();
         for (const auto& [command,id] : source) {
@@ -1896,7 +1904,8 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
                    : scene.map_machine ? scene.map_machine->phong_panel() : PhongPanelSettings{};
     exposure += panel_settings.exposure_trim;
     const auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
-    const auto poses = sample_geometry && rack && rack->sampled_visibility_enabled() && filter_view
+    const bool sampled = job_inputs ? job_inputs->camera.sampled : rack && rack->sampled_visibility_enabled();
+    const auto poses = sample_geometry && sampled && filter_view
         ? resolved_poses(scene,scene.map_machine->seek_turn(),walker_poses()) : std::vector<Mat>{};
     const auto* plan = filter_view ? update_view(width,height,exposure,scene.lights.size(),poses,video_camera) : nullptr;
     prepare_displays();
@@ -2305,8 +2314,10 @@ GLsizei Renderer::prepare_glass(const ViewRack::Plan* plan, const Vec& eye, cons
     glass_triangles = 0;
     std::vector<std::pair<double, Draw>> keyed;
     keyed.reserve(glass.size());
-    const auto* rack = use_filter && scene.map_machine ? scene.map_machine->views() : nullptr;
-    const auto groups = rack ? rack->geometry_group_mask() : std::span<const double>{};
+    const auto* rack = use_filter && !job_inputs && scene.map_machine ? scene.map_machine->views() : nullptr;
+    const auto groups = use_filter && job_inputs && job_inputs->camera.present
+        ? std::span<const double>(job_inputs->camera.group_mask)
+        : rack ? rack->geometry_group_mask() : std::span<const double>{};
     if (poses.empty()) poses = walker_poses();
     for (const auto& [command, p] : glass) {
         if (!groups.empty() && !groups[p->source]) continue;
@@ -3628,6 +3639,23 @@ private:
                 MapMachine::phong_state+studio::machines::phong_state_routing,false);
             loan && loan.bytes()==sizeof(in.routing))
             std::memcpy(&in.routing,loan.data(),sizeof(in.routing));
+        if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
+                MapMachine::phong_state+studio::machines::phong_state_camera,false);
+            loan && loan.bytes() && loan.bytes()%sizeof(double)==0) {
+            namespace c = studio::machines::camera_status;
+            std::vector<double> status(loan.bytes()/sizeof(double));
+            std::memcpy(status.data(),loan.data(),loan.bytes());
+            const auto count = status.size() > c::instances ? std::size_t(status[c::instances]) : 0;
+            if (status.size() >= c::header+count) {
+                in.camera.present = true;
+                in.camera.request = std::uint64_t(status[c::request]);
+                in.camera.group_revision = std::uint64_t(status[c::group_revision]);
+                in.camera.high_detail = status[c::detail] != 0.;
+                in.camera.sampled = status[c::sampled] != 0.;
+                in.camera.group_mask.assign(status.begin()+std::ptrdiff_t(c::header),
+                                            status.begin()+std::ptrdiff_t(c::header+count));
+            }
+        }
         residence_->renderer->job_inputs = &in;
     }
 
@@ -3718,8 +3746,8 @@ private:
             return;
         }
         const auto& gl=renderer_->gl;
-        if (const auto* views = scene.map_machine->views()) {
-            auto key = change_key(scene,*views,nullptr,int(frame[0]),int(frame[1]),frame[3]);
+        if (r.drawn.camera.present) {
+            auto key = change_key(scene,nullptr,int(frame[0]),int(frame[1]),frame[3]);
             // The last finished frame stays on screen: nothing it shows has changed.
             if (frame[2]==0. && (graphics_.rendered || graphics_.shown) && key==graphics_.direct_key) return;
             graphics_.direct_key = std::move(key);
@@ -3750,12 +3778,13 @@ private:
 
     // What a camera feed's draw depends on. The REDRAW KEY knob selects the full key (everything the draw reads)
     // or the narrow key (the camera, the frame and the in-scene screens); the scene-change flag forces a draw.
-    std::vector<double> change_key(Scene& scene,const ViewRack& views,const ViewRack::StillCamera* camera,
+    std::vector<double> change_key(Scene& scene,const ViewRack::StillCamera* camera,
                                    int width,int height,double exposure) {
+        const auto& views = residence_->drawn.camera;
         auto& machine = *scene.map_machine;
         auto& renderer_ = residence_->renderer;
         const auto settings = residence_->drawn.panel.value_or(PhongPanelSettings{});
-        std::vector<double> key{double(width),double(height),exposure,double(views.revision())};
+        std::vector<double> key{double(width),double(height),exposure,double(views.request)};
         const auto pose = scene.view_pose();
         const auto& eye = camera ? camera->eye : pose.eye;
         const auto& heading = camera ? camera->direction : pose.heading;
@@ -3773,7 +3802,7 @@ private:
         if (const auto* blueprint = machine.blueprint())
             key.insert(key.end(),{double(blueprint->channel()),double(blueprint->reference())});
         if (settings.narrow_redraw) return key;
-        key.insert(key.end(),{double(machine.light_mix_revision()),double(views.geometry_group_revision()),
+        key.insert(key.end(),{double(machine.light_mix_revision()),double(views.group_revision),
                               settings.exposure_trim,settings.shadow_radius,double(settings.full_shadows),
                               double(settings.samples)});
         const auto& walk = scene.walking();
@@ -3799,8 +3828,7 @@ private:
         auto& renderer_ = residence_->renderer;
         auto& slime_frame_ = residence_->slime_frame;
         auto& slime_mesh_ = residence_->slime_mesh;
-        const auto* views = scene.map_machine->views();
-        if (!views) return;
+        if (!residence_->drawn.camera.present) return;
         const auto& gl = renderer_->gl;
         if (!slime_order && frame[2]!=0.) graphics_.live_changes.fill(true);
         for (int feed=0; feed<int(routing.sources) && feed<int(routing.needs.size()); ++feed) {
@@ -3828,7 +3856,7 @@ private:
             if (!console && !slime && !camera) continue;
             std::vector<double> key;
             if (!console && !slime) {
-                key = change_key(scene,*views,&*camera,width,height,frame[3]);
+                key = change_key(scene,&*camera,width,height,frame[3]);
                 if (!graphics_.live_changes[feed] && key==graphics_.live_keys[feed]) continue;
             }
             auto& pool = graphics_.live_slots[feed];

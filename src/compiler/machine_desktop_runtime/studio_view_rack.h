@@ -36,7 +36,8 @@ public:
     void boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, BlueprintMachine::Endpoint desk,
               BlueprintMachine::Endpoint walk, BlueprintMachine::Endpoint camera, BlueprintMachine::Endpoint filter,
               const std::filesystem::path& folder, const std::string& camera_board, const std::string& filter_board,
-              BlueprintMachine::Endpoint phong, int phong_table, int scene_row, const Fibers& fibers);
+              BlueprintMachine::Endpoint phong, int phong_table, int scene_row, int phong_work_row,
+              const Fibers& fibers);
     const Plan& update(const ViewPose& walk, double fov, double aspect, double exposure, std::size_t lights,
                        std::span<const Mat> poses = {}, int width = 0, int height = 0,
                        const StillCamera* still = nullptr);

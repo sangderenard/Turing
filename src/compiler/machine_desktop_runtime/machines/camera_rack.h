@@ -126,7 +126,7 @@ ITool* make_rack_desk(std::vector<double> bounds, std::vector<double> layout, st
 ITool* make_rack_pose(std::size_t instances);
 // Player Camera pins: 0 view out, 1 plan in, 2 backup in, 3 Phong view out, 4 head pose in, 5 groups out,
 // 6 shadow views out, 7 shadow masks in, 8 importance in, 9 Phong importance out, 10 display in (CameraDisplay),
-// 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 fault out.
+// 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 status out to the Phong board, 18 fault out.
 ITool* make_rack_camera(std::shared_ptr<const CameraRackSetup> setup);
 // Geometry Filter pins: 0 bounds in, 1 pose in, 2 view in, 3 plan out, 4 override out, 5 emissive result in,
 // 6 emissive view out, 7 group mask in, 8 shadow views in, 9 shadow masks out, 10 importance out, 11 room proximity in,

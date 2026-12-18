@@ -27,6 +27,7 @@ enum PhongStateInput : int {
     phong_state_panel,    // PhongPanelState, from the panel chip
     phong_state_poses,    // the walker's poses, 16 floats each, from Walk / Collide
     phong_state_routing,  // PhongRouting, the video matrix's routing
+    phong_state_camera,   // the Player Camera's status (machines::camera_status), F64 values
     phong_state_inputs
 };
 inline constexpr int phong_state_pin = 11;

@@ -1,6 +1,7 @@
 #include "studio_view_rack.h"
 #include "studio_map_machine.h"
 #include "studio_direct_wire.h"
+#include "machines/phong_board.h"
 
 #include "tool_registry.h"
 #include "python_row_tool.h"
@@ -429,7 +430,8 @@ void ViewRack::receive() const { circuit_->receive(); }
 void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, BlueprintMachine::Endpoint desk,
                     BlueprintMachine::Endpoint walk, BlueprintMachine::Endpoint camera, BlueprintMachine::Endpoint filter,
                     const std::filesystem::path& folder, const std::string& camera_board, const std::string& filter_board,
-                    BlueprintMachine::Endpoint phong, int phong_table, int scene_row, const Fibers& fibers) {
+                    BlueprintMachine::Endpoint phong, int phong_table, int scene_row, int phong_work_row,
+                    const Fibers& fibers) {
     auto& c = *circuit_;
     c.root = root;
     c.house = house;
@@ -513,7 +515,7 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
         rows[i] = nodus_headless_bind_plugin_tool(endpoints[i].canvas, tables[i], machines::camera_rack_tools[i]);
         if (rows[i] < 0) throw std::runtime_error("Cannot bind view rack firmware");
         c.board_canvas[i] = endpoints[i].canvas;
-        board_port(endpoints[i].canvas,fault_ports[i],false,tables[i],rows[i],i == 0 ? 2 : i == 1 ? 5 : i == 2 ? 17 : 16,
+        board_port(endpoints[i].canvas,fault_ports[i],false,tables[i],rows[i],i == 0 ? 2 : i == 1 ? 5 : i == 2 ? 18 : 16,
                    tensor_fifo(2));
     }
     c.camera_table = tables[2];
@@ -608,6 +610,11 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     if (c.setup->has_phong) {
         patch({camera,tables[2],rows[2],3},{phong,phong_table,scene_row,0},"phong_view");
         patch({camera,tables[2],rows[2],9},{phong,phong_table,scene_row,1},"phong_importance");
+        if (phong_work_row < 0) throw std::runtime_error("The Phong board has no resolve chip for the camera's status");
+        // The camera's status to the Phong board's camera input: the draw's groups and detail, from the library.
+        direct_wire(camera.canvas,tables[2],contact(rows[2],17),phong.canvas,phong_table,
+                    contact(phong_work_row,studio::machines::phong_state_pin+studio::machines::phong_state_camera),
+                    tensor_fifo(2),"camera status to Phong");
     }
 }
 
