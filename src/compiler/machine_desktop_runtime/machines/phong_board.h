@@ -33,8 +33,6 @@ enum PhongStateInput : int {
     phong_state_sky,      // the heavens' SkyState: the outdoor light's direction, strength and colour
     phong_state_sky_texture, // the atmosphere's SkyTexture
     phong_state_clouds,   // the cloud board's CloudTexture
-    phong_state_hdr_accumulator, // the HDR accumulator monitor's frame (hdr_monitor_record: sequence, then pixels)
-    phong_state_hdr_monitor,     // the HDR monitor's frame, the same way
     phong_state_inputs
 };
 inline constexpr int phong_state_pin = 11;

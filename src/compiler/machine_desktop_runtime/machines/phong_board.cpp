@@ -92,7 +92,7 @@ public:
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
             default: {
-                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","importance","sky","sky texture","clouds","hdr accumulator","hdr monitor"};
+                static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","importance","sky","sky texture","clouds"};
                 const int k = i-phong_state_pin;
                 return {ToolPortKind::Argument,0.f,.2f+.04f*float(k),names[k],8};
             }

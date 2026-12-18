@@ -1541,17 +1541,6 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             const NodusHeadlessFifoConfig fifo{8,2,0,-1,2,0,0};
             if (edge<0 || !nodus_headless_configure_edge_fifo(canvas,edge,&fifo))
                 throw std::runtime_error("Cannot wire an HDR monitor's screen");
-            // Its numbered copy to the Phong board's input, which the draw reads from the library.
-            if (phong_board && phong_board->canvas == canvas) {
-                namespace m = studio::machines;
-                const GP_CanvasEdgeDesc copy{to,board_port(hdr.rows[layer+1],2),phong_board->table,
-                    board_port(phong_board->work_row,m::phong_state_pin+
-                        (layer ? m::phong_state_hdr_monitor : m::phong_state_hdr_accumulator))};
-                const NodusHeadlessFifoConfig latest{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0};
-                const auto copy_edge=nodus_headless_add_edge(canvas,&copy,0);
-                if (copy_edge<0 || !nodus_headless_configure_edge_fifo(canvas,copy_edge,&latest))
-                    throw std::runtime_error("Cannot wire an HDR monitor to the Phong board");
-            }
             hdr.wired[layer] = true;
             continue;
         }
