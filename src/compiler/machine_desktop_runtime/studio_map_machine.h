@@ -943,13 +943,16 @@ private:
     // The house's objects (bulletin object-register-2026-12-17): one table per class on the Objects canvas under
     // the map, each field a part and its column the part's instance record in every object of the class; and the
     // directory naming every object by its own path.
-    struct ObjectClass { std::string maker; int objects{}, fields{}; int table{-1}; };
+    struct ObjectClass { std::string maker; int objects{}, fields{}; int table{-1}, row{-1}; };
     struct ObjectName { int object_class{}, column{}; std::string path; };
     std::vector<ObjectClass> object_classes;
     std::vector<ObjectName> object_names;
     NodusHeadlessGraph* objects_canvas{};
-    int object_directory{-1};
+    int object_directory{-1}, object_store_row{-1}, object_store_wire{-1};
+    std::string object_store_board, object_store_tool;
+    std::vector<std::string> object_class_tools;
     void boot_objects(const std::filesystem::path& folder);
+    void wire_objects_to_phong();
     std::optional<PondSeed> pond_seed_;
     int pond_table_{-1};
     std::array<std::unique_ptr<SDL_SharedObject,decltype(&SDL_UnloadObject)>,4> pond_objects_{{

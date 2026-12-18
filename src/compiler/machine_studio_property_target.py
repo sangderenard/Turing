@@ -121,7 +121,10 @@ class ObjectRegister:
     def table_class(self, maker: str) -> str:
         fields, objects = self.classes[maker]
         return "\n".join(["nodus.table-class.v1", f"class {maker}",
-                          *(f"field {_class_field_name(name)} int32 {len(objects)}" for name in fields)]) + "\n"
+                          *(f"field {_class_field_name(name)} int32 {len(objects)}" for name in fields),
+                          # what every object may show, and its revision (machines/object_store.h)
+                          f"field @texture uint64 {len(objects)}",
+                          f"field @texture_revision int64 {len(objects)}"]) + "\n"
 
     def columns(self, maker: str):
         import numpy as np
@@ -294,6 +297,9 @@ def _package_map_machine(data, out: Path, origin: Path | None, product: Path | N
         quoted("map-machine/Traversal.canvas"), quoted("map-machine/MapState.table-class.txt"),
         quoted("map-machine/product/nodus-row-tool-product.receipt"),
         quoted(route["interface"]["ip"]), route["game_port"], quoted(loopback))
+    store = [part for card in circuit["boards"] if card["name"] == "object_store" for part in card["chips"]]
+    if store:
+        add("map_object_store", quoted(f"{board.rsplit('/', 1)[0]}/object_store_board"), quoted(store[0]["source"]))
     if items := data.get("inventory_parts"):
         from .abstract_ui_tools import EntityInventory, Hotbar
 

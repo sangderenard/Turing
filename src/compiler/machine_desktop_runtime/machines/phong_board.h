@@ -20,6 +20,8 @@ struct PhongAddresses {
     // The draw's other inputs: state record k (phong_state_*) lives at state + k, written whenever its wire brings a
     // new one. The draw jobs read them from the library under their ticket.
     std::uint64_t state{};
+    // The house's objects: object class k's object, as the object store's changes keep it, lives at objects + k.
+    std::uint64_t objects{};
 };
 // The draw's state inputs, one wire each into the resolve chip (pins phong_state_pin + k). Each signal is a U8 tensor
 // holding the record; the library keeps the newest.
@@ -36,6 +38,8 @@ enum PhongStateInput : int {
     phong_state_inputs
 };
 inline constexpr int phong_state_pin = 11;
+// The object store's changes (machines/object_store.h) come in on the pin after the state inputs.
+inline constexpr int phong_objects_pin = phong_state_pin + phong_state_inputs;
 // The video matrix's routing as the draw needs it: which feeds an output takes, which cables are seated, and the
 // frames the matrix and the VCR still hold.
 struct PhongRouting {
@@ -108,7 +112,8 @@ inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 //  resolve (2): 0 work out (request packets and work orders, to the library), 1/2 image in (local, Ethernet),
 //               3 frame request in, 4 slime frame in (a U8 tensor whose first word is its revision; written
 //               to the slime input ahead of the slime's own order), 5 linear in, 6/7 projector / lab TV screen in,
-//               8 device in, 9 settled in (from the library), 10 work state out, 11.. the state inputs.
+//               8 device in, 9 settled in (from the library), 10 work state out, 11.. the state inputs, then the
+//               object store's changes.
 //  panel   (3): 0 profile in, 1 controls in, 2 panel state out, 3 panel state out to the resolve chip (a U8 tensor),
 //               4 room clock in (ClockSample): the servos' time.
 ITool* make_phong_chip(int chip, const PhongAddresses& addresses, const std::array<int,10>& glyphs);

@@ -1,5 +1,6 @@
 // The Phong board's chips. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "phong_board.h"
+#include "object_store.h"
 #include "phong_view_packet.h"
 
 #include "tool_api.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <deque>
 #include <optional>
 #include <stdexcept>
@@ -67,7 +69,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
-        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_state_pin+phong_state_inputs : 5;
+        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_objects_pin+1 : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
@@ -91,6 +93,7 @@ public:
             case 8: return {ToolPortKind::Argument,0.f,.95f,"device",sizeof(PhongDevice)};
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
+            case phong_objects_pin: return {ToolPortKind::Argument,0.f,.97f,"objects",8};
             default: {
                 static constexpr const char* names[phong_state_inputs]{"panel state","poses","routing","camera","lighting","importance","sky","sky texture","clouds"};
                 const int k = i-phong_state_pin;
@@ -201,6 +204,38 @@ private:
             for (std::size_t feed = 0; feed < 3; ++feed) write_view(feed,views_[feed]);
             for (int k = 0; k < phong_state_inputs; ++k)
                 if (!states_[k].empty()) send(8,a_.state+std::uint64_t(k),states_[k].data(),states_[k].size());
+            for (const auto& [object_class,object] : objects_)
+                send(8,a_.objects+object_class,object.data(),object.size());
+        }
+        // The house's objects: each class's changes folded into its object, which the library keeps.
+        for (std::uint64_t signal{}; port.consume(port.host,phong_objects_pin,&signal,sizeof(signal),&bytes);) {
+            if (bytes != sizeof(signal) || !signal) continue;
+            NodusTensorDesc desc{};
+            std::vector<std::uint8_t> record;
+            if (nodus_tensor_describe(signal,&desc) == NODUS_OK && desc.rank == 1 && desc.total_bytes >= sizeof(ObjectChanges) &&
+                desc.total_bytes <= (64u<<20)) {
+                record.resize(desc.total_bytes);
+                if (nodus_tensor_read(signal,0,record.data(),record.size()) != std::int64_t(record.size())) record.clear();
+            }
+            nodus_tensor_destroy(signal);
+            if (record.empty()) continue;
+            ObjectChanges head{};
+            std::memcpy(&head,record.data(),sizeof(head));
+            if (head.object_bytes > (64u<<20)) continue;
+            auto& object = objects_[head.object_class];
+            object.resize(head.object_bytes);
+            std::size_t at = sizeof(head);
+            bool whole = true;
+            for (std::uint32_t e = 0; e < head.entries && whole; ++e) {
+                ObjectRun run{};
+                if (at+sizeof(run) > record.size()) { whole = false; break; }
+                std::memcpy(&run,record.data()+at,sizeof(run));
+                at += sizeof(run);
+                if (run.offset+run.bytes > object.size() || at+run.bytes > record.size()) { whole = false; break; }
+                std::memcpy(object.data()+run.offset,record.data()+at,run.bytes);
+                at += run.bytes;
+            }
+            if (whole && device_.device) send(8,a_.objects+head.object_class,object.data(),object.size());
         }
         // The draw's state inputs: the newest record on each wire becomes its library input.
         for (int k = 0; k < phong_state_inputs; ++k) {
@@ -459,6 +494,7 @@ private:
     std::array<std::vector<double>,3> views_;
     std::deque<std::uint64_t> outbox_;
     std::array<std::vector<std::uint8_t>,phong_state_inputs> states_;
+    std::map<std::uint32_t,std::vector<std::uint8_t>> objects_;
     std::uint64_t held_image_{}, slime_frame_{}, slime_seen_{}, slime_ordered_{};
     bool image_next_{};
     // panel

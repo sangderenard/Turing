@@ -21,6 +21,7 @@
 #include "machines/generator_link.h"
 #include "machines/field_mail.h"
 #include "machines/hdr_board.h"
+#include "machines/object_store.h"
 #include "machines/light_board.h"
 #include "machines/phong_board.h"
 #include "machines/slime_rows.h"
@@ -3000,7 +3001,9 @@ void MapMachine::verify_slime(std::ostream& receipt,
 
 void MapMachine::boot_objects(const std::filesystem::path& folder) {
     if (object_classes.empty()) return;
-    objects_canvas = add_canvas(canvas,"Objects",empty_canvas);
+    if (object_store_board.empty()) throw std::runtime_error("The house's objects have no object store board");
+    // The object store board holds the Objects canvas.
+    objects_canvas = add_canvas(canvas,object_store_board,empty_canvas);
     const auto column = [&](int table, const std::string& name, std::uint64_t count, std::string_view storage) {
         std::uint64_t have{};
         const char* kind{};
@@ -3016,7 +3019,7 @@ void MapMachine::boot_objects(const std::filesystem::path& folder) {
         nodus::TableClass layout;
         std::string why;
         if (!nodus::parse_table_class(text,&layout,&why) || layout.identity != cls.maker ||
-            static_cast<int>(layout.fields.size()) != cls.fields ||
+            static_cast<int>(layout.fields.size()) != cls.fields+2 ||
             cells.size() != std::size_t(cls.fields)*std::size_t(cls.objects)*sizeof(std::int32_t))
             throw std::runtime_error("Object class " + cls.maker + " does not match its record: " + why);
         cls.table = add_table(objects_canvas,cls.maker);
@@ -3025,6 +3028,19 @@ void MapMachine::boot_objects(const std::filesystem::path& folder) {
         for (int f = 0; f < cls.fields; ++f)
             std::memcpy(column(cls.table,layout.fields[f].name,cls.objects,"int32"),
                         cells.data()+std::size_t(f)*cls.objects*sizeof(std::int32_t),cls.objects*sizeof(std::int32_t));
+        // The class's row: orders by identity in, its changed cells out.
+        std::vector<studio::machines::ObjectField> fields;
+        for (const auto& f : layout.fields) fields.push_back({f.name,f.count,f.itemsize,f.offset});
+        const auto& id = object_class_tools.emplace_back(object_store_tool + ".class." + std::to_string(index));
+        const auto bytes = layout.bytes;
+        if (!tool_registry_global().register_tool({id,"Object class " + cls.maker,ToolCaps::None,{},
+                [id,index,fields,bytes] {
+                    return std::unique_ptr<ITool,std::function<void(ITool*)>>(
+                        studio::machines::make_object_class_row(id.c_str(),std::uint32_t(index),fields,bytes),
+                        [](ITool* row) { delete row; });
+                }}) ||
+            (cls.row = nodus_headless_bind_plugin_tool(objects_canvas,cls.table,id.c_str())) < 0)
+            throw std::runtime_error("Cannot bind object class " + cls.maker);
     }
     // The directory: each object's class, its column there, and its path.
     std::string names;
@@ -3037,11 +3053,41 @@ void MapMachine::boot_objects(const std::filesystem::path& folder) {
     object_directory = add_table(objects_canvas,"Object directory");
     if (object_directory < 0 || !nodus_headless_set_module_class(objects_canvas,object_directory,text.c_str()))
         throw std::runtime_error("Cannot lay out the object directory");
-    auto* classes = static_cast<std::int32_t*>(column(object_directory,"class",count,"int32"));
-    auto* columns = static_cast<std::int32_t*>(column(object_directory,"column",count,"int32"));
-    for (std::size_t i = 0; i < count; ++i) { classes[i] = object_names[i].object_class; columns[i] = object_names[i].column; }
+    auto* class_of = static_cast<std::int32_t*>(column(object_directory,"class",count,"int32"));
+    auto* column_of = static_cast<std::int32_t*>(column(object_directory,"column",count,"int32"));
+    for (std::size_t i = 0; i < count; ++i) { class_of[i] = object_names[i].object_class; column_of[i] = object_names[i].column; }
     std::memcpy(column(object_directory,"name_at",count+1,"int64"),at.data(),at.size()*sizeof(std::int64_t));
     std::memcpy(column(object_directory,"names",std::max<std::size_t>(names.size(),1),"uint8"),names.data(),names.size());
+    // The board's row on the directory: every order to its class's row, every class's changes out on one wire.
+    const auto classes = std::uint32_t(object_classes.size());
+    if (!tool_registry_global().register_tool({object_store_tool,"Object store",ToolCaps::None,{},
+            [id=object_store_tool,classes] {
+                return std::unique_ptr<ITool,std::function<void(ITool*)>>(
+                    studio::machines::make_object_store_row(id.c_str(),classes),[](ITool* row) { delete row; });
+            }}) ||
+        (object_store_row = nodus_headless_bind_plugin_tool(objects_canvas,object_directory,object_store_tool.c_str())) < 0)
+        throw std::runtime_error("Cannot bind the object store");
+    const NodusHeadlessFifoConfig order_fifo{int32_t(sizeof(studio::machines::ObjectOrder)),64,0,-1,2,0,0};
+    const NodusHeadlessFifoConfig change_fifo{8,8,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
+    for (std::uint32_t k = 0; k < classes; ++k) {
+        const auto& cls = object_classes[k];
+        const GP_CanvasEdgeDesc out{object_directory,board_port(object_store_row,studio::machines::object_store_first_class+int(k)),
+                                    cls.table,board_port(cls.row,0)};
+        const GP_CanvasEdgeDesc back{cls.table,board_port(cls.row,1),object_directory,board_port(object_store_row,2)};
+        const auto a = nodus_headless_add_edge(objects_canvas,&out,0), b = nodus_headless_add_edge(objects_canvas,&back,0);
+        if (a < 0 || b < 0 || !nodus_headless_configure_edge_fifo(objects_canvas,a,&order_fifo) ||
+            !nodus_headless_configure_edge_fifo(objects_canvas,b,&change_fifo))
+            throw std::runtime_error("Cannot wire object class " + cls.maker);
+    }
+}
+
+void MapMachine::wire_objects_to_phong() {
+    // The store's changes straight to the Phong board: it keeps each class's object in the library for the draw.
+    auto* phong = compute ? compute->phong() : nullptr;
+    if (!objects_canvas || !phong || object_store_wire >= 0) return;
+    object_store_wire = direct_wire(objects_canvas,object_directory,board_port(object_store_row,1),phong->canvas,phong->table,
+                board_port(phong->work_row,studio::machines::phong_objects_pin),
+                {8,64,0,nodus_headless_abstract_tensor_type_id(),2,16,0},"object changes");
 }
 
 void MapMachine::record(const std::string& key, std::istream& row) {
@@ -3058,6 +3104,9 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (!(row >> index >> std::quoted(cls.maker) >> cls.objects >> cls.fields) ||
             index != static_cast<int>(object_classes.size())-1 || cls.objects <= 0 || cls.fields <= 0)
             throw std::runtime_error("Invalid map object class");
+    } else if (key == "map_object_store") {
+        if (!(row >> std::quoted(object_store_board) >> std::quoted(object_store_tool)) || object_store_board.empty())
+            throw std::runtime_error("Invalid map object store");
     } else if (key == "map_object") {
         auto& name = object_names.emplace_back();
         if (!(row >> name.object_class >> name.column >> std::quoted(name.path)) || name.object_class < 0 ||
@@ -8453,6 +8502,7 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     }
     if (resident_installed()) wire_resident_walk(walk_row);
     walk_row_ = walk_row;
+    wire_objects_to_phong();
     // The walker's poses straight to the Phong board's poses input: the draw reads them from the library.
     if (auto* phong = compute ? compute->phong() : nullptr)
         direct_wire(canvas,walk_table,board_port(walk_row,WalkCollideTool::poses_pin),phong->canvas,phong->table,
