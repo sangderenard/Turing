@@ -1124,14 +1124,18 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
         for (std::size_t device = 0; device < gpu_rows.size(); ++device) {
             if (!gpu_devices.empty() && std::none_of(gpu_devices.begin(),gpu_devices.end(),
                     [device](const auto& entry) { return static_cast<std::size_t>(entry.second)==device; })) continue;
-            const auto id = "nodus.studio.phong.opengl." + std::to_string(device);
+            // One job per program on the device's one graphics worker: the frame and feeds, the slime, the images.
             auto& library = session->library();
-            if (!session->register_gpu_work({id,"Studio Phong",ToolCaps::None,{},[this,&library,device] {
-                    return ToolRegistry::Factory::result_type(
-                        phong_worker(library,device).release(),[](ITool* job){delete job;});
-                }},phong_program,device))
-                throw std::runtime_error("Cannot install Studio Phong on the GPU worker");
-            gpu_rows[device].push_back("nodus.volunteer.work."+id);
+            static constexpr const char* jobs[]{"frame","slime","image"};
+            for (std::uint64_t job = 0; job < studio::machines::phong_jobs; ++job) {
+                const auto id = "nodus.studio.phong.opengl." + std::string(jobs[job]) + "." + std::to_string(device);
+                if (!session->register_gpu_work({id,"Studio Phong",ToolCaps::None,{},[this,&library,device,job] {
+                        return ToolRegistry::Factory::result_type(
+                            phong_worker(library,device,job).release(),[](ITool* work){delete work;});
+                    }},phong_program+job,device))
+                    throw std::runtime_error("Cannot install Studio Phong on the GPU worker");
+                gpu_rows[device].push_back("nodus.volunteer.work."+id);
+            }
             phong_devices.push_back(device);
         }
     }
@@ -1368,7 +1372,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             if (table < 0 || !nodus_headless_set_module_class(canvas,table,phong_schema))
                 throw std::runtime_error("Cannot mount Phong stack table");
             const studio::machines::PhongAddresses addresses{MapMachine::phong_card,MapMachine::phong_frame,
-                MapMachine::phong_image,MapMachine::phong_slime,MapMachine::phong_view,MapMachine::phong_screens,512ull<<20};
+                MapMachine::phong_image,MapMachine::phong_slime,MapMachine::phong_view,MapMachine::phong_screens,512ull<<20,
+                MapMachine::phong_state};
             const auto glyphs = phong_glyphs;
             int rows[4];
             for (int i = 0; i < 4; ++i) {
@@ -1401,7 +1406,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                 port("phong_panel",false,rows[3],2,sizeof(studio::machines::PhongPanelState),1,true);
                 port("phong_importance",false,rows[0],3,8,4,false);
             }
-            for (const auto& [from,out,to,in] : {std::array{rows[0],2,rows[1],0},std::array{rows[1],1,rows[2],5}}) {
+            for (const auto& [from,out,to,in] : {std::array{rows[0],2,rows[1],0},std::array{rows[1],1,rows[2],5},
+                    std::array{rows[3],3,rows[2],studio::machines::phong_state_pin+studio::machines::phong_state_panel}}) {
                 const GP_CanvasEdgeDesc trace{table,board_port(from,out),table,board_port(to,in)};
                 const NodusHeadlessFifoConfig config{8,4,0,nodus_headless_abstract_tensor_type_id(),2,16,0};
                 const auto edge = nodus_headless_add_edge(canvas,&trace,0);
@@ -8340,6 +8346,11 @@ bool MapMachine::boot_walk(std::shared_ptr<WalkWorld> world, int avatar_pose) {
     }
     if (resident_installed()) wire_resident_walk(walk_row);
     walk_row_ = walk_row;
+    // The walker's poses straight to the Phong board's poses input: the draw reads them from the library.
+    if (auto* phong = compute ? compute->phong() : nullptr)
+        direct_wire(canvas,walk_table,board_port(walk_row,WalkCollideTool::poses_pin),phong->canvas,phong->table,
+                    board_port(phong->work_row,studio::machines::phong_state_pin+studio::machines::phong_state_poses),
+                    {8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0},"walker poses");
     wire_resident_map();
     // Each curtain's card: a cable from the walker to the card's command contact and one back from its answer;
     // the hand's seat orders on the walker's canvas port.
@@ -8924,20 +8935,26 @@ void MapMachine::phong_profile(const std::array<double,6>& samples) {
     if (auto* board = compute ? compute->phong() : nullptr) board->publish("phong_profile",samples.data(),sizeof(samples));
 }
 
-std::array<int,30> MapMachine::phong_digits() const {
+std::array<int,30> phong_panel_digits(const studio::machines::PhongPanelState& panel) {
     std::array<int,30> digits{};
-    if (auto* board = compute ? compute->phong() : nullptr; board && board->panel.powered)
-        for (int i = 0; i < 30; ++i) digits[i] = static_cast<int>(board->panel.digits[i]);
+    if (panel.powered) for (int i = 0; i < 30; ++i) digits[i] = static_cast<int>(panel.digits[i]);
     return digits;
+}
+
+PhongPanelSettings phong_panel_settings(const studio::machines::PhongPanelState& panel) {
+    if (!panel.revision) return {0.,1.,false,phong_sample_counts[2],false};   // the board's own starting positions
+    return {panel.ev,panel.softness,panel.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(panel.aa,0,3)],
+            panel.redraw != 0};
+}
+
+std::array<int,30> MapMachine::phong_digits() const {
+    const auto* board = compute ? compute->phong() : nullptr;
+    return board ? phong_panel_digits(board->panel) : std::array<int,30>{};
 }
 
 PhongPanelSettings MapMachine::phong_panel() const {
     const auto* board = compute ? compute->phong() : nullptr;
-    if (!board) return {};
-    const auto& panel = board->panel;
-    if (!panel.revision) return {0.,1.,false,phong_sample_counts[2],false};   // the board's own starting positions
-    return {panel.ev,panel.softness,panel.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(panel.aa,0,3)],
-            panel.redraw != 0};
+    return board ? phong_panel_settings(board->panel) : PhongPanelSettings{};
 }
 
 PhongRenderer MapMachine::phong_renderer_requested() const {

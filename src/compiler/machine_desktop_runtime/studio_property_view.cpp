@@ -694,6 +694,14 @@ std::optional<PhongViewContext> job_view(nodus::gpu::TensorStateLibraryTool& lib
     return decode_phong_view(std::span(slot+1,std::size_t(values)));
 }
 
+// What a Phong job's ticket read from the library for the draw: the panel and the walker's poses. Empty on the
+// shell's own draws, which read the scene.
+struct PhongDrawInputs {
+    std::optional<PhongPanelSettings> panel;
+    std::array<int,30> digits{};
+    std::vector<Mat> poses;
+};
+
 struct Renderer {
     explicit Renderer(Scene& scene, PhongInputs* inputs = nullptr);
     ~Renderer() {
@@ -751,6 +759,12 @@ struct Renderer {
     std::array<std::uint64_t,2> hdr_revisions{};
     Uint64 live_shadow_dirty{};
     PhongPanelSettings panel_settings;
+    // Set by a Phong job for its draw: the inputs its ticket read from the library.
+    const PhongDrawInputs* job_inputs{};
+    std::span<const Mat> walker_poses() const {
+        return job_inputs && !job_inputs->poses.empty() ? std::span<const Mat>(job_inputs->poses)
+                                                        : std::span<const Mat>(scene.walking().poses);
+    }
     bool wall_shadow_ready{};
     bool sync_sun();
     std::vector<Draw> opaque;
@@ -1736,8 +1750,10 @@ void Renderer::upload_sheet_meshes(const StillInput* still) {
     }
 }
 
-std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
-    auto poses = scene.walking().poses;
+std::vector<Mat> resolved_poses(const Scene& scene, int seek, std::span<const Mat> walker);
+std::vector<Mat> resolved_poses(const Scene& scene, int seek) { return resolved_poses(scene,seek,scene.walking().poses); }
+std::vector<Mat> resolved_poses(const Scene& scene, int seek, std::span<const Mat> walker) {
+    std::vector<Mat> poses(walker.begin(),walker.end());
     if (const auto* inventory = scene.inventory_machine()) {
         const auto held = inventory->inventory_owners();
         const auto installed = inventory->installed_panel_boards();
@@ -1812,7 +1828,7 @@ std::vector<Mat> resolved_poses(const Scene& scene, int seek) {
 }
 
 void Renderer::upload_poses(int seek) {
-    upload_poses(resolved_poses(scene,seek));
+    upload_poses(resolved_poses(scene,seek,walker_poses()));
 }
 
 void Renderer::upload_poses(std::span<const Mat> poses) {
@@ -1875,11 +1891,12 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
     upload_sheet_meshes();
     sync_geometry_groups();
     if (scene.safety_mode()) select_mesh_detail(false);
-    panel_settings = scene.map_machine ? scene.map_machine->phong_panel() : PhongPanelSettings{};
+    panel_settings = job_inputs && job_inputs->panel ? *job_inputs->panel
+                   : scene.map_machine ? scene.map_machine->phong_panel() : PhongPanelSettings{};
     exposure += panel_settings.exposure_trim;
     const auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
     const auto poses = sample_geometry && rack && rack->sampled_visibility_enabled() && filter_view
-        ? resolved_poses(scene,scene.map_machine->seek_turn()) : std::vector<Mat>{};
+        ? resolved_poses(scene,scene.map_machine->seek_turn(),walker_poses()) : std::vector<Mat>{};
     const auto* plan = filter_view ? update_view(width,height,exposure,scene.lights.size(),poses,video_camera) : nullptr;
     prepare_displays();
     if (wall && inputs && scene.map_machine && scene.map_machine->video_matrix()) {
@@ -2232,7 +2249,8 @@ bool Renderer::upload_light(const StillSettings* still) {
 
 void Renderer::prepare_phong_display() {
     if (scene.phong_led < 0 || hold_profile_digits) return;
-    const auto digits = scene.map_machine ? scene.map_machine->phong_digits() : std::array<int,30>{};
+    const auto digits = job_inputs && job_inputs->panel ? job_inputs->digits
+                      : scene.map_machine ? scene.map_machine->phong_digits() : std::array<int,30>{};
     for (std::size_t i = 0; i < digits.size(); ++i) {
         const auto field = "uPhongDigits["+std::to_string(i)+"]";
         phong.integer(field.c_str(),digits[i]);
@@ -2288,7 +2306,7 @@ GLsizei Renderer::prepare_glass(const ViewRack::Plan* plan, const Vec& eye, cons
     keyed.reserve(glass.size());
     const auto* rack = use_filter && scene.map_machine ? scene.map_machine->views() : nullptr;
     const auto groups = rack ? rack->geometry_group_mask() : std::span<const double>{};
-    if (poses.empty()) poses = scene.walking().poses;
+    if (poses.empty()) poses = walker_poses();
     for (const auto& [command, p] : glass) {
         if (!groups.empty() && !groups[p->source]) continue;
         if (plan && !plan->visible[p->source]) continue;
@@ -3248,6 +3266,8 @@ struct PhongWorkerGraphics {
     bool sample_geometry = true;
     CaptureReference* reference{};
     CaptureTimings capture_timings;
+    // The Phong jobs' shared residence on this worker (PhongShaderJob).
+    std::shared_ptr<struct PhongResidence> residence;
 
     // The last frame shown, kept so the window can show it again while the next is in flight.
     GLuint held_target{}, held_color{};
@@ -3485,17 +3505,45 @@ struct PhongWorkerGraphics {
     }
 };
 
+// What the Phong jobs on one graphics worker share: the worker's context and renderer, the frames it drew, and the
+// inputs the last ticket read from the library.
+struct PhongResidence {
+    int users{};
+    bool registered{};
+    std::unique_ptr<PhongInputs> inputs;
+    std::unique_ptr<Renderer> renderer;
+    std::unique_ptr<SlimePhongMesh> slime_mesh;
+    GLuint target{};
+    std::array<GLuint,2> attachments{};
+    int width{}, height{};
+    std::map<std::string,int> image_catalogue;
+    std::unique_ptr<SlimeGeometry> slime_frame;   // the slime frame of the order in hand
+    PhongDrawInputs drawn;
+};
+
 class PhongShaderJob final : public ITool {
 public:
-    PhongShaderJob(PhongWorkerGraphics& graphics,nodus::gpu::TensorStateLibraryTool& library,std::size_t device)
-        : graphics_(graphics),library_(library),device_(device) {}
-    const char* id_cstr() const noexcept override { return "nodus.studio.phong.opengl"; }
+    // One of the Phong jobs (machines::PhongJob) on the device's graphics worker. The jobs share the worker's
+    // residence: its context, its renderer and the frames it drew.
+    PhongShaderJob(PhongWorkerGraphics& graphics,nodus::gpu::TensorStateLibraryTool& library,std::size_t device,
+                   std::uint64_t job)
+        : graphics_(graphics),library_(library),device_(device),job_(job),
+          id_(std::string("nodus.studio.phong.opengl.")+std::to_string(job)) {
+        if (!graphics_.residence) graphics_.residence = std::make_shared<PhongResidence>();
+        residence_ = graphics_.residence;
+        ++residence_->users;
+    }
+    const char* id_cstr() const noexcept override { return id_.c_str(); }
     const char* name_cstr() const noexcept override { return "Studio Phong"; }
     void initialize(const ToolInitContext&) override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
     void shutdown() override {
-        if (!registered_) return;
+        auto& r = *residence_;
+        if (std::exchange(shut_,true) || --r.users > 0 || !r.registered) return;
+        auto& renderer_ = r.renderer;
+        auto& target_ = r.target;
+        auto& attachments_ = r.attachments;
         graphics_.renderer = nullptr;
         graphics_.color = 0;
         (void)glGetError();
@@ -3516,12 +3564,12 @@ public:
         }
         if (target_) renderer_->gl.DeleteFramebuffers(1,&target_);
         glDeleteTextures(2,attachments_.data());
-        slime_mesh_.reset();
+        r.slime_mesh.reset();
         renderer_.reset();
-        inputs_.reset();
+        r.inputs.reset();
         gp_mem_backend_unregister_gl_context(reinterpret_cast<uintptr_t>(graphics_.context));
         SDL_GL_MakeCurrent(graphics_.window,nullptr);
-        registered_ = false;
+        r.registered = false;
     }
 
     void execute_stack(ToolStackContext& context) override {
@@ -3557,19 +3605,46 @@ public:
     }
 
 private:
-    std::map<std::string,int> image_catalogue_;
-    std::unique_ptr<SlimeGeometry> slime_frame_;   // the slime frame of the order in hand
+    // The draw's state inputs from the library, read under this job's ticket.
+    void load_inputs() {
+        auto& in = residence_->drawn;
+        studio::machines::PhongPanelState panel{};
+        if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
+                MapMachine::phong_state+studio::machines::phong_state_panel,false); loan && loan.bytes()==sizeof(panel)) {
+            std::memcpy(&panel,loan.data(),sizeof(panel));
+            in.panel = phong_panel_settings(panel);
+            in.digits = phong_panel_digits(panel);
+        }
+        if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
+                MapMachine::phong_state+studio::machines::phong_state_poses,false);
+            loan && loan.bytes() && loan.bytes()%sizeof(Mat)==0) {
+            in.poses.resize(loan.bytes()/sizeof(Mat));
+            std::memcpy(in.poses.data(),loan.data(),loan.bytes());
+        }
+        residence_->renderer->job_inputs = &in;
+    }
 
     void run(const std::array<uint64_t,4>& ticket) {
         auto& scene = *graphics_.scene;
+        auto& r = *residence_;
+        auto& renderer_ = r.renderer;
+        auto& inputs_ = r.inputs;
+        auto& image_catalogue_ = r.image_catalogue;
+        auto& slime_frame_ = r.slime_frame;
+        auto& target_ = r.target;
+        auto& attachments_ = r.attachments;
+        auto& width_ = r.width;
+        auto& height_ = r.height;
+        static constexpr std::uint64_t addresses[]{MapMachine::phong_frame,MapMachine::phong_slime,MapMachine::phong_image};
         if (!graphics_.connected(scene) || ticket[0]!=MapMachine::phong_card)
             throw std::runtime_error("Phong draw has no connected render context");
+        if (ticket[1] != addresses[job_]) throw std::runtime_error("A Phong order reached another job");
         if (!renderer_) {
             if (!SDL_GL_MakeCurrent(graphics_.window,graphics_.context)) throw std::runtime_error(SDL_GetError());
             const auto id = reinterpret_cast<uintptr_t>(graphics_.context);
             if (!gp_mem_backend_register_gl_context(id,id))
                 throw std::runtime_error("Cannot register the Phong worker's graphics context");
-            registered_ = true;
+            r.registered = true;
             const gp_gl_compute_context context{id,
                 [](const char* name,void*) { return reinterpret_cast<void*>(SDL_GL_GetProcAddress(name)); },
                 [](void*) { return reinterpret_cast<uintptr_t>(SDL_GL_GetCurrentContext()); },nullptr};
@@ -3583,6 +3658,7 @@ private:
             renderer_->sample_geometry = graphics_.sample_geometry;
             graphics_.renderer = renderer_.get();
         }
+        load_inputs();
         if (ticket[1] == MapMachine::phong_image) {
             uint64_t identity{};
             {
@@ -3671,7 +3747,8 @@ private:
     std::vector<double> change_key(Scene& scene,const ViewRack& views,const ViewRack::StillCamera* camera,
                                    int width,int height,double exposure) {
         auto& machine = *scene.map_machine;
-        const auto settings = machine.phong_panel();
+        auto& renderer_ = residence_->renderer;
+        const auto settings = residence_->drawn.panel.value_or(PhongPanelSettings{});
         std::vector<double> key{double(width),double(height),exposure,double(views.revision())};
         const auto pose = scene.view_pose();
         const auto& eye = camera ? camera->eye : pose.eye;
@@ -3695,7 +3772,7 @@ private:
                               double(settings.samples)});
         const auto& walk = scene.walking();
         key.push_back(double(walk.geometry_override_revision));
-        for (const auto& matrix : walk.poses) key.insert(key.end(),matrix.begin(),matrix.end());
+        for (const auto& matrix : renderer_->walker_poses()) key.insert(key.end(),matrix.begin(),matrix.end());
         const auto revision = [&](const std::string& text) { key.push_back(double(std::hash<std::string>{}(text)>>11)); };
         for (const auto& [_,mesh] : scene.sheet_meshes) revision(mesh.revision);
         for (const auto& [_,meshes] : scene.pcb_meshes) for (const auto& mesh : meshes) revision(mesh.revision);
@@ -3713,6 +3790,9 @@ private:
 
     void run_video(const std::array<double,4>& frame,VideoMatrix& matrix,bool slime_order=false) {
         auto& scene = *graphics_.scene;
+        auto& renderer_ = residence_->renderer;
+        auto& slime_frame_ = residence_->slime_frame;
+        auto& slime_mesh_ = residence_->slime_mesh;
         const auto* views = scene.map_machine->views();
         if (!views) return;
         const auto& gl = renderer_->gl;
@@ -3802,13 +3882,10 @@ private:
     PhongWorkerGraphics& graphics_;
     nodus::gpu::TensorStateLibraryTool& library_;
     std::size_t device_;
-    bool registered_{};
-    std::unique_ptr<PhongInputs> inputs_;
-    std::unique_ptr<Renderer> renderer_;
-    std::unique_ptr<SlimePhongMesh> slime_mesh_;
-    GLuint target_{};
-    std::array<GLuint,2> attachments_{};
-    int width_{},height_{};
+    std::uint64_t job_;
+    std::string id_;
+    std::shared_ptr<PhongResidence> residence_;
+    bool shut_{};
 };
 
 void benchmark_render_paths(Renderer& renderer, PhongWorkerGraphics& worker,
@@ -15209,8 +15286,8 @@ static int run_studio_edition(const std::filesystem::path& property, const std::
         studio::PhongWorkerGraphics worker;
         studio::Scene* resident = nullptr;
         studio::Scene scene(property,safety,[&](studio::MapMachine& map) {
-            map.install_phong_worker([&](auto& library,std::size_t device) {
-                return std::make_unique<studio::PhongShaderJob>(worker,library,device);
+            map.install_phong_worker([&](auto& library,std::size_t device,std::uint64_t job) {
+                return std::make_unique<studio::PhongShaderJob>(worker,library,device,job);
             });
             if (hdr.output.empty() && (receipt.empty() || std::getenv("NODUS_VERIFY_HDR_CAPTURE_BUTTON") ||
                                        std::getenv("NODUS_VERIFY_CASE_BOOKLET"))) {

@@ -86,7 +86,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     static constexpr int32_t state_pin=14, edit_pin=15, player_pin=16, avatar_pin=17, resident_place_pin=18,
-                             resident_move_pin=19, ai_receipt_pin=20, first_drive=21;
+                             resident_move_pin=19, ai_receipt_pin=20, poses_pin=21, first_drive=22;
     int32_t row_port_count() const override { return first_drive+2*int32_t(drives_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin>=first_drive) {
@@ -95,6 +95,7 @@ public:
                     answer?"curtain answer":"curtain command",sizeof(uint64_t)};
         }
         if (pin==ai_receipt_pin) return {ToolPortKind::Return,1.f,.06f,"AI receipt",sizeof(Receipt)};
+        if (pin==poses_pin) return {ToolPortKind::Return,1.f,.08f,"poses",sizeof(uint64_t)};
         if (pin==resident_move_pin) return {ToolPortKind::Return,1.f,.05f,"Resident move",sizeof(studio::machines::MapOrder)};
         if (pin==resident_place_pin)
             return {ToolPortKind::Argument,0.f,.05f,"Resident place",sizeof(studio::machines::ResidentPlace)};
@@ -356,6 +357,14 @@ private:
     }
     // The world's state on its wire whenever it differs from what was last sent; a curtain's cloth only when it changed.
     void send_state(const WalkWorld& world,const ToolRowPortAccess& ports) {
+        // The poses alone, for the Phong board's draw: a U8 record of 16 floats each, sent when they move.
+        if (world.poses!=sent_poses_ && ports.can_publish(ports.host,poses_pin,1)) {
+            const uint64_t shape[]{world.poses.size()*sizeof(Mat)};
+            const auto record=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+            if (record && nodus_tensor_write(record,0,world.poses.data(),int64_t(shape[0]))==int64_t(shape[0]) &&
+                ports.publish(ports.host,poses_pin,&record,sizeof(record))) sent_poses_=world.poses;
+            else if (record) nodus_tensor_destroy(record);
+        }
         namespace w=studio::machines::walk_state;
         state_.assign(w::header,0.);
         for (int i=0;i<3;++i) state_[w::position+i]=world.position[i];
@@ -505,6 +514,7 @@ private:
     }
 
     std::shared_ptr<WalkWorld> world_;
+    std::vector<Mat> sent_poses_;
     bool resident_{}, controller_{};
     Crossing crossing_;
     WalkActor resident_actor_;

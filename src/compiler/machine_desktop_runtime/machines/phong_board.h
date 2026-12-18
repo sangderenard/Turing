@@ -17,8 +17,22 @@ struct PhongScreen { std::uint64_t sequence{}; std::uint32_t texture{}, width{},
 // Where the render job's inputs live in the library, and the card's budget.
 struct PhongAddresses {
     std::uint64_t card{}, frame{}, image{}, slime{}, view{}, screens{}, budget{};
+    // The draw's other inputs: state record k (phong_state_*) lives at state + k, written whenever its wire brings a
+    // new one. The draw jobs read them from the library under their ticket.
+    std::uint64_t state{};
 };
-// The graphics worker the render job runs on: device + 1, its program, and the view input's length.
+// The draw's state inputs, one wire each into the resolve chip (pins phong_state_pin + k). Each signal is a U8 tensor
+// holding the record; the library keeps the newest.
+enum PhongStateInput : int {
+    phong_state_panel,    // PhongPanelState, from the panel chip
+    phong_state_poses,    // the walker's poses, 16 floats each, from Walk / Collide
+    phong_state_inputs
+};
+inline constexpr int phong_state_pin = 11;
+// The jobs on the graphics worker, one program each: the frame and feeds, the slime, the inventory images.
+enum PhongJob : std::uint64_t { phong_job_frame, phong_job_slime, phong_job_image, phong_jobs };
+// The graphics worker the render jobs run on: device + 1, the first job's program (job k is program + k), and the view
+// input's length.
 struct PhongDevice { std::uint64_t device{}, program{}, view_values{}; };
 // The library's settled record {card, base, work id, status}.
 using PhongSettled = std::array<std::uint64_t,4>;
@@ -49,7 +63,7 @@ inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 //  resolve (2): 0 work out (request packets and work orders, to the library), 1/2 image in (local, Ethernet),
 //               3 frame request in, 4 slime frame in (a U8 tensor whose first word is its revision; written
 //               to the slime input ahead of the slime's own order), 5 linear in, 6/7 projector / lab TV screen in,
-//               8 device in, 9 settled in (from the library), 10 work state out.
-//  panel   (3): 0 profile in, 1 controls in, 2 panel state out.
+//               8 device in, 9 settled in (from the library), 10 work state out, 11.. the state inputs.
+//  panel   (3): 0 profile in, 1 controls in, 2 panel state out, 3 panel state out to the resolve chip (a U8 tensor).
 ITool* make_phong_chip(int chip, const PhongAddresses& addresses, const std::array<int,10>& glyphs);
 } // namespace studio::machines

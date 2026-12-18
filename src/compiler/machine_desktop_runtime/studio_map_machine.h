@@ -10,6 +10,7 @@
 #include "nodus_headless_abi.h"
 #include "machine_table.h"
 #include "machines/machine_signals.h"
+#include "machines/phong_board.h"
 #include "machines/walk_signals.h"
 #include "machines/inventory.h"
 #include "machines/house_map.h"
@@ -84,6 +85,10 @@ struct PhongPanelSettings {
     bool narrow_redraw{};
 };
 
+// What the Phong panel's switches and dials mean to the draw, and the digits it shows: from the board's panel record.
+PhongPanelSettings phong_panel_settings(const machines::PhongPanelState& panel);
+std::array<int,30> phong_panel_digits(const machines::PhongPanelState& panel);
+
 struct HdrOutput {
     double peak{}, scale{};
 };
@@ -141,7 +146,9 @@ struct LightMixDisplay {
 class MapMachine {
 public:
     void install_still_source(std::function<std::unique_ptr<StudioStillJob>()> source);
-    using PhongJobFactory = std::function<std::unique_ptr<ITool>(nodus::gpu::TensorStateLibraryTool&, std::size_t)>;
+    // The Phong jobs on a graphics worker: device, then the job (machines::PhongJob).
+    using PhongJobFactory = std::function<std::unique_ptr<ITool>(nodus::gpu::TensorStateLibraryTool&, std::size_t,
+                                                                 std::uint64_t)>;
     static constexpr std::uint64_t phong_card = 8, phong_frame = 1000;
     void install_phong_worker(PhongJobFactory factory);
     bool phong_worker_connected() const;
@@ -158,6 +165,8 @@ public:
     // The resolve chip's screen inputs for the render job: the newest frame on the projector's wire (0) and on the
     // Lab TV's wire (1), as each receiver sent it to the Phong board. No signal is an empty frame.
     static constexpr std::uint64_t phong_screens = 1080;
+    // The draw's state inputs: record k (machines::PhongStateInput) at phong_state + k.
+    static constexpr std::uint64_t phong_state = 1100;
     static constexpr int projector_screen = 0, lab_tv_screen = 1;
     // A screen input as the resolve chip last stored it; empty before the render job exists.
     VideoFrame phong_screen(int screen) const;

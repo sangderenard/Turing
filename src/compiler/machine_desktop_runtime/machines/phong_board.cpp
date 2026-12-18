@@ -65,7 +65,9 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return chip_ == 0 ? 4 : chip_ == 1 ? 2 : chip_ == 2 ? 11 : 3; }
+    int32_t row_port_count() const override {
+        return chip_ == 0 ? 4 : chip_ == 1 ? 2 : chip_ == 2 ? phong_state_pin+phong_state_inputs : 4;
+    }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
             case 0: return {ToolPortKind::Argument,0.f,.5f,"view",8};
@@ -86,12 +88,18 @@ public:
             case 7: return {ToolPortKind::Argument,0.f,.3f,"lab tv",sizeof(PhongScreen)};
             case 8: return {ToolPortKind::Argument,0.f,.95f,"device",sizeof(PhongDevice)};
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
-            default: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
+            case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
+            default: {
+                static constexpr const char* names[phong_state_inputs]{"panel state","poses"};
+                const int k = i-phong_state_pin;
+                return {ToolPortKind::Argument,0.f,.2f+.05f*float(k),names[k],8};
+            }
         }
         switch (i) {
         case 0: return {ToolPortKind::Argument,0.f,.3f,"profile",sizeof(PhongProfile)};
         case 1: return {ToolPortKind::Argument,0.f,.6f,"controls",sizeof(PhongControl)};
-        default: return {ToolPortKind::Return,1.f,.5f,"panel",sizeof(PhongPanelState)};
+        case 2: return {ToolPortKind::Return,1.f,.5f,"panel",sizeof(PhongPanelState)};
+        default: return {ToolPortKind::Return,1.f,.8f,"panel to resolve",8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -186,6 +194,27 @@ private:
             send(8,a_.frame,frame.data(),sizeof(frame));
             for (int screen : {0,1}) write_screen(screen);
             for (std::size_t feed = 0; feed < 3; ++feed) write_view(feed,views_[feed]);
+            for (int k = 0; k < phong_state_inputs; ++k)
+                if (!states_[k].empty()) send(8,a_.state+std::uint64_t(k),states_[k].data(),states_[k].size());
+        }
+        // The draw's state inputs: the newest record on each wire becomes its library input.
+        for (int k = 0; k < phong_state_inputs; ++k) {
+            bool arrived{};
+            for (std::uint64_t signal{}; port.consume(port.host,phong_state_pin+k,&signal,sizeof(signal),&bytes);) {
+                if (bytes != sizeof(signal) || !signal) continue;
+                NodusTensorDesc desc{};
+                std::vector<std::uint8_t> record;
+                if (nodus_tensor_describe(signal,&desc) == NODUS_OK && desc.rank == 1 && desc.total_bytes &&
+                    desc.total_bytes <= (64u<<20)) {
+                    record.resize(desc.total_bytes);
+                    if (nodus_tensor_read(signal,0,record.data(),record.size()) != std::int64_t(record.size())) record.clear();
+                }
+                nodus_tensor_destroy(signal);
+                if (record.empty()) continue;
+                states_[k] = std::move(record);
+                arrived = true;
+            }
+            if (arrived && device_.device) send(8,a_.state+std::uint64_t(k),states_[k].data(),states_[k].size());
         }
         // Drawn and failed orders, and the result of every packet, from the library.
         for (PhongSettled settled{}; port.consume(port.host,9,settled.data(),sizeof(settled),&bytes);) {
@@ -290,7 +319,9 @@ private:
         }
         if (images) image_next_ = !image_next_;
         if (!address) return;
-        const std::array<std::uint64_t,7> ticket{a_.card,address,1,++work_.generation,0,device_.device,device_.program};
+        const auto job = address == a_.slime ? phong_job_slime : address == a_.image ? phong_job_image : phong_job_frame;
+        const std::array<std::uint64_t,7> ticket{a_.card,address,1,++work_.generation,0,device_.device,
+                                                 device_.program+job};
         const auto h = make_tensor(NODUS_DTYPE_U64,ticket.data(),ticket.size(),sizeof(std::uint64_t));
         if (!h) throw std::runtime_error("Cannot make a Phong work order");
         outbox_.push_back(h);
@@ -363,6 +394,9 @@ private:
         if (std::memcmp(&state,&panel_,sizeof(state))) {
             state.revision = panel_.revision+1;
             if (port.publish(port.host,2,&state,sizeof(state))) panel_ = state;
+            if (const auto signal = make_tensor(NODUS_DTYPE_U8,&panel_,sizeof(panel_),1);
+                signal && !port.publish(port.host,3,&signal,sizeof(signal)))
+                nodus_tensor_destroy(signal);
         }
     }
 
@@ -374,6 +408,7 @@ private:
     PhongWorkState work_{};
     std::array<std::vector<double>,3> views_;
     std::deque<std::uint64_t> outbox_;
+    std::array<std::vector<std::uint8_t>,phong_state_inputs> states_;
     std::uint64_t held_image_{}, slime_frame_{}, slime_seen_{}, slime_ordered_{};
     bool image_next_{};
     // panel
