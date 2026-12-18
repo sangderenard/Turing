@@ -187,6 +187,7 @@ public:
     static constexpr std::uint64_t phong_screens = 1080;
     // The draw's state inputs: record k (machines::PhongStateInput) at phong_state + k.
     static constexpr std::uint64_t phong_state = 1100;
+    static constexpr std::uint64_t phong_objects = 2000;
     static constexpr int projector_screen = 0, lab_tv_screen = 1;
     // A screen input as the resolve chip last stored it; empty before the render job exists.
     VideoFrame phong_screen(int screen) const;
@@ -273,7 +274,6 @@ public:
     bool take_cloud_texture();
     const studio::machines::CloudTexture* cloud_texture() const { return cloud_texture_.get(); }
     bool has_heavens() const { return heavens_.table>=0; }
-    void set_heavens_epoch(double days_since_j2000);
     void set_weather_vane(const studio::machines::VaneSettings& vane);
     const studio::machines::EnergyReading* energy_reading() const { return energy_reading_ ? &*energy_reading_ : nullptr; }
     void observe_office_timing(NodusHeadlessGraph* graph);
@@ -498,7 +498,9 @@ public:
     bool player_on_machines() const { return player_wired; }
     // The two things only the window's main thread can read: mouse motion and whether the game holds the cursor.
     // The system-call bridge's SDL dump onto the house's boundary port; false while the port is full.
-    bool sdl_dump(const signals::SdlDump& dump);
+    // The top canvas of the house's tree: where the shell looks for the contract's canvas ports
+    // (nodus_shell_contract.h).
+    NodusHeadlessGraph* tree() const;
     std::optional<double> phong_position(std::string_view action) const;
     bool has_hdr() const;
     HdrOutput run_hdr(const std::vector<float>& samples, int width, int height, double ev,

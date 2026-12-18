@@ -4,6 +4,9 @@
 // ahead of each work order, and learns that an order is drawn from the library's settled pin.
 #include "tool_api.h"
 #include <array>
+#include <string>
+#include <utility>
+#include <vector>
 #include <cstdint>
 
 namespace studio::machines {
@@ -22,6 +25,10 @@ struct PhongAddresses {
     std::uint64_t state{};
     // The house's objects: object class k's object, as the object store's changes keep it, lives at objects + k.
     std::uint64_t objects{};
+    // The graphics workers the render job is installed on (worker number, the adapter name the library reports) and
+    // the job's first program. The shell reports the adapter it opened (shell.gpu); the board picks the worker.
+    std::vector<std::pair<std::uint64_t,std::string>> devices;
+    std::uint64_t program{};
 };
 // The draw's state inputs, one wire each into the resolve chip (pins phong_state_pin + k). Each signal is a U8 tensor
 // holding the record; the library keeps the newest.
@@ -66,7 +73,7 @@ inline bool phong_retains(const PhongRouting& r, std::uint32_t feed, std::uint64
 enum PhongJob : std::uint64_t { phong_job_frame, phong_job_slime, phong_job_image, phong_jobs };
 // The graphics worker the render jobs run on: device + 1, the first job's program (job k is program + k), and the view
 // input's length.
-struct PhongDevice { std::uint64_t device{}, program{}, view_values{}; };
+struct PhongDevice { std::uint64_t device{}, program{}; };
 // The library's settled record {card, base, work id, status}.
 using PhongSettled = std::array<std::uint64_t,4>;
 

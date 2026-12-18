@@ -14,17 +14,12 @@ using MouseHand = std::array<double,3>;
 using KeySet = std::array<uint64_t,8>;
 // One gamepad: present, left x, left y, right x, right y, left trigger, right trigger, buttons held (one bit each).
 using PadState = std::array<double,8>;
-// The SDL dump: what the system-call bridge puts on the house's boundary port once a frame, the devices as SDL
-// reports them. The SDL Input node takes it apart onto its wires; no machine reads SDL.
-struct SdlDump {
-    KeySet keys{};
-    MouseHand mouse{};
-    std::array<PadState,2> pads{};
-};
+// The input devices reach the house as the shell's input record (nodus_shell_contract.h, port shell.input); the
+// SDL Input node takes it apart onto these wires. No machine reads SDL.
 inline bool key_held(const KeySet& keys, int code) {
     return code>=0 && code<512 && ((keys[std::size_t(code>>6)]>>(code&63))&1u);
 }
-// SDL's scancode and gamepad numbering as the dump carries it (the bridge checks these against SDL).
+// The scancode and gamepad numbering the shell's input record carries (USB HID scancodes, SDL's pad order).
 inline constexpr int key_a=4, key_c=6, key_d=7, key_s=22, key_w=26, key_space=44,
                      key_lctrl=224, key_lshift=225, key_rctrl=228, key_rshift=229;
 inline constexpr int pad_left_x=1, pad_left_y=2, pad_right_x=3, pad_right_y=4;   // index in PadState

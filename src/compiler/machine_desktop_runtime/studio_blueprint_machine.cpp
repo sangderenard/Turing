@@ -214,7 +214,7 @@ namespace {
 constexpr char video_matrix_tool[] = "nodus.studio.video.matrix";
 constexpr char dt_matrix_tool[] = "nodus.studio.video.dt_matrix";
 constexpr const char* video_inputs[]{"player_video","studio_video","map_video","slime_video"};
-constexpr const char* video_outputs[]{"shell_video","projector_video","tv_video"};
+constexpr const char* video_outputs[]{"window_video","projector_video","tv_video"};
 constexpr const char* video_routes[]{"shell_source","projector_source","tv_source"};
 constexpr const char* video_controls[]{"shell_selector","projector_selector","tv_selector"};
 constexpr NodusHeadlessFifoConfig video_fifo{sizeof(VideoFrame),2,0,-1,2,0,0};

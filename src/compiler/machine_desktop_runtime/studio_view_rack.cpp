@@ -1,3 +1,4 @@
+#include "nodus_shell_contract.h"
 #include "studio_view_rack.h"
 #include "studio_map_machine.h"
 #include "studio_direct_wire.h"
@@ -515,7 +516,7 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
         rows[i] = nodus_headless_bind_plugin_tool(endpoints[i].canvas, tables[i], machines::camera_rack_tools[i]);
         if (rows[i] < 0) throw std::runtime_error("Cannot bind view rack firmware");
         c.board_canvas[i] = endpoints[i].canvas;
-        board_port(endpoints[i].canvas,fault_ports[i],false,tables[i],rows[i],i == 0 ? 2 : i == 1 ? 5 : i == 2 ? 18 : 16,
+        board_port(endpoints[i].canvas,fault_ports[i],false,tables[i],rows[i],i == 0 ? 2 : i == 1 ? 5 : i == 2 ? 19 : 16,
                    tensor_fifo(2));
     }
     c.camera_table = tables[2];
@@ -599,9 +600,10 @@ void ViewRack::boot(NodusHeadlessGraph* root, NodusHeadlessGraph* house, Bluepri
     if (c.has_chip && !nodus_headless_set_module_exec_mode(filter.canvas,tables[3],3))
         throw std::runtime_error("Cannot set the placed Geometry Filter table to Free");
     {
-        const auto link = nodus_headless_declare_canvas_port(camera.canvas,"camera_display",1,1);
+        // The window the camera serves: the shell contract's display info (nodus_shell_contract.h).
+        const auto link = nodus_headless_declare_canvas_port(camera.canvas,nodus_shell_display_info,1,1);
         const GP_CanvasEdgeDesc edge{nodus_headless_canvas_root_module(camera.canvas),link,tables[2],contact(rows[2],10)};
-        const NodusHeadlessFifoConfig fifo{int32_t(sizeof(machines::CameraDisplay)),1,1,-1,2,0,0};
+        const NodusHeadlessFifoConfig fifo{int32_t(sizeof(NodusShellDisplayInfo)),1,1,-1,2,0,0};
         const auto display = link < 0 ? -1 : nodus_headless_add_edge(camera.canvas,&edge,0);
         if (display < 0 || !nodus_headless_configure_edge_fifo(camera.canvas,display,&fifo) ||
             !nodus_headless_set_edge_on_change(camera.canvas,display,1))
@@ -911,10 +913,12 @@ std::optional<double> ViewRack::camera_position(std::string_view action) const {
     return double(c.detents[index])/(stops-1);
 }
 
-bool ViewRack::publish_display(int width, int height, double exposure) {
-    const machines::CameraDisplay display{double(width),double(height),exposure};
-    return circuit_->camera &&
-        nodus_headless_canvas_port_publish(circuit_->camera,"camera_display",&display,sizeof(display));
+void ViewRack::wire_frame_orders(NodusHeadlessGraph* canvas, int table, int contact_index) {
+    const auto& c = *circuit_;
+    if (!c.camera || c.camera_row < 0 || !canvas || table < 0 || contact_index < 0) return;
+    // The camera's frame orders (pin 18) to the render timing card, or straight to the Phong board's frame pin.
+    direct_wire(c.camera,c.camera_table,contact(c.camera_row,18),canvas,table,contact_index,
+                {int32_t(sizeof(machines::FrameOrder)),4,0,-1,2,0,0},"camera frame orders");
 }
 
 void ViewRack::attach_lens(double fov, std::size_t lamps) {

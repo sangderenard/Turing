@@ -60,6 +60,7 @@
 #include <stdexcept>
 #include <thread>
 #include "table_object.h"
+#include "nodus_shell_contract.h"
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -277,7 +278,6 @@ using signals::merge_control;
 using signals::player_sprint, signals::player_jump, signals::player_crouch, signals::player_bend;
 using machines::sdl_input_tool, machines::sdl_transmitter_tool, machines::joystick_reader_tool, machines::game_controller_tool, machines::joystick_schema;
 // The house's one boundary port for devices: the system-call bridge puts the SDL dump here.
-constexpr char sdl_dump_port[]="sdl_dump";
 
 static_assert(sizeof(AiMotion)==6*sizeof(int64_t));
 
@@ -312,8 +312,13 @@ struct PhongCircuit {
     int table{-1}, scene_row{-1}, work_row{-1}, panel_row{-1};
     std::array<bool,4> installed{};
     std::array<GP_CanvasEdgeDesc,2> image_in{};
-    GP_CanvasEdgeDesc frame_in{};
-    std::uint64_t requested{};   // the newest request sequence this shell put on the frame port
+    // Where frame orders enter: the render timing card when one is fitted, else the resolve chip's frame pin. The
+    // Player Camera's frame orders are wired here (ViewRack::wire_frame_orders).
+    struct { NodusHeadlessGraph* canvas{}; int table{-1}, contact{-1}; } frame_target;
+    // A still capture's order (a game order, kept until the HDR capture is the HDR machine's own): straight onto the
+    // resolve chip's frame pin.
+    GP_CanvasEdgeDesc capture_in{};
+    std::uint64_t requested{};   // the newest capture order put on the capture port
     studio::machines::PhongWorkState work{};
     studio::machines::PhongPanelState panel{};
     studio::machines::PhongRouting routing_sent{};
@@ -923,8 +928,6 @@ private:
     bool light_connected{};
     std::optional<GP_CanvasEdgeDesc> phong_fiber;
     std::vector<std::size_t> phong_devices;
-    std::optional<std::size_t> phong_device;
-    void bind_phong_device(std::string_view adapter);
 };
 
 void ComputeRack::record(const std::string& key, std::istream& row) {
@@ -1026,30 +1029,13 @@ int ComputeRack::phong_cable() const {
     return -1;
 }
 
-void ComputeRack::bind_phong_device(std::string_view adapter) {
-    if (phong_device) return;
-    auto& library = session->library();
-    const auto matches = [&](std::size_t slot) {
-        const auto name = library.device_name(slot);
-        return !name.empty() && (adapter == name || adapter.starts_with(name+"/"));
-    };
-    const auto device = std::find_if(phong_devices.begin(),phong_devices.end(),matches);
-    if (device == phong_devices.end() || *device >= 3 || std::any_of(device+1,phong_devices.end(),matches))
-        throw std::runtime_error("The Phong graphics adapter does not match a unique placed GPU worker");
-    // The board opens its card and sends its inputs itself once it knows the worker.
-    const studio::machines::PhongDevice worker{*device+1,phong_program,phong_view_values};
-    if (!phong_board->publish("phong_device",&worker,sizeof(worker)))
-        throw std::runtime_error("Cannot tell the Phong board its graphics worker");
-    phong_device = *device;
-}
-
 bool ComputeRack::submit_phong(std::string_view adapter, const std::array<double,4>& frame,
                                std::mutex&, const std::atomic<uint64_t>& finished, bool wait) {
+    (void)adapter;
     if (phong_cable() < 0) throw std::runtime_error("The Phong worker cable is disconnected");
-    bind_phong_device(adapter);
     auto& board = *phong_board;
-    // A request on the board's frame port; the board orders the render on its own tick.
-    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(canvas),&board.frame_in);
+    // A capture's order on the board's capture port; the board orders the render on its own tick.
+    const auto edge = gp_canvas_find_edge(nodus_headless_canvas_context(canvas),&board.capture_in);
     const auto sequence = board.requested+1;
     const PhongRequest request{frame[0],frame[1],frame[2],frame[3],static_cast<double>(sequence)};
     NodusHeadlessPublishResult publication{};
@@ -1073,9 +1059,8 @@ bool ComputeRack::queue_image(std::uint64_t image, bool ethernet) {
 
 void ComputeRack::service_images(std::string_view adapter, std::mutex&,
                                  const std::atomic<std::uint64_t>& finished) {
-    // Images are ordered by the board itself; this only seats the worker it orders on.
-    if (!phong_board->panel.powered || phong_cable() < 0) return;
-    bind_phong_device(adapter);
+    // Images are ordered by the board itself, on the worker it picked from the shell's adapter report.
+    (void)adapter;
 }
 
 void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& folder, BlueprintMachine::Endpoint& endpoint) {
@@ -1376,9 +1361,12 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             phong.table = table;
             if (table < 0 || !nodus_headless_set_module_class(canvas,table,phong_schema))
                 throw std::runtime_error("Cannot mount Phong stack table");
-            const studio::machines::PhongAddresses addresses{MapMachine::phong_card,MapMachine::phong_frame,
+            studio::machines::PhongAddresses addresses{MapMachine::phong_card,MapMachine::phong_frame,
                 MapMachine::phong_image,MapMachine::phong_slime,MapMachine::phong_view,MapMachine::phong_screens,512ull<<20,
-                MapMachine::phong_state};
+                MapMachine::phong_state,MapMachine::phong_objects};
+            for (const auto device : phong_devices)
+                addresses.devices.emplace_back(device+1,session->library().device_name(device));
+            addresses.program = phong_program;
             const auto glyphs = phong_glyphs;
             int rows[4];
             for (int i = 0; i < 4; ++i) {
@@ -1406,7 +1394,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                     if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
                         throw std::runtime_error(std::string("Cannot wire the Phong board's ")+name);
                 };
-                port("phong_device",true,rows[2],8,sizeof(studio::machines::PhongDevice),2,false);
+                // The shell's graphics adapter report (nodus_shell_contract.h) picks the board's worker.
+                port(nodus_shell_gpu,true,rows[2],8,sizeof(NodusShellGpu),2,false);
                 port("phong_work_state",false,rows[2],10,sizeof(studio::machines::PhongWorkState),1,true);
                 port("phong_profile",true,rows[3],0,sizeof(studio::machines::PhongProfile),8,false);
                 port("phong_controls",true,rows[3],1,sizeof(studio::machines::PhongControl),16,false);
@@ -1444,17 +1433,16 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
                     throw std::runtime_error("Cannot wire the Phong image input");
             }
             {
-                const auto contact = nodus_headless_declare_canvas_port(canvas,"phong_frame",1,1);
-                if (contact < 0) throw std::runtime_error("Cannot wire the Phong frame request input");
-                phong.frame_in = {nodus_headless_canvas_root_module(canvas),contact,table,board_port(rows[2],3)};
-                // With a fitted render timing card the requests reach this port through the card, wired once its
-                // law is loaded (MapMachine::boot_render_timing).
-                if (!frame_timing) {
-                    const auto edge = nodus_headless_add_edge(canvas,&phong.frame_in,0);
-                    const NodusHeadlessFifoConfig config{sizeof(PhongRequest),4,0,-1,2,0,0};
-                    if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
-                        throw std::runtime_error("Cannot wire the Phong frame request input");
-                }
+                const auto contact = nodus_headless_declare_canvas_port(canvas,"phong_capture",1,1);
+                if (contact < 0) throw std::runtime_error("Cannot wire the Phong capture input");
+                phong.capture_in = {nodus_headless_canvas_root_module(canvas),contact,table,board_port(rows[2],3)};
+                const auto edge = nodus_headless_add_edge(canvas,&phong.capture_in,0);
+                const NodusHeadlessFifoConfig config{sizeof(PhongRequest),4,0,-1,2,0,0};
+                if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas,edge,&config))
+                    throw std::runtime_error("Cannot wire the Phong capture input");
+                // Frame orders come from the Player Camera; a fitted render timing card takes them first
+                // (MapMachine::boot_render_timing moves the target onto the card).
+                phong.frame_target = {canvas,table,board_port(rows[2],3)};
             }
             contacts.emplace(board,std::pair{table,0});
             continue;
@@ -2143,10 +2131,8 @@ void MapMachine::boot_render_timing(const std::filesystem::path& folder) {
     timing.registered=true;
     const auto row=nodus_headless_bind_plugin_tool(canvas,card,RenderTiming::row_id);
     if (row<0) throw std::runtime_error("Cannot mount the render timing card");
-    const GP_CanvasEdgeDesc requests{phong->frame_in.a_module,phong->frame_in.a_contact_idx,card,board_port(row)};
-    slime_wire(canvas,requests,sizeof(PhongRequest),false,4);
     slime_wire(canvas,{card,board_port(row,1),phong->table,board_port(phong->work_row,3)},sizeof(PhongRequest),false,4);
-    phong->frame_in=requests;
+    phong->frame_target={canvas,card,board_port(row)};
 }
 
 void MapMachine::boot_slime(NodusHeadlessGraph* house,const BlueprintMachine::Endpoint& compute_rack,
@@ -6301,11 +6287,11 @@ void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::
     };
     const auto boundary=nodus_headless_canvas_root_module(house);
     const auto vane=nodus_headless_declare_canvas_port(house,"weather_vane",1,1);
-    const auto epoch=nodus_headless_declare_canvas_port(house,"heavens_epoch",1,1);
+    const auto epoch=nodus_headless_declare_canvas_port(house,nodus_shell_clock,1,1);
     const auto sky=nodus_headless_declare_canvas_port(house,"heavens_state",0,1);
     if (boundary<0 || vane<0 || epoch<0 || sky<0) throw std::runtime_error("Cannot expose the heavens' ports");
     wire({boundary,vane,h.table,board_port(0,1)},sizeof(studio::machines::VaneSettings),2,true,"vane");
-    wire({boundary,epoch,h.table,board_port(0,2)},sizeof(double),2,true,"epoch");
+    wire({boundary,epoch,h.table,board_port(0,2)},sizeof(NodusShellClock),2,true,"shell clock");
     if (h.sky_file.empty()) wire({h.table,board_port(0,3),boundary,sky},sizeof(studio::machines::SkyState),2,true,"sky");
     else {
         // The atmosphere board sits between the ephemeris and the sky port: it gives the light its colour after
@@ -6458,10 +6444,6 @@ void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::
             }
         }
     }
-    // Game second 0 is the real moment the house boots (a system call): days since J2000.0, 2000-01-01 12:00 UT.
-    const double unix_seconds=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-    const double days=(unix_seconds-946728000.)/86400.;
-    nodus_headless_canvas_port_publish(house,"heavens_epoch",&days,sizeof(days));
 }
 
 void MapMachine::boot_irrigation(NodusHeadlessGraph* house) {
@@ -6743,9 +6725,14 @@ std::unique_ptr<studio::machines::IrrigationModel> MapMachine::take_irrigation()
     return newest;
 }
 
-void MapMachine::set_heavens_epoch(double days_since_j2000) {
-    if (heavens_.table<0 || !house_canvas) return;
-    nodus_headless_canvas_port_publish(house_canvas,"heavens_epoch",&days_since_j2000,sizeof(days_since_j2000));
+NodusHeadlessGraph* MapMachine::tree() const {
+    auto* top=canvas ? canvas : house_canvas;
+    while (top) {
+        auto* up=nodus_headless_canvas_parent(top,nullptr,nullptr);
+        if (!up) break;
+        top=up;
+    }
+    return top;
 }
 
 void MapMachine::set_weather_vane(const studio::machines::VaneSettings& vane) {
@@ -7646,6 +7633,8 @@ void MapMachine::boot(const std::filesystem::path& folder) {
             view_rack->boot(root.get(), house, producer, walk_endpoint, camera, filter, folder, camera_board, filter_board,
                             compute_endpoint, phong ? phong->table : -1, phong ? phong->scene_row : -1,
                             phong ? phong->work_row : -1, view_fibers);
+            if (phong) view_rack->wire_frame_orders(phong->frame_target.canvas,phong->frame_target.table,
+                                                    phong->frame_target.contact);
             if (room_timing_) {
                 std::vector<std::string> names;
                 for (const auto& room:places) names.push_back(room.name);
@@ -8631,7 +8620,7 @@ void MapMachine::wire_player_controls(int walk_table,int walk_row) {
     const auto sdl_table=add_table(canvas,antenna_board.empty() ? std::string("SDL Input") : antenna_board+"/receiver");
     const auto sdl_row=sdl_table<0?-1:nodus_headless_bind_plugin_tool(canvas,sdl_table,sdl_input_tool);
     if (sdl_row<0) throw std::runtime_error("Cannot mount the SDL Input node");
-    wire_control_input(canvas,sdl_table,sdl_row,0,sdl_dump_port,sizeof(signals::SdlDump));
+    wire_control_input(canvas,sdl_table,sdl_row,0,nodus_shell_input,sizeof(NodusShellInput));
     resident_wire(canvas,{sdl_table,board_port(sdl_row,1),io_table,board_port(controller_row,0)},
                   sizeof(signals::KeySet));
     resident_wire(canvas,{sdl_table,board_port(sdl_row,2),io_table,board_port(controller_row,1)},
@@ -8677,11 +8666,12 @@ void MapMachine::wire_antenna_transmitter() {
             board_port(video_mixer_.row,video_matrix_->output_contact(VideoMatrix::shell_sink)),
             canvas,table,board_port(row,0),"antenna_video",&video,error,sizeof(error))<0)
         throw std::runtime_error(std::string("Cannot wire the mixer to the Antenna transmitter: ")+error);
-    const auto sdl_out=nodus_headless_declare_canvas_port(canvas,"sdl_video",GP_CANVAS_PORT_OUT,1);
-    if (sdl_out<0) throw std::runtime_error("Cannot expose the Antenna's SDL video port");
+    // The transmitter's output is the shell contract's display port: the only video the window shows.
+    const auto sdl_out=nodus_headless_declare_canvas_port(canvas,nodus_shell_display,GP_CANVAS_PORT_OUT,1);
+    if (sdl_out<0) throw std::runtime_error("Cannot expose the Antenna's display port");
+    static_assert(sizeof(NodusShellFrame)==sizeof(VideoFrame));
     slime_wire(canvas,{table,board_port(row,1),nodus_headless_canvas_root_module(canvas),sdl_out},
                sizeof(VideoFrame),true,2);
-    video_matrix_->route_window(canvas,"sdl_video");
 }
 
 // The player's commands Walk / Collide applied (or routed to the Resident), off its player wire; the gate it walks
@@ -8729,9 +8719,6 @@ void MapMachine::receive_player() {
     }
 }
 
-bool MapMachine::sdl_dump(const signals::SdlDump& dump) {
-    return player_wired && nodus_headless_canvas_port_publish(canvas,sdl_dump_port,&dump,sizeof(dump));
-}
 
 bool MapMachine::joystick_control(std::string_view action,int steps) {
     if (action!="pad_select" || !joystick_select) return false;

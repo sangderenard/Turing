@@ -8,7 +8,7 @@
 namespace studio::machines {
 namespace {
 constexpr const char* inputs[]{"player_video","studio_video","map_video","slime_video"};
-constexpr const char* outputs[]{"shell_video","projector_video","tv_video"};
+constexpr const char* outputs[]{"window_video","projector_video","tv_video"};
 constexpr const char* selectors[]{"shell_selector","projector_selector","tv_selector"};
 
 class VideoSwitch final : public ITool {

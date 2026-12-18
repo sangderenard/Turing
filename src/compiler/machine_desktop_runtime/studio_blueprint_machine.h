@@ -95,13 +95,8 @@ public:
     bool seat_tv_dvi(bool seated);
     bool select(int sink,int steps);
     std::string_view source_label(int sink) const;
-    // The window's video leaves the house on this canvas port, a FIFO the window drains itself; the matrix never
-    // collects the window's frames.
-    // Where the window drains its video: the mixer's own shell_video port, or, once the Antenna Driver carries the
-    // window wire, the transmitter's sdl_video port.
-    const char* shell_port() const { return window_port_; }
-    NodusHeadlessGraph* shell_canvas() const { return window_canvas_ ? window_canvas_ : canvas_; }
-    void route_window(NodusHeadlessGraph* canvas,const char* port) { window_canvas_ = canvas; window_port_ = port; }
+    // The window's video leaves the house on the shell contract's display port (nodus_shell_contract.h), declared
+    // by the Antenna Driver's transmitter; the matrix's window output feeds the transmitter, never the window.
     bool retains(VideoFrame frame) const;
     // The routing the Phong draw reads, sent to the Phong board when it changes.
     studio::machines::PhongRouting routing() const;
@@ -110,8 +105,6 @@ private:
     void cable(studio::machines::VideoCableOrder order);
     NodusHeadlessGraph* canvas_{};
     NodusHeadlessGraph* projector_{};
-    NodusHeadlessGraph* window_canvas_{};
-    const char* window_port_{"shell_video"};
     int tv_output_contact_{-1};
     NodusHeadlessGraph* map_console_{};
     NodusHeadlessGraph* map_link_{};

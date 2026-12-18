@@ -1,4 +1,5 @@
 // The Phong board's chips. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
+#include "nodus_shell_contract.h"
 #include "phong_board.h"
 #include "object_store.h"
 #include "phong_view_packet.h"
@@ -90,7 +91,7 @@ public:
             case 5: return {ToolPortKind::Argument,0.f,.6f,"linear",8};
             case 6: return {ToolPortKind::Argument,0.f,.15f,"projector",sizeof(PhongScreen)};
             case 7: return {ToolPortKind::Argument,0.f,.3f,"lab tv",sizeof(PhongScreen)};
-            case 8: return {ToolPortKind::Argument,0.f,.95f,"device",sizeof(PhongDevice)};
+            case 8: return {ToolPortKind::Argument,0.f,.95f,"shell gpu",sizeof(NodusShellGpu)};
             case 9: return {ToolPortKind::Argument,0.f,.85f,"settled",sizeof(PhongSettled)};
             case 10: return {ToolPortKind::Return,1.f,.85f,"work state",sizeof(PhongWorkState)};
             case phong_objects_pin: return {ToolPortKind::Argument,0.f,.97f,"objects",8};
@@ -180,7 +181,7 @@ private:
         outbox_.push_back(h);
     }
     void write_view(std::size_t feed, const std::vector<double>& packet) {
-        std::vector<double> slot(device_.view_values+1,0.);
+        std::vector<double> slot(packet.size()+1,0.);
         slot[0] = double(packet.size());
         std::copy(packet.begin(),packet.end(),slot.begin()+1);
         send(8,a_.view+feed,slot.data(),slot.size()*sizeof(double));
@@ -192,8 +193,17 @@ private:
         const auto before = work_;
         std::size_t bytes{};
         // The worker the render job runs on: the card opens and every input takes its place.
-        for (PhongDevice device{}; port.consume(port.host,8,&device,sizeof(device),&bytes);) {
-            if (bytes != sizeof(device) || !device.device || device_.device) continue;
+        // The adapter the shell opened (nodus_shell_contract.h): the worker whose library device is that adapter.
+        for (NodusShellGpu gpu{}; port.consume(port.host,8,&gpu,sizeof(gpu),&bytes);) {
+            if (bytes != sizeof(gpu) || device_.device) continue;
+            gpu.adapter[sizeof(gpu.adapter)-1] = 0;
+            const std::string adapter = gpu.adapter;
+            std::uint64_t found{}, matches{};
+            for (const auto& [worker,name] : a_.devices)
+                if (!name.empty() && (adapter == name || adapter.starts_with(name+"/"))) { found = worker; ++matches; }
+            if (matches != 1 || found > 3)
+                throw std::runtime_error("The graphics adapter " + adapter + " does not match a unique placed GPU worker");
+            const PhongDevice device{found,a_.program};
             device_ = device;
             send(1,0,nullptr,0,a_.budget);
             const std::uint64_t image{};
@@ -271,8 +281,6 @@ private:
             auto packet = take_f64(handle);
             if (!phong_view_valid(packet)) throw std::runtime_error("Phong resolve chip rejected a view");
             const auto feed = std::size_t(packet[phong_view_feed]+1.);
-            if (device_.device && packet.size() > device_.view_values)
-                throw std::runtime_error("A view exceeds the Phong render job's input");
             views_[feed] = std::move(packet);
             if (device_.device) write_view(feed,views_[feed]);
         }

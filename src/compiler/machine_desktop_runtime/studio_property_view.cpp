@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <thread>
+#include "nodus_shell_contract.h"
 #include <utility>
 #include <variant>
 
@@ -2393,6 +2394,21 @@ void Renderer::draw_materials(const ViewRack::Plan* plan, GLsizei glass_count) {
     glDisable(GL_BLEND);
 }
 
+// The shell contract's canvas ports (nodus_shell_contract.h), found by name in the house's tree. A port nobody
+// declared is a service nobody takes; a miss is looked for again at most once a second.
+NodusHeadlessGraph* shell_port(const MapMachine* map, const char* name) {
+    struct Found { NodusHeadlessGraph* tree{}; NodusHeadlessGraph* canvas{}; std::uint64_t looked{}; };
+    static std::map<std::string,Found,std::less<>> ports;
+    auto* tree = map ? map->tree() : nullptr;
+    if (!tree) return nullptr;
+    auto& found = ports[name];
+    const auto now = SDL_GetTicksNS();
+    if (found.tree != tree || (!found.canvas && now-found.looked > 1'000'000'000)) {
+        found = {tree,nodus::shell::find_port(tree,name),now};
+    }
+    return found.canvas;
+}
+
 std::string gpu_name() {
     // Through SDL's loader, like every other GL call here: the libGL symbol can belong to a different
     // dispatch (GLX) than the context SDL made (EGL), and then reads null.
@@ -3402,8 +3418,9 @@ struct PhongWorkerGraphics {
         const Gl gl;
         matrix.receive();
         std::size_t size{};
-        for (VideoFrame frame{}; nodus_headless_canvas_port_consume(matrix.shell_canvas(),matrix.shell_port(),
-                                                                    &frame,sizeof(frame),&size);) {
+        auto* display = shell_port(scene ? scene->map_machine.get() : nullptr,nodus_shell_display);
+        for (VideoFrame frame{}; display && nodus_headless_canvas_port_consume(display,nodus_shell_display,
+                                                                               &frame,sizeof(frame),&size);) {
             if (size != sizeof(frame)) throw std::runtime_error("Invalid window video frame");
             window_frame = frame;
             window_sequence.store(frame.sequence,std::memory_order_release);
@@ -3464,16 +3481,6 @@ struct PhongWorkerGraphics {
         return true;
     }
 
-    // Publish a live order without waiting; false while the last one is unfinished.
-    bool submit_live(const std::array<double,4>& frame) {
-        failure = {};
-        // The Player Camera serves this display: it builds its views from it on the house's next tick.
-        if (auto* views = scene->map_machine->views())
-            views->publish_display(int(frame[0]),int(frame[1]),frame[3]);
-        const bool published = scene->map_machine->submit_phong(adapter,frame,access,finished,false);
-        if (failure) std::rethrow_exception(failure);
-        return published;
-    }
 
     // Copy the frame just presented on the window's back buffer.
     void hold(int width,int height) {
@@ -11071,8 +11078,7 @@ WalkFrame present_walk_frame(Window& window, Scene& scene, PhongWorkerGraphics& 
                 if (worker.present_video(worker.window_frame,width,height,scene.map_machine.get())) return presented();
                 if (const auto held = hold_last()) return *held;
             } else {
-                // The order rides the house's next tick; show the newest finished frame meanwhile.
-                worker.submit_live({double(width),double(height),changed ? 1. : 0.,exposure});
+                // The Player Camera orders frames itself; show the newest finished frame.
                 if (worker.present_latest(width,height)) return presented();
                 if (const auto held = hold_last()) return *held;
                 local_renderer().draw(width,height,changed,exposure);
@@ -11779,7 +11785,7 @@ void verify_route_trace(Scene& scene,const std::filesystem::path& receipt) {
         RouteTrace trace(root,player,0,true);
         if (groups()<=original_groups) throw std::runtime_error("No live meta observers on the trace");
         const auto shell=std::ranges::find_if(trace.hops(),[&](const auto& hop) {
-            return hop.graph==mixer && hop.to.ends_with(" : shell_video") && hop.direction==1 && hop.via_tool;
+            return hop.graph==mixer && hop.to.ends_with(" : window_video") && hop.direction==1 && hop.via_tool;
         });
         if (trace.hops().size()<4 || shell==trace.hops().end())
             throw std::runtime_error("Video buffer trace did not reach the mixer and its shell output");
@@ -11791,8 +11797,9 @@ void verify_route_trace(Scene& scene,const std::filesystem::path& receipt) {
             for (int tick=0;tick<12;++tick) {
                 map.idle(1./120.);
                 std::size_t size{};
-                for (VideoFrame frame{}; nodus_headless_canvas_port_consume(video->shell_canvas(),
-                        video->shell_port(),&frame,sizeof(frame),&size);)
+                auto* display=shell_port(&map,nodus_shell_display);
+                for (VideoFrame frame{}; display && nodus_headless_canvas_port_consume(display,
+                        nodus_shell_display,&frame,sizeof(frame),&size);)
                     if (size==sizeof(frame) && frame.sequence==sequence) displayed=true;
             }
             if (!trace.sample()) throw std::runtime_error("The video trace lost an edge during verification");
@@ -14505,6 +14512,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (!used) scene.use();
     };
     double exposure = 0, pending = 0;
+    bool gpu_reported = false;
     Uint64 last = SDL_GetTicksNS();
     while (running) try {
         if (!scene.safety_mode() && scene.using_walk_recovery()) scene.retry_machine_walk();
@@ -14984,25 +14992,53 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         if (pending > 0.) {
             // The Game I/O reads the keyboard and the Joystick Reader the pads in this frame's house tick.
             if (machines_move()) {
-                // The system-call bridge: one SDL dump a frame onto the house's boundary port, the devices as SDL
-                // reports them. The house's SDL Input node takes it apart; no machine reads SDL.
-                signals::SdlDump dump{};
+                // The system-call bridge (nodus_shell_contract.h): the devices as SDL reports them on shell.input,
+                // the wall clock on shell.clock, the window on shell.display_info, once a frame; the adapter on
+                // shell.gpu until a machine takes it. The shell knows these ports by name only.
+                const auto* map = scene.map_machine.get();
+                NodusShellInput input{};
                 int key_count=0;
                 const bool* held=SDL_GetKeyboardState(&key_count);
                 for (int code=0;held && code<std::min(key_count,512);++code)
-                    if (held[code]) dump.keys[std::size_t(code>>6)]|=uint64_t(1)<<(code&63);
-                dump.mouse={hand_dx,hand_dy,captured?1.:0.};
-                for (std::size_t i=0;i<pads.size();++i) if (auto* pad=pads[i]) {
-                    auto& state=dump.pads[i];
-                    state[0]=1.;
+                    if (held[code]) input.keys[std::size_t(code>>6)]|=uint64_t(1)<<(code&63);
+                input.mouse_dx=hand_dx;
+                input.mouse_dy=hand_dy;
+                input.mouse_captured=captured?1.:0.;
+                for (std::size_t i=0;i<pads.size() && i<2;++i) if (auto* pad=pads[i]) {
+                    auto& state=input.pads[i];
+                    double axes[6]{};
                     for (int axis_index=0;axis_index<6;++axis_index)
-                        state[std::size_t(1+axis_index)]=SDL_GetGamepadAxis(pad,SDL_GamepadAxis(axis_index))/32768.;
+                        axes[axis_index]=SDL_GetGamepadAxis(pad,SDL_GamepadAxis(axis_index))/32768.;
                     int64_t buttons{};
                     for (int button=0;button<SDL_GAMEPAD_BUTTON_COUNT && button<53;++button)
                         if (SDL_GetGamepadButton(pad,SDL_GamepadButton(button))) buttons|=int64_t(1)<<button;
-                    state[7]=double(buttons);
+                    state={1.,axes[0],axes[1],axes[2],axes[3],axes[4],axes[5],double(buttons)};
                 }
-                if (scene.map_machine->sdl_dump(dump)) hand_dx=hand_dy=0.;
+                if (auto* port=shell_port(map,nodus_shell_input);
+                    port && nodus_headless_canvas_port_publish(port,nodus_shell_input,&input,sizeof(input)))
+                    hand_dx=hand_dy=0.;
+                const NodusShellClock clock{
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count(),
+                    SDL_GetTicksNS()};
+                if (auto* port=shell_port(map,nodus_shell_clock))
+                    nodus_headless_canvas_port_publish(port,nodus_shell_clock,&clock,sizeof(clock));
+                int drawable_w=0, drawable_h=0;
+                SDL_GetWindowSizeInPixels(window.window,&drawable_w,&drawable_h);
+                const auto flags=SDL_GetWindowFlags(window.window);
+                const SDL_DisplayMode* mode=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.window));
+                const NodusShellDisplayInfo display{std::uint32_t(std::max(drawable_w,0)),
+                    std::uint32_t(std::max(drawable_h,0)),(flags & SDL_WINDOW_INPUT_FOCUS) ? 1u : 0u,
+                    (flags & (SDL_WINDOW_HIDDEN|SDL_WINDOW_MINIMIZED)) ? 0u : 1u,
+                    mode ? double(mode->refresh_rate) : 0.};
+                if (auto* port=shell_port(map,nodus_shell_display_info))
+                    nodus_headless_canvas_port_publish(port,nodus_shell_display_info,&display,sizeof(display));
+                if (!gpu_reported) if (auto* port=shell_port(map,nodus_shell_gpu)) {
+                    NodusShellGpu gpu{};
+                    const auto name=gpu_name();
+                    std::snprintf(gpu.adapter,sizeof(gpu.adapter),"%s",name.c_str());
+                    gpu_reported=nodus_headless_canvas_port_publish(port,nodus_shell_gpu,&gpu,sizeof(gpu))!=0;
+                }
             }
             dirty = scene.move_doors(dt) || dirty;
             dirty = scene.step_weather(dt) || dirty;
@@ -15297,19 +15333,7 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         }
         if (edit_tool=="placement" && scene.placement_tool.locked) gimbal.present(scene,width,height);
         const bool swapped = SDL_GL_SwapWindow(window.window);
-        if (swapped && worker.buffered && scene.map_machine && worker.connected(scene) &&
-            scene.map_machine->phong_renderer() == PhongRenderer::library) {
-            try {
-                // One order in flight, never waited on: the house is not stepped to wait for a render, and
-                // the window keeps presenting the newest published feed frame meanwhile.
-                if (worker.submit_live({double(width),double(height),video_dirty ? 1. : 0.,exposure}))
-                    video_dirty = false;
-            } catch (const std::exception& error) {
-                if (render_error != error.what()) std::fprintf(stderr,"Live video order: %s\n",error.what());
-                render_error = error.what();
-                window.restore_context();
-            }
-        }
+        if (swapped) video_dirty = false;
         if (swapped && !scene.safety_mode()) worker.service_images();
         if (swapped) {
             // Step census: how often this shell (or content inside the graph) stepped nodus, per presented frame.

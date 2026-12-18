@@ -44,7 +44,8 @@ public:
     StillCamera still_camera(const ViewPose& walk, double fov, double aspect) const;
     // The window the camera serves, put on the Player Camera's display pin once a frame: the window's size
     // and the player's exposure keys. The camera builds its views from it and the walker wire in its own tick.
-    bool publish_display(int width, int height, double exposure);
+    // The camera's frame orders to where the Phong board takes them (its render timing card's input, or its frame pin).
+    void wire_frame_orders(NodusHeadlessGraph* canvas, int table, int contact);
     // Load-time settings of the camera: the export's field of view, the house's lamp count, and whether the
     // video matrix carries the feeds.
     void attach_lens(double fov, std::size_t lamps);

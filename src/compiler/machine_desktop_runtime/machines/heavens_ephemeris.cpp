@@ -1,4 +1,5 @@
 // The heavens' ephemeris board. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
+#include "nodus_shell_contract.h"
 #include "heavens_ephemeris.h"
 #include "board_timing_card.h"
 
@@ -31,7 +32,7 @@ public:
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .2f, "game clock", std::uint32_t(sizeof(ClockSample))};
         case 1: return {ToolPortKind::Argument, 0.f, .5f, "vane", std::uint32_t(sizeof(VaneSettings))};
-        case 2: return {ToolPortKind::Argument, 0.f, .8f, "epoch", std::uint32_t(sizeof(double))};
+        case 2: return {ToolPortKind::Argument, 0.f, .8f, "shell clock", std::uint32_t(sizeof(NodusShellClock))};
         case 3: return {ToolPortKind::Return, 1.f, .33f, "sky", std::uint32_t(sizeof(SkyState))};
         case 4: return {ToolPortKind::Return, 1.f, .67f, "sunlight", std::uint32_t(sizeof(double))};
         case 5: return {ToolPortKind::Argument, 0.f, .95f, "weather", std::uint32_t(sizeof(SkyWeather))};
@@ -47,8 +48,13 @@ public:
         bool moved = false;
         for (VaneSettings vane{}; ports.consume(ports.host, 1, &vane, sizeof(vane), &used);)
             if (used == sizeof(vane)) { vane_ = vane; moved = true; }
-        for (double epoch{}; ports.consume(ports.host, 2, &epoch, sizeof(epoch), &used);)
-            if (used == sizeof(epoch) && std::isfinite(epoch)) { epoch_ = epoch; moved = true; }
+        // The wall clock (nodus_shell_contract.h): its first reading is the moment game second 0 stands for, in days
+        // since J2000.0 (2000-01-01 12:00 UT). Later readings change nothing: game time runs on the house clock.
+        for (NodusShellClock clock{}; ports.consume(ports.host, 2, &clock, sizeof(clock), &used);)
+            if (used == sizeof(clock) && !epoch_taken_) {
+                epoch_ = (double(clock.unix_ns) * 1e-9 - 946728000.) / 86400.;
+                epoch_taken_ = moved = true;
+            }
         for (SkyWeather weather{}; ports.consume(ports.host, 5, &weather, sizeof(weather), &used);)
             if (used == sizeof(weather)) {
                 weather.cloud_cover = std::clamp(weather.cloud_cover, 0., 1.);
@@ -120,6 +126,7 @@ private:
     std::vector<void*> buffers_;
     VaneSettings vane_{};
     SkyWeather weather_{};
+    bool epoch_taken_{};
     double epoch_{}, seconds_{}, last_{}, sunlight_{-1.}, revision_{}, heading_sent_{std::numeric_limits<double>::quiet_NaN()};
     bool evaluated_{};
 };

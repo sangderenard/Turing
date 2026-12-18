@@ -70,6 +70,8 @@ inline constexpr char importance_batch_fields[] =
     "field batch float64 4\nfield batch_group float64 512\nfield result_pending float64 1\n";
 // The Player Camera's display pin: window width, height, and the player's exposure.
 using CameraDisplay = std::array<double,3>;
+// A frame order to the Phong board: width, height, redraw, exposure, sequence (the board's PhongRequest).
+using FrameOrder = std::array<double,5>;
 
 // The fibers the Player Camera knows by number, for seat orders.
 namespace rack_link {
@@ -125,8 +127,8 @@ ITool* make_rack_desk(std::vector<double> bounds, std::vector<double> layout, st
 // (uint64), 5 fault out.
 ITool* make_rack_pose(std::size_t instances);
 // Player Camera pins: 0 view out, 1 plan in, 2 backup in, 3 Phong view out, 4 head pose in, 5 groups out,
-// 6 shadow views out, 7 shadow masks in, 8 importance in, 9 Phong importance out, 10 display in (CameraDisplay),
-// 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 status out to the Phong board, 18 fault out.
+// 6 shadow views out, 7 shadow masks in, 8 importance in, 9 Phong importance out, 10 display in (NodusShellDisplayInfo),
+// 11 walker in, 12 geometry pose out, 13 orders in, 14 status out, 15 planned view out, 16 replies out, 17 status out to the Phong board, 18 frame order out (FrameOrder), 19 fault out.
 ITool* make_rack_camera(std::shared_ptr<const CameraRackSetup> setup);
 // Geometry Filter pins: 0 bounds in, 1 pose in, 2 view in, 3 plan out, 4 override out, 5 emissive result in,
 // 6 emissive view out, 7 group mask in, 8 shadow views in, 9 shadow masks out, 10 importance out, 11 room proximity in,

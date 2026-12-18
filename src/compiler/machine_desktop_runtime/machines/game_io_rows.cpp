@@ -1,5 +1,6 @@
 // The SDL Input node, the Joystick Reader and the Game I/O controller chip. Machine code: compiled with
 // STUDIO_MACHINE_ROW, so no shell header opens here, and no machine reads SDL. Each reads only its pins and its table.
+#include "nodus_shell_contract.h"
 #include "game_io_rows.h"
 #include "machine_signals.h"
 
@@ -27,7 +28,7 @@ public:
     void render(RenderContext&) override {}
     int32_t row_port_count() const override { return 5; }
     ToolRowPort row_port(int32_t pin) const override {
-        if (pin==0) return {ToolPortKind::Argument,0.f,.5f,"dump",sizeof(signals::SdlDump)};
+        if (pin==0) return {ToolPortKind::Argument,0.f,.5f,"shell input",sizeof(NodusShellInput)};
         if (pin==1) return {ToolPortKind::Return,1.f,.2f,"keyboard",sizeof(signals::KeySet)};
         if (pin==2) return {ToolPortKind::Return,1.f,.4f,"mouse",sizeof(signals::MouseHand)};
         return {ToolPortKind::Return,1.f,pin==3?.6f:.8f,pin==3?"pad 1":"pad 2",sizeof(signals::PadState)};
@@ -37,13 +38,18 @@ public:
         if (!context.row_ports) return;
         const auto& ports=*context.row_ports;
         std::size_t used{};
-        for (signals::SdlDump dump{}; ports.consume(ports.host,0,&dump,sizeof(dump),&used);) {
-            if (used!=sizeof(dump)) throw std::runtime_error("Invalid SDL dump");
-            keys_=dump.keys;
-            pads_=dump.pads;
-            mouse_[0]+=dump.mouse[0];
-            mouse_[1]+=dump.mouse[1];
-            mouse_[2]=dump.mouse[2];
+        // The shell's input record (nodus_shell_contract.h), taken apart onto this node's wires.
+        for (NodusShellInput input{}; ports.consume(ports.host,0,&input,sizeof(input),&used);) {
+            if (used!=sizeof(input)) throw std::runtime_error("Invalid shell input record");
+            std::copy(std::begin(input.keys),std::end(input.keys),keys_.begin());
+            for (std::size_t i=0;i<pads_.size();++i) {
+                const auto& pad=input.pads[i];
+                pads_[i]={pad.present,pad.left_x,pad.left_y,pad.right_x,pad.right_y,pad.left_trigger,pad.right_trigger,
+                          pad.buttons};
+            }
+            mouse_[0]+=input.mouse_dx;
+            mouse_[1]+=input.mouse_dy;
+            mouse_[2]=input.mouse_captured;
             fresh_=true;
         }
         if (!fresh_) return;

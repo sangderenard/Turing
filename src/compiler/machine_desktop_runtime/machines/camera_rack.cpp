@@ -1,5 +1,6 @@
 // The camera rack's boards. Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "camera_rack.h"
+#include "nodus_shell_contract.h"
 #include "phong_view_packet.h"
 
 #include "tool_api.h"
@@ -329,7 +330,7 @@ private:
 
 class Camera final : public Board {
 public:
-    explicit Camera(std::shared_ptr<const CameraRackSetup> setup) : Board(2,19), s_(std::move(setup)) {
+    explicit Camera(std::shared_ptr<const CameraRackSetup> setup) : Board(2,20), s_(std::move(setup)) {
         instances_ = s_->instances;
         seated_.fill(true);
         overrides_.assign(s_->group_defaults.size(),-1);
@@ -355,7 +356,9 @@ private:
     bool is_input(int32_t pin) const override {
         return pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8 || pin == 10 || pin == 11 || pin == 13;
     }
-    int32_t pin_bytes(int32_t pin) const override { return pin == 10 ? int32_t(sizeof(CameraDisplay)) : 8; }
+    int32_t pin_bytes(int32_t pin) const override {
+        return pin == 10 ? int32_t(sizeof(NodusShellDisplayInfo)) : pin == 18 ? int32_t(sizeof(FrameOrder)) : 8;
+    }
 
     bool guidance_connected() const {
         for (const auto link : {rack_link::geometry_bounds,rack_link::geometry_pose,rack_link::camera_view,
@@ -582,11 +585,12 @@ private:
 
     void step(const ToolRowPortAccess& p, const ToolTableObject* object) override {
         for (std::vector<double> o; receive(p,13,o);) order(o);
-        CameraDisplay shown{};
+        // The window the camera serves: the shell's display info (nodus_shell_contract.h).
+        NodusShellDisplayInfo shown{};
         std::size_t used{};
         while (p.consume(p.host,10,&shown,sizeof(shown),&used))
-            if (used == sizeof(shown) && shown[0] > 0 && shown[1] > 0) {
-                display_ = shown;
+            if (used == sizeof(shown) && shown.width > 0 && shown.height > 0) {
+                display_ = {double(shown.width),double(shown.height),0.};
                 display_live_ = true;
             }
         // The walker wire: eye, heading, then every part pose (16 values each).
@@ -613,6 +617,7 @@ private:
                                                                      : std::span<const RackMat>{};
             // Every view due is planned on this turn: the walker's alone, or each video feed the camera has.
             const auto send = [&](int feed, const CameraPlan& made) {
+                frame_due_ = true;
                 auto packet = encode_camera_view(feed,made,rendered_revision_,++phong_sequence_);
                 if (s_->has_phong) phong_views_.push_back(packet);
                 planned_views_.push_back(std::move(packet));
@@ -657,6 +662,12 @@ private:
 
     void collect(const ToolRowPortAccess& ports, const ToolTableObject* object) {
         while (!phong_views_.empty() && publish(ports,3,phong_views_.front())) phong_views_.pop_front();
+        // Every turn that planned a view orders the frame drawing it, sized for the window (pin 18, to the render
+        // timing card and on to the Phong board): the camera, not the window loop, asks for frames.
+        if (frame_due_ && ports.can_publish(ports.host,18,1)) {
+            const FrameOrder order{display_[0],display_[1],1.,0.,double(++frame_sequence_)};
+            if (ports.publish(ports.host,18,order.data(),sizeof(order))) frame_due_ = false;
+        }
         while (!planned_views_.empty() && publish(ports,15,planned_views_.front())) planned_views_.pop_front();
         if (receive(ports,8,importance_phong_) && importance_phong_.back() != phong_emissive_importance)
             throw std::runtime_error("Invalid emissive importance on Camera fiber");
@@ -790,7 +801,8 @@ private:
     bool buffered_{}, guidance_ = true, occlusion_ = true, sampled_on_{}, walk_seated_ = true, clear_override_{};
     std::int64_t detail_ = 1;
     CameraDisplay display_{};
-    bool display_live_{};
+    bool display_live_{}, frame_due_{};
+    std::uint64_t frame_sequence_{};
     std::optional<std::array<Vec,2>> walker_;
     std::vector<RackMat> walker_poses_, last_rendered_poses_;
     std::array<std::optional<CameraStill>,2> feed_views_;

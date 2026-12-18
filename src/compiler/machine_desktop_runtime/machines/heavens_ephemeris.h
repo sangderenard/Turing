@@ -5,7 +5,7 @@
 //
 // Pins:  0 game clock in    the house clock's game seconds (ClockSample)
 //        1 vane in          VaneSettings, newest wins
-//        2 epoch in         the moment game second 0 stands for, in days since J2000.0 (UT)
+//        2 shell clock in   the wall clock (NodusShellClock); its first reading is game second 0
 //        3 sky out          SkyState, on each evaluation
 //        4 sunlight out     the solar array's sunlight fraction (double), when it changes
 //        5 weather in       SkyWeather: cloud cover and rain, from the cloud card until the cloud board exists
