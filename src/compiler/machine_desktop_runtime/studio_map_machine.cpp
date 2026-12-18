@@ -2516,11 +2516,9 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
         lay_cable(tree_of(house),cable_end(house,owner,clock,"clock "+identity),
                   cable_end(board.graph,board.table,board.row,std::to_string(board.input)),clock_contract);
 
-    const auto location=mount(map.canvas,table,"nodus.studio.map.clock_location",[] {
+    mount(map.canvas,table,"nodus.studio.map.clock_location",[] {
         return studio::machines::make_clock_location("nodus.studio.map.clock_location");
     });
-    direct_wire(map.canvas,table,board_port(location),house,owner,board_port(clock),
-                {int32_t(sizeof(int64_t)),4,0,-1,2,0,0},"clock_player_place");
     const auto& rack=timing.rack;
 
     timing.load_card_law(folder);
@@ -2529,8 +2527,6 @@ void MapMachine::boot_room_timing(NodusHeadlessGraph* house,const BlueprintMachi
     const auto gate=mount(rack.canvas,card,"nodus.studio.room_timing_card",[layout=timing.card_layout()] {
         return studio::machines::make_room_timing_card("nodus.studio.room_timing_card",layout);
     });
-    direct_wire(house,owner,board_port(clock,1),rack.canvas,card,board_port(gate),
-                {int32_t(sizeof(RoomClockSample)),4,0,-1,2,0,0},"room_realtime");
     slime_wire(rack.canvas,{card,board_port(gate,1),slime_->dt_module,board_port(timing.dt_row,3)},sizeof(RoomTurn),false,4);
     const auto knob=nodus_headless_declare_canvas_port(rack.canvas,"room_gate_knob",1,1);
     const auto shown=nodus_headless_declare_canvas_port(rack.canvas,"room_gate_status",0,1);
@@ -2544,7 +2540,6 @@ void MapMachine::boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachi
     if (!room_timing_ || room_timing_->desk_room<0) return;
     auto& timing=*room_timing_;
     constexpr std::array ids{"nodus.studio.structure.timer","nodus.studio.breakage.timer"};
-    constexpr std::array names{"structural_clock","breakage_clock"};
     constexpr std::array statuses{"structural_timer_status","breakage_timer_status"};
     timing.desk_canvas=desk.canvas;
     const auto desk_boundary=nodus_headless_canvas_root_module(desk.canvas);
@@ -2561,8 +2556,6 @@ void MapMachine::boot_desk_timing(NodusHeadlessGraph* house,const BlueprintMachi
         const auto row=nodus_headless_bind_plugin_tool(desk.canvas,table,id);
         if (row<0) throw std::runtime_error("Cannot connect a Blueprint Desk timer");
         desk_turns_[index]={desk.canvas,table,row};
-        direct_wire(house,timing.clock_owner,board_port(timing.clock_row,3+int(index)),desk.canvas,table,board_port(row),
-                    {int32_t(sizeof(RoomClockSample)),4,0,-1,2,0,0},names[index]);
         const auto shown=nodus_headless_declare_canvas_port(desk.canvas,statuses[index],0,1);
         if (shown<0 || desk_boundary<0) throw std::runtime_error("Cannot expose a Blueprint Desk timer's status");
         slime_wire(desk.canvas,{table,board_port(row,2),desk_boundary,shown},sizeof(studio::machines::GateStatus),true,1);
@@ -3103,6 +3096,10 @@ void MapMachine::record(const std::string& key, std::istream& row) {
             name.object_class >= static_cast<int>(object_classes.size()) || name.column < 0 ||
             name.column >= object_classes[name.object_class].objects)
             throw std::runtime_error("Invalid map object");
+    } else if (key == "map_cable") {
+        auto& cable = declared_cables.emplace_back();
+        if (!(row >> std::quoted(cable.first) >> std::quoted(cable.second)))
+            throw std::runtime_error("Invalid declared cable");
     } else if (key == "map_blueprint") {
         std::string board;
         row >> std::quoted(board) >> std::quoted(blueprint_map);
@@ -7650,6 +7647,13 @@ void MapMachine::boot(const std::filesystem::path& folder) {
     boot_ground(house);
     boot_edit_asker(house);
     boot_control_desk(house);
+    // Every cable the house declares, laid by Nodus by its ends' places and pin names once all its machines stand.
+    for (const auto& [pair,contract] : declared_cables) {
+        char error[256]{};
+        int32_t kind{};
+        if (nodus_headless_lay_cable(tree_of(house),pair.c_str(),contract.c_str(),&kind,error,sizeof(error)) < 0)
+            throw std::runtime_error("Cannot lay the house's cable " + pair + ": " + error);
+    }
     reset();
     if (!blueprint_machine) seed_occupants();
 }

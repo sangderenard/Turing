@@ -654,6 +654,19 @@ def _stage_law_table(table, package):
     return destination
 
 
+def _map_state_place(data):
+    """The map machine's MapState table, as a cable end's place: its machine's table, then the chip's table."""
+    circuit = data["map_machine"]["circuit"]
+    chip, = (chip for card in circuit["boards"] for chip in card["chips"]
+             if chip["kind"] == "nodus" and chip["settings"].get("class") == "MapState")
+    return f"{circuit['name']}|{chip['name']}"
+
+
+def _cable(add, quoted, source, output, sink, entrance, contract):
+    """A cable the house declares: Nodus lays it by its ends' places and port names (nodus_headless_lay_cable)."""
+    add("map_cable", quoted(f"{source}.*:{output} > {sink}.*:{entrance}"), quoted(contract))
+
+
 def _package_room_timing(data, source, out, add, quoted):
     if not (timing := data.get("room_timing")):
         return
@@ -667,12 +680,21 @@ def _package_room_timing(data, source, out, add, quoted):
         destination = _stage_law_table(Path(product["table"]), out / "room-timing")
     add("map_room_timing", quoted(timing["clock"]), quoted(timing["card"]),
         quoted(timing["room"]), quoted(destination.relative_to(out).as_posix()))
+    # The House Clock's cables (machines/house_clock.cpp's pins, machines/timing_gates.cpp's): the player's place in,
+    # the room card's clock out. The house's time faculty, invisible like every board's clock. Clock samples are 16
+    # bytes (machines/board_timing_card.h ClockSample).
+    clock_contract = "bytes 16 slots 4 medium invisible"
+    _cable(add, quoted, _map_state_place(data), "player_place", timing["clock"], "player_place",
+           "bytes 8 slots 4 medium invisible")
+    _cable(add, quoted, timing["clock"], "room_realtime", timing["card"], "room_realtime", clock_contract)
     if timers := timing.get("desk_timers"):
         if set(timers) != {"integrity", "breakage"}:
             raise ValueError("The Blueprint Desk needs both structural timers")
         for kind in ("integrity", "breakage"):
             timer = timers[kind]
             add("map_desk_timing", kind, quoted(timer["card"]), quoted(timing["desk_room"]), timer["seconds"])
+            _cable(add, quoted, timing["clock"], {"integrity": "structural_clock", "breakage": "breakage_clock"}[kind],
+                   timer["card"], "room_realtime", clock_contract)
             if product := timer.get("firmware"):
                 target = Path("desk-firmware") / kind
                 shutil.copytree(source / product, out / target, dirs_exist_ok=True,
