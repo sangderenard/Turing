@@ -3,6 +3,7 @@
 #include "phong_view_packet.h"
 
 #include "tool_api.h"
+#include "board_timing_card.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
@@ -66,7 +67,7 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
-        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_state_pin+phong_state_inputs : 4;
+        return chip_ == 0 ? 5 : chip_ == 1 ? 2 : chip_ == 2 ? phong_state_pin+phong_state_inputs : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
@@ -100,7 +101,8 @@ public:
         case 0: return {ToolPortKind::Argument,0.f,.3f,"profile",sizeof(PhongProfile)};
         case 1: return {ToolPortKind::Argument,0.f,.6f,"controls",sizeof(PhongControl)};
         case 2: return {ToolPortKind::Return,1.f,.5f,"panel",sizeof(PhongPanelState)};
-        default: return {ToolPortKind::Return,1.f,.8f,"panel to resolve",8};
+        case 3: return {ToolPortKind::Return,1.f,.8f,"panel to resolve",8};
+        default: return {ToolPortKind::Argument,0.f,.9f,"room clock",sizeof(ClockSample)};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -339,13 +341,20 @@ private:
         auto& redraw = *columns<std::int64_t>(table,"redraw");
         auto& ev = *columns<double>(table,"ev");
         auto& softness = *columns<double>(table,"softness");
+        auto& lane = *columns<std::int64_t>(table,"lane");
+        auto* lanes = columns<double>(table,"lanes",5*phong_lanes);      // per lane: coverage, aa, redraw, ev, softness
+        auto* knobs = columns<double>(table,"knobs",7);
         auto* profile = columns<double>(table,"profile",6);
         auto* digits = columns<std::int64_t>(table,"digit_mask",30);
         if (!started_) {
             powered = 1;
-            aa = 2;
             renderer = 1;
-            softness = 1.;
+            lane = 0;
+            for (int k = 0; k < phong_lanes; ++k) {
+                const PhongLane d{};
+                const double init[5]{double(d.coverage),double(d.aa),double(d.redraw),d.ev,d.softness};
+                std::copy_n(init,5,lanes+5*k);
+            }
             std::fill_n(profile,6,-1.);
             started_ = paint_ = true;
         }
@@ -355,27 +364,59 @@ private:
             for (int i = 0; i < 6; ++i) if (samples[i] >= 0.) profile[i] = samples[i];
             paint_ = true;
         }
+        // The servos' time: the room clock's game seconds since the last turn.
+        double dt = 0.;
+        for (ClockSample sample{}; port.consume(port.host,4,&sample,sizeof(sample),&bytes);) {
+            if (bytes != sizeof(sample) || !std::isfinite(sample.seconds)) continue;
+            if (clock_seen_) dt += std::max(0.,sample.seconds-clock_);
+            clock_ = sample.seconds;
+            clock_seen_ = true;
+        }
         for (PhongControl control{}; port.consume(port.host,1,&control,sizeof(control),&bytes);) {
             if (bytes != sizeof(control) || !powered) continue;
             const int steps = control.steps;
+            auto* settings = lanes+5*std::clamp<std::int64_t>(lane,0,phong_lanes-1);
             switch (control.action) {
-            case phong_coverage: coverage = steps ? steps > 0 : !coverage; break;
-            case phong_aa: case phong_renderer: case phong_redraw: {
-                auto& setting = control.action == phong_aa ? aa : control.action == phong_renderer ? renderer : redraw;
+            case phong_lane:
+                lane = steps ? std::clamp<std::int64_t>(lane+steps,0,phong_lanes-1) : (lane+1)%phong_lanes;
+                break;
+            case phong_coverage: settings[0] = steps ? double(steps > 0) : double(settings[0] == 0.); break;
+            case phong_renderer:
+                renderer = std::clamp<std::int64_t>(renderer,0,1);
+                renderer = steps ? std::clamp<std::int64_t>(renderer+steps,0,1) : (renderer+1)%2;
+                break;
+            case phong_aa: case phong_redraw: {
+                auto& setting = settings[control.action == phong_aa ? 1 : 2];
                 const int detents = control.action == phong_aa ? 4 : 2;
-                setting = std::clamp<std::int64_t>(setting,0,detents-1);
-                setting = steps ? std::clamp<std::int64_t>(setting+steps,0,detents-1) : (setting+1)%detents;
+                const auto at = std::clamp<std::int64_t>(std::llround(setting),0,detents-1);
+                setting = double(steps ? std::clamp<std::int64_t>(at+steps,0,detents-1) : (at+1)%detents);
                 break;
             }
             case phong_ev: case phong_softness: {
                 const bool exposure = control.action == phong_ev;
-                auto& value = exposure ? ev : softness;
+                auto& value = settings[exposure ? 3 : 4];
                 value = std::clamp(value+(steps ? steps : 1)*.25,exposure ? -phong_ev_limit : 0.,
                                    exposure ? phong_ev_limit : phong_filter_limit);
                 break;
             }
             default: break;
             }
+        }
+        // The selected lane is what the knobs read and the fields hold.
+        lane = std::clamp<std::int64_t>(lane,0,phong_lanes-1);
+        const auto* settings = lanes+5*lane;
+        coverage = std::llround(settings[0]);
+        aa = std::llround(settings[1]);
+        redraw = std::llround(settings[2]);
+        ev = settings[3];
+        softness = settings[4];
+        // Each knob's servo turns it toward its setting's travel, at the servo's rate; without a clock it is there.
+        const double target[7]{double(coverage != 0),double(aa)/3.,double(renderer != 0),double(redraw != 0),
+                               (1.+ev/phong_ev_limit)*.5,softness/phong_filter_limit,double(lane)/(phong_lanes-1)};
+        for (int i = 0; i < 7; ++i) {
+            if (!clock_seen_ || !std::isfinite(knobs[i])) { knobs[i] = target[i]; continue; }
+            const double reach = phong_servo_rate*dt;
+            knobs[i] += std::clamp(target[i]-knobs[i],-reach,reach);
         }
         if (paint_) {
             for (int field = 0; field < 6; ++field) {
@@ -394,6 +435,12 @@ private:
         PhongPanelState state{powered,coverage,aa,renderer,redraw,ev,softness};
         std::copy_n(digits,30,state.digits.begin());
         state.revision = panel_.revision;
+        state.lane = lane;
+        for (int k = 0; k < phong_lanes; ++k) {
+            const auto* l = lanes+5*k;
+            state.lanes[k] = {std::llround(l[0]),std::llround(l[1]),std::llround(l[2]),l[3],l[4]};
+        }
+        std::copy_n(knobs,7,state.knobs.begin());
         if (std::memcmp(&state,&panel_,sizeof(state))) {
             state.revision = panel_.revision+1;
             if (port.publish(port.host,2,&state,sizeof(state))) panel_ = state;
@@ -416,7 +463,8 @@ private:
     bool image_next_{};
     // panel
     PhongPanelState panel_{};
-    bool started_{}, paint_{};
+    bool started_{}, paint_{}, clock_seen_{};
+    double clock_{};
 };
 } // namespace
 

@@ -296,7 +296,7 @@ constexpr char phong_schema[] = "nodus.table-class.v1\nclass PhongStack\n"
     "field powered int64 1\nfield camera_revision int64 1\nfield frames int64 1\nfield view float64 9\n"
     "field profile float64 6\nfield digit_mask int64 30\n"
     "field ev float64 1\nfield coverage int64 1\nfield softness float64 1\nfield aa int64 1\n"
-    "field renderer int64 1\nfield redraw int64 1\n";
+    "field renderer int64 1\nfield redraw int64 1\nfield lane int64 1\nfield lanes float64 20\nfield knobs float64 7\n";
 using studio::machines::phong_ev_limit, studio::machines::phong_filter_limit;
 constexpr int phong_sample_counts[]{0,2,4,8};
 using studio::machines::phong_chip_ids;
@@ -861,6 +861,8 @@ public:
     std::function<std::unique_ptr<StudioStillJob>()> still_source;
     // Fits a board's timing card on its table, before its chip, fed by its room's clock: returns the card's tool id.
     std::function<std::string(const std::string& identity,NodusHeadlessGraph* canvas,int table)> fit_card;
+    // A row's pin on its room's clock (the house clock's game seconds there).
+    std::function<void(const std::string& identity,NodusHeadlessGraph* canvas,int table,int row,int input)> room_clock;
     // A render timing card is fitted on the Phong board: the map machine wires the frame requests through it.
     bool frame_timing{};
     int phong_cable() const;
@@ -1389,6 +1391,8 @@ void ComputeRack::boot(NodusHeadlessGraph* parent, const std::filesystem::path& 
             phong.work_row = rows[2];
             phong.scene_row = rows[0];
             phong.panel_row = rows[3];
+            // The panel's servos run on the board's room clock.
+            if (room_clock) room_clock(board+"/panel",canvas,table,rows[3],4);
             {
                 const auto root = nodus_headless_canvas_root_module(canvas);
                 const auto port = [&](const char* name, bool in, int row, int pin, std::size_t bytes, int slots, bool latest) {
@@ -7416,6 +7420,9 @@ void MapMachine::boot(const std::filesystem::path& folder) {
         compute->fit_card=[this,&folder](const std::string& identity,NodusHeadlessGraph* canvas,int table) {
             return fit_timing_card(identity,canvas,table,folder,"dt");
         };
+        compute->room_clock=[this](const std::string& identity,NodusHeadlessGraph* canvas,int table,int row,int input) {
+            subscribe_room_clock(identity,canvas,table,row,input);
+        };
         compute->boot(house, folder, compute_endpoint);
     }
     boot_render_timing(folder);
@@ -8987,14 +8994,31 @@ PhongPanelSettings phong_panel_settings(const studio::machines::PhongPanelState&
             panel.redraw != 0};
 }
 
+PhongPanelSettings phong_lane_settings(const studio::machines::PhongPanelState& panel, int lane) {
+    if (!panel.revision) return {0.,1.,false,phong_sample_counts[2],false};
+    const auto& l = panel.lanes[std::size_t(std::clamp(lane,0,studio::machines::phong_lanes-1))];
+    return {l.ev,l.softness,l.coverage != 0,phong_sample_counts[std::clamp<std::int64_t>(l.aa,0,3)],l.redraw != 0};
+}
+
 std::array<int,30> MapMachine::phong_digits() const {
     const auto* board = compute ? compute->phong() : nullptr;
     return board ? phong_panel_digits(board->panel) : std::array<int,30>{};
 }
 
-PhongPanelSettings MapMachine::phong_panel() const {
+PhongPanelSettings MapMachine::phong_selected_lane() const {
     const auto* board = compute ? compute->phong() : nullptr;
     return board ? phong_panel_settings(board->panel) : PhongPanelSettings{};
+}
+
+int MapMachine::phong_lane() const {
+    const auto* board = compute ? compute->phong() : nullptr;
+    return board ? int(std::clamp<std::int64_t>(board->panel.lane,0,studio::machines::phong_lanes-1)) : 0;
+}
+
+PhongPanelSettings MapMachine::phong_panel() const {
+    // The player's feed (lane 0): what the shell's own draws of the player's view use.
+    const auto* board = compute ? compute->phong() : nullptr;
+    return board ? phong_lane_settings(board->panel,0) : PhongPanelSettings{};
 }
 
 PhongRenderer MapMachine::phong_renderer_requested() const {
@@ -9016,25 +9040,20 @@ bool MapMachine::phong_control(std::string_view action, int steps) {
     namespace m = studio::machines;
     const std::int32_t code = action == "coverage" ? m::phong_coverage : action == "aa" ? m::phong_aa :
         action == "renderer" ? m::phong_renderer : action == "redraw" ? m::phong_redraw : action == "ev" ? m::phong_ev :
-        action == "softness" ? m::phong_softness : -1;
+        action == "softness" ? m::phong_softness : action == "lane" ? m::phong_lane : -1;
     if (code < 0) return false;
     const m::PhongControl control{code,steps};
     return board->publish("phong_controls",&control,sizeof(control));
 }
 
 std::optional<double> MapMachine::phong_position(std::string_view action) const {
-    const auto settings = phong_panel();
-    if (action == "ev") return (1.+settings.exposure_trim/phong_ev_limit)*.5;
-    if (action == "softness") return settings.shadow_radius/phong_filter_limit;
-    if (action == "coverage") return settings.full_shadows ? 1. : 0.;
-    if (action == "aa" || action == "renderer" || action == "redraw") {
-        const auto* board = compute ? compute->phong() : nullptr;
-        if (board) {
-            const auto& panel = board->panel;
-            return action == "aa" ? panel.aa/3. : (action == "renderer" ? panel.renderer : panel.redraw) > 0 ? 1. : 0.;
-        }
-    }
-    return std::nullopt;
+    // Where each knob's servo has got to, as the panel says.
+    const auto* board = compute ? compute->phong() : nullptr;
+    if (!board) return std::nullopt;
+    constexpr std::string_view names[]{"coverage","aa","renderer","redraw","ev","softness","lane"};
+    const auto found = std::ranges::find(names,action);
+    if (found == std::end(names)) return std::nullopt;
+    return board->panel.knobs[std::size_t(found-std::begin(names))];
 }
 
 bool MapMachine::has_hdr() const { return compute && compute->hdr(); }

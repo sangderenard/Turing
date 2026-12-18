@@ -74,15 +74,30 @@ struct PhongWorkState {
     std::uint64_t revision{};
 };
 
-enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_renderer, phong_redraw, phong_ev, phong_softness };
+enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_renderer, phong_redraw, phong_ev, phong_softness,
+                                  phong_lane };
+// The feed lanes: one per video feed the board draws (player, studio, map, slime), each with its own settings. The
+// FEED LANE switch picks which lane the knobs show and set; on a switch their servos turn them to that lane's.
+inline constexpr int phong_lanes = 4;
+struct PhongLane {
+    std::int64_t coverage{}, aa{2}, redraw{};
+    double ev{}, softness{1.};
+    bool operator==(const PhongLane&) const = default;
+};
+// A servo'd control's speed, travels a second (servo_chip.SERVO_RATE).
+inline constexpr double phong_servo_rate = 1.5;
 struct PhongControl { std::int32_t action{}, steps{}; };
 using PhongProfile = std::array<double,6>;
 // The front panel: its switches and dials and the digits it shows.
 struct PhongPanelState {
-    std::int64_t powered{}, coverage{}, aa{}, renderer{}, redraw{};
+    std::int64_t powered{}, coverage{}, aa{}, renderer{}, redraw{};   // the selected lane's (renderer: the board's)
     double ev{}, softness{};
     std::array<std::int64_t,30> digits{};
     std::uint64_t revision{};
+    std::int64_t lane{};                               // the FEED LANE switch
+    std::array<PhongLane,phong_lanes> lanes{};          // each feed's settings
+    // Where each knob's servo has got to, 0..1 of its travel, in PhongAction order (lane last).
+    std::array<double,7> knobs{};
 };
 inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 
@@ -94,6 +109,7 @@ inline constexpr double phong_ev_limit = 6., phong_filter_limit = 3.;
 //               3 frame request in, 4 slime frame in (a U8 tensor whose first word is its revision; written
 //               to the slime input ahead of the slime's own order), 5 linear in, 6/7 projector / lab TV screen in,
 //               8 device in, 9 settled in (from the library), 10 work state out, 11.. the state inputs.
-//  panel   (3): 0 profile in, 1 controls in, 2 panel state out, 3 panel state out to the resolve chip (a U8 tensor).
+//  panel   (3): 0 profile in, 1 controls in, 2 panel state out, 3 panel state out to the resolve chip (a U8 tensor),
+//               4 room clock in (ClockSample): the servos' time.
 ITool* make_phong_chip(int chip, const PhongAddresses& addresses, const std::array<int,10>& glyphs);
 } // namespace studio::machines

@@ -697,7 +697,8 @@ std::optional<PhongViewContext> job_view(nodus::gpu::TensorStateLibraryTool& lib
 // What a Phong job's ticket read from the library for the draw: the panel and the walker's poses. Empty on the
 // shell's own draws, which read the scene.
 struct PhongDrawInputs {
-    std::optional<PhongPanelSettings> panel;
+    // The feed lanes' settings (player, studio, map, slime), once the panel has sent them.
+    std::optional<std::array<PhongPanelSettings,studio::machines::phong_lanes>> lanes;
     studio::machines::PhongRouting routing{};
     // Light's lighting and the emissive groups' importance, once the board has put them.
     std::optional<LightReading> lighting;
@@ -1935,7 +1936,9 @@ void Renderer::draw(int width, int height, bool changed, double exposure, GLuint
     upload_sheet_meshes();
     sync_geometry_groups();
     if (scene.safety_mode()) select_mesh_detail(false);
-    panel_settings = job_inputs && job_inputs->panel ? *job_inputs->panel
+    // The feed's own lane: the player's frame is lane 0.
+    panel_settings = job_inputs && job_inputs->lanes
+                   ? (*job_inputs->lanes)[std::size_t(std::clamp(live_feed,0,studio::machines::phong_lanes-1))]
                    : scene.map_machine ? scene.map_machine->phong_panel() : PhongPanelSettings{};
     exposure += panel_settings.exposure_trim;
     const auto* rack = scene.map_machine ? scene.map_machine->views() : nullptr;
@@ -2295,7 +2298,7 @@ bool Renderer::upload_light(const StillSettings* still) {
 
 void Renderer::prepare_phong_display() {
     if (scene.phong_led < 0 || hold_profile_digits) return;
-    const auto digits = job_inputs && job_inputs->panel ? job_inputs->digits
+    const auto digits = job_inputs && job_inputs->lanes ? job_inputs->digits
                       : scene.map_machine ? scene.map_machine->phong_digits() : std::array<int,30>{};
     for (std::size_t i = 0; i < digits.size(); ++i) {
         const auto field = "uPhongDigits["+std::to_string(i)+"]";
@@ -3667,7 +3670,9 @@ private:
         if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
                 MapMachine::phong_state+studio::machines::phong_state_panel,false); loan && loan.bytes()==sizeof(panel)) {
             std::memcpy(&panel,loan.data(),sizeof(panel));
-            in.panel = phong_panel_settings(panel);
+            std::array<PhongPanelSettings,studio::machines::phong_lanes> lanes{};
+            for (int k = 0; k < studio::machines::phong_lanes; ++k) lanes[std::size_t(k)] = phong_lane_settings(panel,k);
+            in.lanes = lanes;
             in.digits = phong_panel_digits(panel);
         }
         if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
@@ -3826,7 +3831,7 @@ private:
         }
         const auto& gl=renderer_->gl;
         if (r.drawn.camera.present) {
-            auto key = change_key(scene,nullptr,int(frame[0]),int(frame[1]),frame[3]);
+            auto key = change_key(scene,nullptr,0,int(frame[0]),int(frame[1]),frame[3]);
             // The last finished frame stays on screen: nothing it shows has changed.
             if (frame[2]==0. && (graphics_.rendered || graphics_.shown) && key==graphics_.direct_key) return;
             graphics_.direct_key = std::move(key);
@@ -3857,12 +3862,14 @@ private:
 
     // What a camera feed's draw depends on. The REDRAW KEY knob selects the full key (everything the draw reads)
     // or the narrow key (the camera, the frame and the in-scene screens); the scene-change flag forces a draw.
-    std::vector<double> change_key(Scene& scene,const ViewRack::StillCamera* camera,
+    std::vector<double> change_key(Scene& scene,const ViewRack::StillCamera* camera,int feed,
                                    int width,int height,double exposure) {
         const auto& views = residence_->drawn.camera;
         auto& machine = *scene.map_machine;
         auto& renderer_ = residence_->renderer;
-        const auto settings = residence_->drawn.panel.value_or(PhongPanelSettings{});
+        const auto& lanes = residence_->drawn.lanes;
+        const auto settings = lanes ? (*lanes)[std::size_t(std::clamp(feed,0,studio::machines::phong_lanes-1))]
+                                    : PhongPanelSettings{};
         std::vector<double> key{double(width),double(height),exposure,double(views.request)};
         const auto pose = scene.view_pose();
         const auto& eye = camera ? camera->eye : pose.eye;
@@ -3936,7 +3943,7 @@ private:
             if (!console && !slime && !camera) continue;
             std::vector<double> key;
             if (!console && !slime) {
-                key = change_key(scene,&*camera,width,height,frame[3]);
+                key = change_key(scene,&*camera,feed,width,height,frame[3]);
                 if (!graphics_.live_changes[feed] && key==graphics_.live_keys[feed]) continue;
             }
             auto& pool = graphics_.live_slots[feed];
@@ -15079,7 +15086,8 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
         }
         if (aimed && aimed->is_phong()) {
             if (const auto* map = scene.inventory_machine()) {
-                const auto panel = map->phong_panel();
+                const auto panel = map->phong_selected_lane();
+                constexpr const char* lanes[]{"Player","Studio","Map","Slime"};
                 std::ostringstream value;
                 value << std::fixed << std::setprecision(2);
                 if (aimed->action == "ev") value << panel.exposure_trim << " EV";
@@ -15088,11 +15096,14 @@ void interact(Window& window, Scene& scene, PhongWorkerGraphics& worker,
                 else if (aimed->action == "aa") {
                     if (panel.samples) value << panel.samples << 'x';
                     else value << "Off";
-                } else if (aimed->action == "renderer") {
+                } else if (aimed->action == "lane") value << lanes[map->phong_lane()];
+                else if (aimed->action == "renderer") {
                     constexpr const char* names[]{"SDL","Tensor State Library"};
                     value << names[static_cast<int>(map->phong_renderer_requested())];
                 }
-                title = "Marble Studio | "+aimed->label+" · "+value.str()+" · click, drag or wheel";
+                title = "Marble Studio | "+aimed->label+" · "+value.str()+
+                        (aimed->action == "lane" || aimed->action == "renderer" ? std::string{}
+                         : std::string(" (")+lanes[map->phong_lane()]+" feed)")+" · click, drag or wheel";
                 if (scene.safety_mode()) title += " · applies on resume";
             }
         }

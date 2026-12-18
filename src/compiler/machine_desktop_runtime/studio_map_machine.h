@@ -88,6 +88,8 @@ struct PhongPanelSettings {
 
 // What the Phong panel's switches and dials mean to the draw, and the digits it shows: from the board's panel record.
 PhongPanelSettings phong_panel_settings(const machines::PhongPanelState& panel);
+// One feed lane's settings (machines::phong_lanes: player, studio, map, slime).
+PhongPanelSettings phong_lane_settings(const machines::PhongPanelState& panel, int lane);
 std::array<int,30> phong_panel_digits(const machines::PhongPanelState& panel);
 
 struct HdrOutput {
@@ -483,6 +485,9 @@ public:
     PhongRenderer phong_renderer_requested() const;
     std::array<int,30> phong_digits() const;
     PhongPanelSettings phong_panel() const;
+    // The FEED LANE switch's lane and that lane's settings (what the knobs show).
+    PhongPanelSettings phong_selected_lane() const;
+    int phong_lane() const;
     bool phong_control(std::string_view action, int steps);
     // The Joystick Reader's PAD selector: Off, Pad 1, Pad 2.
     bool joystick_control(std::string_view action, int steps);
