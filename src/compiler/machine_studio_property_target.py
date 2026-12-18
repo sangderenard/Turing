@@ -1289,6 +1289,10 @@ void main() {""")
             add("map_hal_route",quoted(card),int(ipaddress.IPv4Address(endpoint["ip"])),
                 service["game_port"],int(endpoint["loopback"].rsplit(":",1)[1]))
             add("map_resident_cable",quoted("hal_nn"),quoted(hal["lead"]))
+            # The panel's DB25 lead to the Resident's NN receiver: plugged, sized by the two DB25 ports.
+            if resident_rack := data.get("resident_rack"):
+                _cable(add, quoted, hal["board"], "DB25", resident_rack["resident"] + ".nn_input", "DB25",
+                       "slots 4 medium db25", "hal_nn")
             for key,button in hal["keys"].items():
                 # The operator touches the outer face, not the middle of the lens.
                 x,y,z=button["at"]
@@ -1528,6 +1532,20 @@ void main() {""")
                        "resident_receipt")
                 _cable(add, quoted, walker, "avatar_pose", avatar, "pose", "slots 4 medium fiber", "resident_avatar")
                 _cable(add, quoted, "Avatar Projector board", "avatar pose", walker, "avatar pose", "slots 4")
+                if service:
+                    # The Resident's service requests to the SpeakToMe Bridge and its responses back (tensor handles),
+                    # and the Bridge's work orders to its RestRoute card and the replies (RestOrder, 24 bytes).
+                    tensor = "bytes 8 slots 4 type abstract-tensor dtype 16 medium fiber"
+                    _cable(add, quoted, resident, "service_request", service, "request", tensor,
+                           "resident_service_request")
+                    _cable(add, quoted, service, "response", resident, "service_response", tensor,
+                           "resident_service_response")
+                    work = {(w["rest_work"]["card"], w["rest_work"]["direction"]): w for w in data.get("rest_work", ())}
+                    route, = {w["rest_work"]["service"] for w in work.values()}
+                    _cable(add, quoted, service, "route_request", route, f"orders {card}",
+                           f"bytes 24 slots {int(work[(card, 'request')]['slots'])} medium ethernet")
+                    _cable(add, quoted, route, f"replies {card}", service, "route_reply",
+                           f"bytes 24 slots {int(work[(card, 'reply')]['slots'])} medium ethernet")
                 if data.get("map_machine"):
                     _cable(add, quoted, _map_state_place(data), "resident place", walker, "Resident place", "slots 4")
                     _cable(add, quoted, walker, "Resident move", _map_state_place(data), "resident moves", "slots 64")

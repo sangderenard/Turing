@@ -539,24 +539,6 @@ public:
         }
     }
 
-    void connect_card(NodusHeadlessGraph* parent, const BlueprintMachine::Endpoint& device,
-                       const std::string& identity, int order, int reply) const {
-        const auto& card = cards.at(identity);
-        if (!nodus_headless_row_canvas(parent,device.holder,device.row) ||
-            !nodus_headless_row_canvas(parent,endpoint.holder,endpoint.row))
-            throw std::runtime_error("Cannot expose the child canvas REST contacts");
-        const auto connect = [parent](const GP_CanvasEdgeDesc& desc, int slots) {
-            const auto edge = nodus_headless_add_edge(parent,&desc,0);
-            const NodusHeadlessFifoConfig fifo{sizeof(RestOrder),slots,0,-1,2,0,0};
-            if (edge < 0 || !nodus_headless_configure_edge_fifo(parent,edge,&fifo))
-                throw std::runtime_error("Cannot connect the board to its RJ45 work-order FIFOs");
-        };
-        connect({device.holder,board_port(device.row,order),endpoint.holder,board_port(endpoint.row,card.order_contact)},
-                card.request_slots);
-        connect({endpoint.holder,board_port(endpoint.row,card.reply_contact),device.holder,board_port(device.row,reply)},
-                card.reply_slots);
-    }
-
     ~RestRouteService() {
         auto& registry = tool_registry_global();
         if (service_registered) registry.unregister_tool(rest_service_tool);
@@ -3097,6 +3079,19 @@ void MapMachine::lay_declared_cables(NodusHeadlessGraph* any, bool last) {
                 else if (const auto found = resident_rack.cables.find(cable.name); found != resident_rack.cables.end()) {
                     found->second.wire = made;
                     if (!found->second.seated) seat_direct_wire(tree_of(any),made,false,cable.name);
+                }
+            } else if (!cable.name.empty() && kind == 0) {
+                // A plugged cable between two tables of the house canvas: the Resident rack lifts and relays its edge.
+                if (const auto found = resident_rack.cables.find(cable.name);
+                    found != resident_rack.cables.end() && resident_rack.housing) {
+                    auto& held = found->second;
+                    int32_t type{};
+                    NodusCableContract contract{};
+                    if (!nodus_headless_get_edge(resident_rack.housing,made,&held.contacts,&type) ||
+                        !nodus_headless_get_edge_contract(resident_rack.housing,made,&contract))
+                        throw std::runtime_error("Cannot adopt the Resident cable " + cable.name);
+                    held.bytes = contract.fifo.token_bytes;
+                    held.tensor = contract.fifo.type_id == nodus_headless_abstract_tensor_type_id();
                 }
                 else if (view_rack) view_rack->adopt_cable(cable.name,made);
             }
@@ -7792,10 +7787,7 @@ void MapMachine::boot_hal(NodusHeadlessGraph* house) {
         if (edge<0 || !nodus_headless_configure_edge_fifo(house,edge,&fifo))
             throw std::runtime_error(std::string("Cannot wire the HAL panel's ")+name);
     }
-    auto& link=resident_rack.cables.at("hal_nn");
-    link.contacts={sender,board_port(mux,6),target,board_port(rx)};
-    link.bytes=sizeof(HalPacket);
-    resident_wire(house,link.contacts,link.bytes);
+    // The panel's DB25 lead to the NN receiver is the house's cable (map_cable); the Resident rack adopts it.
 }
 
 // The panel's supply to its two boards, when it changes: the shell's bridge reads the racks' volts and the cable.
@@ -8038,14 +8030,6 @@ void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, i
                                     const std::filesystem::path& folder) {
     auto& rack = resident_rack;
     rack.housing = house;
-    const auto cable = [&](const char* name,const GP_CanvasEdgeDesc& pins,int32_t bytes,bool tensor = false) {
-        if (const auto found = rack.cables.find(name); found != rack.cables.end()) {
-            found->second.contacts = pins;
-            found->second.bytes = bytes;
-            found->second.tensor = tensor;
-        }
-        resident_wire(house,pins,bytes,tensor);
-    };
     BlueprintMachine::Endpoint resident, projector;
     rack.graph = add_canvas(house,rack.resident_board,empty_canvas,&resident);
     auto* avatar = add_canvas(house,rack.projector_board,empty_canvas,&projector);
@@ -8123,11 +8107,8 @@ void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, i
     if (!nodus_headless_row_canvas(house,resident.holder,resident.row) ||
         !nodus_headless_row_canvas(house,bridge.holder,bridge.row))
         throw std::runtime_error("Cannot expose the SpeakToMe Bridge contacts");
-    cable("resident_service_request",{resident.holder,board_port(resident.row,5),bridge.holder,board_port(bridge.row,0)},
-                  sizeof(uint64_t),true);
-    cable("resident_service_response",{bridge.holder,board_port(bridge.row,1),resident.holder,board_port(resident.row,6)},
-                  sizeof(uint64_t),true);
-    rest_route->connect_card(house,bridge,rack.bridge_card,2,3);
+    // The Resident's service cables to the Bridge, and the Bridge's work orders to its RestRoute card, are the house's
+    // (map_cable); the rack adopts the two plugged ones.
 }
 
 void MapMachine::seat_resident_cable(std::string_view name, bool seated) {
