@@ -14,6 +14,7 @@
 #include "machines/inventory.h"
 #include "machines/house_map.h"
 #include "machines/hal_panel.h"
+#include "machines/rest_rows.h"
 #include "machines/energy_link.h"
 #include "machines/heavens_ephemeris.h"
 #include "machines/heavens_atmosphere.h"

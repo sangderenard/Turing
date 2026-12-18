@@ -897,201 +897,10 @@ void wire_control_input(NodusHeadlessGraph* canvas, int table, int row, int pin,
 
 // Work order: correlation, IPv4 address, service port.
 // Reply: same correlation, local service port (zero on miss), offered actions.
-using RestOrder = std::array<int64_t,3>;
-constexpr char bridge_io_tool[] = "nodus.studio.speaktome_bridge.fiber";
-constexpr std::size_t bridge_request_bytes = 8192, bridge_reply_bytes = 196608;
+using studio::machines::RestOrder, studio::machines::NativeRestLookup, studio::machines::rest_card_tool,
+      studio::machines::rest_service_tool, studio::machines::bridge_io_tool, studio::machines::bridge_request_bytes,
+      studio::machines::bridge_reply_bytes;
 
-class SpeakToMeBridgeIo final : public ITool {
-public:
-    SpeakToMeBridgeIo(int64_t ip,int port) : ip_(ip), port_(port) {}
-    const char* id_cstr() const noexcept override { return bridge_io_tool; }
-    const char* name_cstr() const noexcept override { return "SpeakToMe Bridge I/O"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 4; }
-    ToolFlow flow_role() const override { return ToolFlow::If; }
-    ToolRowPort row_port(int32_t pin) const override {
-        constexpr const char* names[]{"request","response","route_request","route_reply"};
-        constexpr uint32_t bytes[]{sizeof(uint64_t),sizeof(uint64_t),sizeof(RestOrder),sizeof(RestOrder)};
-        const bool output = pin == 1 || pin == 2;
-        return {output ? ToolPortKind::Return : ToolPortKind::Argument,output ? 1.f : 0.f,
-                pin < 2 ? .3f : .7f,names[pin],bytes[pin]};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        context.flow_taken = false;
-        if (!context.row_ports || !context.object) return;
-        const auto& ports = *context.row_ports;
-        const auto& object = *context.object;
-        const auto field = [&](const char* name,uint64_t length,std::string_view storage) {
-            uint64_t count{};
-            const char* type{};
-            auto* value = object.field(object.host,name,&count,&type);
-            if (!value || count != length || !type || type != storage)
-                throw std::runtime_error(std::string("Invalid SpeakToMe board field ")+name);
-            return value;
-        };
-        auto& serial = *static_cast<int64_t*>(field("serial",1,"int64"));
-        auto& completed = *static_cast<int64_t*>(field("completed",1,"int64"));
-        if (serial != completed) {
-            context.flow_taken = true;
-            return;
-        }
-        auto* response = static_cast<char*>(field("response",bridge_reply_bytes,"uint8"));
-        if (completed != delivered_) {
-            if (!ports.can_publish(ports.host,1,1)) return;
-            const auto handle = tensor(NODUS_DTYPE_U8,std::span(response,bridge_reply_bytes));
-            if (!ports.publish(ports.host,1,&handle,sizeof(handle))) {
-                nodus_tensor_destroy(handle);
-                return;
-            }
-            delivered_ = completed;
-        }
-        std::size_t bytes{};
-        if (waiting_) {
-            RestOrder route{};
-            if (!ports.consume(ports.host,3,&route,sizeof(route),&bytes)) return;
-            waiting_ = false;
-            if (bytes == sizeof(route) && route[0] == serial+1 && route[1] == port_) {
-                ++serial;
-                context.flow_taken = true;
-            }
-            else {
-                std::fill_n(response,bridge_reply_bytes,'\0');
-                constexpr std::string_view error = R"({"error":"SpeakToMe Bridge route unavailable"})";
-                std::copy(error.begin(),error.end(),response);
-                completed = ++serial;
-            }
-            return;
-        }
-        if (!ports.can_publish(ports.host,2,1)) return;
-        auto* request = field("request",bridge_request_bytes,"uint8");
-        uint64_t handle{};
-        if (!ports.consume(ports.host,0,&handle,sizeof(handle),&bytes)) return;
-        const auto received = bytes == sizeof(handle) && handle &&
-            nodus_tensor_read(handle,0,request,bridge_request_bytes) == bridge_request_bytes;
-        if (handle) nodus_tensor_destroy(handle);
-        if (!received) throw std::runtime_error("Invalid SpeakToMe work order tensor");
-        const RestOrder lookup{serial+1,ip_,80};
-        waiting_ = ports.publish(ports.host,2,&lookup,sizeof(lookup));
-    }
-private:
-    int64_t ip_, delivered_{};
-    int port_;
-    bool waiting_{};
-};
-using NativeRestLookup = void (*)(int32_t,const int64_t*,const int64_t*,const int64_t*,int64_t,int64_t,int64_t*);
-constexpr char rest_card_tool[] = "nodus.studio.ethernet.route_orders";
-constexpr char rest_service_tool[] = "nodus.studio.rest_route.dispatch";
-
-bool take_order(const ToolRowPortAccess& port, int index, RestOrder& order) {
-    std::size_t size{};
-    return port.consume(port.host,index,&order,sizeof(order),&size) && size == sizeof(order);
-}
-
-class EthernetOrders final : public ITool {
-public:
-    const char* id_cstr() const noexcept override { return rest_card_tool; }
-    const char* name_cstr() const noexcept override { return "Ethernet route orders"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 4; }
-    ToolRowPort row_port(int32_t i) const override {
-        constexpr const char* names[]{"orders","request","reply","results"};
-        const bool transmit = i == 1 || i == 3;
-        return {transmit ? ToolPortKind::Return : ToolPortKind::Argument,transmit ? 1.f : 0.f,
-                i < 2 ? .33f : .67f,names[i],sizeof(RestOrder)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports) return;
-        const auto& ports = *context.row_ports;
-        for (int lane = 0; lane < 2; ++lane) {
-            const int input = 2*lane, output = input+1;
-            if (!ports.can_publish(ports.host,output,1)) continue;
-            RestOrder order{};
-            if (!pending[lane] && take_order(ports,input,order)) pending[lane] = order;
-            if (pending[lane] && ports.publish(ports.host,output,&*pending[lane],sizeof(order)))
-                pending[lane].reset();
-        }
-        context.succeeded = true;
-    }
-
-private:
-    std::array<std::optional<RestOrder>,2> pending;
-};
-
-class RestDispatch final : public ITool {
-public:
-    RestDispatch(std::size_t cards, std::size_t routes, NativeRestLookup resolve, NativeRestLookup actions)
-        : routes(routes), resolve(resolve), actions(actions), pending(cards) {
-        for (std::size_t i = 0; i < cards; ++i) {
-            names.push_back("request_"+std::to_string(i));
-            names.push_back("reply_"+std::to_string(i));
-        }
-    }
-    const char* id_cstr() const noexcept override { return rest_service_tool; }
-    const char* name_cstr() const noexcept override { return "RestRoute work orders"; }
-    void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
-    void tick(double,HostAPI&) override {}
-    void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return static_cast<int32_t>(names.size()); }
-    ToolRowPort row_port(int32_t i) const override {
-        const bool transmit = i%2;
-        return {transmit ? ToolPortKind::Return : ToolPortKind::Argument,transmit ? 1.f : 0.f,
-                float(i/2+1)/float(pending.size()+1),names[i].c_str(),sizeof(RestOrder)};
-    }
-    void execute_stack(ToolStackContext& context) override {
-        if (!context.row_ports || !context.object) return;
-        const auto& ports = *context.row_ports;
-        const auto& state = *context.object;
-        const auto field = [&](const char* name) {
-            uint64_t count{};
-            const char* type{};
-            const auto* data = static_cast<const int64_t*>(state.field(state.host,name,&count,&type));
-            return count >= routes && type && std::string_view(type) == "int64" ? data : nullptr;
-        };
-        const auto* ip = field("game_ip");
-        const auto* port = field("game_port");
-        const auto* local = field("local_port");
-        const auto* count = field("action_count");
-        if (!ip || !port || !local || !count) return;
-        for (std::size_t i = 0; i < pending.size(); ++i) {
-            const auto input = static_cast<int32_t>(2*i), output = input+1;
-            if (!ports.can_publish(ports.host,output,1)) continue;
-            RestOrder query{};
-            if (!pending[i] && take_order(ports,input,query)) {
-                RestOrder answer{query[0],0,0};
-                const auto [first,last] = std::equal_range(ip,ip+routes,query[1]);
-                for (auto it = first; it != last; ++it) {
-                    const auto k = it-ip;
-                    if (port[k] != query[2]) continue;
-                    if (resolve && actions) {
-                        resolve(1,it,port+k,local+k,query[1],query[2],&answer[1]);
-                        actions(1,it,port+k,count+k,query[1],query[2],&answer[2]);
-                    } else {
-                        answer[1]=local[k];
-                        answer[2]=count[k];
-                    }
-                    break;
-                }
-                pending[i] = answer;
-            }
-            if (pending[i] && ports.publish(ports.host,output,&*pending[i],sizeof(query)))
-                pending[i].reset();
-        }
-        context.succeeded = true;
-    }
-
-private:
-    std::size_t routes;
-    NativeRestLookup resolve, actions;
-    std::vector<std::optional<RestOrder>> pending;
-    std::vector<std::string> names;
-};
 } // namespace
 
 class RestRouteService {
@@ -1136,11 +945,11 @@ public:
                 throw std::runtime_error("Duplicate RestRoute address");
         auto& registry = tool_registry_global();
         card_registered = registry.register_tool({rest_card_tool,"Ethernet route orders",ToolCaps::None,{},[] {
-            return ToolRegistry::Factory::result_type(new EthernetOrders,[](ITool* tool) { delete tool; });
+            return ToolRegistry::Factory::result_type(studio::machines::make_ethernet_orders(),[](ITool* tool) { delete tool; });
         }});
         service_registered = registry.register_tool({rest_service_tool,"RestRoute work orders",ToolCaps::None,{},
             [size=cards.size(),count=routes.size(),lookup,actions] {
-                return ToolRegistry::Factory::result_type(new RestDispatch(size,count,lookup,actions),
+                return ToolRegistry::Factory::result_type(studio::machines::make_rest_dispatch(size,count,lookup,actions),
                                                           [](ITool* tool) { delete tool; });
             }});
         if (!card_registered || !service_registered) throw std::runtime_error("Cannot register the coax service chips");
@@ -8600,7 +8409,7 @@ void MapMachine::boot_resident_rack(NodusHeadlessGraph* house, int map_holder, i
     auto* service = add_canvas(house,rack.service_board,empty_canvas,&bridge);
     rack.bridge_registered = tool_registry_global().register_tool({bridge_io_tool,"SpeakToMe Bridge I/O",
         ToolCaps::None,{},[ip=rack.bridge_ip,port=rack.bridge_port] {
-            return ToolRegistry::Factory::result_type(new SpeakToMeBridgeIo(ip,port),[](ITool* tool){delete tool;});
+            return ToolRegistry::Factory::result_type(studio::machines::make_speaktome_bridge_io(ip,port),[](ITool* tool){delete tool;});
         }});
     if (!tool_registry_global().find("flow_end"))
         rack.end_registered = tool_registry_global().register_tool({"flow_end","Flow End",ToolCaps::None,{},[] {
