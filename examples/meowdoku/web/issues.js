@@ -122,6 +122,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     let updating = false, assigning = false, currentTeamDraft = null;
     form.onsubmit = async event => {
       event.preventDefault(); if (updating) return;
+      if (assigning) { feedback.textContent = "Wait for the team save to finish, then save your status and note."; return; }
       // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
       if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
       updating = true;
@@ -180,6 +181,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         teamForm.append(count, saveTeam, teamFeedback);
         teamForm.onsubmit = async event => {
           event.preventDefault(); if (assigning) return;
+          if (updating) { teamFeedback.textContent = "Wait for the status save to finish, then save your ticket team."; return; }
           assigning = true;
           syncLeaveWarning();
           saveTeam.disabled = true;
