@@ -10,8 +10,7 @@ target_link_libraries(studio_machines PRIVATE canvas_tables_static nodus_runtime
 target_compile_features(studio_machines PRIVATE cxx_std_20)
 target_include_directories(studio_machines PRIVATE "${CMAKE_SOURCE_DIR}/module_library/source/tools")
 
-set(studio_shell_sources machine_shell.cpp studio_property_scene.cpp studio_property_view.cpp studio_blueprint_machine.cpp
-    studio_view_rack.cpp studio_house_power.cpp studio_map_machine.cpp studio_route_trace.cpp)
+set(studio_shell_sources machine_shell.cpp)
 include("${CMAKE_CURRENT_LIST_DIR}/machines/check_rows.cmake")
 file(GLOB studio_shell_headers "${CMAKE_CURRENT_LIST_DIR}/*.h")
 list(TRANSFORM studio_shell_sources PREPEND "${CMAKE_CURRENT_LIST_DIR}/" OUTPUT_VARIABLE studio_shell_paths)

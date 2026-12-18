@@ -38,7 +38,6 @@
 #include "exec_row_registry.h"
 #include "nodus_headless_abi.h"
 #include "tool_registry.h"
-#include "studio_property_view.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
@@ -1518,60 +1517,6 @@ void load_action(Ui& ui, Shell& sh, const std::string& placement, const std::str
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 3 && std::string_view(argv[1]) == "--studio-still-job")
-        return run_studio_still_job(std::filesystem::u8path(argv[2]));
-    if (argc >= 2 && std::string(argv[1]) == "--studio-property") {
-        if (argc < 3) return fail("usage: machine_shell --studio-property <SDL property> [--safe-mode] "
-            "[--verify=<receipt> [--benchmark-cull|--benchmark-render|--benchmark-live]] "
-            "[--hdr=<image.bmp> --size=3840x2160 --tile=1024 --ev=0 --hdr-check-tiles]");
-        const auto number = [](std::string_view input, auto& value) {
-            const auto end = input.data()+input.size();
-            const auto parsed = std::from_chars(input.data(),end,value);
-            return parsed.ec == std::errc{} && parsed.ptr == end;
-        };
-        std::filesystem::path receipt;
-        StudioHdrCapture hdr;
-        bool hdr_options{}, benchmark_cull{}, safety{}, benchmark_render{}, benchmark_live{};
-        bool custom_size{}, custom_tile{};
-        for (int i = 3; i < argc; ++i) {
-            const std::string_view argument(argv[i]);
-            if (argument.starts_with("--verify=") && argument.size() > 9)
-                receipt = std::filesystem::u8path(argument.substr(9));
-            else if (argument == "--benchmark-cull") benchmark_cull = true;
-            else if (argument == "--benchmark-render") benchmark_render = true;
-            else if (argument == "--benchmark-live") benchmark_live = true;
-            else if (argument == "--safe-mode") safety = true;
-            else if (argument.starts_with("--hdr=") && argument.size() > 6)
-                hdr.output = std::filesystem::u8path(argument.substr(6));
-            else if (argument.starts_with("--size=")) {
-                const auto size = argument.substr(7);
-                const auto separator = size.find('x');
-                if (separator == size.npos || !number(size.substr(0,separator),hdr.width) ||
-                    !number(size.substr(separator+1),hdr.height)) return fail("use --size=WIDTHxHEIGHT");
-                custom_size = hdr_options = true;
-            } else if (argument.starts_with("--tile=") && number(argument.substr(7),hdr.tile)) custom_tile = hdr_options = true;
-            else if (argument.starts_with("--ev=") && number(argument.substr(5),hdr.exposure)) hdr_options = true;
-            else if (argument == "--hdr-check-tiles") hdr.check_tiles = hdr_options = true;
-            else return fail("invalid Studio property option");
-        }
-        if (hdr_options && hdr.output.empty() && !benchmark_render && !benchmark_live)
-            return fail("specify --hdr=<image.bmp> with HDR options");
-        if (benchmark_cull && (receipt.empty() || !hdr.output.empty()))
-            return fail("--benchmark-cull requires --verify=<receipt> on its own");
-        if (safety && (benchmark_cull || !hdr.output.empty()))
-            return fail("HDR capture and the cull benchmark require the Camera board");
-        if (benchmark_render && (receipt.empty() || benchmark_cull || safety || !hdr.output.empty() ||
-                                 hdr.check_tiles))
-            return fail("--benchmark-render requires --verify=<receipt> with optional size, tile and EV");
-        if (benchmark_live) {
-            if (receipt.empty() || benchmark_cull || benchmark_render || safety || !hdr.output.empty() ||
-                custom_tile || hdr.check_tiles)
-                return fail("--benchmark-live requires --verify=<receipt> with optional size and EV");
-            if (!custom_size) { hdr.width=1280; hdr.height=800; }
-        }
-        return run_studio_property(std::filesystem::u8path(argv[2]),receipt,hdr,benchmark_cull,safety,
-                                   benchmark_render,benchmark_live);
-    }
     if (argc < 2)
         return fail("usage: machine_shell <desktop file> [--frames=N] [--actions=<file>] [--drop=<placement>,<file>]... "
                     "[--set=<placement>/<column>=<value>]...");

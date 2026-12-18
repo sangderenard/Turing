@@ -15,7 +15,7 @@
 //   - the structure cards are cabled sockets, asked on one cable per value and answered on one per result, the
 //     answer applied when it arrives;
 //   - the hand's digs, settings and the saved ground arrive as orders; everything it knows goes out as one state.
-#include "../studio_terrain.h"   // a plain record header, no shell code
+#include "terrain.h"
 #include "pond_fountain.h"
 
 #include <array>

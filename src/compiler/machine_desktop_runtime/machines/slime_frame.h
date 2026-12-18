@@ -1,7 +1,7 @@
 #pragma once
 // The slime's signals as they travel the DT rack: the core's state, the geometry the Phong board draws, and a video
 // frame on a monitor wire. Plain data, shared by the shell and the machines.
-#include "../studio_slime_particles.h"
+#include "slime_particles.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
