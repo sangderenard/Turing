@@ -5775,9 +5775,7 @@ std::string MapMachine::next_pond_clock_source(const std::string& current) const
 
 void MapMachine::unplug_pond_clock() {
     // The wires stay nested in the house; unplugging only stops listening to one.
-    pond_clock_wire = nullptr;
     pond_clock_source.clear();
-    pond_clock_delivered.reset();
 }
 
 std::optional<double> MapMachine::pond_clock_hz(const std::string& source) {
@@ -6821,13 +6819,10 @@ void MapMachine::boot_energy_controller(NodusHeadlessGraph* house, const std::fi
          "plant dispatch");
     wire({energy_.table,board_port(1,5),mv_backbone_table_,board_port(0,n-1)},sizeof(double),2,true,"recloser");
     const auto boundary=nodus_headless_canvas_root_module(house);
-    const auto prices=nodus_headless_declare_canvas_port(house,"energy_prices",1,1);
-    const auto resupply=nodus_headless_declare_canvas_port(house,"fuel_resupply",1,1);
+    // Prices and fuel deliveries come from the machines that hold the city's offer and the supplier's order (none
+    // built yet): until then the controller's price and delivery pins are unwired, not fed by the shell.
     const auto state=nodus_headless_declare_canvas_port(house,"energy_state",0,1);
-    if (boundary<0 || prices<0 || resupply<0 || state<0)
-        throw std::runtime_error("Cannot expose the energy controller's ports");
-    wire({boundary,prices,energy_.table,board_port(1,2)},sizeof(studio::machines::EnergyPrices),2,true,"prices");
-    wire({boundary,resupply,energy_.table,board_port(1,3)},sizeof(studio::machines::FuelDelivery),16,false,"resupply");
+    if (boundary<0 || state<0) throw std::runtime_error("Cannot expose the energy controller's reading");
     wire({energy_.table,board_port(1,6),boundary,state},sizeof(studio::machines::EnergyReading),2,true,"reading");
 }
 
@@ -8765,12 +8760,6 @@ void MapMachine::receive_signals() {
             GamePopupOffers chosen{};
             std::memcpy(&chosen,bytes.data()+signal_header_bytes,sizeof(chosen));
             if (chosen<static_cast<GamePopupOffers>(GamePopup::none)) popup_choice=static_cast<GamePopup>(chosen);
-        }
-    while (pond_clock_wire && nodus_headless_canvas_port_consume(pond_clock_wire,"target",&bytes,sizeof(bytes),&used))
-        if (used==sizeof(bytes) && bytes[0]==static_cast<std::byte>(SignalKind::clock)) {
-            double hz{};
-            std::memcpy(&hz,bytes.data()+signal_header_bytes,sizeof(hz));
-            pond_clock_delivered=hz;
         }
     while (pond_wire && nodus_headless_canvas_port_consume(pond_wire,"target",&bytes,sizeof(bytes),&used))
         if (used==sizeof(bytes)) std::memcpy(&pond_contact,bytes.data()+signal_header_bytes,sizeof(pond_contact));

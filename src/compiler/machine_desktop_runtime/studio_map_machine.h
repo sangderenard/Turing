@@ -908,7 +908,7 @@ private:
     void boot_plant(NodusHeadlessGraph* house, const std::filesystem::path& folder);
     // The estate energy controller: its strategy card (a timing card, its link row, the strategy chip) on the house
     // canvas, reading the backbone's meter and the plant, dispatching the plant and commanding the recloser. Prices and
-    // resupplies arrive on the house canvas's energy_prices and fuel_resupply ports; its reading leaves on energy_state.
+    // resupplies arrive from the machines holding the city's offer and the supplier's order; its reading leaves on energy_state.
     struct EnergyController {
         std::string board, schema, descriptor, room;
         double terms[6]{}, plant_kw{}, day_tank_l{};
@@ -1095,9 +1095,6 @@ private:
     NodusHeadlessGraph* pond_wire{};   // nested in the house
     int64_t pond_contact{};
     std::string pond_clock_terminal{"Pond valve sequencer"}, pond_clock_source;
-    NodusHeadlessGraph* pond_clock_wire{};   // nested in the house, one per tone source
-    std::map<std::string,NodusHeadlessGraph*> pond_clock_wires;
-    std::optional<double> pond_clock_delivered;
     void unplug_pond_clock();
     std::string game_io_part;
     std::optional<ViewPose> event_view;
