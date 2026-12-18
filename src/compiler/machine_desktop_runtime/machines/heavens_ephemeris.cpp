@@ -3,6 +3,7 @@
 #include "board_timing_card.h"
 
 #include "tool_api.h"
+#include "record_out.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,7 +26,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 7; }
+    int32_t row_port_count() const override { return 8; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .2f, "game clock", std::uint32_t(sizeof(ClockSample))};
@@ -34,7 +35,8 @@ public:
         case 3: return {ToolPortKind::Return, 1.f, .33f, "sky", std::uint32_t(sizeof(SkyState))};
         case 4: return {ToolPortKind::Return, 1.f, .67f, "sunlight", std::uint32_t(sizeof(double))};
         case 5: return {ToolPortKind::Argument, 0.f, .95f, "weather", std::uint32_t(sizeof(SkyWeather))};
-        default: return {ToolPortKind::Return, 1.f, .9f, "vane heading", std::uint32_t(sizeof(double))};
+        case 6: return {ToolPortKind::Return, 1.f, .9f, "vane heading", std::uint32_t(sizeof(double))};
+        default: return {ToolPortKind::Return, 1.f, .95f, "sky to Phong", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -103,6 +105,7 @@ private:
         sky.rain_mm_h = weather_.rain_mm_h;
         sky.revision = ++revision_;
         ports.publish(ports.host, 3, &sky, sizeof(sky));
+        publish_record(ports, 7, &sky, sizeof(sky));
         if (vane_.heading_deg != heading_sent_ && ports.can_publish(ports.host, 6, 1) &&
             ports.publish(ports.host, 6, &vane_.heading_deg, sizeof(double)))
             heading_sent_ = vane_.heading_deg;

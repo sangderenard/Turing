@@ -3,6 +3,7 @@
 #include "heavens_ephemeris.h"
 
 #include "tool_api.h"
+#include "record_out.h"
 
 #include <algorithm>
 #include <array>
@@ -33,12 +34,14 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 3; }
+    int32_t row_port_count() const override { return 5; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .5f, "sky", std::uint32_t(sizeof(SkyState))};
         case 1: return {ToolPortKind::Return, 1.f, .33f, "sky", std::uint32_t(sizeof(SkyState))};
-        default: return {ToolPortKind::Return, 1.f, .67f, "texture", std::uint32_t(sizeof(SkyTexture))};
+        case 2: return {ToolPortKind::Return, 1.f, .67f, "texture", std::uint32_t(sizeof(SkyTexture))};
+        case 3: return {ToolPortKind::Return, 1.f, .8f, "sky to Phong", 8};
+        default: return {ToolPortKind::Return, 1.f, .9f, "texture to Phong", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -66,10 +69,12 @@ public:
         }
         if (pending_sky_ && ports.can_publish(ports.host, 1, 1)) {
             ports.publish(ports.host, 1, &sky_, sizeof(sky_));
+            publish_record(ports, 3, &sky_, sizeof(sky_));
             pending_sky_ = false;
         }
         if (pending_texture_ && ports.can_publish(ports.host, 2, 1)) {
             ports.publish(ports.host, 2, texture_.get(), sizeof(SkyTexture));
+            publish_record(ports, 4, texture_.get(), sizeof(SkyTexture));
             pending_texture_ = false;
         }
     }

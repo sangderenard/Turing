@@ -8,6 +8,8 @@
 // Pins:  0 sky in        SkyState from the ephemeris board
 //        1 sky out       the same SkyState with light_color set, on each sky in
 //        2 texture out   SkyTexture, when the lighting body's elevation has moved past the board's threshold
+//        3 sky to Phong  the same SkyState as 1, a U8 tensor, for the Phong board's draw
+//        4 texture to Phong  the same SkyTexture as 2, a U8 tensor
 //
 // The texture is in the sun's own frame, so it does not depend on the property's heading: its rows are the view
 // direction's elevation sine mu (mu = sign(t) t^2, t from -1 to 1, so the horizon is finely sampled), its columns

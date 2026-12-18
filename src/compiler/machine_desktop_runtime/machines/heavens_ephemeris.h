@@ -10,6 +10,7 @@
 //        4 sunlight out     the solar array's sunlight fraction (double), when it changes
 //        5 weather in       SkyWeather: cloud cover and rain, from the cloud card until the cloud board exists
 //        6 heading out      the vane's heading (double), when it changes: Walk / Collide turns the vane's cross
+//        7 sky to Phong     the same SkyState as 3, a U8 tensor, for the Phong board's draw
 #include <cstdint>
 #include <string>
 #include <utility>

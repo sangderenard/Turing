@@ -4,6 +4,7 @@
 #include "heavens_ephemeris.h"
 
 #include "tool_api.h"
+#include "record_out.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
@@ -58,7 +59,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 9; }
+    int32_t row_port_count() const override { return 11; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .2f, "sky", std::uint32_t(sizeof(SkyState))};
@@ -69,7 +70,9 @@ public:
         case 5: return {ToolPortKind::Return, 1.f, .4f, "enable", std::uint32_t(sizeof(std::uint64_t))};
         case 6: return {ToolPortKind::Return, 1.f, .6f, "weather", std::uint32_t(sizeof(SkyWeather))};
         case 7: return {ToolPortKind::Return, 1.f, .8f, "texture", std::uint32_t(sizeof(CloudTexture))};
-        default: return {ToolPortKind::Return, 1.f, .9f, "garden weather", std::uint32_t(sizeof(SkyWeather))};
+        case 8: return {ToolPortKind::Return, 1.f, .9f, "garden weather", std::uint32_t(sizeof(SkyWeather))};
+        case 9: return {ToolPortKind::Return, 1.f, .95f, "sky to Phong", 8};
+        default: return {ToolPortKind::Return, 1.f, .97f, "texture to Phong", 8};
         }
     }
     void execute_stack(ToolStackContext& context) override {
@@ -116,6 +119,7 @@ public:
         }
         if (pending_sky_ && ports.can_publish(ports.host, 4, 1)) {
             ports.publish(ports.host, 4, &sky_, sizeof(sky_));
+            publish_record(ports, 9, &sky_, sizeof(sky_));
             pending_sky_ = false;
         }
         if (pending_weather_ && ports.can_publish(ports.host, 6, 1)) {
@@ -128,6 +132,7 @@ public:
         }
         if (pending_texture_ && ports.can_publish(ports.host, 7, 1)) {
             ports.publish(ports.host, 7, texture_.get(), sizeof(CloudTexture));
+            publish_record(ports, 10, texture_.get(), sizeof(CloudTexture));
             pending_texture_ = false;
         }
     }

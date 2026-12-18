@@ -702,6 +702,10 @@ struct PhongDrawInputs {
     // Light's lighting and the emissive groups' importance, once the board has put them.
     std::optional<LightReading> lighting;
     std::optional<std::vector<std::size_t>> importance;
+    // The heavens: the sky, the atmosphere's texture and the clouds, once their boards have sent them.
+    std::optional<studio::machines::SkyState> sky;
+    std::shared_ptr<studio::machines::SkyTexture> sky_texture;
+    std::shared_ptr<studio::machines::CloudTexture> clouds;
     // The Player Camera's status: present once it has sent one.
     struct Camera {
         bool present{}, sampled{}, high_detail{true};
@@ -775,6 +779,23 @@ struct Renderer {
     std::optional<LightReading> lighting() const {
         if (job_inputs && job_inputs->lighting) return job_inputs->lighting;
         return scene.map_machine ? scene.map_machine->light_reading() : std::nullopt;
+    }
+    // The heavens: the job's inputs, else (the shell's own draws) the map machine's.
+    const studio::machines::SkyState* sky_state() const {
+        if (job_inputs && job_inputs->sky) return &*job_inputs->sky;
+        return scene.map_machine ? scene.map_machine->sky() : nullptr;
+    }
+    const studio::machines::SkyTexture* sky_radiance() const {
+        if (job_inputs && job_inputs->sky_texture) return job_inputs->sky_texture.get();
+        return scene.map_machine ? scene.map_machine->sky_texture() : nullptr;
+    }
+    const studio::machines::CloudTexture* cloud_layer() const {
+        if (job_inputs && job_inputs->clouds) return job_inputs->clouds.get();
+        return scene.map_machine ? scene.map_machine->cloud_texture() : nullptr;
+    }
+    Vec sun_direction() const {
+        if (job_inputs && job_inputs->sky) return {job_inputs->sky->light[0],job_inputs->sky->light[1],job_inputs->sky->light[2]};
+        return scene.sun_direction;
     }
     std::vector<std::size_t> emissive_order() const {
         if (job_inputs && job_inputs->importance) return *job_inputs->importance;
@@ -1547,8 +1568,8 @@ void Renderer::append_point_shadow_views(std::vector<Mat>& views, std::span<cons
 }
 
 bool Renderer::sync_sun() {
-    if (shadow_sun_direction==scene.sun_direction) return false;
-    shadow_sun_direction=scene.sun_direction;
+    if (shadow_sun_direction==sun_direction()) return false;
+    shadow_sun_direction=sun_direction();
     sun=sunlight_projection(scene);
     gl.UseProgram(phong.id);
     phong.matrix("uShadowMatrices[0]",sun);
@@ -1975,8 +1996,8 @@ void Renderer::draw_recovery(int width, int height, bool changed, double exposur
 }
 
 void Renderer::draw_sky(const PhongView& camera, bool linear) {
-    const auto* texture = scene.map_machine ? scene.map_machine->sky_texture() : nullptr;
-    const auto* sky = scene.map_machine ? scene.map_machine->sky() : nullptr;
+    const auto* texture = sky_radiance();
+    const auto* sky = sky_state();
     if (!texture || !sky) return;
     if (!sky_program) {
         // One triangle over the screen; each pixel looks up its view direction's radiance in the texture, which
@@ -2081,7 +2102,7 @@ void main() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
-    const auto* clouds = scene.map_machine->cloud_texture();
+    const auto* clouds = cloud_layer();
     gl.ActiveTexture(GL_TEXTURE0 + cloud_unit);
     glBindTexture(GL_TEXTURE_2D, cloud_texture);
     if (clouds && clouds->revision != cloud_revision) {
@@ -2158,7 +2179,7 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
     const bool project_wall = shadows.projector;
     last_seek = shadows.seek;
     std::size_t view_index{};
-    const auto* sky_light = scene.map_machine ? scene.map_machine->sky_texture() : nullptr;
+    const auto* sky_light = sky_radiance();
     if (sky_light && (shadows.sun || !sky_shadow_ready)) {
         // The sky's top-down map: what has open sky above it. Redrawn with the sun's map (when the geometry or
         // the sun moved).
@@ -2217,17 +2238,17 @@ void Renderer::draw_frame(int width, int height, const LiveShadows& shadows, GLu
         // cloud across the sun keeps the outdoors bright and soft; a deep overcast dims it). The ground's light
         // from below follows the ground's own light: the direct sun through the clouds plus the light from above.
         std::array<double,3> up{},down{};
-        const auto* clouds=scene.map_machine->cloud_texture();
-        const auto* sky_state=scene.map_machine->sky();
+        const auto* clouds=cloud_layer();
+        const auto* sky_now=sky_state();
         for (int c=0;c<3;++c) {
             up[c]=sky_light->irradiance_up[c];
             down[c]=sky_light->irradiance_down[c];
-            if (!clouds || !sky_state) continue;
-            const double sun_color=sky_state->sun[1]>0.?sky_state->light_color[c]:0.;
+            if (!clouds || !sky_now) continue;
+            const double sun_color=sky_now->sun[1]>0.?sky_now->light_color[c]:0.;
             const double cloudy=up[c]*clouds->sky_through+sun_color*clouds->sun_scattered;
-            const double direct=sun_color*std::max(0.,sky_state->sun[1]);
+            const double direct=sun_color*std::max(0.,sky_now->sun[1]);
             const double clear_ground=direct+up[c];
-            if (clear_ground>0.) down[c]*=(direct*(1.-sky_state->cloud_cover)+cloudy)/clear_ground;
+            if (clear_ground>0.) down[c]*=(direct*(1.-sky_now->cloud_cover)+cloudy)/clear_ground;
             up[c]=cloudy;
         }
         gl.Uniform3f(phong.location("uSkyIrradianceUp"),float(up[0]),float(up[1]),float(up[2]));
@@ -2299,7 +2320,7 @@ void Renderer::prepare_displays() {
 std::size_t Renderer::upload_lights(const Mat& view, bool project_wall, std::span<const Light> fixed,
                                     std::span<const Light> mesh, bool captured_mix) {
     const auto xyz = [&](GLint location, const Vec& v) { gl.Uniform3f(location, float(v[0]), float(v[1]), float(v[2])); };
-    xyz(phong.location("uStudioSunDirection"), direction(view, scene.sun_direction * -1));
+    xyz(phong.location("uStudioSunDirection"), direction(view, sun_direction() * -1));
     const auto count = fixed.size()+mesh.size();
     if (count > light_fields.size()) throw std::runtime_error("Studio Phong light batch exceeds the shader array");
     phong.integer("uNumLights",int(count));
@@ -3674,6 +3695,28 @@ private:
             std::vector<std::size_t> order;
             for (const auto g : groups) if (g >= 0.) order.push_back(std::size_t(g));
             in.importance = std::move(order);
+        }
+        {
+            namespace m = studio::machines;
+            const auto record=[&](int input,auto& into) {
+                using T = typename std::decay_t<decltype(into)>::element_type;
+                const auto loan = library_.borrow_cpu(MapMachine::phong_card,MapMachine::phong_state+input,false);
+                if (!loan || loan.bytes() != sizeof(T)) return;
+                double revision{};
+                std::memcpy(&revision,loan.data(),sizeof(revision));
+                if (into && into->revision == revision) return;
+                auto next = std::make_shared<T>();
+                std::memcpy(next.get(),loan.data(),sizeof(T));
+                into = std::move(next);
+            };
+            record(m::phong_state_sky_texture,in.sky_texture);
+            record(m::phong_state_clouds,in.clouds);
+            if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
+                    MapMachine::phong_state+m::phong_state_sky,false); loan && loan.bytes() == sizeof(m::SkyState)) {
+                m::SkyState sky{};
+                std::memcpy(&sky,loan.data(),sizeof(sky));
+                in.sky = sky;
+            }
         }
         if (const auto loan = library_.borrow_cpu(MapMachine::phong_card,
                 MapMachine::phong_state+studio::machines::phong_state_camera,false);

@@ -16,6 +16,9 @@
 //        5 enable out     an f64 tensor of one value, 1, to the cloud card: the board's question
 //        6 weather out    SkyWeather to the ephemeris: the sun's beam through the clouds over the house, and the rain
 //        7 texture out    CloudTexture, when the clouds have moved
+//        8 garden weather SkyWeather to the garden
+//        9 sky to Phong   the same SkyState as 4, a U8 tensor, for the Phong board's draw
+//       10 texture to Phong  the same CloudTexture as 7, a U8 tensor
 //
 // The ephemeris dims the outdoor light and the solar array by the weather; the loop through it is one tick late, the
 // stated delay where the two boards meet.

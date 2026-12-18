@@ -6328,6 +6328,24 @@ void MapMachine::boot_heavens(NodusHeadlessGraph* house, const std::filesystem::
     }
     if (house_power_table_>=0)
         wire({h.table,board_port(0,4),house_power_table_,board_port(0,5)},sizeof(double),2,true,"sunlight");
+    // The sky, its texture and the clouds to the Phong board's inputs: the draw reads them from the library.
+    if (auto* phong = compute ? compute->phong() : nullptr) {
+        namespace m = studio::machines;
+        const NodusHeadlessFifoConfig latest{8,2,2,nodus_headless_abstract_tensor_type_id(),2,16,0};
+        const auto to_phong=[&](int table,int pin,int input,const char* name) {
+            direct_wire(house,table,board_port(0,pin),phong->canvas,phong->table,
+                        board_port(phong->work_row,m::phong_state_pin+input),latest,name);
+        };
+        if (h.sky_file.empty()) to_phong(h.table,7,m::phong_state_sky,"sky to Phong");
+        else {
+            to_phong(h.atmosphere_table,4,m::phong_state_sky_texture,"sky texture to Phong");
+            if (h.clouds_file.empty()) to_phong(h.atmosphere_table,3,m::phong_state_sky,"sky to Phong");
+            else {
+                to_phong(h.clouds_table,9,m::phong_state_sky,"sky to Phong");
+                to_phong(h.clouds_table,10,m::phong_state_clouds,"clouds to Phong");
+            }
+        }
+    }
     // Game second 0 is the real moment the house boots (a system call): days since J2000.0, 2000-01-01 12:00 UT.
     const double unix_seconds=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     const double days=(unix_seconds-946728000.)/86400.;
