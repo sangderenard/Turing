@@ -54,12 +54,17 @@ function keepEditor(id) {
   return true;
 }
 
-async function show(id, statusDraft = null, statusSave = null, refresh = null) {
-  selected = id;
-  // A manual refresh must leave the visible form's save handlers current until replacement.
-  if (refresh !== null && keepEditor(id)) return;
-  let generation = refresh === null ? ++detailGeneration : detailGeneration;
-  const superseded = () => generation !== detailGeneration || (refresh !== null && refresh !== listGeneration);
+async function show(id, statusDraft = null, statusSave = null, { refresh, submission } = {}) {
+  // Background reads leave the visible editor and its save handlers current until replacement.
+  const automatic = submission !== undefined;
+  const background = automatic || refresh !== undefined;
+  const protectDraft = () => automatic ? activeEditor?.hasChanges() : refresh !== undefined && keepEditor(id);
+  if (protectDraft()) return;
+  if (!background) selected = id;
+  let generation = background ? detailGeneration : ++detailGeneration;
+  const superseded = () => generation !== detailGeneration ||
+    (refresh !== undefined && refresh !== listGeneration) ||
+    (automatic && submission !== submissionGeneration);
   try {
     const { ticket, can_assign, max_assignees } = await request(`/api/issues/${encodeURIComponent(id)}`);
     if (superseded()) return;
@@ -177,8 +182,9 @@ async function show(id, statusDraft = null, statusSave = null, refresh = null) {
       note.value = statusDraft.note.value;
       if (statusDraft.select.value !== statusDraft.original) select.value = statusDraft.select.value;
     }
-    if (refresh !== null) {
-      if (keepEditor(id)) return;
+    if (background) {
+      if (protectDraft()) return;
+      selected = id;
       generation = ++detailGeneration;
     }
     activeEditor = { id, hasChanges: () => updating || assigning || note.value !== "" ||
@@ -191,7 +197,8 @@ async function show(id, statusDraft = null, statusSave = null, refresh = null) {
     }
   } catch (error) {
     if (superseded()) return;
-    if (refresh !== null) {
+    if (automatic) return { openError: error.message };
+    if (refresh !== undefined) {
       status(`Ticket details could not refresh. ${error.message}`);
       return;
     }
@@ -249,11 +256,12 @@ byId("create-form").onsubmit = async event => {
   const refreshedList = await load();
   if (submission !== submissionGeneration) return;
   // A later ticket selection may already contain an unsaved note.
-  if (detailGeneration === detailAtSubmit) await show(result.id);
+  const opened = detailGeneration === detailAtSubmit && await show(result.id, null, null, { submission });
   if (submission !== submissionGeneration) return;
   // A superseded load also returns undefined. Only warn for our own failed read.
   const stale = listGeneration === previousList + 1 && refreshedList === undefined;
-  status(`Ticket ${result.id} submitted.` + (stale ? " The ticket list could not reload. Use Refresh to update it." : ""));
+  const warning = opened?.openError ? ` Could not open the submitted ticket. ${opened.openError}` : "";
+  status(`Ticket ${result.id} submitted.` + warning + (stale ? " The ticket list could not reload. Use Refresh to update it." : ""));
 };
 // Cancel and ticket selection change the URL before a session can expire.
 function showSignIn() {
@@ -268,7 +276,7 @@ byId("refresh").onclick = async () => {
   const refreshedList = await load();
   if (refreshedList !== listGeneration) return;
   // A later selection may already have an unsaved note, even for the same ID.
-  if (selected && detailGeneration === detailAtRefresh) await show(selected, null, null, refreshedList);
+  if (selected && detailGeneration === detailAtRefresh) await show(selected, null, null, { refresh: refreshedList });
 };
 byId("scope").onchange = byId("filter").onchange = () => {
   // A failed first page must not leave another filter's rows or offset available.
