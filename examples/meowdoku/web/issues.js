@@ -310,6 +310,9 @@ byId("create-form").onsubmit = async event => {
   byId("create-status").textContent = "Sending…";
   try {
     result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
+    if (typeof result?.id !== "string" || !/^[a-f0-9]{32}$/.test(result.id)) {
+      throw new Error("The server did not confirm a ticket ID");
+    }
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
     consumeNewFlag();
