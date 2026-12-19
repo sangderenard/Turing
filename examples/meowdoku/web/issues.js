@@ -261,7 +261,8 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
       url.searchParams.set("id", ticket.id);
-      window.history.replaceState(window.history.state, "", url);
+      try { window.history.replaceState(window.history.state, "", url); }
+      catch { byId("detail").append(el("p", "The address bar did not update. Use Open latest ticket for a link to this ticket.")); }
     }
   } catch (error) {
     if (superseded()) return;
@@ -300,8 +301,10 @@ function consumeNewFlag() {
   const url = new URL(location.href);
   if (url.searchParams.get("new") === "1") {
     url.searchParams.delete("new");
-    window.history.replaceState(window.history.state, "", url);
+    try { window.history.replaceState(window.history.state, "", url); }
+    catch { return " The address bar did not update. Reloading may reopen the report form."; }
   }
+  return "";
 }
 
 byId("create-form").onsubmit = async event => {
@@ -313,7 +316,7 @@ byId("create-form").onsubmit = async event => {
   // Retire older refreshes before they can change the selection during this POST.
   const submission = ++submissionGeneration;
   const detailAtSubmit = detailGeneration;
-  let result;
+  let result, addressWarning;
   sending = true; syncLeaveWarning();
   for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
   byId("create-status").textContent = "Sending…";
@@ -324,7 +327,7 @@ byId("create-form").onsubmit = async event => {
     }
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
-    consumeNewFlag();
+    addressWarning = consumeNewFlag();
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
   finally { sending = false; syncLeaveWarning(); for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
   // A new report can start while the submitted ticket is still loading.
@@ -337,7 +340,7 @@ byId("create-form").onsubmit = async event => {
   // A superseded load also returns undefined. Only warn for our own failed read.
   const stale = listGeneration === previousList + 1 && refreshedList === undefined;
   const warning = opened?.openError ? ` Could not open the submitted ticket. ${opened.openError}` : "";
-  status(`Ticket ${result.id} submitted.` + warning + (stale ? " The ticket list could not reload. Use Refresh to update it." : ""));
+  status(`Ticket ${result.id} submitted.` + addressWarning + warning + (stale ? " The ticket list could not reload. Use Refresh to update it." : ""));
 };
 // Cancel and ticket selection change the URL before a session can expire.
 function showSignIn() {
@@ -346,7 +349,14 @@ function showSignIn() {
   byId("account-content").hidden = true;
 }
 byId("new-ticket").onclick = openForm;
-byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; syncLeaveWarning(); consumeNewFlag(); byId("new-ticket").focus(); } };
+byId("cancel").onclick = () => {
+  if (sending) return;
+  byId("create-panel").hidden = true;
+  syncLeaveWarning();
+  const warning = consumeNewFlag();
+  if (warning) status(warning.trim());
+  byId("new-ticket").focus();
+};
 byId("refresh").onclick = async () => {
   const detailAtRefresh = detailGeneration;
   const refreshedList = await load();
