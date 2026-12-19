@@ -2728,6 +2728,15 @@ void main() {""")
                         visibility_layout.append([first,count,0,0,0,material,*at,
                                                   *(lane for axis in axes for lane in axis)])
     register.write(out, add, quoted, data.get("units", ()))
+    # Each fabricator that makes units (engine_toy/manufacture.py): who it is, how it marks what it makes, the products
+    # its output row can issue a unit of, and which of its card's jobs makes which product.
+    for fabricator in data.get("fabricators", ()):
+        add("map_fabricator", quoted(fabricator["identity"]), quoted(fabricator["name"]), quoted(fabricator["marking"]))
+        for product in fabricator["products"]:
+            add("map_product", quoted(fabricator["identity"]), quoted(product["key"]), quoted(product["make"]),
+                quoted(product["model"]), quoted(product["version"]), quoted(product["lot"]), quoted(product["revision"]))
+        for job in fabricator["jobs"]:
+            add("map_job_product", quoted(fabricator["identity"]), quoted(job["job"]), quoted(job["product"]))
     for selection, path in inventory_images.items():
         target = out / path
         target.parent.mkdir(parents=True, exist_ok=True)
