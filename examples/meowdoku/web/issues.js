@@ -331,6 +331,11 @@ byId("create-form").onsubmit = async event => {
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
   finally { sending = false; syncLeaveWarning(); for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
   // A new report can start while the submitted ticket is still loading.
+  const receipt = byId("receipt");
+  const confirmation = `Ticket ${result.id} submitted.` + addressWarning;
+  // List and detail reads can stall or overwrite the shared status.
+  if (receipt) receipt.textContent = confirmation;
+  status(receipt ? "Refreshing tickets…" : confirmation);
   const previousList = listGeneration;
   const refreshedList = await load();
   if (submission !== submissionGeneration) return;
@@ -340,7 +345,9 @@ byId("create-form").onsubmit = async event => {
   // A superseded load also returns undefined. Only warn for our own failed read.
   const stale = listGeneration === previousList + 1 && refreshedList === undefined;
   const warning = opened?.openError ? ` Could not open the submitted ticket. ${opened.openError}` : "";
-  status(`Ticket ${result.id} submitted.` + addressWarning + warning + (stale ? " The ticket list could not reload. Use Refresh to update it." : ""));
+  const warnings = warning + (stale ? " The ticket list could not reload. Use Refresh to update it." : "");
+  if (!receipt) status(confirmation + warnings);
+  else if (warnings) status(warnings.trim());
 };
 // Cancel and ticket selection change the URL before a session can expire.
 function showSignIn() {
