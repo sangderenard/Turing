@@ -14,7 +14,14 @@ async function request(path, body) {
   // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
   let result;
   try { result = await response.json(); }
-  catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); result = {}; }
+  catch {
+    if (response.ok) {
+      if (body === undefined) throw new Error("The server sent an unreadable answer. Refresh and try again.");
+      if (path === "/api/issues") throw new Error("Could not read the submission result. Retry here without changing the report or reloading");
+      throw new Error("Could not read the save result");
+    }
+    result = {};
+  }
   if (!response.ok) {
     if (response.status === 401) showSignIn();
     throw new Error(result.error || `HTTP ${response.status}`);
