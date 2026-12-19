@@ -26,9 +26,7 @@
 #include "nodus_headless_abi.h"
 #include "nodus_shell_contract.h"
 #include "common/tensors/abstraction/tensor_abi.h"
-#include "exec_row_registry.h"
 #include "house/hdr_board.h"
-#include "tool_registry.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
@@ -242,11 +240,11 @@ int main(int argc, char** argv) {
         out << studio::machines::still_save_declaration(program.generic_string(), stills.generic_string());
         out.close();
         if (!out) return fail("cannot write the exec row declaration " + declared.string());
+        // Nodus (nodus_headless.dll, loaded at the shell's first Nodus call) registers the rows its host declared
+        // in NODUS_EXEC_ROWS when it loads, so the declaration is in place before then.
+        set_process_environment("NODUS_EXEC_ROWS", declared.string());
         set_process_environment("NODUS_EXEC_CORE_ROOTS", canvas_file.parent_path().string());
         set_process_environment("NODUS_EXEC_WORK_ROOTS", stills.string());
-        std::string report;
-        if (nodus::exec::register_declared_rows(declared.string(), tool_registry_global(), report) < 1)
-            std::fprintf(stderr, "studio_shell: the still save row was not registered: %s\n", report.c_str());
     } else {
         std::fprintf(stderr, "studio_shell: %s is missing: the HDR still save row (%s) is not declared\n",
                      program.string().c_str(), studio::machines::still_save_row);

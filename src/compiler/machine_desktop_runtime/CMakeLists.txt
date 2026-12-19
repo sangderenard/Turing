@@ -33,18 +33,18 @@ endif()
 
 # The game's shell (studio_shell.cpp): the system-access proxy for the house canvas. The graph ticks itself
 # (nodus_headless_run_start); the shell puts input on ports, takes frames off ports and presents them.
-add_executable(studio_shell studio_shell.cpp
-               ${CMAKE_SOURCE_DIR}/module_library/source/tools/canvas_row.cpp
-               ${CMAKE_SOURCE_DIR}/src/headless/nodus_headless_abi.cpp
-               ${CMAKE_SOURCE_DIR}/src/headless/machine_table.cpp)
-target_compile_definitions(studio_shell PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX
-  NODUS_REPO_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(studio_shell PRIVATE canvas_tables_static nodus_runtime SDL3::SDL3 OpenGL::GL)
+# Nodus is nodus_headless.dll, the one library every row of a saved house links: the shell carries no copy of its own,
+# so the house's rows and the shell share one Nodus in the process. It is delay-loaded, at the shell's first Nodus
+# call, after the shell has declared its exec rows (NODUS_EXEC_ROWS), which Nodus registers as it loads.
+add_executable(studio_shell studio_shell.cpp)
+target_compile_definitions(studio_shell PRIVATE NOMINMAX)
+target_link_libraries(studio_shell PRIVATE nodus_headless nodus_tensor_core SDL3::SDL3 OpenGL::GL)
 target_compile_features(studio_shell PRIVATE cxx_std_20)
-target_include_directories(studio_shell PRIVATE "${CMAKE_SOURCE_DIR}/module_library/source/tools")
+target_include_directories(studio_shell PRIVATE "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}"
+                           "${CMAKE_SOURCE_DIR}/module_library/source/tools")
 if(WIN32)
-  target_link_libraries(studio_shell PRIVATE ${NODUS_NET_LIBS})
-  target_link_options(studio_shell PRIVATE "/INCLUDE:nodus_exec_row_source")
+  target_link_libraries(studio_shell PRIVATE delayimp)
+  target_link_options(studio_shell PRIVATE "/DELAYLOAD:nodus_headless.dll")
 endif()
 # The HDR still save row's program, beside the shell (the host declares it in the exec rows; nodus_still_save).
 if(TARGET nodus_still_save)
