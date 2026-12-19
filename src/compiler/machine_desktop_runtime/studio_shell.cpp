@@ -10,6 +10,9 @@
 //   shell.gpu           IN   the adapter the shell opened, once (NodusShellGpu)
 //   shell.display       OUT  8-byte handles of U8 [h, w, 4] RGBA tensors: the newest is presented, every one pulled
 //                            is destroyed (a handle the shell pulled is the shell's)
+//   shell.audio         OUT  8-byte handles of F32 [frames, 2] tensors (left, right interleaved), 48000 Hz: each is played
+//                            in order and destroyed. The sound card's queue is kept to a few blocks: a block that would
+//                            lengthen it past that is dropped, as the old shell kept the bench only a few frames ahead.
 //   shell.timing        IN   declared by no house today: skipped, as the contract says of a port nobody declared
 //   the exec rows       the system calls the host declares (NODUS_EXEC_ROWS): the HDR still save, whose program the
 //                       Nodus build makes (nodus_still_save). The row starts the program; the shell only declares it.
@@ -121,6 +124,37 @@ void take_frames(const Port& display, Screen& screen) {
     nodus_tensor_destroy(newest);
 }
 
+// The sound card: one playback stream in the contract's format.
+struct Sound {
+    SDL_AudioStream* stream = nullptr;
+};
+
+// The longest the card's queue may grow: a tenth of a second (the old shell held the card four blocks ahead).
+constexpr int kMaxQueuedBytes = int(nodus_shell_audio_rate_hz / 10) * 2 * int(sizeof(float));
+
+// Takes every block waiting on the audio port and plays it in order; a block that would grow the card's queue past the
+// bound, or any block when there is no card, is dropped. Each handle taken is destroyed.
+void play_blocks(const Port& audio, Sound& sound) {
+    if (!audio.canvas) return;
+    std::uint64_t handle = 0;
+    std::size_t written = 0;
+    std::vector<float> samples;
+    while (nodus_headless_canvas_port_consume(audio.canvas, audio.name, &handle, sizeof(handle), &written)) {
+        if (written != sizeof(handle) || !handle) continue;
+        NodusTensorDesc desc{};
+        if (sound.stream && nodus_tensor_describe(handle, &desc) == NODUS_OK && desc.dtype == NODUS_DTYPE_F32 &&
+            desc.rank == 2 && desc.shape[0] && desc.shape[1] == nodus_shell_audio_channels &&
+            SDL_GetAudioStreamQueued(sound.stream) < kMaxQueuedBytes) {
+            samples.resize(std::size_t(desc.total_bytes / sizeof(float)));
+            if (nodus_tensor_read(handle, 0, samples.data(), samples.size() * sizeof(float)) ==
+                std::int64_t(samples.size() * sizeof(float)))
+                SDL_PutAudioStreamData(sound.stream, samples.data(), int(samples.size() * sizeof(float)));
+        }
+        nodus_tensor_destroy(handle);
+        handle = 0;
+    }
+}
+
 void present(const Screen& screen, int window_width, int window_height) {
     glViewport(0, 0, window_width, window_height);
     glClearColor(0.f, 0.f, 0.f, 1.f);
@@ -229,12 +263,12 @@ int main(int argc, char** argv) {
     // The contract's ports wherever the tree declares them. Found before the clock starts: finding a port hands out
     // the nested canvases, which is done at a quiescent boundary.
     Port input{nodus_shell_input}, display_info{nodus_shell_display_info}, display{nodus_shell_display},
-        clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing};
-    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing})
+        clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing}, audio{nodus_shell_audio};
+    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio})
         p->canvas = nodus::shell::find_port(house, p->name);
 
     // ---- the window ----------------------------------------------------------------------------------------------
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
         nodus_headless_destroy(house);
         return fail(SDL_GetError());
     }
@@ -258,6 +292,15 @@ int main(int argc, char** argv) {
         nodus_headless_destroy(house);
         SDL_Quit();
         return fail("the graph would not start its clock");
+    }
+
+    // The sound card, only when the house declared the audio port.
+    Sound sound;
+    if (audio.canvas) {
+        const SDL_AudioSpec spec{SDL_AUDIO_F32, int(nodus_shell_audio_channels), int(nodus_shell_audio_rate_hz)};
+        sound.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        if (sound.stream) SDL_ResumeAudioStreamDevice(sound.stream);
+        else std::fprintf(stderr, "studio_shell: no sound card: %s\n", SDL_GetError());
     }
 
     Screen screen;
@@ -337,6 +380,9 @@ int main(int argc, char** argv) {
         // shell.gpu, once
         if (!gpu_sent) gpu_sent = nodus_headless_canvas_port_publish(gpu.canvas, gpu.name, &adapter, sizeof(adapter)) != 0;
 
+        // shell.audio: the blocks the graph made, played in order
+        play_blocks(audio, sound);
+
         // shell.display: the newest frame, or the last one again
         take_frames(display, screen);
         present(screen, width, height);
@@ -349,6 +395,8 @@ int main(int argc, char** argv) {
     int code = 0;
     if (!nodus_headless_save_file(house, canvas_file.string().c_str())) code = fail("cannot save " + canvas_file.string());
     take_frames(display, screen);   // the frames left on the port are ours to destroy
+    play_blocks(audio, sound);      // so are the sound blocks
+    if (sound.stream) SDL_DestroyAudioStream(sound.stream);
     pads.close();
     if (screen.texture) glDeleteTextures(1, &screen.texture);
     SDL_GL_DestroyContext(gl);
