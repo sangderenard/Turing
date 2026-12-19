@@ -5,6 +5,8 @@ let pendingSubmission = null, sending = false, submissionGeneration = 0;
 const params = new URLSearchParams(location.search);
 const source = params.get("source");
 const sourcePath = source && source.startsWith("/") && !/[?#\r\n]/.test(source) ? source.slice(0, 2000) : location.pathname;
+const attachPath = byId("attach-path");
+if (attachPath) attachPath.textContent = sourcePath;
 
 async function request(path, body) {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store",
