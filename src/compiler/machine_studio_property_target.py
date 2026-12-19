@@ -800,6 +800,8 @@ def _package_house_electrical(electric, native, out, add, quoted):
             add("house_power_input",role,field,value)
         for field in kernel["outputs"]:
             add("house_power_output",role,field)
+        for output,source in kernel.get("passthrough",{}).items():
+            add("house_power_passthrough",role,output,source)
     add("house_power_service",electric["utility_amps"])
     for panel in electric["panels"]:
         add("house_power_panel",panel["id"],quoted(panel["label"]),*panel["position"],
