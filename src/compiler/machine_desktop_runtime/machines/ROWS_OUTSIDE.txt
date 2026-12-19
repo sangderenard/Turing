@@ -1,8 +1,0 @@
-# Machine rows still built outside machines/, each with the firmware (Nodus tool ids) it runs and what it reaches
-# beyond its pins and its own table. machines/check_rows.cmake refuses any new row outside machines/ and any name
-# listed here that has left: the list only shrinks. A row moves into machines/ once it reads only its pins, its table
-# and its system calls.
-#
-# Every row listed here is DEFECTIVE: it reaches beyond its own wires, which a KPN node never does.
-# In the house these are machines with outdated, unsupported firmware: the packager marks every machine whose chip
-# runs one of these tools as faulted (machine_studio_property_target.py). A tool id ending in "." names its family.
