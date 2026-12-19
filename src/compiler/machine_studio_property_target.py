@@ -2562,7 +2562,8 @@ void main() {""")
             add("instance", first, count // 3, material, owners.get(part, 0),
                 int(opaque), *center, *translation,
                 *(value for axis in axes for value in axis), *readout[:2])
-            register.place(part, instance_records)
+            if part:  # a placement with no part name is house structure, not an object's part
+                register.place(part, instance_records)
             instance_records += 1
             if part in handles:
                 add("transfer_throw",quoted(handles[part]))
