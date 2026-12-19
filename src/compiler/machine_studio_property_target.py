@@ -2562,7 +2562,12 @@ void main() {""")
             add("instance", first, count // 3, material, owners.get(part, 0),
                 int(opaque), *center, *translation,
                 *(value for axis in axes for value in axis), *readout[:2])
-            register.place(part, instance_records)
+            # The part this mesh is: the export writes every placement's part identity after its material
+            # profile; a placement that carries none is named by its owner.
+            identity = readout[8] if len(readout) > 8 and readout[8] else part
+            if not identity:
+                raise ValueError(f"Placement {placed} ({name}) names no part: every mesh is a part or belongs to one")
+            register.place(identity, instance_records)
             instance_records += 1
             if part in handles:
                 add("transfer_throw",quoted(handles[part]))
