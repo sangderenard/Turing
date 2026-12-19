@@ -2133,7 +2133,7 @@ void main() {""")
                     add("wall_press_member", owners[part], mode, anchor)
             for index in range(48):
                 tile = list(press["tile"])
-                tile[3] = f"@press-soil-{index}"
+                tile[3] = f"wall-press/press-soil-{index}/press-soil.tile"
                 owners[tile[3]] = next_pose
                 data["placements"].append(tile)
                 add("wall_press_tile", next_pose)
@@ -2303,7 +2303,7 @@ void main() {""")
         for i in range(math.prod(dimensions)):
             for layer, material in (("soil",tile[2]),("water","marble_clear_glass")):
                 mesh = list(tile)
-                mesh[2], mesh[3] = material, f"@pond-terrain/{i}/{layer}"
+                mesh[2], mesh[3] = material, f"pond/terrain-{i}/pond-terrain.{layer}"
                 owners[mesh[3]] = next_pose
                 data["placements"].append(mesh)
                 next_pose += 1
@@ -2319,7 +2319,7 @@ void main() {""")
             pine=next(p for p in data["placements"] if p[3]==entry["part"])
             for member in ("left","right","cap"):
                 mesh=list(tile)
-                mesh[2],mesh[3]=pine[2],f"@shoring/{item}/{member}"
+                mesh[2],mesh[3]=pine[2],f"wall-press/shoring-{item}/shoring.{member}"
                 if len(mesh)>13:
                     mesh[13]=pine[13]
                 owners[mesh[3]]=next_pose
@@ -2374,7 +2374,7 @@ void main() {""")
         for i in range(384):
             for layer,name in enumerate(("tile","excavation_tile")):
                 mesh=list(press[name])
-                mesh[3]=f"@grade/{i}/{layer}"
+                mesh[3]=f"yard/grade-{i}/grade.{name}"
                 owners[mesh[3]]=next_pose
                 data["placements"].append(mesh)
                 add("surface",-.5,.5,-.5,.5,.5,-.5,-.5,.5,.5,next_pose)
