@@ -2146,6 +2146,9 @@ void main() {""")
                     add("box",pose,int(support),0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
                 else:
                     pose=0
+                    # a static excavation part has no pose; it is still the part it is
+                    mesh += [None] * (15 - len(mesh))
+                    mesh[14] = f'excavation/{site["wall"]}/{name}'
                     mesh[4]=[[s if i==j else 0. for j in range(3)] for i,s in enumerate(size)]
                     mesh[5]=center
                     add("box",0,int(support),*center,*(s*.5 for s in size),1,0,0,0,1,0,0,0,1,1,1)
