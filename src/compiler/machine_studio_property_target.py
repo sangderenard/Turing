@@ -466,11 +466,7 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                     or not tv["to"].startswith(tv["board"].rsplit("/", 1)[0]+"/")):
                 raise ValueError("Lab TV DVI must run from the Video Mixer to the placed TV")
             add("map_video_lab_tv", quoted(tv["board"]), quoted(plugs[tv["jacket"]]))
-            # The TV's frames (a VideoFrame, 24 bytes: a frame the Phong board drew) to the Phong board's screen 2.
-            phong = [placement for placement, machine in rack.get("boards", {}).items()
-                     if machine["name"] == "phong-renderer"]
-            if phong:
-                _cable(add, quoted, tv["board"], "tv_frame", phong[0], "screen 2", "bytes 24 slots 2 keep 2 medium ribbon")
+            # The TV's picture reaches the Phong raster row as frames on its own port (the house builder's video wiring).
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
         if slime_video:
@@ -673,11 +669,11 @@ def _stage_law_table(table, package):
 
 
 def _map_state_place(data):
-    """The map machine's MapState table, as a cable end's place: its machine's table, then the chip's table."""
+    """The map machine's MapState table, as a cable end's place: the chip's table on its machine, "<machine>/<chip>"."""
     circuit = data["map_machine"]["circuit"]
     chip, = (chip for card in circuit["boards"] for chip in card["chips"]
              if chip["kind"] == "nodus" and chip["settings"].get("class") == "MapState")
-    return f"{circuit['name']}|{chip['name']}"
+    return f"{circuit['name']}/{chip['name']}"
 
 
 def _cable(add, quoted, source, output, sink, entrance, contract, name=None):
@@ -1454,12 +1450,8 @@ void main() {""")
                     not projector["to"].startswith(projector["board"].removesuffix(".input") + ".dvi.")):
                     raise ValueError("DVI-D must connect the Blueprint board to the placed ceiling projector")
                 add("map_blueprint_video", quoted(projector["board"]))
-                # The projector's frames (a VideoFrame, 24 bytes) to the Phong board's screen 1.
-                phong = [placement for placement, machine in data.get("compute_rack", {}).get("boards", {}).items()
-                         if machine["name"] == "phong-renderer"]
-                if phong and data.get("compute_rack", {}).get("video_matrix"):
-                    _cable(add, quoted, projector["board"].rsplit("/", 1)[0], "live_frame", phong[0], "screen 1",
-                           "bytes 24 slots 2 keep 2 medium fiber")
+                # The projector's picture reaches the Phong raster row as frames on its own port (the house builder's
+                # video wiring), from the matrix's projector output.
                 if buffer := projector.get("buffer"):
                     board, = buffer["circuit"]["boards"]
                     chip, = board["chips"]
@@ -1544,9 +1536,9 @@ void main() {""")
                            "resident_service_response")
                     work = {(w["rest_work"]["card"], w["rest_work"]["direction"]): w for w in data.get("rest_work", ())}
                     route, = {w["rest_work"]["service"] for w in work.values()}
-                    _cable(add, quoted, service, "route_request", route, f"orders {card}",
+                    _cable(add, quoted, service, "route_request", route, f"orders_{card}",
                            f"bytes 24 slots {int(work[(card, 'request')]['slots'])} medium ethernet")
-                    _cable(add, quoted, route, f"replies {card}", service, "route_reply",
+                    _cable(add, quoted, route, f"replies_{card}", service, "route_reply",
                            f"bytes 24 slots {int(work[(card, 'reply')]['slots'])} medium ethernet")
                 if data.get("map_machine"):
                     _cable(add, quoted, _map_state_place(data), "resident place", walker, "Resident place", "slots 4")
@@ -1611,14 +1603,8 @@ void main() {""")
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
                              data.get("map_machine", {}).get("board", ""), manifest.parent)
             matrix = rack.get("video_matrix", {})
-            # The Map Console's DVI cable into the matrix's map input, plugged.
-            if matrix.get("map_video") and data.get("map_machine"):
-                _cable(add, quoted, data["map_machine"]["circuit"]["name"], "console_dvi", matrix["board"], "map_video",
-                       "bytes 24 slots 2 medium dvi", "map console DVI")
-            # The matrix's projector output to the projector's video input.
-            if matrix and projector:
-                _cable(add, quoted, matrix["board"], "projector_video", projector["board"].rsplit("/", 1)[0], "live_video",
-                       "bytes 24 slots 2 medium dvi")
+            # The matrix's map input and its projector output are frames (8-byte handles) on the house builder's video
+            # wiring: the raster's map feed in, the projector's picture out to the raster.
             if light:
                 thermal = light["thermal"]
                 if tuple(thermal["outputs"]) != ("temperature_next",):
@@ -1645,9 +1631,9 @@ void main() {""")
                     service, = {w["service"] for w in work}
                     slots = {(w["card"], w["direction"]): int(w["slots"]) for w in work}
                     card = light["card"]
-                    _cable(add, quoted, light_board, "route_order", service, f"orders {card}",
+                    _cable(add, quoted, light_board, "route_order", service, f"orders_{card}",
                            f"bytes 24 slots {slots[(card, 'request')]} medium ethernet")
-                    _cable(add, quoted, service, f"replies {card}", light_board, "route_reply",
+                    _cable(add, quoted, service, f"replies_{card}", light_board, "route_reply",
                            f"bytes 24 slots {slots[(card, 'reply')]} medium ethernet")
             if phong_glyphs:
                 link, = (fiber for fiber in data["fiber_backbone"] if fiber["jacket"].endswith("/phong_view"))
