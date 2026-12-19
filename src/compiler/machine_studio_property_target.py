@@ -78,7 +78,9 @@ def object_address(part: str) -> tuple[str, str, str]:
             return "/".join(segments[:k]), maker, "/".join([head, *segments[k+1:]])
     if len(segments) < 2:
         return "", segments[0], segments[0]
-    return "/".join(segments[:-1]), segments[-2], segments[-1]
+    # A manufactured object's segment carries its unit (``name@make:model:version:L<lot>:B<batch>:SN<serial>``,
+    # engine_toy/manufacture.py): the object keeps the whole segment, its class is the name before the unit.
+    return "/".join(segments[:-1]), segments[-2].partition("@")[0], segments[-1]
 
 
 def _class_field_name(name: str) -> str:
@@ -126,7 +128,7 @@ class ObjectRegister:
                 table[fields[name], column] = instance
         return table
 
-    def write(self, out, add, quoted) -> None:
+    def write(self, out, add, quoted, units=()) -> None:
         folder = out / "objects"
         folder.mkdir(exist_ok=True)
         for index, (maker, (fields, objects)) in enumerate(self.classes.items()):
@@ -135,6 +137,15 @@ class ObjectRegister:
             add("map_object_class", index, quoted(maker), len(objects), len(fields))
             for column, obj in enumerate(objects):
                 add("map_object", index, column, quoted(obj))
+        # Each manufactured object's unit record (engine_toy/manufacture.py): its identity is the object's path, which
+        # carries the unit's own code; the record is the object store's copy of the accounting.
+        named = {obj for _, objects in self.classes.values() for obj in objects}
+        for unit in units:
+            if unit["object"] not in named:
+                raise ValueError(f"Unit {unit['serial']} is of {unit['object']!r}, which is no object of the house")
+            add("map_unit", quoted(unit["object"]), quoted(unit["make"]), quoted(unit["model"]),
+                quoted(unit["version"]), quoted(unit["lot"]), quoted(unit["batch"]), unit["serial"],
+                repr(float(unit["made"])), quoted(unit["made_by"]), quoted(unit["order"]))
 
 
 def _package_emissive_lights(placements, coordinates, assets, add):
@@ -2716,7 +2727,7 @@ void main() {""")
                         bounds.append([*mid,float(np.linalg.norm(world-mid,axis=1).max()),1.])
                         visibility_layout.append([first,count,0,0,0,material,*at,
                                                   *(lane for axis in axes for lane in axis)])
-    register.write(out, add, quoted)
+    register.write(out, add, quoted, data.get("units", ()))
     for selection, path in inventory_images.items():
         target = out / path
         target.parent.mkdir(parents=True, exist_ok=True)
