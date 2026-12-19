@@ -32,20 +32,11 @@ def _replace(source: str, anchor: str, replacement: str) -> str:
     return source.replace(anchor, replacement)
 
 
-_ROWS_OUTSIDE = Path(__file__).resolve().parent / "machine_desktop_runtime" / "machines" / "ROWS_OUTSIDE.txt"
-
-
 def _outdated_firmware():
     """The Nodus tools still run by rows outside the machine barrier: in the house, outdated, unsupported firmware.
-    A tool id ending in "." names its family."""
-    tools = set()
-    for line in _ROWS_OUTSIDE.read_text(encoding="utf-8").splitlines():
-        if line[:1].isalpha():
-            field = next((word for word in line.split() if word.startswith("tools=")), None)
-            if field is None:
-                raise ValueError(f"{_ROWS_OUTSIDE.name}: no tools= field in {line.split()[0]}")
-            tools.update(tool for tool in field.removeprefix("tools=").split(",") if tool != "-")
-    return tools
+    Every machine row is now a Nodus catalogue row and the shell declares none (shell_has_no_rows.cmake refuses
+    one), so no tool runs outside the barrier."""
+    return set()
 
 
 def _machine_faults(health):
