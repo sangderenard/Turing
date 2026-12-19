@@ -2728,6 +2728,20 @@ void main() {""")
                         visibility_layout.append([first,count,0,0,0,material,*at,
                                                   *(lane for axis in axes for lane in axis)])
     register.write(out, add, quoted, data.get("units", ()))
+    # The records cabinet and the stock it holds (engine_toy/house_stock.py): the database the house builder lays
+    # (nodus/tools/house_build/build_records.cpp) and the mill that certifies each heat of stock.
+    if records := data.get("records"):
+        add("map_records_cabinet", quoted(records["machine"]), quoted(records["part"]))
+        families = ("metal", "wood", "wafer", "filament", "wire", "laminate")
+        for material in records["materials"]:
+            add("map_stock_material", quoted(material["key"]), quoted(material["form"]), quoted(material["supplier"]),
+                quoted(material["descr"]), families.index(material["family"]), repr(float(material["composition_spread"])),
+                len(material["composition"]),
+                *(f"{quoted(symbol)} {float(fraction)!r}" for symbol, fraction in material["composition"]),
+                *(f"{float(p)!r} {float(v)!r}" for p, v in zip(material["prop"], material["spread"])))
+        for item in records["stock"]:
+            add("map_stock", quoted(item["material"]), quoted(item["heat"]), quoted(item["batch"]),
+                repr(float(item["quantity"])), repr(float(item["received"])))
     # Each fabricator that makes units (engine_toy/manufacture.py): who it is, how it marks what it makes, the products
     # its output row can issue a unit of, and which of its card's jobs makes which product.
     for fabricator in data.get("fabricators", ()):
@@ -2737,6 +2751,14 @@ void main() {""")
                 quoted(product["model"]), quoted(product["version"]), quoted(product["lot"]), quoted(product["revision"]))
         for job in fabricator["jobs"]:
             add("map_job_product", quoted(fabricator["identity"]), quoted(job["job"]), quoted(job["product"]))
+        for stock in fabricator.get("stock", ()):
+            add("map_fabricator_stock", quoted(fabricator["identity"]), quoted(stock["lane"]), repr(float(stock["count"])))
+        for recipe in fabricator.get("recipes", ()):
+            add("map_fabricator_recipe", quoted(fabricator["identity"]), quoted(recipe["product"]), repr(float(recipe["seconds"])),
+                quoted(recipe["cost_lane"]), len(recipe["requires"]),
+                *(f"{quoted(lane)} {float(count)!r}" for lane, count in recipe["requires"]),
+                len(recipe["produces"]),
+                *(f"{quoted(lane)} {float(count)!r}" for lane, count in recipe["produces"]))
     for selection, path in inventory_images.items():
         target = out / path
         target.parent.mkdir(parents=True, exist_ok=True)
