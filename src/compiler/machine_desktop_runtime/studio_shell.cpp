@@ -1,0 +1,359 @@
+// The game's shell: a system-access proxy and nothing else (nodus/include/nodus_shell_contract.h).
+//
+// The house is a Nodus canvas file, written once by nodus_house_build and carried by the game from then on. The shell
+// loads it, lets the graph run on Nodus's own clock (nodus_headless_run_start), and moves bytes between the operating
+// system and the canvas ports the house declares:
+//
+//   shell.input         IN   the keyboard, the mouse and two gamepads, once a frame (NodusShellInput)
+//   shell.display_info  IN   the window: drawable size, focus, visibility, refresh (NodusShellDisplayInfo)
+//   shell.clock         IN   the wall clock, once a frame (NodusShellClock)
+//   shell.gpu           IN   the adapter the shell opened, once (NodusShellGpu)
+//   shell.display       OUT  8-byte handles of U8 [h, w, 4] RGBA tensors: the newest is presented, every one pulled
+//                            is destroyed (a handle the shell pulled is the shell's)
+//   shell.timing        IN   declared by no house today: skipped, as the contract says of a port nobody declared
+//   the exec rows       the system calls the host declares (NODUS_EXEC_ROWS): the HDR still save, whose program the
+//                       Nodus build makes (nodus_still_save). The row starts the program; the shell only declares it.
+//
+// The shell never steps the graph, never waits on it, never reads or writes a machine and holds no scene, no
+// simulation and no row. It puts input on ports, takes output off ports and presents the frame it is given; until a
+// new frame arrives it shows the last one.
+//
+// usage: studio_shell [--game=<canvas file>] [--hz=<graph tick rate>]
+//   the canvas defaults to <folder of the executable>/game/studio-house.canvas; the rate to 60.
+#include "nodus_headless_abi.h"
+#include "nodus_shell_contract.h"
+#include "common/tensors/abstraction/tensor_abi.h"
+#include "exec_row_registry.h"
+#include "house/hdr_board.h"
+#include "tool_registry.h"
+
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_opengl.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int fail(const std::string& what) {
+    std::fprintf(stderr, "studio_shell: %s\n", what.c_str());
+    return 1;
+}
+
+void set_process_environment(const char* name, const std::string& value) {
+#if defined(_WIN32)
+    SetEnvironmentVariableA(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+fs::path executable_folder() {
+    const char* base = SDL_GetBasePath();
+    return base ? fs::path(base) : fs::current_path();
+}
+
+// A port of the contract and the canvas of the tree that declares it (null canvas when nobody declared it).
+struct Port {
+    const char* name;
+    NodusHeadlessGraph* canvas = nullptr;
+};
+
+// The window's frame as the texture the shell last presented.
+struct Screen {
+    GLuint texture = 0;
+    int width = 0, height = 0;
+};
+
+void upload(Screen& screen, const std::vector<std::uint8_t>& rgba, int width, int height) {
+    if (!screen.texture) glGenTextures(1, &screen.texture);
+    glBindTexture(GL_TEXTURE_2D, screen.texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    screen.width = width;
+    screen.height = height;
+}
+
+// Takes every frame waiting on the display port; the newest is uploaded, each handle taken is destroyed.
+void take_frames(const Port& display, Screen& screen) {
+    if (!display.canvas) return;
+    std::uint64_t newest = 0, handle = 0;
+    std::size_t written = 0;
+    while (nodus_headless_canvas_port_consume(display.canvas, display.name, &handle, sizeof(handle), &written)) {
+        if (written != sizeof(handle) || !handle) continue;
+        if (newest) nodus_tensor_destroy(newest);
+        newest = handle;
+        handle = 0;
+    }
+    if (!newest) return;
+    NodusTensorDesc desc{};
+    if (nodus_tensor_describe(newest, &desc) == NODUS_OK && desc.dtype == NODUS_DTYPE_U8 && desc.rank == 3 &&
+        desc.shape[0] && desc.shape[1] && desc.shape[2] == 4) {
+        std::vector<std::uint8_t> rgba(std::size_t(desc.total_bytes));
+        if (nodus_tensor_read(newest, 0, rgba.data(), rgba.size()) == std::int64_t(rgba.size()))
+            upload(screen, rgba, int(desc.shape[1]), int(desc.shape[0]));
+    }
+    nodus_tensor_destroy(newest);
+}
+
+void present(const Screen& screen, int window_width, int window_height) {
+    glViewport(0, 0, window_width, window_height);
+    glClearColor(0.f, 0.f, 0.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!screen.texture || !screen.width || !screen.height || !window_width || !window_height) return;
+    // the frame fills the window as far as its own proportions allow
+    const float fit = std::min(float(window_width) / float(screen.width), float(window_height) / float(screen.height));
+    const float sx = fit * float(screen.width) / float(window_width), sy = fit * float(screen.height) / float(window_height);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, screen.texture);
+    glColor4f(1.f, 1.f, 1.f, 1.f);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.f, 0.f); glVertex2f(-sx, sy);
+    glTexCoord2f(1.f, 0.f); glVertex2f(sx, sy);
+    glTexCoord2f(1.f, 1.f); glVertex2f(sx, -sy);
+    glTexCoord2f(0.f, 1.f); glVertex2f(-sx, -sy);
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+}
+
+double axis_of(SDL_Gamepad* pad, SDL_GamepadAxis axis) {
+    return std::clamp(double(SDL_GetGamepadAxis(pad, axis)) / 32767.0, -1.0, 1.0);
+}
+
+// The first two gamepads the system has, kept open.
+struct Pads {
+    SDL_Gamepad* open[2]{};
+    SDL_JoystickID id[2]{};
+    void refresh() {
+        int count = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&count);
+        for (int slot = 0; slot < 2; ++slot) {
+            if (open[slot] && !SDL_GamepadConnected(open[slot])) { SDL_CloseGamepad(open[slot]); open[slot] = nullptr; }
+        }
+        for (int i = 0; ids && i < count; ++i) {
+            bool held = false;
+            for (int slot = 0; slot < 2; ++slot) held = held || (open[slot] && id[slot] == ids[i]);
+            if (held) continue;
+            for (int slot = 0; slot < 2; ++slot)
+                if (!open[slot]) { open[slot] = SDL_OpenGamepad(ids[i]); id[slot] = ids[i]; break; }
+        }
+        SDL_free(ids);
+    }
+    void close() {
+        for (auto*& pad : open) { if (pad) SDL_CloseGamepad(pad); pad = nullptr; }
+    }
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    fs::path canvas_file = executable_folder() / "game" / "studio-house.canvas";
+    double hz = 60.0;
+    for (int k = 1; k < argc; ++k) {
+        const std::string a = argv[k];
+        if (a.rfind("--game=", 0) == 0) canvas_file = fs::path(a.substr(7));
+        else if (a.rfind("--hz=", 0) == 0) hz = std::atof(a.c_str() + 5);
+        else return fail("usage: studio_shell [--game=<canvas file>] [--hz=<graph tick rate>]");
+    }
+    if (!(hz > 0.0)) return fail("the tick rate must be positive");
+    // First use: the canvas is written by nodus_house_build, not by the shell.
+    std::error_code error;
+    if (!fs::is_regular_file(canvas_file, error))
+        return fail("there is no house canvas at " + canvas_file.string() +
+                    ". The canvas is written by nodus_house_build (nodus/tools/house_build); the shell does not make one.");
+
+    // ---- the system calls the host declares: the exec rows -------------------------------------------------------
+    // The HDR still save: its program, the folder it saves into, and the roots exec rows may not work in. The
+    // declaration is the one hdr_board.h defines; the rows are registered before the canvas that names them loads.
+    const fs::path install = executable_folder();
+    const fs::path stills = install / "stills";
+    fs::create_directories(stills, error);
+    const fs::path program = install / ("nodus_still_save"
+#if defined(_WIN32)
+                                        ".exe"
+#endif
+    );
+    const fs::path declared = canvas_file.parent_path() / "exec-rows.txt";
+    if (fs::is_regular_file(program, error)) {
+        std::ofstream out(declared, std::ios::binary | std::ios::trunc);
+        out << studio::machines::still_save_declaration(program.generic_string(), stills.generic_string());
+        out.close();
+        if (!out) return fail("cannot write the exec row declaration " + declared.string());
+        set_process_environment("NODUS_EXEC_CORE_ROOTS", canvas_file.parent_path().string());
+        set_process_environment("NODUS_EXEC_WORK_ROOTS", stills.string());
+        std::string report;
+        if (nodus::exec::register_declared_rows(declared.string(), tool_registry_global(), report) < 1)
+            std::fprintf(stderr, "studio_shell: the still save row was not registered: %s\n", report.c_str());
+    } else {
+        std::fprintf(stderr, "studio_shell: %s is missing: the HDR still save row (%s) is not declared\n",
+                     program.string().c_str(), studio::machines::still_save_row);
+    }
+
+    // ---- the house ---------------------------------------------------------------------------------------------
+    NodusHeadlessGraph* house = nodus_headless_create();
+    if (!house) return fail("cannot create a graph");
+    if (!nodus_headless_load_file(house, canvas_file.string().c_str())) {
+        nodus_headless_destroy(house);
+        return fail("cannot load " + canvas_file.string());
+    }
+
+    // The contract's ports wherever the tree declares them. Found before the clock starts: finding a port hands out
+    // the nested canvases, which is done at a quiescent boundary.
+    Port input{nodus_shell_input}, display_info{nodus_shell_display_info}, display{nodus_shell_display},
+        clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing};
+    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing})
+        p->canvas = nodus::shell::find_port(house, p->name);
+
+    // ---- the window ----------------------------------------------------------------------------------------------
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+        nodus_headless_destroy(house);
+        return fail(SDL_GetError());
+    }
+    SDL_Window* window = SDL_CreateWindow("Studio", 1280, 720,
+                                          SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!window) { const int r = fail(SDL_GetError()); nodus_headless_destroy(house); SDL_Quit(); return r; }
+    SDL_GLContext gl = SDL_GL_CreateContext(window);
+    if (!gl) { const int r = fail(SDL_GetError()); SDL_DestroyWindow(window); nodus_headless_destroy(house); SDL_Quit(); return r; }
+    SDL_GL_SetSwapInterval(1);
+
+    // The adapter the shell opened, offered once.
+    bool gpu_sent = !gpu.canvas;
+    NodusShellGpu adapter{};
+    if (const auto* name = reinterpret_cast<const char*>(glGetString(GL_RENDERER)))
+        std::snprintf(adapter.adapter, sizeof(adapter.adapter), "%s", name);
+
+    // The graph ticks itself from here; the shell only puts input on ports and takes output off them.
+    if (!nodus_headless_run_start(house, hz)) {
+        SDL_GL_DestroyContext(gl);
+        SDL_DestroyWindow(window);
+        nodus_headless_destroy(house);
+        SDL_Quit();
+        return fail("the graph would not start its clock");
+    }
+
+    Screen screen;
+    Pads pads;
+    double mouse_dx = 0.0, mouse_dy = 0.0;
+    bool captured = false, quit = false;
+    const auto start = std::chrono::steady_clock::now();
+    while (!quit) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
+            else if (e.type == SDL_EVENT_MOUSE_MOTION && captured) { mouse_dx += e.motion.xrel; mouse_dy += e.motion.yrel; }
+            else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !captured) {
+                captured = SDL_SetWindowRelativeMouseMode(window, true);   // a click takes the pointer ...
+            } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && captured) {
+                SDL_SetWindowRelativeMouseMode(window, false);             // ... Escape gives it back
+                captured = false;
+            } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && captured) {
+                SDL_SetWindowRelativeMouseMode(window, false);
+                captured = false;
+            } else if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) pads.refresh();
+        }
+        if (!pads.open[0] && !pads.open[1]) pads.refresh();
+
+        // shell.input: what the devices are now; motion counts go with the record the port accepts.
+        if (input.canvas) {
+            NodusShellInput record{};
+            int key_count = 0;
+            const bool* held = SDL_GetKeyboardState(&key_count);
+            for (int scancode = 0; held && scancode < std::min(key_count, 512); ++scancode)
+                if (held[scancode]) record.keys[scancode >> 6] |= std::uint64_t(1) << (scancode & 63);
+            record.mouse_dx = mouse_dx;
+            record.mouse_dy = mouse_dy;
+            record.mouse_captured = captured ? 1.0 : 0.0;
+            for (int slot = 0; slot < 2; ++slot) {
+                SDL_Gamepad* pad = pads.open[slot];
+                if (!pad) continue;
+                auto& out = record.pads[slot];
+                out.present = 1.0;
+                out.left_x = axis_of(pad, SDL_GAMEPAD_AXIS_LEFTX);
+                out.left_y = axis_of(pad, SDL_GAMEPAD_AXIS_LEFTY);
+                out.right_x = axis_of(pad, SDL_GAMEPAD_AXIS_RIGHTX);
+                out.right_y = axis_of(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+                out.left_trigger = std::clamp(axis_of(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), 0.0, 1.0);
+                out.right_trigger = std::clamp(axis_of(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), 0.0, 1.0);
+                std::uint64_t buttons = 0;
+                for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 53; ++b)
+                    if (SDL_GetGamepadButton(pad, SDL_GamepadButton(b))) buttons |= std::uint64_t(1) << b;
+                out.buttons = double(buttons);
+            }
+            if (nodus_headless_canvas_port_publish(input.canvas, input.name, &record, sizeof(record))) mouse_dx = mouse_dy = 0.0;
+        }
+
+        // shell.display_info
+        int width = 0, height = 0;
+        SDL_GetWindowSizeInPixels(window, &width, &height);
+        if (display_info.canvas) {
+            NodusShellDisplayInfo info{};
+            const auto flags = SDL_GetWindowFlags(window);
+            info.width = std::uint32_t(width);
+            info.height = std::uint32_t(height);
+            info.focused = (flags & SDL_WINDOW_INPUT_FOCUS) ? 1u : 0u;
+            info.visible = (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) ? 0u : 1u;
+            if (const auto* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) info.refresh_hz = mode->refresh_rate;
+            nodus_headless_canvas_port_publish(display_info.canvas, display_info.name, &info, sizeof(info));
+        }
+
+        // shell.clock
+        if (clock.canvas) {
+            NodusShellClock now{};
+            now.unix_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            now.monotonic_ns = std::uint64_t(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+            nodus_headless_canvas_port_publish(clock.canvas, clock.name, &now, sizeof(now));
+        }
+
+        // shell.gpu, once
+        if (!gpu_sent) gpu_sent = nodus_headless_canvas_port_publish(gpu.canvas, gpu.name, &adapter, sizeof(adapter)) != 0;
+
+        // shell.display: the newest frame, or the last one again
+        take_frames(display, screen);
+        present(screen, width, height);
+        SDL_GL_SwapWindow(window);
+    }
+
+    // ---- leaving: the graph stops, the house is saved with its state, and everything is let go -------------------
+    if (captured) SDL_SetWindowRelativeMouseMode(window, false);
+    nodus_headless_run_stop(house);
+    int code = 0;
+    if (!nodus_headless_save_file(house, canvas_file.string().c_str())) code = fail("cannot save " + canvas_file.string());
+    take_frames(display, screen);   // the frames left on the port are ours to destroy
+    pads.close();
+    if (screen.texture) glDeleteTextures(1, &screen.texture);
+    SDL_GL_DestroyContext(gl);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    nodus_headless_destroy(house);
+    return code;
+}
