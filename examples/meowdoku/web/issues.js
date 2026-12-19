@@ -307,12 +307,27 @@ function consumeNewFlag() {
   return "";
 }
 
+function submissionKey() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID().replaceAll("-", "");
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  // Keep the UUID v4 format on browsers without randomUUID.
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 byId("create-form").onsubmit = async event => {
   event.preventDefault(); if (sending) return;
   const content = { title: byId("title").value, description: byId("description").value,
     diagnostics: byId("attach-details").checked ? { url: sourcePath, ua: navigator.userAgent } : {} };
   const fingerprint = JSON.stringify(content);
-  if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) pendingSubmission = { fingerprint, key: crypto.randomUUID().replaceAll("-", "") };
+  if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) {
+    try { pendingSubmission = { fingerprint, key: submissionKey() }; }
+    catch {
+      byId("create-status").textContent = "Your browser could not create a secure submission key. Nothing was sent. Copy your draft before trying another browser.";
+      return;
+    }
+  }
   // Retire older refreshes before they can change the selection during this POST.
   const submission = ++submissionGeneration;
   const detailAtSubmit = detailGeneration;
