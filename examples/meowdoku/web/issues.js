@@ -39,7 +39,9 @@ async function load(append = false) {
     const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(offset) });
     const result = await request(`/api/issues?${query}`);
     if (generation !== listGeneration) return;
-    if (!Array.isArray(result?.tickets) || (result.next_offset !== null &&
+    if (!Array.isArray(result?.tickets) ||
+        result.tickets.some(ticket => typeof ticket?.id !== "string" || !/^[a-f0-9]{32}$/.test(ticket.id)) ||
+        (result.next_offset !== null &&
         (!Number.isSafeInteger(result.next_offset) || result.next_offset <= offset))) {
       throw new Error(append ? "Incomplete ticket page. Try Load more again." : "Incomplete ticket page. Try Refresh again.");
     }
