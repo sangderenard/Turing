@@ -1643,8 +1643,7 @@ void main() {""")
                 link = fiber[line]
                 plug = link["jacket"] + ".tx"
                 fifo = link["fifo"]
-                # Ordered: the geometry deltas, and the Phong view fiber, which carries one view per feed in turn.
-                latest = line not in ("geometry_bounds", "geometry_pose", "phong_view")
+                latest = line not in ("geometry_bounds", "geometry_pose")
                 if (link["transport"] != "nodus-fifo" or not link["from"].startswith(tx) or
                         not link["to"].startswith(rx) or not link["from"].endswith(f".{out_pin}.flange") or
                         not link["to"].endswith(f".{in_pin}.flange") or
@@ -1723,6 +1722,7 @@ void main() {""")
                 places[renderer] = next(board for board in rack["boards"]
                                         if link["to"] == board.removesuffix(".main")+".view.flange")
                 view_fiber("phong_view", camera, "phong", renderer, "view")
+                view_fiber("phong_studio_view", camera, "phong_studio", renderer, "studio_view")   # the studio head's feed
                 view_fiber("phong_importance", camera, "phong_importance", renderer, "importance")
                 # The camera's status to the Phong board's camera input (machines/phong_board.cpp's state pins).
                 _cable(add, quoted, places[camera], "status", places[renderer], "camera",
