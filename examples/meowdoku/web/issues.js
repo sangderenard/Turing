@@ -128,13 +128,17 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     if (!Number.isSafeInteger(ticket.version) || ticket.version < 1) {
       throw new Error("The ticket version is missing or invalid. Try opening the ticket again.");
     }
+    const statuses = ["open", "investigating", "resolved"];
+    if (!statuses.includes(ticket.status)) {
+      throw new Error("The ticket status is missing or invalid. Try opening the ticket again.");
+    }
     const heading = el("h2", ticket.title), description = el("p", ticket.description);
     const meta = el("p", `${ticket.status} · Ticket ${ticket.id} · version ${ticket.version}`); meta.className = "muted";
     const latest = latestTicketLink(ticket.id);
     const details = document.createElement("details"); details.append(el("summary", "Submitted diagnostics"), el("pre", JSON.stringify(ticket.diagnostics, null, 2)));
     const form = document.createElement("form"), label = el("label", "Status"), select = document.createElement("select");
     label.htmlFor = "ticket-status"; select.id = "ticket-status";
-    for (const value of ["open", "investigating", "resolved"]) { const option = el("option", value); option.value = value; select.append(option); }
+    for (const value of statuses) { const option = el("option", value); option.value = value; select.append(option); }
     select.value = ticket.status;
     const noteLabel = el("label", "Investigation or resolution note"), note = document.createElement("textarea");
     noteLabel.htmlFor = "update-note"; note.id = "update-note"; note.maxLength = 4000; note.rows = 4; note.required = true;
