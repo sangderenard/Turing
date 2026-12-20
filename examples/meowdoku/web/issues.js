@@ -124,6 +124,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
   try {
     const { ticket, can_assign, max_assignees } = await request(`/api/issues/${encodeURIComponent(id)}`);
     if (superseded()) return;
+    if (ticket?.id !== id) throw new Error("The reply did not match the requested ticket. Try opening the ticket again.");
     const heading = el("h2", ticket.title), description = el("p", ticket.description);
     const meta = el("p", `${ticket.status} · Ticket ${ticket.id} · version ${ticket.version}`); meta.className = "muted";
     const latest = latestTicketLink(ticket.id);
@@ -242,7 +243,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
         const next = previous?.next_before_version;
-        if (!Array.isArray(previous?.events) || !previous.events.every(validHistoryEvent) ||
+        if (previous?.id !== id || !Array.isArray(previous.events) || !previous.events.every(validHistoryEvent) ||
             (next !== null && (!validCursor(next) || next >= before))) {
           throw new Error("Incomplete history page");
         }
