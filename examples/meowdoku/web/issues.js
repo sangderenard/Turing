@@ -216,21 +216,26 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       } catch (error) { team.append(el("p", error.message)); }
     }
     const history = document.createElement("div"), entries = document.createElement("div"), older = el("button", "Load older history");
-    older.type = "button"; older.hidden = ticket.next_before_version === null;
+    const validCursor = value => Number.isSafeInteger(value) && value > 0;
     let before = ticket.next_before_version;
+    older.type = "button"; older.hidden = !validCursor(before);
     const actorName = event => event.actor_username || `account ${event.actor_id}`;
     const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
     // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
     const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
+    if (before !== null && older.hidden) {
+      historyFeedback.textContent = "History may be incomplete. Use Open latest ticket to reload it in a new tab.";
+    }
     history.append(el("h3", "History"), older, historyFeedback, entries);
     for (const event of ticket.events) entries.append(historyEntry(event));
     older.onclick = async () => {
+      if (older.hidden || older.disabled) return;
       older.disabled = true; historyFeedback.textContent = "";
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
         const next = previous?.next_before_version;
         if (!Array.isArray(previous?.events) || previous.events.some(event => !event || typeof event !== "object") ||
-            (next !== null && (!Number.isSafeInteger(next) || next < 1 || next >= before))) {
+            (next !== null && (!validCursor(next) || next >= before))) {
           throw new Error("Incomplete history page");
         }
         // Render the whole page before changing the history or its retry cursor.
