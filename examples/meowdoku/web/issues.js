@@ -35,13 +35,16 @@ async function load(append = false) {
   const generation = ++listGeneration;
   byId("more").disabled = true;
   try {
-    const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(append ? nextOffset || 0 : 0) });
+    const offset = append ? nextOffset ?? 0 : 0;
+    const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(offset) });
     const result = await request(`/api/issues?${query}`);
     if (generation !== listGeneration) return;
-    byId("all-option").hidden = !result.can_review_all;
-    byId("assigned-option").hidden = !result.can_view_assigned;
-    if (!append) byId("list").replaceChildren();
-    for (const ticket of result.tickets) {
+    if (!Array.isArray(result?.tickets) || (result.next_offset !== null &&
+        (!Number.isSafeInteger(result.next_offset) || result.next_offset <= offset))) {
+      throw new Error(append ? "Incomplete ticket page. Try Load more again." : "Incomplete ticket page. Try Refresh again.");
+    }
+    // Stage the whole page so a failed render leaves the retry offset and rows together.
+    const rows = result.tickets.map(ticket => {
       const row = el("button", ticket.title); row.type = "button"; row.className = "row";
       const team = (ticket.assignees || []).map(person => person.username).join(", ") || "unassigned";
       row.append(el("small", `${ticket.status} · ${team} · ${new Date(ticket.updated_at * 1000).toLocaleString()}`));
@@ -59,8 +62,12 @@ async function load(append = false) {
         }
         return show(ticket.id, null, null, { switching: !!activeEditor });
       };
-      byId("list").append(row);
-    }
+      return row;
+    });
+    byId("all-option").hidden = !result.can_review_all;
+    byId("assigned-option").hidden = !result.can_view_assigned;
+    if (append) byId("list").append(...rows);
+    else byId("list").replaceChildren(...rows);
     if (!append && !result.tickets.length) byId("list").append(el("p", "No matching tickets."));
     nextOffset = result.next_offset; byId("more").hidden = nextOffset === null;
     status("Tickets are up to date.");
