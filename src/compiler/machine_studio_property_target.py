@@ -148,6 +148,70 @@ class ObjectRegister:
                 repr(float(unit["made"])), quoted(unit["made_by"]), quoted(unit["order"]))
 
 
+def _mesh_measure(coordinates, frame, cache, key):
+    """A mesh's area (m2) and, when it is closed, its volume (m3; 0 when open), in the world: its vertices (consecutive
+    triangles) through its instance's frame. A frame that is a rotation leaves both as they are in the mesh's own
+    coordinates, so those are measured once per mesh."""
+    import numpy as np
+    rotation = bool(np.allclose(frame @ frame.T, np.eye(3), atol=1e-6))
+    if rotation and key in cache:
+        return cache[key]
+    corners = np.asarray(coordinates, dtype=np.float64).reshape(-1, 3, 3)
+    world = corners if rotation else corners @ frame
+    cross = np.cross(world[:, 1] - world[:, 0], world[:, 2] - world[:, 0])
+    area = float(.5 * np.linalg.norm(cross, axis=1).sum())
+    # closed: every edge (its two vertices, compared at 0.1 mm) is shared by exactly two triangles
+    _, ids = np.unique(np.round(world.reshape(-1, 3) / 1e-4).astype(np.int64), axis=0, return_inverse=True)
+    ids = ids.reshape(-1, 3)
+    edges = np.concatenate([ids[:, [0, 1]], ids[:, [1, 2]], ids[:, [2, 0]]])
+    edges.sort(axis=1)
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    closed = len(world) > 3 and bool(np.all(counts == 2))
+    volume = abs(float(np.einsum("ij,ij->i", world[:, 0], np.cross(world[:, 1], world[:, 2])).sum()) / 6.) if closed else 0.
+    if rotation:
+        cache[key] = area, volume
+    return area, volume
+
+
+def _package_material_library(out, data, material_ids, assignments):
+    """The material library's two files: every bridge material (its render record, the material under its coat, its
+    physics) and every drawn instance's material, triangles, area and volume (house/material_library.h)."""
+    import numpy as np
+    physics = data.get("material_physics")
+    if not physics:
+        raise ValueError("The export carries no material physics: the material library has nothing to load")
+    names = sorted(physics)
+    index = {name: k for k, name in enumerate(names)}
+    substrate_of = {}
+    for name, profile in physics.items():
+        under = name
+        if profile["coat"]:
+            under = next((n for n in names if physics[n]["substance"] == profile["substance"] and not physics[n]["coat"]),
+                         name)
+        substrate_of[name] = under
+    with (out / "material-library.txt").open("w", encoding="utf-8") as lines:
+        for name in names:
+            p = physics[name]
+            numbers = [*p["numbers"], *(p["coat_numbers"] or [0.] * 16), p["coat_m"],
+                       *((p["fluid"] or {}).get("numbers") or [0.] * 10),
+                       *((p["granular"] or {}).get("numbers") or [0.] * 11),
+                       float(bool(p["coat"])), float(bool(p["fluid"])), float(bool(p["granular"]))]
+            if len(numbers) != 57:
+                raise ValueError(f"Material {name} has {len(numbers)} physics numbers, not 57")
+            # a material the Phong shader does not draw (an optical glass, drawn by the optics) has no render record: -1
+            render = material_ids[p["studio"]] if p["studio"] else -1
+            lines.write(f"{json.dumps(name)} {render} {index[substrate_of[name]]} {float(p['coat_m'])!r} "
+                        f"{len(numbers)} {' '.join(repr(float(v)) for v in numbers)}\n")
+    record = np.dtype([("instance", "<u4"), ("first", "<u4"), ("triangles", "<u4"), ("material", "<u4"),
+                       ("coat_m", "<f8"), ("area_m2", "<f8"), ("volume_m3", "<f8")])
+    rows = np.zeros(len(assignments), dtype=record)
+    for k, (instance, first, triangles, bridge, area, volume) in enumerate(assignments):
+        if bridge not in index:
+            raise ValueError(f"Instance {instance} is made of {bridge!r}, which has no material physics")
+        rows[k] = (instance, first, triangles, index[bridge], physics[bridge]["coat_m"], area, volume)
+    rows.tofile(out / "material-assignments.bin")
+
+
 def _package_emissive_lights(placements, coordinates, assets, add):
     """Run Marble Studio's mesh-light registration on the placed triangles."""
     import numpy as np
@@ -538,6 +602,10 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                 add("map_slime_dial", quoted(key), default, low, high, step)
     for placement, machine in rack["boards"].items():
         chips = [chip for card in machine["boards"] for chip in card["chips"]]
+        # The material library: its board's chips are its rows, in stack order (Nodus house/material_library.h).
+        if machine["name"] == "material-library":
+            add("map_material_library", quoted(placement), *(quoted(chip["source"]) for chip in chips))
+            continue
         phong = machine["name"] == "phong-renderer"
         chip = next(chip for chip in chips if chip["name"] == ("shade" if phong else "native"))
         add("map_compute_board", quoted(placement), quoted(chip["source"]))
@@ -2522,6 +2590,7 @@ void main() {""")
     image_ranges = {}
     register = ObjectRegister()
     instance_records = 0
+    library_assignments, shape_measures = [], {}
     with (out / "geometry.f32").open("wb") as geometry_out:
         def mesh_range(offset, count, *, reservation=0, owner=None):
             nonlocal vertex_count
@@ -2578,6 +2647,13 @@ void main() {""")
             if not identity:
                 raise ValueError(f"Placement {placed} ({name}) names no part: every mesh is a part or belongs to one")
             register.place(identity, instance_records)
+            # What the instance is made of, for the material library: its bridge material (the export writes it after the
+            # part's identity), its triangles, its area and, closed, its volume, in the world (the instance's frame).
+            bridge = readout[9] if len(readout) > 9 and readout[9] else None
+            if bridge is not None:
+                area, volume = _mesh_measure(coordinates[offset:offset + count], np.asarray(axes), shape_measures,
+                                             (offset, count))
+                library_assignments.append((instance_records, first, count // 9, bridge, area, volume))
             instance_records += 1
             if part in handles:
                 add("transfer_throw",quoted(handles[part]))
@@ -2652,6 +2728,9 @@ void main() {""")
                     # The origin and local corners come from the same float
                     # vertices and instance transform uploaded by the renderer.
                     occluders.append([*world_center, *(half[:,None]*frame).ravel()])
+        _package_material_library(out, data, material_ids, library_assignments)
+        if law := data.get("brake_wear"):
+            add("map_brake_wear", repr(float(law["wear_per_stroke"])), repr(float(law["shortfall_deg_per_wear"])))
         if curtains := data.get("curtain_poses"):
             with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
                 baked = {}
