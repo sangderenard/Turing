@@ -1643,7 +1643,8 @@ void main() {""")
                 link = fiber[line]
                 plug = link["jacket"] + ".tx"
                 fifo = link["fifo"]
-                latest = line not in ("geometry_bounds", "geometry_pose")
+                # Ordered: the geometry deltas, and the Phong view fiber, which carries one view per feed in turn.
+                latest = line not in ("geometry_bounds", "geometry_pose", "phong_view")
                 if (link["transport"] != "nodus-fifo" or not link["from"].startswith(tx) or
                         not link["to"].startswith(rx) or not link["from"].endswith(f".{out_pin}.flange") or
                         not link["to"].endswith(f".{in_pin}.flange") or
