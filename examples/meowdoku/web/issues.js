@@ -1,10 +1,12 @@
 const byId = id => document.getElementById(id);
 const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
 let selected = null, nextOffset = null, listGeneration = 0, detailGeneration = 0;
-let pendingSubmission = null, sending = false;
+let pendingSubmission = null, sending = false, submissionGeneration = 0;
 const params = new URLSearchParams(location.search);
 const source = params.get("source");
 const sourcePath = source && source.startsWith("/") && !/[?#\r\n]/.test(source) ? source.slice(0, 2000) : location.pathname;
+const attachPath = byId("attach-path");
+if (attachPath) attachPath.textContent = sourcePath;
 
 async function request(path, body) {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store",
@@ -12,48 +14,119 @@ async function request(path, body) {
   // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
   let result;
   try { result = await response.json(); }
-  catch { if (response.ok) throw new Error("The server sent an unreadable answer. Refresh and try again."); result = {}; }
+  catch {
+    if (response.ok) {
+      if (body === undefined) throw new Error("The server sent an unreadable answer. Refresh and try again.");
+      if (path === "/api/issues") throw new Error("Could not read the submission result. Retry here without changing the report or reloading");
+      throw new Error("Could not read the save result");
+    }
+    result = {};
+  }
   if (!response.ok) {
-    if (response.status === 401) { byId("signin").hidden = false; byId("account-content").hidden = true; }
+    if (response.status === 401) showSignIn();
     throw new Error(result.error || `HTTP ${response.status}`);
   }
   return result;
 }
 function status(message) { byId("message").textContent = message; }
-function openForm() { byId("create-panel").hidden = false; byId("title").focus(); }
+function openForm() { byId("create-panel").hidden = false; syncLeaveWarning(); byId("title").focus(); }
 
 async function load(append = false) {
   const generation = ++listGeneration;
   byId("more").disabled = true;
   try {
-    const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(append ? nextOffset || 0 : 0) });
+    const offset = append ? nextOffset ?? 0 : 0;
+    const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(offset) });
     const result = await request(`/api/issues?${query}`);
     if (generation !== listGeneration) return;
-    byId("all-option").hidden = !result.can_review_all;
-    byId("assigned-option").hidden = !result.can_view_assigned;
-    if (!append) byId("list").replaceChildren();
-    for (const ticket of result.tickets) {
+    if (!Array.isArray(result?.tickets) ||
+        result.tickets.some(ticket => typeof ticket?.id !== "string" || !/^[a-f0-9]{32}$/.test(ticket.id)) ||
+        (result.next_offset !== null &&
+        (!Number.isSafeInteger(result.next_offset) || result.next_offset <= offset))) {
+      throw new Error(append ? "Incomplete ticket page. Try Load more again." : "Incomplete ticket page. Try Refresh again.");
+    }
+    // Stage the whole page so a failed render leaves the retry offset and rows together.
+    const rows = result.tickets.map(ticket => {
       const row = el("button", ticket.title); row.type = "button"; row.className = "row";
       const team = (ticket.assignees || []).map(person => person.username).join(", ") || "unassigned";
       row.append(el("small", `${ticket.status} · ${team} · ${new Date(ticket.updated_at * 1000).toLocaleString()}`));
-      row.onclick = () => show(ticket.id);
-      byId("list").append(row);
-    }
+      row.onclick = () => {
+        if (activeEditor?.saving()) {
+          status("Wait for the ticket save to finish before switching tickets.");
+          return;
+        }
+        // Cancel older reads without disabling the visible form's save handlers.
+        activeEditor?.beginSwitch();
+        // Even a clean editor can acquire a draft while a redundant read is pending.
+        if (selected === ticket.id && activeEditor?.id === ticket.id) {
+          status("This ticket is already open. Use Refresh to check for updates or Open latest ticket to compare in a new tab.");
+          return;
+        }
+        return show(ticket.id, null, null, { switching: !!activeEditor });
+      };
+      return row;
+    });
+    byId("all-option").hidden = !result.can_review_all;
+    byId("assigned-option").hidden = !result.can_view_assigned;
+    if (append) byId("list").append(...rows);
+    else byId("list").replaceChildren(...rows);
     if (!append && !result.tickets.length) byId("list").append(el("p", "No matching tickets."));
     nextOffset = result.next_offset; byId("more").hidden = nextOffset === null;
     status("Tickets are up to date.");
+    return generation;
   } catch (error) { if (generation === listGeneration) status(error.message); }
   finally { if (generation === listGeneration) byId("more").disabled = false; }
 }
 
-async function show(id) {
-  selected = id;
-  const generation = ++detailGeneration;
+function latestTicketLink(id) {
+  const latest = el("a", "Open latest ticket (new tab)");
+  latest.href = "?id=" + encodeURIComponent(id);
+  latest.target = "_blank"; latest.rel = "noopener";
+  return latest;
+}
+
+const reopenAdvice = 'Use “Open latest ticket” above to check History and Ticket team. Apply only missing changes in the new tab.';
+let activeEditor = null;
+function hasUnsavedChanges() {
+  return sending || activeEditor?.hasChanges() ||
+    (!byId("create-panel").hidden && (byId("title").value !== "" || byId("description").value !== ""));
+}
+function warnBeforeLeaving(event) {
+  if (!hasUnsavedChanges()) return;
+  event.preventDefault();
+  event.returnValue = true;
+}
+function syncLeaveWarning() {
+  if (hasUnsavedChanges()) window.addEventListener("beforeunload", warnBeforeLeaving);
+  else window.removeEventListener("beforeunload", warnBeforeLeaving);
+}
+byId("create-form").addEventListener("input", syncLeaveWarning);
+byId("detail").addEventListener("input", syncLeaveWarning);
+byId("detail").addEventListener("change", syncLeaveWarning);
+
+function keepEditor(id) {
+  if (activeEditor?.id !== id || !activeEditor.hasChanges()) return false;
+  status("List refreshed. Ticket details kept to protect your edits. Use “Open latest ticket” above the description to check the saved version in a new tab.");
+  return true;
+}
+
+async function show(id, statusDraft = null, statusSave = null, { refresh, submission, switching } = {}) {
+  // Background reads leave the visible editor and its save handlers current until replacement.
+  const automatic = submission !== undefined;
+  const background = switching || automatic || refresh !== undefined;
+  const protectDraft = () => automatic ? activeEditor?.hasChanges() : refresh !== undefined && keepEditor(id);
+  if (protectDraft()) return;
+  if (!background) selected = id;
+  let generation = background ? detailGeneration : ++detailGeneration;
+  const superseded = () => generation !== detailGeneration ||
+    (refresh !== undefined && refresh !== listGeneration) ||
+    (automatic && submission !== submissionGeneration);
   try {
     const { ticket, can_assign, max_assignees } = await request(`/api/issues/${encodeURIComponent(id)}`);
-    if (generation !== detailGeneration) return;
+    if (superseded()) return;
     const heading = el("h2", ticket.title), description = el("p", ticket.description);
     const meta = el("p", `${ticket.status} · Ticket ${ticket.id} · version ${ticket.version}`); meta.className = "muted";
+    const latest = latestTicketLink(ticket.id);
     const details = document.createElement("details"); details.append(el("summary", "Submitted diagnostics"), el("pre", JSON.stringify(ticket.diagnostics, null, 2)));
     const form = document.createElement("form"), label = el("label", "Status"), select = document.createElement("select");
     label.htmlFor = "ticket-status"; select.id = "ticket-status";
@@ -64,26 +137,31 @@ async function show(id) {
     const save = el("button", "Save status and note"); save.type = "submit";
     const feedback = el("p", "Resolving preserves the report and its history; it does not delete the ticket."); feedback.setAttribute("role", "status");
     form.append(label, select, noteLabel, note, save, feedback);
-    let updating = false;
+    let updating = false, assigning = false, currentTeamDraft = null;
     form.onsubmit = async event => {
       event.preventDefault(); if (updating) return;
+      if (assigning) { feedback.textContent = "Wait for the team save to finish, then save your status and note."; return; }
       // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
       if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
-      updating = true; save.disabled = true; select.disabled = true; note.disabled = true;
+      updating = true;
+      syncLeaveWarning();
+      save.disabled = true; select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
-        if (selected === id) await show(id); await load();
-      } catch (error) { feedback.textContent = `${error.message}. Your note is kept. Refresh this ticket before retrying if the outcome is uncertain.`; }
-      finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; }
+        if (generation === detailGeneration) await show(id, null, { readTeamDraft: currentTeamDraft });
+        await load();
+      } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
+      finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; syncLeaveWarning(); }
     };
     const team = document.createElement("section"); team.className = "team";
     team.append(el("h3", "Ticket team"));
     const names = (ticket.assignees || []).map(person => person.username);
     team.append(el("p", names.length ? names.join(", ") : "No operators assigned."));
+    let restoreTeam = null;
     if (can_assign) {
       try {
         const roster = await request("/api/issues/operators");
-        if (generation !== detailGeneration) return;
+        if (superseded()) return;
         const teamForm = document.createElement("form");
         const checkboxes = [];
         const assigned = new Set((ticket.assignees || []).map(person => person.id));
@@ -102,52 +180,145 @@ async function show(id) {
           label.append(checkbox, document.createTextNode(person.username));
           teamForm.append(label); checkboxes.push(checkbox);
         }
+        // Read the previous form only after both requests, including edits made while waiting.
+        currentTeamDraft = () => {
+          if (!checkboxes.some(box => box.checked !== assigned.has(Number(box.value)))) return null;
+          return { assigned, feedback, chosen: new Set(checkboxes.filter(box => box.checked).map(box => Number(box.value))) };
+        };
+        restoreTeam = draft => {
+          if (draft.assigned.size !== assigned.size || [...assigned].some(id => !draft.assigned.has(id))) return false;
+          const chosen = draft.chosen;
+          if (chosen.size > limit || checkboxes.filter(box => chosen.has(Number(box.value))).length !== chosen.size) return false;
+          for (const box of checkboxes) box.checked = chosen.has(Number(box.value));
+          count.textContent = `${chosen.size} of ${limit} operator slots used`;
+          teamFeedback.textContent = "Team changes are still unsaved. Choose Save ticket team to apply them.";
+          return true;
+        };
         const saveTeam = el("button", "Save ticket team"); saveTeam.type = "submit";
         saveTeam.disabled = roster.operators.length === 0;
         teamForm.append(count, saveTeam, teamFeedback);
-        let assigning = false;
         teamForm.onsubmit = async event => {
           event.preventDefault(); if (assigning) return;
-          assigning = true; saveTeam.disabled = true;
+          if (updating) { teamFeedback.textContent = "Wait for the status save to finish, then save your ticket team."; return; }
+          assigning = true;
+          syncLeaveWarning();
+          saveTeam.disabled = true;
           for (const checkbox of checkboxes) checkbox.disabled = true;
           try {
             await request(`/api/issues/${id}/assignments`, {
               operator_ids: checkboxes.filter(item => item.checked).map(item => Number(item.value)),
               version: ticket.version,
             });
-            if (selected === id) await show(id); await load();
-          } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept; refresh before retrying if the ticket changed.`; }
-          finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; }
+            if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
+            await load();
+          } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
+          finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; syncLeaveWarning(); }
         };
         team.append(teamForm);
       } catch (error) { team.append(el("p", error.message)); }
     }
     const history = document.createElement("div"), entries = document.createElement("div"), older = el("button", "Load older history");
-    older.type = "button"; older.hidden = ticket.next_before_version === null;
+    const validCursor = value => Number.isSafeInteger(value) && value > 0;
     let before = ticket.next_before_version;
+    older.type = "button"; older.hidden = !validCursor(before);
     const actorName = event => event.actor_username || `account ${event.actor_id}`;
+    const validHistoryEvent = event => event && Number.isFinite(event.created_at) &&
+      Number.isFinite(new Date(event.created_at * 1000).getTime()) &&
+      typeof event.status === "string" && event.status.trim() !== "" && typeof event.note === "string" &&
+      (event.actor_username ? typeof event.actor_username === "string" : Number.isSafeInteger(event.actor_id));
     const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
     // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
     const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
+    const events = Array.isArray(ticket.events) ? ticket.events.filter(validHistoryEvent) : [];
+    if (!Array.isArray(ticket.events) || events.length !== ticket.events.length || (before !== null && older.hidden)) {
+      older.hidden = true;
+      historyFeedback.textContent = "History may be incomplete. Use Open latest ticket to reload it in a new tab.";
+    }
     history.append(el("h3", "History"), older, historyFeedback, entries);
-    for (const event of ticket.events) entries.append(historyEntry(event));
+    for (const event of events) entries.append(historyEntry(event));
     older.onclick = async () => {
+      if (older.hidden || older.disabled) return;
       older.disabled = true; historyFeedback.textContent = "";
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
-        for (const event of [...previous.events].reverse()) entries.prepend(historyEntry(event));
-        before = previous.next_before_version; older.hidden = before === null;
+        const next = previous?.next_before_version;
+        if (!Array.isArray(previous?.events) || !previous.events.every(validHistoryEvent) ||
+            (next !== null && (!validCursor(next) || next >= before))) {
+          throw new Error("Incomplete history page");
+        }
+        // Render the whole page before changing the history or its retry cursor.
+        entries.prepend(...previous.events.map(historyEntry));
+        before = next; older.hidden = before === null;
       } catch (error) { historyFeedback.textContent = `${error.message}. Try Load older history again.`; }
       finally { older.disabled = false; }
     };
-    if (generation !== detailGeneration) return;
-    byId("detail").replaceChildren(heading, meta, description, details, team, form, history);
+    if (superseded()) return;
+    // Read the other form after both requests so typing during the refresh survives.
+    const pendingTeam = statusSave?.readTeamDraft?.();
+    if (pendingTeam && !restoreTeam?.(pendingTeam)) {
+      team.append(el("p", "Status saved. Your unsaved team changes could not be restored. Review the current team before editing."));
+    }
+    if (statusDraft) {
+      note.value = statusDraft.note.value;
+      if (statusDraft.select.value !== statusDraft.original) select.value = statusDraft.select.value;
+    }
+    if (switching) {
+      // A save or a new draft may have started during either read.
+      if (activeEditor.saving()) {
+        status("Wait for the ticket save to finish before switching tickets.");
+        return;
+      }
+      if (activeEditor.hasChanges() && !window.confirm("Discard unsaved ticket changes and open the selected ticket?")) return;
+    }
+    if (background) {
+      if (protectDraft()) return;
+      selected = id;
+      generation = ++detailGeneration;
+    }
+    activeEditor = {
+      id,
+      beginSwitch() { generation = ++detailGeneration; },
+      saving: () => updating || assigning,
+      hasChanges: () => updating || assigning || note.value !== "" ||
+        select.value !== ticket.status || currentTeamDraft?.(),
+    };
+    syncLeaveWarning();
+    byId("detail").replaceChildren(heading, meta, latest, description, details, team, form, history);
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
       url.searchParams.set("id", ticket.id);
-      window.history.replaceState(window.history.state, "", url);
+      try { window.history.replaceState(window.history.state, "", url); }
+      catch { byId("detail").append(el("p", "The address bar did not update. Use Open latest ticket for a link to this ticket.")); }
     }
-  } catch (error) { if (generation === detailGeneration) { byId("detail").replaceChildren(el("p", error.message)); status(error.message); } }
+  } catch (error) {
+    if (superseded()) return;
+    if (switching) {
+      status(`Could not open the selected ticket. ${error.message}`);
+      return;
+    }
+    if (automatic) return { openError: error.message };
+    if (refresh !== undefined) {
+      status(`Ticket details could not refresh. ${error.message}`);
+      return;
+    }
+    if (statusDraft) {
+      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
+      return;
+    }
+    const draft = statusSave?.readTeamDraft?.();
+    if (draft) {
+      draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
+      return;
+    }
+    activeEditor = null;
+    syncLeaveWarning();
+    if (statusSave) {
+      byId("detail").replaceChildren(el("p", `Status and note saved, but the ticket could not reload. ${error.message}`), latestTicketLink(id));
+      return;
+    }
+    byId("detail").replaceChildren(el("p", error.message));
+    status(error.message);
+  }
 }
 
 // ?new=1 asks the page to open the form once. Leaving the form (submit or Cancel)
@@ -156,8 +327,19 @@ function consumeNewFlag() {
   const url = new URL(location.href);
   if (url.searchParams.get("new") === "1") {
     url.searchParams.delete("new");
-    window.history.replaceState(window.history.state, "", url);
+    try { window.history.replaceState(window.history.state, "", url); }
+    catch { return " The address bar did not update. Reloading may reopen the report form."; }
   }
+  return "";
+}
+
+function submissionKey() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID().replaceAll("-", "");
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  // Keep the UUID v4 format on browsers without randomUUID.
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 byId("create-form").onsubmit = async event => {
@@ -165,38 +347,93 @@ byId("create-form").onsubmit = async event => {
   const content = { title: byId("title").value, description: byId("description").value,
     diagnostics: byId("attach-details").checked ? { url: sourcePath, ua: navigator.userAgent } : {} };
   const fingerprint = JSON.stringify(content);
-  if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) pendingSubmission = { fingerprint, key: crypto.randomUUID().replaceAll("-", "") };
+  if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) {
+    try { pendingSubmission = { fingerprint, key: submissionKey() }; }
+    catch {
+      byId("create-status").textContent = "Your browser could not create a secure submission key. Nothing was sent. Copy your draft before trying another browser.";
+      return;
+    }
+  }
+  // Retire older refreshes before they can change the selection during this POST.
+  const submission = ++submissionGeneration;
   const detailAtSubmit = detailGeneration;
-  sending = true;
+  let result, addressWarning;
+  sending = true; syncLeaveWarning();
   for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
   byId("create-status").textContent = "Sending…";
   try {
-    const result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
+    result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
+    if (typeof result?.id !== "string" || !/^[a-f0-9]{32}$/.test(result.id)) {
+      throw new Error("The server did not confirm a ticket ID");
+    }
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
-    consumeNewFlag();
-    await load();
-    // A later ticket selection may already contain an unsaved note.
-    if (detailGeneration === detailAtSubmit) await show(result.id);
-    status(`Ticket ${result.id} submitted.`);
-  } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; }
-  finally { sending = false; for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
+    addressWarning = consumeNewFlag();
+  } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
+  finally { sending = false; syncLeaveWarning(); for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
+  // A new report can start while the submitted ticket is still loading.
+  const receipt = byId("receipt");
+  const confirmation = `Ticket ${result.id} submitted.` + addressWarning;
+  // List and detail reads can stall or overwrite the shared status.
+  if (receipt) receipt.textContent = confirmation;
+  status(receipt ? "Refreshing tickets…" : confirmation);
+  const previousList = listGeneration;
+  const refreshedList = await load();
+  if (submission !== submissionGeneration) return;
+  // A later ticket selection may already contain an unsaved note.
+  const opened = detailGeneration === detailAtSubmit && await show(result.id, null, null, { submission });
+  if (submission !== submissionGeneration) return;
+  // A superseded load also returns undefined. Only warn for our own failed read.
+  const stale = listGeneration === previousList + 1 && refreshedList === undefined;
+  const warning = opened?.openError ? ` Could not open the submitted ticket. ${opened.openError}` : "";
+  const warnings = warning + (stale ? " The ticket list could not reload. Use Refresh to update it." : "");
+  if (!receipt) status(confirmation + warnings);
+  else if (warnings) status(warnings.trim());
 };
-// Sign in brings the visitor back here with ?new=1, source and id intact (login.js reads ?next=),
-// so a report started from the site header is not lost behind the sign-in page.
-byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
+// Cancel and ticket selection change the URL before a session can expire.
+function showSignIn() {
+  byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
+  byId("signin").hidden = false;
+  byId("account-content").hidden = true;
+}
 byId("new-ticket").onclick = openForm;
-byId("cancel").onclick = () => { if (!sending) { byId("create-panel").hidden = true; consumeNewFlag(); byId("new-ticket").focus(); } };
+byId("cancel").onclick = () => {
+  if (sending) return;
+  byId("create-panel").hidden = true;
+  syncLeaveWarning();
+  const warning = consumeNewFlag();
+  if (warning) status(warning.trim());
+  byId("new-ticket").focus();
+};
 byId("refresh").onclick = async () => {
   const detailAtRefresh = detailGeneration;
-  await load();
+  const refreshedList = await load();
+  if (refreshedList !== listGeneration) return;
   // A later selection may already have an unsaved note, even for the same ID.
-  if (selected && detailGeneration === detailAtRefresh) await show(selected);
+  if (selected && detailGeneration === detailAtRefresh) await show(selected, null, null, { refresh: refreshedList });
 };
-byId("scope").onchange = byId("filter").onchange = () => load();
+byId("scope").onchange = byId("filter").onchange = () => {
+  // A failed first page must not leave another filter's rows or offset available.
+  nextOffset = null;
+  byId("more").hidden = true;
+  byId("list").replaceChildren();
+  status("Loading tickets…");
+  return load();
+};
 byId("more").onclick = () => load(true);
 try {
   const who = await request("/api/whoami");
-  if (!who.signed_in) { byId("signin").hidden = false; status("Sign in to use issue tickets."); }
-  else { byId("account-content").hidden = false; byId("ticket-team-room").hidden = !["operator", "admin"].includes(who.role); await load(); if (params.get("new") === "1") openForm(); const id = params.get("id"); if (id && /^[a-f0-9]{32}$/.test(id)) await show(id); }
+  if (!who.signed_in) { showSignIn(); status("Sign in to use issue tickets."); }
+  else {
+    byId("account-content").hidden = false;
+    byId("ticket-team-room").hidden = !["operator", "admin"].includes(who.role);
+    const detailAtStartup = detailGeneration, submissionAtStartup = submissionGeneration;
+    // Apply the one-time request before the visitor can cancel or move focus.
+    if (params.get("new") === "1") openForm();
+    await load();
+    // A later selection or submission takes priority over the initial link.
+    const id = params.get("id");
+    if (detailGeneration === detailAtStartup && submissionGeneration === submissionAtStartup &&
+        id && /^[a-f0-9]{32}$/.test(id)) await show(id);
+  }
 } catch (error) { status(error.message); }
