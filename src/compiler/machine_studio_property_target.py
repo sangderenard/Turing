@@ -541,6 +541,10 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
         phong = machine["name"] == "phong-renderer"
         chip = next(chip for chip in chips if chip["name"] == ("shade" if phong else "native"))
         add("map_compute_board", quoted(placement), quoted(chip["source"]))
+        # A board of programmed row chips on the machine (the Phong renderer's still spool): its chips' rows, in stack order.
+        for card in machine["boards"]:
+            if card["name"] == "still_spool":
+                add("map_compute_still_spool", quoted(placement), *(quoted(c["source"]) for c in card["chips"]))
         if "device" in chip["settings"]:
             add("map_compute_worker", quoted(placement), chip["settings"]["device"])
         orders = tuple(connector["name"] for connector in machine["connectors"] if connector["name"].startswith("order_"))
@@ -1268,6 +1272,10 @@ void main() {""")
         return json.dumps(str(value), ensure_ascii=False)
 
     lines = ["nodus.machine-studio-property.v1"]
+    # Every chip on a board of a machine (its source): the only programming the house builder lets run (owner,
+    # 2026-12-19); a table holding any other programming is paused (nodus tools/house_build pause_non_chips).
+    for kind, source in sorted({tuple(chip) for machine in data.get("machine_health", ()) for chip in machine.get("chips", ())}):
+        add("map_chip", quoted(kind), quoted(source))
     if data.get("map_machine"):
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
         if clearance := data.get("edit_clearance"):

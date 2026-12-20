@@ -311,3 +311,11 @@ for _name, _rgb in (("print_silkscreen", (0.93, 0.93, 0.90)), ("print_pad_white"
 MATERIAL_CATALOG["metal_galvanized"] = _surface(
     (0.70, 0.72, 0.74), roughness=0.42, metallic=1.0,
     spec_strength=0.62, shininess=40, grain=0.045, inner_color=(0.50, 0.52, 0.54))
+
+
+# A planned machine (engine_toy/planned_machine.py): a clear blue stand-in for what is not built yet. Index 1 keeps
+# it from bending what is seen through it.
+MATERIAL_CATALOG["planned_blue_glass"] = _surface(
+    (0.25, 0.78, 1.0), roughness=0.10, transmission=1.0,
+    opacity=0.0, ior=1.0, spec_strength=0.20, shininess=40,
+    inner_color=(0.20, 0.62, 0.85))

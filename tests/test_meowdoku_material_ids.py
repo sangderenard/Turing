@@ -39,7 +39,7 @@ APPENDED_NAMES = (
     "fabric_canvas_cotton fabric_muslin_white fabric_velvet_blue "
     "black_anodize aluminum_mirror blackened_steel sf5_prism_glass vu_dial_gloss_white "
     "vu_pointer_orange_glass rack_lcd_backlight_green rack_lcd_segment_ink rack_disk_read_led_green "
-    "rack_door_smoked_glass metal_galvanized"
+    "rack_door_smoked_glass metal_galvanized planned_blue_glass"
 ).split()
 
 pytestmark = pytest.mark.skipif(not SPECTRAL_ROOT.is_dir(), reason="spectral-analyzer checkout beside turing")
@@ -52,14 +52,14 @@ def test_export_material_ids_and_private_slots_are_stable():
     db = MaterialDatabase()
     index, extra = register_material_catalog(db)
     assert index == dict(zip(LEGACY_NAMES, range(32), strict=True)) | dict(
-        zip(APPENDED_NAMES, range(35, 112), strict=True))
+        zip(APPENDED_NAMES, range(35, 113), strict=True))
     assert extra == {"coated": 32, "paintA": 33, "paintB": 34}
     assert not set(index.values()) & set(extra.values())
     assert not any(name.startswith("meowdoku_studio_") for name in index)
     tables = db.build_tensors()
     for name in ("pbr", "phong_compat", "enamel", "texture_stack"):
         table = np.asarray(tables[name])
-        assert table.shape[0] == 112
+        assert table.shape[0] == 113
         assert np.isfinite(table).all()
         np.testing.assert_array_equal(table[32], table[index["marble_clear_glass"]])
         np.testing.assert_array_equal(table[33], table[index["ceramic_porcelain"]])
