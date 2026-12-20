@@ -5378,8 +5378,27 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         return None
     values = {int(value.id): value for value in function.args}
     definitions = {}
+    # Program: flux_spring_step region 5, ``1 - schedule_contraction *
+    # edge_pulse``.  The Mul's raw instruction is still in the block while
+    # its selected binary_scalar_double Call is already in the pass's
+    # rewritten list.  Read without the rewrite, the Sub's receipt cited the
+    # raw Mul's execution (no kernel-operand cell); read on the next pass,
+    # the same span's geometry cited the Call's SCALAR_KERNEL_OPERAND, which
+    # the Sub's receipt did not name, and the Sub's geometry was refused.
+    # Rule: a pending instruction that defines an id is that id's rewrite;
+    # it replaces the block's original definition (one definition per id).
+    pending_ids = (
+        {int(instruction.res.id) for instruction in pending
+         if instruction.res is not None}
+        if len(function.blocks) == 1 else set()
+    )
     for block in function.blocks.values():
-        instructions = (*block.instrs, *pending) if len(function.blocks) == 1 else block.instrs
+        instructions = (
+            *(instruction for instruction in block.instrs
+              if instruction.res is None
+              or int(instruction.res.id) not in pending_ids),
+            *pending,
+        ) if len(function.blocks) == 1 else block.instrs
         for index, instruction in enumerate(instructions):
             if instruction.res is not None:
                 identity = int(instruction.res.id)
@@ -9814,6 +9833,9 @@ def lower_tensor_calls_to_repository_ssa(
                         in unresolved_formals
                     )
             if unresolved_data_formals:
+                import os as _dbg_os
+                if _dbg_os.environ.get("TURING_DBG_MIXED"):
+                    print("DBG defer", function_name, sorted(unresolved_data_formals), flush=True)
                 continue
         function_argument_ids = {int(value.id) for value in function.args}
         # Every reader below that lets a formal define its own extents asks
@@ -10084,6 +10106,11 @@ def lower_tensor_calls_to_repository_ssa(
                 # all three exact source16 extents, but this incumbent return
                 # kept Neg17 unresolved. Settle the same descriptor from the
                 # writer's explicit geometry; keep its carrier/owner/alias.
+                import os as _dbg_os
+                if _dbg_os.environ.get("TURING_DBG_MIXED") and function.name.endswith(("region_7", "region_22")):
+                    print("DBG register", function.name, tensor_id, existing.metadata_state, metadata_state,
+                          None if extent_ids_from is None else (extent_ids_from.metadata_state, extent_ids_from.shape_value_id, extent_ids_from.rank_value_id, extent_ids_from.element_count_value_id),
+                          None if extent_values is None else [v.id for v in extent_values], flush=True)
                 if existing.metadata_state == "unresolved" and metadata_state == "dynamic":
                     requested = (
                         tuple(int(member.id) for member in extent_values)
@@ -12800,6 +12827,9 @@ def lower_tensor_calls_to_repository_ssa(
                             result_fact = posted_ssa_value_fact(
                                 function, int(result.id), book=book,
                             )
+                            import os as _dbg_os
+                            if _dbg_os.environ.get("TURING_DBG_MIXED"):
+                                print("DBG indexed", function.name, int(source.id), int(selector.id), source_shape, tuple(selector.shape or ()), tuple(result.shape or ()), selector_fact, source_fact, result_fact, flush=True)
                             if (
                                 selector_fact is not None
                                 and selector_fact.storage == "scalar"
@@ -12845,10 +12875,23 @@ def lower_tensor_calls_to_repository_ssa(
                                     axis_value, index_vector, count_value], result, instruction, output_argument=1))
                                 rewritten.extend((*prefix, *emitted))
                                 continue
+                            # An integer-array selector of rank r over a
+                            # rank-s source selects rank r + s - 1: the
+                            # selector's axes replace the source's leading
+                            # axis (flux_spring_step's position[self_rows]).
+                            indexed_rank = (
+                                int(selector_fact.rank) + int(source_fact.rank) - 1
+                                if selector_fact is not None
+                                and source_fact is not None
+                                and isinstance(selector_fact.rank, int)
+                                and isinstance(source_fact.rank, int)
+                                else None
+                            )
                             if (
                                 selector_fact is not None
                                 and selector_fact.storage == "span"
-                                and selector_fact.rank == 1
+                                and selector_fact.rank is not None
+                                and int(selector_fact.rank) >= 1
                                 and selector_fact.physical_dtype == "int64"
                                 and tuple(selector_fact.shape) == ()
                                 and source_fact is not None
@@ -12859,7 +12902,7 @@ def lower_tensor_calls_to_repository_ssa(
                                 and int(source_fact.rank) >= 1
                                 and result_fact is not None
                                 and result_fact.storage == "span"
-                                and result_fact.rank == source_fact.rank
+                                and result_fact.rank == indexed_rank
                                 and result_fact.dtype == source_fact.dtype
                                 and result_fact.physical_dtype is None
                                 and tuple(result.shape) == ()
@@ -12934,7 +12977,7 @@ def lower_tensor_calls_to_repository_ssa(
                                         "physical_dtype":
                                         source_fact.physical_dtype,
                                         "storage": "span",
-                                        "rank": int(source_fact.rank),
+                                        "rank": int(indexed_rank),
                                     },
                                 )
                                 if result_cell is None:
@@ -13073,25 +13116,43 @@ def lower_tensor_calls_to_repository_ssa(
                                     ),
                                 ))
                                 continue
+                            # Program: flux_spring_step's psi_next[edge_target]
+                            # (a float64 rank-one region result) and
+                            # position[self_rows] (an (n, k) selector).  Wrong
+                            # record: only a rank-one selector, and for a
+                            # rank-one source only a declared int64 input,
+                            # reached a kernel; every other runtime Indexed
+                            # fell through this ladder and stayed a raw Indexed
+                            # with no shortfall.  Rule: any int64 selector of
+                            # rank r over a rank-s float64/int64 span is the
+                            # same index_select over the selector's flattened
+                            # count; the output's axes are the selector's r
+                            # extents followed by the source's trailing s - 1.
+                            rank_one_geometry = None
                             if (
                                 selector_fact is not None
                                 and selector_fact.storage == "span"
-                                and selector_fact.rank == 1
+                                and selector_fact.rank is not None
+                                and int(selector_fact.rank) >= 1
                                 and selector_fact.physical_dtype == "int64"
                                 and tuple(selector_fact.shape) == ()
                                 and source_fact is not None
                                 and source_fact.storage == "span"
                                 and source_fact.rank is not None
+                                and int(source_fact.rank) >= 1
                                 and source_fact.physical_dtype
                                 in {"int64", "float64"}
                                 and result_fact is not None
                                 and result_fact.storage == "span"
-                                and result_fact.rank == source_fact.rank
+                                and result_fact.rank
+                                == int(source_fact.rank) + int(selector_fact.rank) - 1
                                 and result_fact.physical_dtype
                                 == source_fact.physical_dtype
                                 and tuple(result.shape) == ()
                                 and (
                                     int(source_fact.rank) >= 2
+                                    or int(selector_fact.rank) >= 2
+                                    or source_fact.physical_dtype == "float64"
                                     or (int(source_fact.rank) == 1 and source_shape == ()
                                         and source_fact.physical_dtype == "int64"
                                         and (rank_one_geometry := rank_one_indexed_geometry(
@@ -13115,7 +13176,8 @@ def lower_tensor_calls_to_repository_ssa(
                                     in function_argument_ids else "temporary"
                                 ))
                                 source_rank = int(source_fact.rank)
-                                if source_rank == 1:
+                                selector_rank = int(selector_fact.rank)
+                                if rank_one_geometry is not None:
                                     source_geometry, selector_geometry = rank_one_geometry
                                     source_shape_value, source_rank_value, _source_count = source_geometry[0]
                                     source_axes = []
@@ -13155,27 +13217,63 @@ def lower_tensor_calls_to_repository_ssa(
                                     ]
                                 index_extents = (
                                     dict(zip(("shape", "rank", "element_count"), selector_geometry[0], strict=True))
-                                    if source_rank == 1 else ensure_dynamic(prefix, selector)
+                                    if rank_one_geometry is not None else ensure_dynamic(prefix, selector)
                                 )
-                                if source_rank == 1:
+                                if rank_one_geometry is not None:
                                     output_shape, output_rank, output_count = selector_geometry[0]
                                 else:
+                                    output_rank_count = selector_rank + source_rank - 1
                                     output_shape, output_shape_def = int_vector(
-                                        (0,) * source_rank, physical={
+                                        (0,) * output_rank_count, physical={
                                             "physical_dtype": "int32",
                                             "storage": "span", "rank": 1,
                                         },
                                     )
                                     output_rank, output_rank_def = constant(
-                                        source_rank, "int32", physical={
+                                        output_rank_count, "int32", physical={
                                             "physical_dtype": "int32",
                                             "storage": "scalar", "rank": 0,
                                         },
                                     )
                                     prefix.extend((output_shape_def, output_rank_def))
+                                    # The selector's own axes lead the output.
+                                    # A rank-one selector's one axis is its
+                                    # element count; a higher-rank selector's
+                                    # axes are read from its shape vector.
+                                    selector_axes = [index_extents["element_count"]]
+                                    if selector_rank > 1:
+                                        selector_axes = []
+                                        for selector_axis in range(selector_rank):
+                                            selector_index, selector_index_def = constant(
+                                                selector_axis, "int64",
+                                            )
+                                            selector_address = fresh(dtype="ptr")
+                                            selector_extent = fresh(
+                                                dtype="int32", physical={
+                                                    "physical_dtype": "int32",
+                                                    "storage": "scalar",
+                                                    "rank": 0,
+                                                },
+                                            )
+                                            prefix.extend((
+                                                selector_index_def,
+                                                Instr(
+                                                    Handler.GetElementPtr.value,
+                                                    [index_extents["shape"], selector_index],
+                                                    selector_address,
+                                                ),
+                                                Instr(
+                                                    Handler.Load.value,
+                                                    [selector_address], selector_extent,
+                                                ),
+                                            ))
+                                            selector_axes.append(selector_extent)
+                                    # Every selected row copies the source's
+                                    # trailing axes: count = selector count x
+                                    # each trailing extent.
                                     output_count = index_extents["element_count"]
                                     for axis, extent in enumerate((
-                                        index_extents["element_count"],
+                                        *selector_axes,
                                         *source_axes,
                                     )):
                                         axis_value, axis_def = constant(axis, "int64")
@@ -13192,7 +13290,7 @@ def lower_tensor_calls_to_repository_ssa(
                                                 [extent, axis_address], None,
                                             ),
                                         ))
-                                        if axis:
+                                        if axis >= len(selector_axes):
                                             multiplied = fresh(
                                                 dtype="int32", physical={
                                                     "physical_dtype": "int32",
@@ -16139,8 +16237,12 @@ def lower_tensor_calls_to_repository_ssa(
                             # data * multiplier keeps data's geometry. Read a
                             # declared input before computing its result, never
                             # extent(result) after leaving storage unresolved.
+                            # The span's producer may already be rewritten
+                            # in this pass; its geometry is read on the
+                            # rewrite (see _dynamic_tensor_geometry_evidence).
                             evidence = _dynamic_tensor_geometry_evidence(
-                                module, function, int(span.id), pending=prefix,
+                                module, function, int(span.id),
+                                pending=(*rewritten, *prefix),
                             )
                             if evidence is not None:
                                 scalar_geometry = (span, scalar, evidence)
@@ -16427,12 +16529,12 @@ def lower_tensor_calls_to_repository_ssa(
                         narrow_descriptor = tensor_table.by_id(int(narrow.id))
                         descriptors = (wide_descriptor, narrow_descriptor)
                         wide_evidence = (
-                            _dynamic_tensor_geometry_evidence(module, function, int(wide.id), pending=prefix)
+                            _dynamic_tensor_geometry_evidence(module, function, int(wide.id), pending=(*rewritten, *prefix))
                             if wide_descriptor is not None and wide_descriptor.metadata_state == "dynamic"
                             else None
                         )
                         narrow_evidence = (
-                            _dynamic_tensor_geometry_evidence(module, function, int(narrow.id), pending=prefix)
+                            _dynamic_tensor_geometry_evidence(module, function, int(narrow.id), pending=(*rewritten, *prefix))
                             if narrow_descriptor is not None and narrow_descriptor.metadata_state == "dynamic"
                             else None
                         )
@@ -16534,6 +16636,16 @@ def lower_tensor_calls_to_repository_ssa(
                             and not pending_runtime_view_guards
                             and not pending_runtime_broadcast_guards
                         ):
+                            import os as _dbg_os
+                            if _dbg_os.environ.get("TURING_DBG_MIXED"):
+                                print("DBG mixed", function.name, block_name, instruction.op,
+                                      [a.id for a in broadcast_pair],
+                                      [None if d is None else d.metadata_state for d in descriptors],
+                                      len(static_operands), static_proved,
+                                      len(wide_metadata), len(narrow_metadata),
+                                      len(function.blocks), _booked_terminal_pass,
+                                      len(pending_runtime_view_guards), len(pending_runtime_broadcast_guards),
+                                      mixed_ranks, flush=True)
                             shortfalls.append(TensorSSALoweringShortfall(
                                 function_name, block_name, operation,
                                 "mixed binary has no exact dynamic/static metadata "
@@ -16909,6 +17021,72 @@ def lower_tensor_calls_to_repository_ssa(
                 # input8 dynamic span descriptor attached shape/rank/count
                 # to a scalar and made the Call publish false tensor outputs.
                 # The result's own physical cell decides its descriptor.
+                # Program: flux_spring_step regions 7 and 25: ``sqrt`` of the
+                # row sum region 6 returns, ``abs`` of the edge activation
+                # region 16 returns.  Wrong record: the source formal's
+                # descriptor was still unresolved (its producer had not yet
+                # published its metadata), so the result was registered
+                # unresolved and the kernel's count was minted on the source
+                # after the result was registered.  The emitted Call is never
+                # revisited, so the result never acquired geometry and every
+                # consumer (region 8's ``max``, region 25's ``* 0.25``)
+                # refused.  Rule: a unary kernel's result has its source's
+                # extents.  A declared input formal reads its own extents
+                # now, before the result is registered; a region or call
+                # result formal waits, raw, for its producer's transported
+                # metadata (its descriptor revision revisits this function).
+                unary_shared_extents = None
+                if (
+                    opcode_contract is not None
+                    and opcode_contract[0] == "unary"
+                    and len(data_args) == 1
+                    and not scalar_result
+                    and source is not None
+                    and int(source.id) in function_argument_ids
+                    and source_descriptor is not None
+                    and source_descriptor.metadata_state == "unresolved"
+                    and shape_unknown(source)
+                    and (unary_source_fact := posted_ssa_value_fact(
+                        function, int(source.id), book=book,
+                    )) is not None
+                    and unary_source_fact.storage == "span"
+                    and isinstance(unary_source_fact.rank, int)
+                    and unary_source_fact.rank > 0
+                ):
+                    from .concordance_declarations import (
+                        BindingKind as _UnaryBindingKind,
+                        CONTROL_VALUE_BINDING as _UNARY_CVB,
+                        ControlBinding as _UnaryControlBinding,
+                    )
+                    _unary_binding_ref = book.latest_ref(_UNARY_CVB, (
+                        function_scope_of(function), int(source.id),
+                    ))
+                    _unary_binding = (
+                        None if _unary_binding_ref is None else book.page(
+                            _UNARY_CVB,
+                        ).cell(_unary_binding_ref.row, _unary_binding_ref.column)
+                    )
+                    _unary_declared_input = (
+                        isinstance(_unary_binding, _UnaryControlBinding)
+                        and _unary_binding.kind in {
+                            _UnaryBindingKind.PARAMETER_SEED,
+                            _UnaryBindingKind.FIELD_INCUMBENT,
+                        }
+                        and _unary_binding.ssa_value.row == (
+                            function_scope_of(function), int(source.id),
+                        )
+                    ) or _unbound_pointer_formal(module, function, int(source.id))
+                    if not _unary_declared_input:
+                        shortfalls.append(TensorSSALoweringShortfall(
+                            function_name, block_name, operation,
+                            "unary source formal awaits its producer's "
+                            "transported runtime metadata",
+                        ))
+                        rewritten.extend(prefix)
+                        rewritten.append(instruction)
+                        continue
+                    unary_shared_extents = ensure_dynamic(prefix, source)
+                    source_descriptor = tensor_table.by_id(int(source.id))
                 result_descriptor = register_tensor(
                     result,
                     storage="temporary",
@@ -16931,8 +17109,15 @@ def lower_tensor_calls_to_repository_ssa(
                         else scalar_geometry[2][0]
                     ),
                 )
+                if (unary_shared_extents is not None
+                        and result_descriptor.metadata_state == "dynamic"
+                        and result_descriptor.element_count_value_id
+                        == int(unary_shared_extents["element_count"].id)):
+                    # The extents just read are still in this pass's prefix;
+                    # the result names those same three values.
+                    dynamic_extents[int(result.id)] = unary_shared_extents
                 unary_geometry = (
-                    _dynamic_tensor_geometry_evidence(module, function, int(source.id), pending=prefix)
+                    _dynamic_tensor_geometry_evidence(module, function, int(source.id), pending=(*rewritten, *prefix))
                     if opcode_contract is not None and opcode_contract[0] == "unary"
                     and len(data_args) == 1 and source_descriptor is not None
                     and source_descriptor.metadata_state == "dynamic"
@@ -21679,10 +21864,46 @@ def complete_tensor_call_closure(
         # refused its physical span. This is a view of the same compilation:
         # narrow functions/tensors while retaining every other registry by
         # identity, rather than rebuilding an incomplete compilation model.
+        # Program: flux_spring_step, region 5: ``base_rest * (1 -
+        # schedule_contraction * edge_pulse)`` after ``velocity * velocity``.
+        # The first slice selected binary_scalar_double for the scalar Sub
+        # and posted its TENSOR_ELEMENTWISE_EXTENT_BINDING; the second slice
+        # (the runtime broadcast's checked continuation) held only the
+        # pending regions, so the evidence reader's
+        # ``module.functions.get("binary_scalar_double")`` found no selected
+        # kernel and the Sub's exact geometry read as absent (68 refused as
+        # "mixed binary has no exact dynamic/static metadata").  Rule: the
+        # slice is a view of the same compilation; the repository kernels a
+        # pending function already calls are that compilation's linked
+        # leaves (the very objects the reference selected), so they stay
+        # visible by identity.  They are not pending work.
+        slice_kernels: dict[str, Any] = {}
+        kernel_frontier = [
+            module.functions[name] for name in pending if name in module.functions
+        ]
+        while kernel_frontier:
+            caller_function = kernel_frontier.pop()
+            for caller_block in caller_function.blocks.values():
+                for caller_instruction in caller_block.instrs:
+                    if str(caller_instruction.op).casefold() != "call":
+                        continue
+                    callee_name = str(
+                        caller_instruction.attributes.get("callee") or ""
+                    )
+                    linked = module.functions.get(callee_name)
+                    if (
+                        linked is None or callee_name in pending
+                        or callee_name in slice_kernels
+                        or reference.module.functions.get(callee_name)
+                        is not linked
+                    ):
+                        continue
+                    slice_kernels[callee_name] = linked
+                    kernel_frontier.append(linked)
         slice_module = dataclasses.replace(
             module,
             functions={name: function for name, function in module.functions.items()
-                       if name in pending},
+                       if name in pending or name in slice_kernels},
             metadata={
                 **module.metadata,
                 "identity_book": identity_book(module),
@@ -21690,7 +21911,7 @@ def complete_tensor_call_closure(
             },
             tensor_tables={
                 name: module.tensor_tables[name]
-                for name in pending
+                for name in (*pending, *slice_kernels)
                 if name in (getattr(module, "tensor_tables", {}) or {})
             },
         )

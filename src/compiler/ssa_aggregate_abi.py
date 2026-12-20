@@ -1091,7 +1091,21 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                 # A runtime view folded onto its storage carries the view's
                 # geometry under the storage's id (``folded_view_id``).
                 folded_view = (value.accounting or {}).get("ssa_storage_view")
-                if int(value.id) != int(output_id) and not (
+                # Program: flux_spring_step, ``length = ....clamp_min(1e-6)``
+                # (region 23's 142) and ``length.unsqueeze(1)`` (region 24's
+                # runtime view 144, folded onto storage 142).  Wrong record:
+                # the folded view is spelled with the storage's id 142 but
+                # carries the VIEW's geometry; folding 142's own triple read
+                # that occurrence as 142's and refused ("disagrees with
+                # result accounting").  Rule: an occurrence whose
+                # ``folded_view_id`` names another output is that view, not
+                # this output; it is folded with that view's own triple.
+                folded_other = (
+                    isinstance(folded_view, Mapping)
+                    and folded_view.get("folded_view_id") is not None
+                    and int(folded_view["folded_view_id"]) != int(output_id)
+                )
+                if (int(value.id) != int(output_id) or folded_other) and not (
                     isinstance(folded_view, Mapping)
                     and folded_view.get("folded_view_id") == int(output_id)
                 ):
