@@ -228,8 +228,14 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       older.disabled = true; historyFeedback.textContent = "";
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
-        for (const event of [...previous.events].reverse()) entries.prepend(historyEntry(event));
-        before = previous.next_before_version; older.hidden = before === null;
+        const next = previous?.next_before_version;
+        if (!Array.isArray(previous?.events) || previous.events.some(event => !event || typeof event !== "object") ||
+            (next !== null && (!Number.isSafeInteger(next) || next < 1 || next >= before))) {
+          throw new Error("Incomplete history page");
+        }
+        // Render the whole page before changing the history or its retry cursor.
+        entries.prepend(...previous.events.map(historyEntry));
+        before = next; older.hidden = before === null;
       } catch (error) { historyFeedback.textContent = `${error.message}. Try Load older history again.`; }
       finally { older.disabled = false; }
     };
