@@ -163,16 +163,26 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     };
     const team = document.createElement("section"); team.className = "team";
     team.append(el("h3", "Ticket team"));
-    const names = (ticket.assignees || []).map(person => person.username);
-    team.append(el("p", names.length ? names.join(", ") : "No operators assigned."));
+    const validPeople = people => Array.isArray(people) &&
+      people.every(person => Number.isSafeInteger(person?.id) && person.id > 0 &&
+        typeof person.username === "string" && person.username.trim()) &&
+      new Set(people.map(person => person.id)).size === people.length;
+    const hasTeam = validPeople(ticket.assignees);
+    const incompleteTeam = "Team information is incomplete. Use Open latest ticket to reload it in a new tab.";
+    const names = hasTeam ? ticket.assignees.map(person => person.username) : [];
+    team.append(el("p", hasTeam ? (names.join(", ") || "No operators assigned.") : incompleteTeam));
     let restoreTeam = null;
-    if (can_assign) {
+    if (can_assign && hasTeam) {
       try {
         const roster = await request("/api/issues/operators");
         if (superseded()) return;
+        // Saving replaces the entire team. Every current member needs a checkbox.
+        if (!validPeople(roster?.operators)) throw new Error(incompleteTeam);
+        const available = new Set(roster.operators.map(person => person.id));
+        if (ticket.assignees.some(person => !available.has(person.id))) throw new Error(incompleteTeam);
         const teamForm = document.createElement("form");
         const checkboxes = [];
-        const assigned = new Set((ticket.assignees || []).map(person => person.id));
+        const assigned = new Set(ticket.assignees.map(person => person.id));
         const limit = max_assignees || roster.max_assignees;
         const count = el("p", `${assigned.size} of ${limit} operator slots used`);
         const teamFeedback = el("p", "Check every operator who should work this ticket.");
