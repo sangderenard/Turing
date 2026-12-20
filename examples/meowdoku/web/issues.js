@@ -220,6 +220,10 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     let before = ticket.next_before_version;
     older.type = "button"; older.hidden = !validCursor(before);
     const actorName = event => event.actor_username || `account ${event.actor_id}`;
+    const validHistoryEvent = event => event && Number.isFinite(event.created_at) &&
+      Number.isFinite(new Date(event.created_at * 1000).getTime()) &&
+      typeof event.status === "string" && event.status.trim() !== "" && typeof event.note === "string" &&
+      (event.actor_username ? typeof event.actor_username === "string" : Number.isSafeInteger(event.actor_id));
     const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
     // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
     const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
@@ -234,7 +238,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
         const next = previous?.next_before_version;
-        if (!Array.isArray(previous?.events) || previous.events.some(event => !event || typeof event !== "object") ||
+        if (!Array.isArray(previous?.events) || !previous.events.every(validHistoryEvent) ||
             (next !== null && (!validCursor(next) || next >= before))) {
           throw new Error("Incomplete history page");
         }
