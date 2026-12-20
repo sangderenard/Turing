@@ -227,11 +227,13 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
     // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
     const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
-    if (before !== null && older.hidden) {
+    const events = Array.isArray(ticket.events) ? ticket.events.filter(validHistoryEvent) : [];
+    if (!Array.isArray(ticket.events) || events.length !== ticket.events.length || (before !== null && older.hidden)) {
+      older.hidden = true;
       historyFeedback.textContent = "History may be incomplete. Use Open latest ticket to reload it in a new tab.";
     }
     history.append(el("h3", "History"), older, historyFeedback, entries);
-    for (const event of ticket.events) entries.append(historyEntry(event));
+    for (const event of events) entries.append(historyEntry(event));
     older.onclick = async () => {
       if (older.hidden || older.disabled) return;
       older.disabled = true; historyFeedback.textContent = "";
