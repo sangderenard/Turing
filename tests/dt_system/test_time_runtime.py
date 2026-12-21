@@ -25,6 +25,55 @@ class ManagedState:
         self.time = float(snapshot)
 
 
+def test_multiple_exposures_reuse_rollback_and_preserve_actor_trajectories():
+    class State:
+        def __init__(self):
+            self.columns = [0.0, 0.0]
+            self.actor = 0
+
+        def copy_shallow(self):
+            return self.columns[:], self.actor
+
+        def restore(self, saved):
+            self.columns[:], self.actor = saved[0], saved[1]
+
+    state = State()
+    observed = []
+
+    def prepare(value, actor, start, end, committed):
+        value.actor = actor
+        for exposure in committed:
+            sample = exposure.samples.select((start,))
+            if sample is not None:
+                value.columns[exposure.actor] = sample
+        if committed:
+            observed.append((start, value.columns[0]))
+
+    def advance(value, dt):
+        value.columns[value.actor] += float(dt)
+        valid = float(dt) <= 0.15
+        return valid, Metrics(0., 0., 0., 0., hard_failure=not valid)
+
+    runtime = ManagedTimeRuntime(state, advance, dx=1., targets=Targets(1., 1., 1.))
+    runtime.begin_exposures(0.4, (0, 1), capture=lambda s, a: s.columns[a], prepare=prepare)
+    runtime.advance(TimeWindowRequest(1, 0, 0., 0.2, 0.1))
+    runtime.undo_exposure_window()
+    assert state.columns == [0., 0.]
+    report = runtime.advance(TimeWindowRequest(2, 0, 0., 0.4, 0.2, (0.2,)))
+    assert report.result.rejected_attempts > 0
+    assert runtime.accept_exposure() is None
+    assert runtime.current_time == 0.
+    assert runtime.exposure_actor == 1
+    runtime.advance(TimeWindowRequest(3, 0, 0., 0.4, 0.4))
+    committed = runtime.accept_exposure()
+    assert state.columns == pytest.approx([0.4, 0.4])
+    assert committed[0].samples.select((0.2,)) == pytest.approx(0.2)
+    assert committed[1].samples.select((0.2,)) == pytest.approx(0.2)
+    assert (0.2, 0.2) in observed
+    assert runtime.current_time == pytest.approx(0.4)
+    assert runtime.exposure_actor is None
+
+
 def test_managed_runtime_maps_absolute_events_and_reports_reruns():
     state = ManagedState()
 

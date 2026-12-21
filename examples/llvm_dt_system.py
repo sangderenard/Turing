@@ -1153,7 +1153,7 @@ def interpret_round(node, *, wrap=None, channel_names=DT_CHANNEL_NAMES):
             f"RoundNode {node.label!r}: schedule={node.schedule!r}; "
             f"llvm_dt_system interprets {SCHEDULES}")
     pieces = []
-    for child in node.children:
+    for child in node.children_in_order():
         if isinstance(child, RoundNode):
             pieces.append(RoundPiece(child, wrap=wrap, channel_names=channel_names))
         elif isinstance(child, AdvanceNode):
