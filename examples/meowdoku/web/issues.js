@@ -36,6 +36,8 @@ const validPeople = people => Array.isArray(people) &&
     typeof person.username === "string" && person.username.trim()) &&
   new Set(people.map(person => person.id)).size === people.length;
 
+const listedRows = new Map();
+
 async function load(append = false) {
   const generation = ++listGeneration;
   byId("more").disabled = true;
@@ -51,7 +53,8 @@ async function load(append = false) {
       throw new Error(append ? "Incomplete ticket page. Try Load more again." : "Incomplete ticket page. Try Refresh again.");
     }
     // Stage the whole page so a failed render leaves the retry offset and rows together.
-    const rows = result.tickets.map(ticket => {
+    const rows = new Map();
+    for (const ticket of result.tickets) {
       const row = el("button", ticket.title); row.type = "button"; row.className = "row";
       const team = validPeople(ticket.assignees)
         ? ticket.assignees.map(person => person.username).join(", ") || "unassigned"
@@ -71,12 +74,21 @@ async function load(append = false) {
         }
         return show(ticket.id, null, null, { switching: !!activeEditor });
       };
-      return row;
-    });
+      rows.set(ticket.id, row);
+    }
     byId("all-option").hidden = !result.can_review_all;
     byId("assigned-option").hidden = !result.can_view_assigned;
-    if (append) byId("list").append(...rows);
-    else byId("list").replaceChildren(...rows);
+    if (!append) {
+      listedRows.clear();
+      byId("list").replaceChildren();
+    }
+    // Inserts ahead of an offset can repeat a ticket on the next page.
+    for (const [id, row] of rows) {
+      const previous = listedRows.get(id);
+      if (previous) previous.replaceWith(row);
+      else byId("list").append(row);
+      listedRows.set(id, row);
+    }
     if (!append && !result.tickets.length) byId("list").append(el("p", "No matching tickets."));
     nextOffset = result.next_offset; byId("more").hidden = nextOffset === null;
     status("Tickets are up to date.");
@@ -435,6 +447,7 @@ byId("refresh").onclick = async () => {
 };
 byId("scope").onchange = byId("filter").onchange = () => {
   // A failed first page must not leave another filter's rows or offset available.
+  listedRows.clear();
   nextOffset = null;
   byId("more").hidden = true;
   byId("list").replaceChildren();
