@@ -36,6 +36,7 @@ const validPeople = people => Array.isArray(people) &&
     typeof person.username === "string" && person.username.trim()) &&
   new Set(people.map(person => person.id)).size === people.length;
 
+const statuses = ["open", "investigating", "resolved"];
 const listedRows = new Map();
 
 async function load(append = false) {
@@ -55,11 +56,15 @@ async function load(append = false) {
     // Stage the whole page so a failed render leaves the retry offset and rows together.
     const rows = new Map();
     for (const ticket of result.tickets) {
-      const row = el("button", ticket.title); row.type = "button"; row.className = "row";
+      const title = typeof ticket.title === "string" && ticket.title.trim() ? ticket.title : `Ticket ${ticket.id}`;
+      const state = statuses.includes(ticket.status) ? ticket.status : "status unavailable";
+      const updated = Number.isFinite(ticket.updated_at) ? new Date(ticket.updated_at * 1000) : null;
+      const when = Number.isFinite(updated?.getTime()) ? updated.toLocaleString() : "update time unavailable";
+      const row = el("button", title); row.type = "button"; row.className = "row";
       const team = validPeople(ticket.assignees)
         ? ticket.assignees.map(person => person.username).join(", ") || "unassigned"
         : "team unavailable";
-      row.append(el("small", `${ticket.status} · ${team} · ${new Date(ticket.updated_at * 1000).toLocaleString()}`));
+      row.append(el("small", `${state} · ${team} · ${when}`));
       row.onclick = () => {
         if (activeEditor?.saving()) {
           status("Wait for the ticket save to finish before switching tickets.");
@@ -147,7 +152,6 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     if (!Number.isSafeInteger(ticket.version) || ticket.version < 1) {
       throw new Error("The ticket version is missing or invalid. Try opening the ticket again.");
     }
-    const statuses = ["open", "investigating", "resolved"];
     if (!statuses.includes(ticket.status)) {
       throw new Error("The ticket status is missing or invalid. Try opening the ticket again.");
     }
