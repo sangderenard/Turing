@@ -1397,6 +1397,18 @@ void main() {""")
     frag = _replace(frag, "vec3  spec_dir =", "if (uUseEmitterGain) emit_dim *= vEmitterGain;\n    vec3  spec_dir =")
     (out / "studio.vert.glsl").write_text(vert, encoding="utf-8")
     (out / "studio.frag.glsl").write_text(frag, encoding="utf-8")
+    # The browser adapter consumes the same authored stages through Turing's
+    # existing GLSL project compiler. Retain the binding manifest for upload.
+    from src.compiler.glsl_project_ir import compile_glsl_project_to_webgl
+    browser_shaders = out / "browser-shaders"
+    browser_shaders.mkdir(exist_ok=True)
+    for filename, source, stage in (("studio.vert.glsl", vert, "vertex"),
+                                    ("studio.frag.glsl", frag, "fragment")):
+        shader = compile_glsl_project_to_webgl(source, source_name=filename, stage_hint=stage)
+        (browser_shaders / (filename + ".json")).write_text(
+            json.dumps(shader.manifest(), indent=2), encoding="utf-8")
+        if shader.complete:
+            (browser_shaders / filename).write_text(shader.source, encoding="utf-8")
 
     def add(tag, *values):
         lines.append(" ".join((tag, *(str(v) for v in values))))
@@ -1742,7 +1754,8 @@ void main() {""")
             _cable(add, quoted, places[camera], "geometry_pose", places[walk_box], "camera_pose",
                    "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible")
             # Walk / Collide's walker to the camera: sent every tick, it advances only when the walker moved.
-            _cable(add, quoted, data["walk_machine"]["board"], "walker", places[camera], "walker",
+            camera_source = "bake camera" if data.get("compute_rack", {}).get("video_matrix", {}).get("vcr_video") else "walker"
+            _cable(add, quoted, data["walk_machine"]["board"], camera_source, places[camera], "walker",
                    "bytes 8 slots 4 keep 0 type abstract-tensor dtype 16 medium invisible", "walker")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):

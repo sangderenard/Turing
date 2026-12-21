@@ -104,3 +104,20 @@ void main() { location = position; gl_Position = transform * vec4(position, 1.0)
     assert emitted.execution_plan.selected_graphics_backend == "webgl2-vertex"
     assert emitted.execution_plan.sections[0].stage == "vertex"
     assert "gl_Position = transform * vec4(position, 1.0);" in emitted.source
+
+
+def test_rgba_texture_buffer_uses_2d_texels_without_changing_pose_reads():
+    source = """#version 430 core
+uniform samplerBuffer pose;
+void main() {
+    int row = gl_VertexID * 4;
+    gl_Position = mat4(texelFetch(pose, row), texelFetch(pose, row + 1),
+                       texelFetch(pose, row + 2), texelFetch(pose, row + 3)) * vec4(1.0);
+}
+"""
+    emitted = compile_glsl_project_to_webgl(source, stage_hint="vertex")
+    assert emitted.complete
+    assert "uniform highp sampler2D pose;" in emitted.source
+    assert "texelFetch(pose, ivec2(index % width, index / width), 0)" in emitted.source
+    assert "turing_buffer_load_pose(row + 3)" in emitted.source
+    assert emitted.manifest()["bindings"][0]["texture"]["internal_format"] == "RGBA32F"

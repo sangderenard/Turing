@@ -229,7 +229,9 @@ class WebGLProjectShader:
             "execution_plan": self.execution_plan.to_mapping(),
             "bindings": [
                 item.to_mapping() for item in self.project_ir.storage_buffers
-            ],
+            ] + [dict(item.attributes["texture_buffer"])
+                 for item in self.project_ir.instructions
+                 if "texture_buffer" in item.attributes],
             "diagnostics": [item.to_mapping() for item in self.diagnostics],
         }
 
@@ -250,9 +252,14 @@ _INTERFACE = re.compile(
     r"^\s*(?:layout\s*\([^)]*\)\s*)?"
     r"(?:(?:flat|smooth|noperspective|centroid|highp|mediump|lowp)\s+)*"
     r"(?P<storage>uniform|in|out)\s+"
-    r"(?:(?:highp|mediump|lowp)\s+)?[A-Za-z_]\w*\s+"
+    r"(?:(?:highp|mediump|lowp)\s+)?(?P<type>[A-Za-z_]\w*)\s+"
     r"(?P<name>[A-Za-z_]\w*)"
 )
+_TEXTURE_BUFFER_TYPES = {
+    "samplerBuffer": ("sampler2D", "vec4", "RGBA32F", "RGBA", "FLOAT"),
+    "isamplerBuffer": ("isampler2D", "ivec4", "RGBA32I", "RGBA_INTEGER", "INT"),
+    "usamplerBuffer": ("usampler2D", "uvec4", "RGBA32UI", "RGBA_INTEGER", "UNSIGNED_INT"),
+}
 _CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 _IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*\b")
 _CONTROL_WORDS = frozenset({"if", "for", "while", "switch", "return"})
@@ -393,6 +400,18 @@ def ingest_glsl_project(
                 storage, name = interface.group("storage"), interface.group("name")
                 {"uniform": uniforms, "in": stage_inputs, "out": stage_outputs}[storage].append(name)
                 kind, attributes = f"stage-{storage}", {"name": name}
+                source_type = interface.group("type")
+                if storage == "uniform" and source_type in _TEXTURE_BUFFER_TYPES:
+                    sampler, vector, internal, pixel_format, pixel_type = _TEXTURE_BUFFER_TYPES[source_type]
+                    attributes["texture_buffer"] = {
+                        "sampler": name, "source_type": source_type,
+                        "sampler_type": sampler, "vector_type": vector,
+                        "loader": f"turing_buffer_load_{name}",
+                        "transport": "webgl2-texture-buffer",
+                        "texture": {"internal_format": internal, "format": pixel_format,
+                                    "type": pixel_type, "min_filter": "NEAREST", "mag_filter": "NEAREST",
+                                    "packing": "row-major texel; x=index%width, y=index/width"},
+                    }
             else:
                 identifiers = tuple(_IDENTIFIER.findall(code))
                 calls = tuple(
@@ -638,6 +657,8 @@ def emit_webgl_from_glsl_project(
     emitted: list[str] = []
     inserted_preamble = False
     continuation_lines: set[int] = set()
+    texture_buffers = [item.attributes["texture_buffer"] for item in project.instructions
+                       if "texture_buffer" in item.attributes]
     for buffer in project.storage_buffers:
         continuation_lines.update(range(buffer.start_line + 1, buffer.end_line + 1))
 
@@ -662,6 +683,25 @@ def emit_webgl_from_glsl_project(
         if instruction.line in continuation_lines:
             emitted.append("// project IR storage declaration continuation")
             continue
+        if buffer := instruction.attributes.get("texture_buffer"):
+            sampler, loader = buffer["sampler"], buffer["loader"]
+            emitted.extend((
+                f"uniform highp {buffer['sampler_type']} {sampler};",
+                f"{buffer['vector_type']} {loader}(int index) {{",
+                f"    int width = textureSize({sampler}, 0).x;",
+                f"    return texelFetch({sampler}, ivec2(index % width, index / width), 0);",
+                "}",
+                f"#line {instruction.line + 1}",
+            ))
+            continue
+        for texture in texture_buffers:
+            sampler = re.escape(texture["sampler"])
+            text = re.sub(rf"\btexelFetch\s*\(\s*{sampler}\s*,\s*",
+                          texture["loader"] + "(", text)
+            if instruction.kind not in ("comment", "blank") and re.search(rf"\b{sampler}\b", text):
+                diagnostics.append(GLSLProjectDiagnostic(
+                    "WEBGL_TEXTURE_BUFFER_USE", instruction.line,
+                    f"texture buffer {texture['sampler']} requires a direct texelFetch read"))
         match = _UNIFORM_INITIALIZER.match(text)
         if match is not None:
             text = match.group("prefix") + ";" + match.group("comment")
