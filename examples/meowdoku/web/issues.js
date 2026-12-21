@@ -31,6 +31,11 @@ async function request(path, body) {
 function status(message) { byId("message").textContent = message; }
 function openForm() { byId("create-panel").hidden = false; syncLeaveWarning(); byId("title").focus(); }
 
+const validPeople = people => Array.isArray(people) &&
+  people.every(person => Number.isSafeInteger(person?.id) && person.id > 0 &&
+    typeof person.username === "string" && person.username.trim()) &&
+  new Set(people.map(person => person.id)).size === people.length;
+
 async function load(append = false) {
   const generation = ++listGeneration;
   byId("more").disabled = true;
@@ -48,7 +53,9 @@ async function load(append = false) {
     // Stage the whole page so a failed render leaves the retry offset and rows together.
     const rows = result.tickets.map(ticket => {
       const row = el("button", ticket.title); row.type = "button"; row.className = "row";
-      const team = (ticket.assignees || []).map(person => person.username).join(", ") || "unassigned";
+      const team = validPeople(ticket.assignees)
+        ? ticket.assignees.map(person => person.username).join(", ") || "unassigned"
+        : "team unavailable";
       row.append(el("small", `${ticket.status} · ${team} · ${new Date(ticket.updated_at * 1000).toLocaleString()}`));
       row.onclick = () => {
         if (activeEditor?.saving()) {
@@ -163,10 +170,6 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     };
     const team = document.createElement("section"); team.className = "team";
     team.append(el("h3", "Ticket team"));
-    const validPeople = people => Array.isArray(people) &&
-      people.every(person => Number.isSafeInteger(person?.id) && person.id > 0 &&
-        typeof person.username === "string" && person.username.trim()) &&
-      new Set(people.map(person => person.id)).size === people.length;
     const hasTeam = validPeople(ticket.assignees);
     const incompleteTeam = "Team information is incomplete. Use Open latest ticket to reload it in a new tab.";
     const names = hasTeam ? ticket.assignees.map(person => person.username) : [];
