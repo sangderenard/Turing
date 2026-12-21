@@ -379,6 +379,15 @@ byId("create-form").onsubmit = async event => {
   event.preventDefault(); if (sending) return;
   const content = { title: byId("title").value, description: byId("description").value,
     diagnostics: byId("attach-details").checked ? { url: sourcePath, ua: navigator.userAgent } : {} };
+  // Native required fields accept whitespace. Keep valid text intact for retries.
+  const missingTitle = !content.title.trim();
+  if (missingTitle || !content.description.trim()) {
+    byId("create-status").textContent = missingTitle
+      ? "Enter a title with more than just spaces."
+      : "Describe what happened using more than just spaces.";
+    byId(missingTitle ? "title" : "description").focus();
+    return;
+  }
   const fingerprint = JSON.stringify(content);
   if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) {
     try { pendingSubmission = { fingerprint, key: submissionKey() }; }
