@@ -302,6 +302,16 @@ vec2 inputUv(vec2 uv) { return (uv*uSize-uInputTile.xy)/uInputTile.zw; }""")
         (out / f"studio-camera-dof.{ext}.glsl").write_text(shader_source, encoding="utf-8")
 
 
+def _portal_path(link):
+    """The two walkable ends and the distance between them, in connection order."""
+    if link["kind"] not in ("stair", "lift"):
+        return ()
+    path = link["path_m"]
+    start, end = link.get("approaches_m", (path[0], path[-1]))
+    points = [start, *path, end]
+    return (*start, *end, sum(math.dist(a, b) for a, b in zip(points, points[1:])))
+
+
 def _package_map_machine(data, out: Path, origin: Path | None, product: Path | None, add, quoted) -> None:
     from src.compiler.machine_product import load_machine_origin
     from src.compiler.machine_studio_map_product import compile_map_product, write_map_origin
@@ -395,7 +405,7 @@ def _package_map_machine(data, out: Path, origin: Path | None, product: Path | N
     for edge in model["tracks"]:
         link = connections[edge["relationship"]]
         waypoint = link["path_m"][-1] if link["kind"] == "stair" else link["threshold_m"]
-        add("map_edge", quoted(edge["relationship"]), quoted(edge["source"]), quoted(edge["target"]), *waypoint)
+        add("map_edge", quoted(edge["relationship"]), quoted(edge["source"]), quoted(edge["target"]), *waypoint, *_portal_path(link))
 
 
 def write_faceplate_cache(data, target):
@@ -533,6 +543,13 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             # The TV's picture reaches the Phong raster row as frames on its own port (the house builder's video wiring).
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
+        if vcr := matrix.get("vcr_video"):
+            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
+            if (vcr["format"] != "DVI-D"
+                    or not vcr["from"].startswith(phong.rsplit("/", 1)[0]+"/")
+                    or not vcr["to"].startswith(vcr["board"].rsplit("/", 1)[0]+"/")):
+                raise ValueError("Lab VCR DVI must connect Phong to the placed recorder")
+            add("map_video_lab_vcr", quoted(vcr["board"]), quoted(plugs[vcr["jacket"]]))
         if slime_video:
             slime = rack["slime"]
             core, geometry = (slime[key] for key in ("slime-core", "slime-geometry"))
@@ -546,13 +563,6 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                     or not local_video["from"].startswith(geometry.rsplit("/", 1)[0]+"/")
                     or not local_video["to"].startswith(mixer_owner)):
                 raise ValueError("Slime Geometry must feed the placed DT rack mixer")
-            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
-            if vcr := matrix.get("vcr_video"):
-                if (vcr["format"] != "DVI-D" or vcr["pixels"] != slime_video["pixels"]
-                        or not vcr["from"].startswith(phong.rsplit("/", 1)[0]+"/")
-                        or not vcr["to"].startswith(vcr["board"].rsplit("/", 1)[0]+"/")):
-                    raise ValueError("Lab VCR DVI must connect Phong to the placed recorder")
-                add("map_video_lab_vcr", quoted(vcr["board"]), quoted(plugs[vcr["jacket"]]))
             add("map_video_slime_buffer", quoted(matrix["buffers"]["slime"]["board"]),
                 quoted(plugs[slime_video["jacket"]]))
             links = {(link["from"].split("/")[0],link["to"].split("/")[0]):link for link in slime["links"]}
@@ -916,6 +926,29 @@ def _package_house_electrical(electric, native, out, add, quoted):
             add("house_power_rack_outlet", outlet["index"], quoted(outlet["owner"]), outlet["admittance"])
 
 
+def _package_sodium_luminaires(data, out, add, quoted):
+    lamps = data.get("sodium_luminaires", ())
+    if not lamps:
+        return
+    import sys
+    engine = Path(os.environ.get("ENGINE_TOY_ROOT", Path(__file__).resolve().parents[3]/"engine_toy"))
+    sys.path.insert(0, str(engine))
+    from light_thermal import _compile
+    from sodium_lamp_law import stage_laws
+
+    directory = out/"sodium-luminaire"
+    for stage, equations in stage_laws().items():
+        product = _compile(equations, "sodium_s55_"+stage, directory/stage)
+        add("map_sodium_law", quoted(stage), quoted(product.library_path.relative_to(out).as_posix()),
+            quoted(product.name), len(product.input_names), *map(quoted, product.input_names),
+            len(product.output_names), *map(quoted, product.output_names))
+    for lamp in lamps:
+        add("map_sodium_luminaire", quoted(lamp["group"]), quoted(lamp["profile"]), quoted(lamp["branch"]),
+            quoted(lamp["room"]), *lamp["sensor"])
+        for name, value in lamp["law"]["params"].items():
+            add("map_sodium_parameter", quoted(lamp["group"]), quoted(name), value)
+
+
 def _package_mv_backbone(data, out, add, quoted):
     """The estate's 12.47 kV backbone: its port law and compiled solve (engine_toy mv_backbone_model), and the
     city's source at its service point."""
@@ -978,9 +1011,27 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
     view_rack = data.get("view_rack")
     phong_glyphs = data.get("phong_glyphs")
     walk = data["walk"]
+    for lamp in data.get("sodium_luminaires", ()):
+        if lamp["room"] not in walk["floor_surfaces"]:
+            raise ValueError(f"Unplaced sodium luminaire: {lamp['group']}")
+        data.setdefault("geometry_group_rooms", {})[lamp["group"]]=lamp["room"]
     if (data["schema"], walk["schema"]) != ("machine-sim.studio-property.v1", "engine-toy.house-walk-v1"):
         raise ValueError("Expected an enclosed Machine Sim Studio property")
     assets = json.loads((assets_dir / "assets.json").read_text(encoding="utf-8"))
+    if data.get("sodium_luminaires") and "sodium_arc_envelope" not in assets["material_index"]:
+        # Append the spectral material from the canonical material exporter.
+        # The installed asset table's other row identities are retained.
+        from examples.meowdoku.web_export import studio_assets
+        canonical=studio_assets()
+        source=canonical["material_index"]["sodium_arc_envelope"]
+        assets["material_index"]["sodium_arc_envelope"]=assets["materials"]["pbr"]["records"]
+        for name, table in assets["materials"].items():
+            other=canonical["materials"][name]
+            stride=table["floats_per_record"]
+            if other["floats_per_record"]!=stride:
+                raise ValueError("Sodium emitter material stride differs from installed material catalogue")
+            table["data"].extend(other["data"][source*stride:(source+1)*stride])
+            table["records"]+=1
     out.mkdir(parents=True, exist_ok=True)
     if data.get("house_plan") == "house-plan.json":
         source = manifest.parent / "house-plan.json"
@@ -1025,6 +1076,7 @@ void main() {
     vert = vert.replace("mat3(uMV) * aNorm", "mat3(uMV * model) * aNorm")
     vert = vert.replace("vPosObj     = aPos", "vPosObj     = worldPoint.xyz")
     vert = vert.replace("uMVP * vec4(aPos, 1.0)", "uMVP * worldPoint")
+    vert = _replace(vert, "void main() {", "layout(location=15) in float aEmitterGain;\nflat out float vEmitterGain;\nvoid main() {\n    vEmitterGain = aEmitterGain;")
     light = data.get("compute_rack", {}).get("light")
     if light:
         vert = _replace(vert, "void main() {", """layout(location=14) in int aLightSurface;
@@ -1062,11 +1114,13 @@ void main() {""")
     # The heavens' sky light: the atmosphere board's irradiance from above and below, mixed by the normal, times the
     # open sky above the surface (a top-down depth map of the house: under a roof it is dark).
     frag = _replace(frag, "void main() {", """uniform bool uSkyLight;
+uniform bool uStudioAlbedoOnly;
 uniform sampler2DArray uSkyShadow;
 uniform mat4 uSkyShadowMatrix;
 uniform vec3 uSkyUpView, uSkyIrradianceUp, uSkyIrradianceDown;
 uniform vec2 uSkyShadowTexel;
 float skyOpenness() {
+    if (!uShadowEnabled) return 1.0;
     vec4 c = uSkyShadowMatrix * vec4(vPosObj, 1.0);
     vec3 p = c.xyz / max(c.w, 1e-6) * 0.5 + 0.5;
     if (p.x <= 0.0 || p.x >= 1.0 || p.y <= 0.0 || p.y >= 1.0) return 1.0;
@@ -1330,6 +1384,17 @@ void main() {""")
         anchor = "    float metallic = mat_metallic (id);"
         frag = _replace(frag, anchor, "    if (vLightSurface == 2) albedo *= vec3(.78, .91, 1.0);\n" + anchor)
         frag = _replace(frag, "    float alpha = opacity;", "    if (vLightSurface == 2) opacity = max(opacity, .07);\n    float alpha = opacity;")
+    # A diagnostic view of the same material IDs and geometry. The default
+    # uniform value leaves all normal lighting and display passes intact.
+    anchor = "    float metallic = mat_metallic (id);"
+    frag = _replace(frag, anchor, """    if (uStudioAlbedoOnly) {
+        float coverage = clamp(mat_opacity(id), 0.0, 1.0);
+        FragColor = vec4(albedo * coverage, coverage);
+        return;
+    }
+""" + anchor)
+    frag = _replace(frag, "void main() {", "flat in float vEmitterGain;\nuniform bool uUseEmitterGain;\nvoid main() {")
+    frag = _replace(frag, "vec3  spec_dir =", "if (uUseEmitterGain) emit_dim *= vEmitterGain;\n    vec3  spec_dir =")
     (out / "studio.vert.glsl").write_text(vert, encoding="utf-8")
     (out / "studio.frag.glsl").write_text(frag, encoding="utf-8")
 
@@ -1359,6 +1424,11 @@ void main() {""")
         _package_tone_tables(data, out, tone_table, add, quoted)
         if hal := data.get("hal_panel"):
             add("map_hal_panel",quoted(hal["board"]),quoted(hal["seat"]))
+            if model := hal.get("model_service"):
+                add("map_hal_model_service",quoted(hal["board"]),
+                    *(quoted(model[key]) for key in ("python","runner","llama","model_directory",
+                                                     "state_directory","hermes_home","account","device")),
+                    int(model["port"]),int(model["context"]))
             card=hal["board"].removesuffix(".main")+".net"
             service,=(item for item in data["rest_routes"] if item["chip"]==card+"_rest")
             endpoint=service["interface"]
@@ -1550,12 +1620,12 @@ void main() {""")
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")
             add("map_walk_board", quoted(walking["board"]), quoted(chip["source"]))
             # The walker's poses to the Phong board's poses input (machines/walk_collide.h, machines/phong_board.cpp):
-            # the newest pose tensor only. Pose data of every moving part: a faculty cable, invisible.
+            # ordered pose tensors for every moving part.
             phong = [placement for placement, machine in data.get("compute_rack", {}).get("boards", {}).items()
                      if machine["name"] == "phong-renderer"]
             if phong:
                 _cable(add, quoted, walking["board"], "poses", phong[0], "poses",
-                       "bytes 8 slots 2 keep 2 type abstract-tensor dtype 16 medium invisible")
+                       "bytes 8 slots 2 keep 0 type abstract-tensor dtype 16 medium invisible")
             if ai := walking.get("ai"):
                 source = ai["board"].removesuffix(".main") + ".control_out."
                 target = walking["board"].removesuffix(".walk_board") + ".ai_input."
@@ -1643,13 +1713,11 @@ void main() {""")
                 link = fiber[line]
                 plug = link["jacket"] + ".tx"
                 fifo = link["fifo"]
-                latest = line not in ("geometry_bounds", "geometry_pose")
                 if (link["transport"] != "nodus-fifo" or not link["from"].startswith(tx) or
                         not link["to"].startswith(rx) or not link["from"].endswith(f".{out_pin}.flange") or
                         not link["to"].endswith(f".{in_pin}.flange") or
                         link["jacket"] not in leads[plug]["members"] or
-                        fifo["slots"] < 1 or (latest and fifo["slots"] != 1) or
-                        fifo["keep"] != int(latest)):
+                        fifo["slots"] < 1 or fifo["keep"] != 0):
                     raise ValueError(f"Incorrect resident rack optical link {line}")
                 add("map_view_fiber", quoted(line), quoted(plug), fifo["slots"], fifo["keep"])
                 _cable(add, quoted, places[tx], out_pin, places[rx], in_pin,
@@ -1675,7 +1743,7 @@ void main() {""")
                    "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible")
             # Walk / Collide's walker to the camera: sent every tick, it advances only when the walker moved.
             _cable(add, quoted, data["walk_machine"]["board"], "walker", places[camera], "walker",
-                   "bytes 8 slots 4 type abstract-tensor dtype 16 on_change 1 medium invisible", "walker")
+                   "bytes 8 slots 4 keep 0 type abstract-tensor dtype 16 medium invisible", "walker")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
@@ -1763,6 +1831,7 @@ void main() {""")
 
     if (electric := data.get("house_electrical")) and electric.get("kernels"):
         _package_house_electrical(electric,manifest.parent/"native",out,add,quoted)
+        _package_sodium_luminaires(data,out,add,quoted)
     _package_mv_backbone(data, out, add, quoted)
 
     surfaces = [surface for room in walk["floor_surfaces"].values() for surface in room]
@@ -2266,6 +2335,11 @@ void main() {""")
         add("map_joystick_reader",quoted(reader["board"]),quoted(reader["game_io_board"]))
     if (antenna := data.get("antenna_driver")) and data.get("map_machine"):
         add("map_antenna_driver",quoted(antenna["board"]))
+    if data.get("map_machine"):
+        for kind in ("av","data"):
+            if dish := data.get(kind+"_dish"):
+                add("map_"+kind+"_dish",quoted(dish["board"]))
+
     if (game_io := data.get("game_io")) and data.get("map_machine"):
         add("map_game_io",quoted(game_io["part"]))
         for card in game_io["cards"]:
@@ -2446,6 +2520,27 @@ void main() {""")
                 add("box",next_pose,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
                 next_pose+=1
             add("grade_piece",next_pose-2,next_pose-1)
+    for link in walk["connections"]:
+        if lift := link.get("lift"):
+            car_pose, gate_pose, west_pose, east_pose = range(next_pose, next_pose + 4)
+            owners.update(dict.fromkeys(lift["car_members"], car_pose))
+            owners[lift["gate"]]=gate_pose
+            owners.update(zip(lift["leaves"], (west_pose, east_pose)))
+            terrain[link["car"]]=car_pose
+            add("map_freight_lift",car_pose,gate_pose,west_pose,east_pose,
+                *(coordinate for point in lift["controls_m"] for coordinate in point),quoted(lift["controller"]))
+            engine = Path(os.environ.get("ENGINE_TOY_ROOT", Path(__file__).resolve().parents[3] / "engine_toy"))
+            sys.path.insert(0, str(engine))
+            try:
+                from freight_lift_control import write_controller
+                write_controller(out)
+            finally:
+                sys.path.pop(0)
+            add("map_freight_board",quoted(lift["controller"]))
+            add("map_chip",quoted("nodus"),quoted("freight_control_in"))
+            add("map_chip",quoted("nodus"),quoted("freight_control_out"))
+            add("map_chip",quoted("python"),quoted("freight_lift_control:step"))
+            next_pose += 4
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
@@ -2642,6 +2737,8 @@ void main() {""")
             add("instance", first, count // 3, material, owners.get(part, 0),
                 int(opaque), *center, *translation,
                 *(value for axis in axes for value in axis), *readout[:2])
+            if len(readout)>7 and readout[5] and readout[7] and any(pbr["data"][base+8:base+11]):
+                add("emitter_surface", quoted(readout[7]), quoted(readout[5]))
             # The part this mesh is: the export writes every placement's part identity after its material
             # profile; a placement that carries none is named by its owner.
             identity = readout[8] if len(readout) > 8 and readout[8] else part
@@ -2732,6 +2829,11 @@ void main() {""")
         _package_material_library(out, data, material_ids, library_assignments)
         if law := data.get("brake_wear"):
             add("map_brake_wear", repr(float(law["wear_per_stroke"])), repr(float(law["shortfall_deg_per_wear"])))
+            if "elongation" in law:
+                add("map_brake_ductility", repr(float(law["thickness_m"])), repr(float(law["nose_radius_m"])),
+                    repr(float(law["elongation"])), repr(float(law["elongation_spread"])))
+                for x,y,radius in law["bend_stations"]:
+                    add("map_brake_bend", repr(float(x)), repr(float(y)), repr(float(radius)))
         if curtains := data.get("curtain_poses"):
             with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
                 baked = {}
@@ -2815,9 +2917,17 @@ void main() {""")
                 len(material["composition"]),
                 *(f"{quoted(symbol)} {float(fraction)!r}" for symbol, fraction in material["composition"]),
                 *(f"{float(p)!r} {float(v)!r}" for p, v in zip(material["prop"], material["spread"])))
+        dimensions = ("thickness", "width", "length", "leg_a", "leg_b", "side", "wall", "diameter", "mass_kg")
+        for form in records.get("forms", ()):
+            add("map_stock_form", quoted(form["key"]), quoted(form["material"]), quoted(form["form"]),
+                quoted(form["unit"]), quoted(form["grade"]), quoted(form["marking"]),
+                *(repr(float(form["dimensions"].get(name, 0.))) for name in dimensions))
         for item in records["stock"]:
-            add("map_stock", quoted(item["material"]), quoted(item["heat"]), quoted(item["batch"]),
-                repr(float(item["quantity"])), repr(float(item["received"])))
+            arrival = (quoted(item["material"]), quoted(item["heat"]), quoted(item["batch"]),
+                       repr(float(item["quantity"])), repr(float(item["received"])))
+            if records.get("forms"):
+                arrival += (quoted(item["form"]), quoted(item["object"]))
+            add("map_stock", *arrival)
     # Each fabricator that makes units (engine_toy/manufacture.py): who it is, how it marks what it makes, the products
     # its output row can issue a unit of, and which of its card's jobs makes which product.
     for fabricator in data.get("fabricators", ()):

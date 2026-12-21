@@ -447,6 +447,8 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
         code = prepare(prepared)
         if code != 0:
             return code
+        if getattr(args, "ready_on_stdout", False):
+            print("HAL_MODEL_READY", flush=True)
         if args.discord_token_file:
             token = Path(args.discord_token_file).read_text(encoding="utf-8-sig").strip()
             if not token or any(char.isspace() for char in token):
@@ -531,6 +533,7 @@ def build_parser():
     v.add_argument("--device", default="CUDA0")
     v.add_argument("--context", type=int, default=65536)
     v.add_argument("--health-seconds", type=float, default=600)
+    v.add_argument("--ready-on-stdout", action="store_true", help="publish readiness to the owning HAL process row")
     v.add_argument("--state-dir", type=Path, required=True, help="where the llama-server logs go")
     v.add_argument("--speaktome-hermes", type=Path, default=DEFAULT_SPEAKTOME / "speaktome_hermes")
     v.add_argument("--secrets-dir", type=Path, default=DEFAULT_SECRETS)

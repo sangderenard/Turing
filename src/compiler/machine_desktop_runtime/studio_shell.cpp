@@ -253,6 +253,14 @@ int main(int argc, char** argv) {
     // ---- the house ---------------------------------------------------------------------------------------------
     NodusHeadlessGraph* house = nodus_headless_create();
     if (!house) return fail("cannot create a graph");
+    // Optional system diagnostics belong to the runtime. The shell supplies the file and launch
+    // identity before loading, and reports whether it left normally; it never reads live graph tables.
+    bool graph_report = false;
+    if (const char* path = std::getenv("HOUSE_RUN_GRAPH"); path && *path) {
+        graph_report = nodus_headless_graph_report_begin(house, path, std::getenv("HOUSE_RUN_ID"),
+                                                       std::getenv("HOUSE_RUN_LABEL")) != 0;
+        if (!graph_report) std::fprintf(stderr, "studio_shell: cannot start graph report for %s\n", path);
+    }
     if (!nodus_headless_load_file(house, canvas_file.string().c_str())) {
         nodus_headless_destroy(house);
         return fail("cannot load " + canvas_file.string());
@@ -400,6 +408,7 @@ int main(int argc, char** argv) {
     SDL_GL_DestroyContext(gl);
     SDL_DestroyWindow(window);
     SDL_Quit();
+    if (graph_report) nodus_headless_graph_report_finish(house, code == 0 ? 1 : 0);
     nodus_headless_destroy(house);
     return code;
 }

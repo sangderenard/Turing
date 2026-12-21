@@ -14,13 +14,13 @@ The home folder's stm.ps1 only forwards to this file in the live turing checkout
             on the Oracle host (speaktome.dev) over SSH: its checkouts move to what landed, its pages re-export, the
             landed oracle-front.conf is installed if it changed, and its Apache reloads, which restarts ORACLE's
             instances (never this machine's). -NoOracle skips it; an unreachable Oracle warns, home's publish stands.
-  restart   stop Llama, restart the stack, then start Llama and the OpenAI MCP tunnel (if it is not running);
+  restart   stop Llama, restart the stack, then start the OpenAI MCP tunnel (if it is not running);
             refused while a photo exposure runs unless -Force
   stop      shut it all down: the OpenAI MCP tunnel, Llama (task and model listener), then Apache and the stack it
             supervises; refused while a photo exposure runs unless -Force
-  start     bring it all back after stop: Apache and its stack, Llama, then the tunnel
+  start     bring it back after stop: Apache and its stack, then the tunnel
   full      backup, then publish (Oracle included), then shows the table and asks before restarting this machine
-  llama     restart the hosted Llama runner (its scheduled task)
+  llama     explicitly enable and restart the hosted Llama runner (its scheduled task)
   agents    re-register the agent ticks (Start-AgentDay.ps1 -Register)
   agent     external API agents declared on /operator-control.html (Install-ExternalAgent.ps1):
               agent list               what is declared, installed or withdrawn
@@ -67,13 +67,6 @@ function Assert-NoPhoto {
 function Invoke-Restart {
     Need-Elevation; Assert-NoPhoto
     $taskName = 'SpeakToMe hosted llama'
-    # Register the on-demand task and its Apache service permission before touching the live stack.
-    # This also migrates an older task that used to start independently at Windows boot.
-    Write-Host "`n>> Start-HostedLlm.ps1 -Register" -ForegroundColor Cyan
-    $global:LASTEXITCODE = 0
-    & (Join-Path $Deploy 'Start-HostedLlm.ps1') -Register | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Could not register $taskName; stack restart canceled." }
-
     Stop-Llama $taskName
 
     Write-Host "`n>> Apache-Service.ps1 -Restart" -ForegroundColor Cyan
@@ -81,8 +74,6 @@ function Invoke-Restart {
     & (Join-Path $Deploy 'Apache-Service.ps1') -Restart | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Apache restart failed; Llama remains stopped.' }
     if ((Get-Service -Name 'Apache2.4').Status -ne 'Running') { throw 'Apache did not restart; Llama remains stopped.' }
-    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-    Write-Host "Started $taskName with the stack."
     Start-Tunnel
     Step 'Status.ps1'
 }
@@ -90,15 +81,17 @@ function Invoke-Restart {
 # llama-server child behind when the task stops). Throws, with the stack untouched, when it cannot.
 function Stop-Llama([string]$taskName) {
     Write-Host "`n>> Stop-ScheduledTask $taskName" -ForegroundColor Cyan
-    if ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running') {
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($task -and $task.State -eq 'Running') {
         Stop-ScheduledTask -TaskName $taskName -ErrorAction Stop
     }
     $deadline = (Get-Date).AddSeconds(15)
     do {
-        if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') { break }
+        if ((Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State -ne 'Running') { break }
         Start-Sleep -Milliseconds 250
     } while ((Get-Date) -lt $deadline)
-    if ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running') { throw "$taskName did not stop; stack restart canceled." }
+    if ((Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State -eq 'Running') { throw "$taskName did not stop; stack restart canceled." }
+    if ($task) { Disable-ScheduledTask -TaskName $taskName -ErrorAction Stop | Out-Null }
 
     # The pre-migration runner could leave its llama-server child behind when the task stops.
     $modelExe = 'C:\dev\Powershell\srv\tools\llama-cpp\b12416\llama-server.exe'
@@ -133,13 +126,10 @@ function Invoke-Stop {
 }
 function Invoke-Start {
     Need-Elevation
-    $taskName = 'SpeakToMe hosted llama'
     Write-Host "`n>> Apache-Service.ps1 -Start" -ForegroundColor Cyan
     $global:LASTEXITCODE = 0
     & (Join-Path $Deploy 'Apache-Service.ps1') -Start | Out-Host
     if ($LASTEXITCODE -ne 0 -or (Get-Service -Name 'Apache2.4').Status -ne 'Running') { throw 'Apache did not start; Llama and the tunnel were left stopped.' }
-    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-    Write-Host "Started $taskName with the stack."
     Start-Tunnel
     Step 'Status.ps1'
 }
