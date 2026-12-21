@@ -24,7 +24,8 @@ async function request(path, body) {
   }
   if (!response.ok) {
     if (response.status === 401) showSignIn();
-    throw new Error(result.error || `HTTP ${response.status}`);
+    const message = result?.error;
+    throw new Error(typeof message === "string" && message.trim() ? message : `HTTP ${response.status}`);
   }
   return result;
 }
