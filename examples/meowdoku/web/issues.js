@@ -207,7 +207,11 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         const teamForm = document.createElement("form");
         const checkboxes = [];
         const assigned = new Set(ticket.assignees.map(person => person.id));
-        const limit = max_assignees || roster.max_assignees;
+        const limit = max_assignees ?? roster.max_assignees;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit < assigned.size ||
+            (roster.max_assignees != null && roster.max_assignees !== limit)) {
+          throw new Error(incompleteTeam);
+        }
         const count = el("p", `${assigned.size} of ${limit} operator slots used`);
         const teamFeedback = el("p", "Check every operator who should work this ticket.");
         teamFeedback.setAttribute("role", "status");
