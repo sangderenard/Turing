@@ -1228,6 +1228,27 @@ _UNSOURCED_KINDS = frozenset({"unsourced-fact", "unsourced-identity",
 _IDENTITY_PAGES = frozenset(("canonical_value", "ingestion_value"))
 
 
+def cites_same_row_revision(book, reference, causes):
+    """Whether a receipt cites the exact cell or an ancestor of its row.
+
+    Use after the live fact has been checked. A subsequent revision can
+    retain the same value's identity while recording a changed call edge.
+    Following only its explicit same-row provenance cannot cross into a
+    different value's identity.
+    """
+    seen, pending = set(), [reference]
+    while pending:
+        cell = pending.pop()
+        if cell in causes:
+            return True
+        if cell in seen:
+            continue
+        seen.add(cell)
+        pending.extend(parent for parent, _ in book.edges_into(cell)
+                       if parent.page == reference.page and parent.row == reference.row)
+    return False
+
+
 def heap_view_result(function: Any, row: Any, fact: Any) -> Any:
     """The caller id and Call that keep a receipted consumer's borrowed view.
 
@@ -1681,6 +1702,7 @@ class CorrelationTable:
         found.extend(self._tensor_runtime_view_geometry_findings(module))
         found.extend(self._tensor_runtime_scan_geometry_findings(module))
         found.extend(self._tensor_runtime_broadcast_validity_findings(module))
+        found.extend(self._tensor_runtime_scatter_validity_findings(module))
         found.extend(self._tensor_elementwise_extent_binding_findings(module))
         found.extend(self._tensor_owned_heap_binding_findings(module))
         found.extend(self._tensor_heap_owner_call_binding_findings(module))
@@ -8742,6 +8764,7 @@ class CorrelationTable:
             TENSOR_LOWERING_VALUE,
             TENSOR_RUNTIME_BROADCAST_VALIDITY,
             TENSOR_OWNED_HEAP_BINDING,
+            TENSOR_METADATA_CALL_BINDING, TENSOR_METADATA_RESULT_BINDING,
         )
         from .native_faults import BROADCAST_INCOMPATIBLE_SHAPE
         from .ssa_record_return_state import (
@@ -8789,7 +8812,13 @@ class CorrelationTable:
                         c_tensor_opcode(operation) is not None
                         and c_tensor_opcode(operation)[0] == "binary"
                     ))
-                    and left != right and {wide, narrow} == {left, right}
+                    # flux_spring_step squares one displacement span. Its
+                    # two operand slots name the same value and therefore
+                    # the same extent triple, which the live calls still
+                    # prove independently. A binary need not use two
+                    # distinct storage identities.
+                    and (left != right or operation != "where")
+                    and {wide, narrow} == {left, right}
                     and all(item is not None for item in (
                         left_desc, right_desc, wide_desc, narrow_desc,
                         output_desc, wide_fact, narrow_fact, result_fact,
@@ -9555,7 +9584,15 @@ class CorrelationTable:
                     evidence = _dynamic_tensor_geometry_evidence(module, function, value_id)
                     valid = (valid and evidence is not None
                              and tuple(int(value.id) for value in evidence[0]) == triple
-                             and set(evidence[1]) <= causes)
+                             # FluxSpring division by length.unsqueeze(1):
+                             # the later metadata fold revises the result and
+                             # call-binding cells for the same transported
+                             # triple. The guarded division names the earlier
+                             # cells that established this region's geometry.
+                             and all(cause in causes or (
+                                 cause.page in {TENSOR_METADATA_CALL_BINDING, TENSOR_METADATA_RESULT_BINDING}
+                                 and cites_same_row_revision(book, cause, causes)
+                             ) for cause in evidence[1]))
             if valid:
                 guard = tuple((block, instruction)
                               for block in function.blocks.values()
@@ -9647,6 +9684,24 @@ class CorrelationTable:
                 ))
         return found
 
+
+    @staticmethod
+    def _tensor_runtime_scatter_validity_findings(module: Any) -> list[Finding]:
+        """A runtime scatter uses the exact guarded update shape."""
+        from .concordance_declarations import TENSOR_RUNTIME_SCATTER_VALIDITY
+        from .ssa_record_return_state import function_scope_of
+        from .tensor_ssa_lowering import _dynamic_tensor_geometry_evidence
+
+        book = identity_book(module)
+        found = []
+        for row in book.page(TENSOR_RUNTIME_SCATTER_VALIDITY).rows():
+            scope, name, value_id = row
+            function = module.functions.get(name)
+            if (function is None or function_scope_of(function) != scope
+                    or _dynamic_tensor_geometry_evidence(module, function, value_id) is None):
+                found.append(Finding("tensor-runtime-scatter-validity", name, value_id,
+                                     "scatter lacks exact shape checks, input or result geometry"))
+        return found
 
     @staticmethod
     def _tensor_elementwise_extent_binding_findings(module: Any) -> list[Finding]:

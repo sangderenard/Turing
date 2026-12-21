@@ -1091,7 +1091,21 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                 # A runtime view folded onto its storage carries the view's
                 # geometry under the storage's id (``folded_view_id``).
                 folded_view = (value.accounting or {}).get("ssa_storage_view")
-                if int(value.id) != int(output_id) and not (
+                # Program: flux_spring_step, ``length = ....clamp_min(1e-6)``
+                # (region 23's 142) and ``length.unsqueeze(1)`` (region 24's
+                # runtime view 144, folded onto storage 142).  Wrong record:
+                # the folded view is spelled with the storage's id 142 but
+                # carries the VIEW's geometry; folding 142's own triple read
+                # that occurrence as 142's and refused ("disagrees with
+                # result accounting").  Rule: an occurrence whose
+                # ``folded_view_id`` names another output is that view, not
+                # this output; it is folded with that view's own triple.
+                folded_other = (
+                    isinstance(folded_view, Mapping)
+                    and folded_view.get("folded_view_id") is not None
+                    and int(folded_view["folded_view_id"]) != int(output_id)
+                )
+                if (int(value.id) != int(output_id) or folded_other) and not (
                     isinstance(folded_view, Mapping)
                     and folded_view.get("folded_view_id") == int(output_id)
                 ):
@@ -1401,6 +1415,9 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                 )
                 retained: list[int] = []
                 passthrough_bindings = []
+                prior_passthrough_bindings = tuple(call.attributes.get(
+                    "aggregate_output_passthrough_bindings", (),
+                ))
                 removed: set[int] = set()
                 constant_candidates: list[SSAValue] = []
                 for index, (caller_id, callee_id, output_position) in enumerate(
@@ -1795,7 +1812,7 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
 
                         _post_dead_structural_retirement(
                             function, call, sources=tuple(
-                                cell for binding in passthrough_bindings
+                                cell for binding in (*prior_passthrough_bindings, *passthrough_bindings)
                                 for cell in (book.latest_ref(
                                     AGGREGATE_PASSTHROUGH_REBINDING,
                                     (function_scope_of(function), int(binding[1])),
@@ -1818,9 +1835,17 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                 if settled != authored or len(retained) != len(caller_ids):
                     call.attributes["aggregate_output_views_legalized"] = True
                 if passthrough_bindings:
+                    # Program: flux_spring_step's computed length and its
+                    # unsqueeze view. An earlier round folded the view's
+                    # storage onto the borrowed length; a later round folded
+                    # the count metadata and replaced the Call's recorded
+                    # rebindings with that one new member. The heap lifetime
+                    # reader could no longer prove the view's same owner.
+                    # Every folded output remains part of this Call's record.
+                    # Propagate only the newly changed metadata below.
                     call.attributes[
                         "aggregate_output_passthrough_bindings"
-                    ] = tuple(passthrough_bindings)
+                    ] = tuple(dict.fromkeys((*prior_passthrough_bindings, *passthrough_bindings)))
                     project_metadata_passthrough(
                         function, int(call_id), callee_name,
                         passthrough_bindings,

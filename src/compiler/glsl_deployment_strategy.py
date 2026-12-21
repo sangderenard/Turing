@@ -35660,6 +35660,30 @@ def _fold_callsite_structural_values(
                     ):
                         source_rank = max(int(base_fact.rank or 0), len(leaves))
                         result_rank = max(0, source_rank - len(leaves))
+                # Program: flux_spring_step's ``position[edge_source]`` and
+                # ``position[self_rows]`` (position (n, 3), edge_source (e,),
+                # self_rows (n, k), int64 spans).  Wrong record: the bare-name
+                # selector was read as one scalar axis, so both gathers were
+                # posted rank 1 (they are (e, 3) and (n, k, 3)), and the
+                # runtime Indexed lowering found a result rank that disagreed
+                # with its source.  Rule: a single selector whose own fact is
+                # an integer span of rank r is an integer-array index on the
+                # leading axis: it consumes one axis and contributes its r
+                # axes, so the result rank is r + source_rank - 1.
+                if (
+                    not isinstance(expression.slice, ast.Tuple)
+                    and len(index_parents) == 1
+                ):
+                    selector_fact = known.get(index_parents[0], unresolved)
+                    if (
+                        isinstance(selector_fact, _ProgramABIValueFact)
+                        and selector_fact.storage == "span"
+                        and str(selector_fact.dtype) in {"int32", "int64"}
+                        and isinstance(selector_fact.rank, int)
+                        and selector_fact.rank >= 1
+                    ):
+                        source_rank = max(int(base_fact.rank or 0), 1)
+                        result_rank = int(selector_fact.rank) + source_rank - 1
                 if base is not None and int(base) in graph.G:
                     base_data = graph.G.nodes[int(base)]
                     base_attributes = dict(base_data.get("attributes") or {})
