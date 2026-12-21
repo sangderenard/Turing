@@ -156,6 +156,10 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     if (!statuses.includes(ticket.status)) {
       throw new Error("The ticket status is missing or invalid. Try opening the ticket again.");
     }
+    if (typeof ticket.title !== "string" || !ticket.title.trim() ||
+        typeof ticket.description !== "string" || !ticket.description.trim()) {
+      throw new Error("The ticket title or description is missing or invalid. Try opening the ticket again.");
+    }
     const heading = el("h2", ticket.title), description = el("p", ticket.description);
     const meta = el("p", `${ticket.status} · Ticket ${ticket.id} · version ${ticket.version}`); meta.className = "muted";
     const latest = latestTicketLink(ticket.id);
