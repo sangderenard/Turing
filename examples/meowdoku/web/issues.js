@@ -475,6 +475,9 @@ byId("scope").onchange = byId("filter").onchange = () => {
 byId("more").onclick = () => load(true);
 try {
   const who = await request("/api/whoami");
+  if (typeof who?.signed_in !== "boolean") {
+    throw new Error("Could not confirm your sign-in status. Reload the page to try again.");
+  }
   if (!who.signed_in) { showSignIn(); status("Sign in to use issue tickets."); }
   else {
     byId("account-content").hidden = false;
