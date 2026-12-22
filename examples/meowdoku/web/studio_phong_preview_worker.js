@@ -19,19 +19,21 @@ function floats(t,shape) {
 }
 
 const materialStride=[16,16,8,16];
-function createAlbedoPass(gl,vertexSource,fragmentSource) {
+function createAlbedoPass(gl,vertexSource,fragmentSource,{lit=false}={}) {
   // Specialize the canonical shader's existing albedo exposure at link time.
   // Otherwise an adapter must allocate every full-HDR sampler even though
   // the preview always returned before any of those samples were used.
-  const albedo=fragmentSource.replace(/\buniform\s+bool\s+uStudioAlbedoOnly\s*;/,'const bool uStudioAlbedoOnly = true;');
-  if(albedo===fragmentSource)throw Error('The compiled Studio shader has no albedo exposure');
+  // A lit pass receives the Marble Studio page's own Phong fragment, which
+  // already fits a 16-unit adapter, unchanged.
+  const albedo=lit?fragmentSource:fragmentSource.replace(/\buniform\s+bool\s+uStudioAlbedoOnly\s*;/,'const bool uStudioAlbedoOnly = true;');
+  if(!lit&&albedo===fragmentSource)throw Error('The compiled Studio shader has no albedo exposure');
   const studio=createStudioPhongGl(gl),program=studio.program(vertexSource,albedo);
   gl.useProgram(program);studio.bindStudioPhongSamplers(program);
   const resources=[];
   // The canonical albedo path does not sample these layers. Bind the same
   // inert textures required by the linked Studio sampler declarations.
   resources.push(studio.floatTexture({data:new Float32Array(0),floats_per_record:1},10,0).dispose);
-  for(const [unit,color] of [[4,[0,255,128,255]],[5,[255,255,255,255]],[6,[128,255,255,255]],[7,[0,0,0,0]],[9,[255,255,255,255]]]){const texture=studio.flatArray(unit,color);resources.push(()=>gl.deleteTexture(texture));}
+  for(const [unit,color] of [[4,[0,255,128,255]],[5,[255,255,255,255]],[6,[128,255,255,255]],[7,[0,0,0,0]],...(lit?[]:[[9,[255,255,255,255]]])]){const texture=studio.flatArray(unit,color);resources.push(()=>gl.deleteTexture(texture));}
   const field=gl.createTexture();gl.activeTexture(gl.TEXTURE0+8);gl.bindTexture(gl.TEXTURE_3D,field);
   gl.texStorage3D(gl.TEXTURE_3D,1,gl.RGBA8,1,1,1);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
   const integer=gl.createTexture();gl.activeTexture(gl.TEXTURE0+12);gl.bindTexture(gl.TEXTURE_2D,integer);
@@ -186,6 +188,78 @@ async function streamedAsset(request,path,signal,report) {
   if(received!==size)throw Error('Incomplete native render asset');return bytes.buffer;
 }
 
+// The Marble Studio page's property mode lights a Studio property with its
+// own Phong fragment (studioPhongDirectionalSource), its light registration
+// (setStudioPhongLights) and a sun shadow over the property's bounds
+// (studioSunShadowMatrix). The live view lights the native house the same
+// way, from the house's authored render scene (phong_raster.cpp parse_scene):
+// the sun first, then the emissive lamps, the grouped list when the lamps do
+// not fit the shader's 100 lights. Without the lighting board's record each
+// lamp takes the native default mix. The sun's depth is drawn with the house
+// vertex program and an empty fragment program, as the native raster does,
+// because the page's own depth pass has no instance or pose inputs.
+const SUN_SHADOW_SIZE=2048;
+function liveSceneLights(source,limit) {
+  let sun=null,low=null,high=null;
+  const lamps=[],grouped=[],numbers=(line,first,count)=>line.trim().split(/\s+/).slice(first,first+count).map(Number);
+  for(const line of source.split(/\r?\n/)) {
+    const key=line.slice(0,line.indexOf(' '));
+    if(key==='sun') {
+      const f=numbers(line,1,6);if(f.length!==6||!f.every(Number.isFinite))throw Error('Invalid authored sun');
+      const length=Math.hypot(f[0],f[1],f[2]),direction=f.slice(0,3).map(v=>v/length);
+      sun={direction,lamp:{pos:[0,0,0],toward:direction.map(v=>-v),color:f.slice(3,6),area:1,strength:1,mat:-1,shape:'bare'}};
+    } else if(key==='emissive_light'||key==='grouped_emissive_light') {
+      const f=numbers(line,1,7);if(f.length!==7||!f.every(Number.isFinite))throw Error('Invalid authored emissive light');
+      (key==='emissive_light'?lamps:grouped).push({pos:f.slice(0,3),color:f.slice(3,6),area:1,strength:f[6],mat:-1,shape:'bare'});
+    } else if(key==='minimum')low=numbers(line,1,3);
+    else if(key==='maximum')high=numbers(line,1,3);
+  }
+  if(!sun||!low||!high)throw Error('The Studio property has no sun or walking bounds');
+  const chosen=lamps.length+1>limit&&grouped.length?grouped:lamps;
+  if(chosen.length+1>limit)throw Error(`The house declares ${chosen.length+1} lights, more than the Studio shader's ${limit}`);
+  return {sun,lights:[sun.lamp,...chosen],low,high};
+}
+function createLiveLighting(gl,pass,vertexSource,source,{setStudioPhongLights,STUDIO_PHONG_MAX_LIGHTS,studioSunShadowMatrix}) {
+  const scene=liveSceneLights(source,STUDIO_PHONG_MAX_LIGHTS),{program}=pass,uniform=name=>gl.getUniformLocation(program,name);
+  const size=Math.min(SUN_SHADOW_SIZE,gl.getParameter(gl.MAX_TEXTURE_SIZE));
+  const depthProgram=pass.studio.program(vertexSource,'#version 300 es\nprecision highp float;\nvoid main(){}');
+  const texture=gl.createTexture(),fbo=gl.createFramebuffer();
+  gl.activeTexture(gl.TEXTURE0+9);gl.bindTexture(gl.TEXTURE_2D_ARRAY,texture);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY,1,gl.DEPTH_COMPONENT24,size,size,1);
+  for(const [name,value] of [[gl.TEXTURE_MIN_FILTER,gl.NEAREST],[gl.TEXTURE_MAG_FILTER,gl.NEAREST],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],
+    [gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE],[gl.TEXTURE_COMPARE_MODE,gl.NONE]])gl.texParameteri(gl.TEXTURE_2D_ARRAY,name,value);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.framebufferTextureLayer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,texture,0,0);
+  gl.drawBuffers([gl.NONE]);gl.readBuffer(gl.NONE);
+  const complete=gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE;gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  if(!complete)throw Error('Studio sun shadow framebuffer is incomplete');
+  const sunMatrix=studioSunShadowMatrix(scene.sun.direction,scene.low,scene.high);
+  gl.useProgram(depthProgram);
+  gl.uniform1i(gl.getUniformLocation(depthProgram,'uPoseRows'),11);
+  gl.uniformMatrix4fv(gl.getUniformLocation(depthProgram,'uMVP'),false,sunMatrix);
+  gl.useProgram(program);
+  gl.uniform1i(uniform('uEnableSpecular'),1);gl.uniform1i(uniform('uShadowEnabled'),1);gl.uniform1i(uniform('uShadowLightCount'),1);
+  gl.uniformMatrix4fv(uniform('uShadowMatrices[0]'),false,sunMatrix);
+  gl.uniform2f(uniform('uShadowTexelSize'),1/size,1/size);gl.uniform1f(uniform('uShadowBias'),.0015);
+  gl.uniform1f(uniform('uLightCalibration'),1);gl.uniform1f(uniform('uAmbientFloorGain'),0);
+  gl.uniform1i(uniform('uLinearOutput'),0);gl.uniform1f(uniform('uExposure'),1);
+  gl.uniformMatrix3fv(uniform('uCatCcmMatrix'),false,new Float32Array([1,0,0,0,1,0,0,0,1]));
+  const emission=uniform('uEnableEmissionDirect');
+  let stale=true;
+  return {lights:scene.lights.length,
+    invalidate(){stale=true;},
+    // The sun's depth from every opaque caster, after the poses that moved them.
+    shadow(draw) {
+      if(!stale)return;stale=false;
+      gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.viewport(0,0,size,size);gl.useProgram(depthProgram);
+      gl.enable(gl.DEPTH_TEST);gl.depthMask(true);gl.disable(gl.BLEND);gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(2,4);draw();gl.disable(gl.POLYGON_OFFSET_FILL);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.activeTexture(gl.TEXTURE0+9);gl.bindTexture(gl.TEXTURE_2D_ARRAY,texture);
+    },
+    frame(modelView){setStudioPhongLights(gl,program,scene.lights,modelView);},
+    emission(on){gl.uniform1i(emission,on?1:0);},
+    dispose(){gl.deleteFramebuffer(fbo);gl.deleteTexture(texture);gl.deleteProgram(depthProgram);}};
+}
+
 export async function createStudioPhongLiveRenderer({canvas,request,status,signal,onFrame=()=>{},onError=()=>{}}) {
   const report=message=>{if(typeof status==='function')status(message);else if(status)status.textContent=message;};
   const abort=new AbortController();if(signal?.aborted)abort.abort();
@@ -194,11 +268,11 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
   const asset=name=>`/api/render/assets/${name}`;
   const gl=canvas.getContext('webgl2',{alpha:false,antialias:true});
   if(!gl)throw Error('This browser has no WebGL2 context');
-  let pass=null,poseRows=null,poseData=null,poseScale=null,vertexCount=0n,sequence=0n,closed=false,view=null,scheduled=0,frames=0;
+  let pass=null,lighting=null,poseRows=null,poseData=null,poseScale=null,vertexCount=0n,sequence=0n,closed=false,view=null,scheduled=0,frames=0;
   const resources=[],materials=[],avatars=new Map();
   const close=()=>{
     if(closed)return;closed=true;abort.abort();if(scheduled)cancelAnimationFrame(scheduled);
-    if(pass){for(const range of resources)pass.studio.dispose(range);for(const material of materials)material.dispose();pass.close();}
+    if(pass){for(const range of resources)pass.studio.dispose(range);for(const material of materials)material.dispose();lighting?.dispose();pass.close();}
     poseRows?.dispose();resources.length=materials.length=0;signal?.removeEventListener('abort',close);
   };
   signal?.addEventListener('abort',close,{once:true});
@@ -216,7 +290,16 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
       request('/api/render/shaders/studio.frag.glsl',opts).then(r=>r.text()),
       ...['pbr','phong','enamel','texstack'].map(name=>streamedAsset(request,asset(`${name}.f32`),abort.signal))]);
     if(closed)throw Error('Live renderer canceled');
-    pass=createAlbedoPass(gl,vertex,fragment);
+    // The page's Studio Phong modules. A gateway started before it served
+    // them keeps the albedo view, and the status line says so.
+    const page=await Promise.all([import('./studio_phong_lights.js'),import('./marble_studio_shadow.js'),
+      fetch('/shaders/base_material.webgl.shadow.frag.glsl',{signal:abort.signal}).then(r=>r.ok?r.text():null)])
+      .then(([lights,shadow,phong])=>phong?{...lights,...shadow,phong}:null,()=>null);
+    if(closed)throw Error('Live renderer canceled');
+    if(page) {
+      const phong=page.studioPhongDirectionalSource(page.phong).replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
+      pass=createAlbedoPass(gl,vertex,phong,{lit:true});lighting=createLiveLighting(gl,pass,vertex,source,page);
+    } else pass=createAlbedoPass(gl,vertex,fragment);
     for(let unit=0;unit<tables.length;unit++) {
       const data=new Float32Array(tables[unit]);if(!data.length||data.length%materialStride[unit])throw Error('Invalid native material table');
       materials.push(pass.studio.floatTexture({data,floats_per_record:materialStride[unit]},unit));
@@ -283,7 +366,9 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
         Math.abs(dot3(delta,camera.right))<=depth*camera.tx+radius*Math.hypot(1,camera.tx)&&
         Math.abs(dot3(delta,camera.up))<=depth*camera.ty+radius*Math.hypot(1,camera.ty);
       let drawn=0;
+      lighting?.shadow(()=>{poseRows.bind();for(const range of resources)range.draw(0,range.opaque);});
       drawAlbedoPass(gl,canvas,pass.program,poseRows,camera,()=>{
+        lighting?.frame(camera.modelView);lighting?.emission(true);
         for(const range of resources) {
           let run=-1;
           for(let i=0;i<range.placements.length;i++) {
@@ -297,9 +382,9 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
             }
           }
         }
-      },()=>{glass.sort((a,b)=>b.depth-a.depth);for(const item of glass){item.range.draw(item.index,1);drawn++;}});
+      },()=>{lighting?.emission(false);glass.sort((a,b)=>b.depth-a.depth);for(const item of glass){item.range.draw(item.index,1);drawn++;}});
       if(gl.getError()!==gl.NO_ERROR)throw Error('Local Studio draw failed on this GPU');
-      frames++;report(`Live frames ${frames} · Local shader · ${drawn.toLocaleString()} visible instances`);onFrame({frames});
+      frames++;report(`Live frames ${frames} · ${lighting?`Studio Phong · ${lighting.lights} lights · sun shadow`:'Albedo (restart the gateway for Studio Phong)'} · ${drawn.toLocaleString()} visible instances`);onFrame({frames});
     } catch(error){close();report(error.message);onError(error);}
   };
   const schedule=()=>{if(!closed&&!scheduled&&view)scheduled=requestAnimationFrame(render);};
@@ -318,7 +403,7 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
         if(next.vertices!==vertexCount)throw Error("Native geometry extent changed; reconnect the live renderer");
         if(next.sequence<=sequence&&next.key)throw Error('Native geometry source restarted; reconnect the live renderer');
         if(!next.key&&next.base!==sequence){after=0n;await delay(75);continue;}
-        sequence=applyNativeGeometry(next.packet,resources,poseRows);after=sequence;schedule();
+        sequence=applyNativeGeometry(next.packet,resources,poseRows);after=sequence;lighting?.invalidate();schedule();
       }
     } catch(error){if(!closed){close();report(error.message);onError(error);}}
   };

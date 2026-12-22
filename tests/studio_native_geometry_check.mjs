@@ -59,7 +59,13 @@ Object.assign(gl,{ACTIVE_UNIFORMS:100,MAX_RENDERBUFFER_SIZE:101,NO_ERROR:0,
   createProgram:()=>({}),attachShader(){},linkProgram(){},getProgramParameter:(_program,kind)=>kind===100?0:true,
   useProgram(){},getUniformLocation:()=>({}),uniform1i(){},uniformMatrix4fv(){},
   texImage2D(){},texImage3D(){},texStorage3D(){},enable(){},disable(){},viewport(){},clearColor(){},clear(){},
-  blendFunc(){},depthMask(){},getError:()=>0,deleteProgram(){}});
+  blendFunc(){},depthMask(){},getError:()=>0,deleteProgram(){},FRAMEBUFFER_COMPLETE:102,
+  createFramebuffer:()=>({}),bindFramebuffer(){},framebufferTextureLayer(){},drawBuffers(){},readBuffer(){},
+  checkFramebufferStatus:()=>102,uniform1f(){},uniform2f(){},uniform3fv(){},uniform2fv(){},uniformMatrix3fv(){},polygonOffset(){},deleteFramebuffer(){}});
+// The Marble Studio page's own Phong fragment, served beside the page.
+const pageFetches=[];
+globalThis.fetch=async path=>{pageFetches.push(path);if(path!=='/shaders/base_material.webgl.shadow.frag.glsl')throw Error(`Unexpected page fetch ${path}`);
+  return new Response('#version 300 es\nvoid main() {\n        // Spot cone: a light with a direction\n}\n');};
 globalThis.window={devicePixelRatio:1};
 globalThis.requestAnimationFrame=callback=>setTimeout(callback,0);
 globalThis.cancelAnimationFrame=clearTimeout;
@@ -68,7 +74,8 @@ const canvas={width:640,height:360,getBoundingClientRect:()=>({width:640,height:
 let frameDone;const rendered=new Promise(resolve=>{frameDone=resolve;});
 const direct=await createStudioPhongLiveRenderer({canvas,status:()=>{},onFrame:frameDone,request:async path=>{
   paths.push(path);
-  if(path.endsWith('render-scene.sdl.txt'))return new Response('instance 10 3 0 0 1 0 0 0 4 5 6 1 0 0 0 1 0 0 0 1 -1 0\n');
+  if(path.endsWith('render-scene.sdl.txt'))return new Response('sun -0.32 -0.88 -0.35 1.55 1.42 1.22\nminimum -1 -1 -1\nmaximum 20 20 20\n'+
+    'emissive_light 1 2 3 0.25 1.6 10 0.5 "led-lens-blue" "rack"\ninstance 10 3 0 0 1 0 0 0 4 5 6 1 0 0 0 1 0 0 0 1 -1 0\n');
   if(path.endsWith('geometry.f32'))return new Response(new Float32Array(20*6).buffer);
   if(path.endsWith('studio.vert.glsl'))return new Response('#version 300 es\n');
   if(path.endsWith('studio.frag.glsl'))return new Response('uniform bool uStudioAlbedoOnly;');
@@ -80,7 +87,9 @@ const direct=await createStudioPhongLiveRenderer({canvas,status:()=>{},onFrame:f
 const drawnBefore=draws.length;
 direct.setView({eye:[9,11,8],direction:[0,0,1],actor_slot:2});
 assert.equal((await rendered).frames,1);
-assert.deepEqual(draws.slice(drawnBefore),[[gl.TRIANGLES,0,3,1]]);
+// The sun's shadow casters, then the lit colour draw, of the same resident range.
+assert.deepEqual(draws.slice(drawnBefore),[[gl.TRIANGLES,0,3,1],[gl.TRIANGLES,0,3,1]]);
+assert.deepEqual(pageFetches,['/shaders/base_material.webgl.shadow.frag.glsl']);
 assert(paths.every(path=>path.startsWith('/api/render/assets/')||path.startsWith('/api/render/shaders/')||path.startsWith('/api/render/geometry/')));
-direct.close();delete globalThis.window;delete globalThis.requestAnimationFrame;delete globalThis.cancelAnimationFrame;
+direct.close();delete globalThis.fetch;delete globalThis.window;delete globalThis.requestAnimationFrame;delete globalThis.cancelAnimationFrame;
 console.log('Direct Studio browser: native assets, SGD1, local canvas draw passed without a render loan');
