@@ -1127,6 +1127,35 @@ def _package_avatar_poses(data, owners, next_pose, add):
     return next_pose
 
 
+def _package_avatar_circulation(data, add, quoted):
+    """Retain the one authored body-local conduit network for all avatar poses."""
+    regions=set()
+    identities=set()
+    junctions={}
+    for line in data.get("avatar_circulation_lines",()):
+        region=line["region"].rsplit("/",1)[-1]
+        identity=line["identity"]
+        kind=line["class"]
+        first,last=line["from"],line["to"]
+        a,b=tuple(line["start_m"]),tuple(line["end_m"])
+        diameter=float(line["diameter_m"])
+        if (region not in data.get("avatar_hit_groups",{}) or not identity or identity in identities
+                or kind not in ("arterial","venous","exchange","pump") or not first or not last or first==last
+                or len(a)!=3 or len(b)!=3 or not all(math.isfinite(v) for v in (*a,*b,diameter))
+                or diameter<=0 or math.dist(a,b)<=0):
+            raise ValueError(f"Invalid authored avatar circulation line {identity}")
+        for name,point in ((first,a),(last,b)):
+            if junctions.setdefault(name,point)!=point:
+                raise ValueError(f"Avatar circulation junction {name} has inconsistent coordinates")
+        identities.add(identity)
+        regions.add(region)
+        add("map_avatar_vessel",quoted(region),quoted(identity),quoted(kind),quoted(first),quoted(last),
+            diameter,*a,*b)
+    if regions and regions!=set(data["avatar_hit_groups"]):
+        raise ValueError("Every authored avatar body region needs a circulation binding")
+    return regions
+
+
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    map_origin: Path | None = None, map_product: Path | None = None,
                    compute_programs: tuple[Path, Path] | None = None,
@@ -2887,6 +2916,7 @@ void main() {""")
     register = ObjectRegister()
     instance_records = 0
     avatar_hit_groups=data.get("avatar_hit_groups",{})
+    avatar_circulation_regions=_package_avatar_circulation(data,add,quoted)
     resident_slot=next((index for index,person in enumerate(data.get("map_occupants",()))
                         if person["identity"]=="Resident"),None)
     library_assignments, shape_measures = [], {}
@@ -2951,11 +2981,17 @@ void main() {""")
             avatar_slot=(int(part.rsplit("/",1)[-1]) if part and part.startswith("@avatar-slot/")
                          else resident_slot if resident and part==resident else None)
             if avatar_slot is not None and avatar_hit_groups:
-                group=avatar_hit_groups.get(identity.rsplit("/",1)[-1])
+                region=identity.rsplit("/",1)[-1]
+                group=avatar_hit_groups.get(region)
                 if group and group["zone"] in ("core","limb") and 0 < float(group["weight"]) <= 1:
                     add("map_avatar_hit_group",instance_records,avatar_slot,quoted(group["zone"]),float(group["weight"]))
                 else:
                     raise ValueError(f"Missing authored avatar hit group for {identity}")
+                if avatar_circulation_regions:
+                    pose=owners.get(part,0)
+                    if region not in avatar_circulation_regions or pose<=0:
+                        raise ValueError(f"Avatar circulation has no physical pose for {identity}")
+                    add("map_avatar_vessel_part",instance_records,avatar_slot,pose,quoted(region))
             # What the instance is made of, for the material library: its bridge material (the export writes it after the
             # part's identity), its triangles, its area and, closed, its volume, in the world (the instance's frame).
             bridge = readout[9] if len(readout) > 9 and readout[9] else None
