@@ -4442,7 +4442,7 @@ def _concord_scalar_kernel_operand(
     return fact
 
 
-def _scalar_elementwise_execution(module, function, instruction, fact, *, book):
+def _scalar_elementwise_execution(module, function, instruction, fact, *, book, definitions=None):
     """Return direct execution proof cells for one scalar/span extent receipt.
 
     The original raw binary can remain executable (checked int64 lane), or
@@ -4520,10 +4520,11 @@ def _scalar_elementwise_execution(module, function, instruction, fact, *, book):
             or any(not cited_value(selected, selected.args[index].id)
                    for index in (0, 1, 2))):
         return None
-    definitions = tuple(
-        (block.name, candidate) for block in function.blocks.values()
-        for candidate in block.instrs if candidate.res is not None
-    )
+    if definitions is None:
+        definitions = tuple(
+            (block.name, candidate) for block in function.blocks.values()
+            for candidate in block.instrs if candidate.res is not None
+        )
 
     def unique_const(value_id):
         matches = tuple(candidate for _block, candidate in definitions
@@ -4537,8 +4538,8 @@ def _scalar_elementwise_execution(module, function, instruction, fact, *, book):
     if int(args[1].id) == scalar_id:
         return (position_ref,)
     conversion = book.latest_ref(KERNEL_INPUT_CONVERSION, (
-        scope, next((block.name for block in function.blocks.values()
-                     if any(candidate is instruction for candidate in block.instrs)), ""),
+        scope, next((name for name, candidate in definitions
+                     if candidate is instruction), ""),
         int(instruction.res.id), position,
     ))
     conversion_fact = (None if conversion is None else book.page(
@@ -4565,10 +4566,10 @@ _COUNTED_SPAN_CASTS = {
 }
 
 
-def _elementwise_extent_execution(module, function, instruction, fact, *, book):
+def _elementwise_extent_execution(module, function, instruction, fact, *, book, definitions=None):
     """Read the live execution of the existing elementwise geometry receipt."""
     if len(fact) == 6:
-        return _scalar_elementwise_execution(module, function, instruction, fact, book=book)
+        return _scalar_elementwise_execution(module, function, instruction, fact, book=book, definitions=definitions)
     from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import c_tensor_opcode
     from .ssa_record_return_state import posted_ssa_value_fact, ssa_value_identity_cell
 
@@ -4659,7 +4660,10 @@ def _elementwise_extent_execution(module, function, instruction, fact, *, book):
             or selected is None or len(selected.args) != 4
             or selected.metadata.get("ssa_output_argument") != 1):
         return None
-    constants = tuple(candidate for block in function.blocks.values() for candidate in block.instrs
+    if definitions is None:
+        definitions = tuple((block.name, candidate) for block in function.blocks.values()
+                            for candidate in block.instrs if candidate.res is not None)
+    constants = tuple(candidate for _name, candidate in definitions
                       if candidate.op == "Const" and candidate.res is not None
                       and int(candidate.res.id) == int(args[3].id))
     if len(constants) != 1 or constants[0].attributes.get("constant") != signature[1]:
@@ -5493,7 +5497,7 @@ def _runtime_scatter_execution(module, function, value_id, receipt, *, book):
     return cells if all(cell is not None for cell in cells) else None
 
 
-def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(), _ancestors=()):
+def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(), pending_block=None, _ancestors=()):
     """Read exact local extents or the existing transported metadata binding.
 
     _ascending_order combines a local scaled input with computed ordinals.
@@ -5538,18 +5542,17 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
     # the Sub's receipt did not name, and the Sub's geometry was refused.
     # Rule: a pending instruction that defines an id is that id's rewrite;
     # it replaces the block's original definition (one definition per id).
-    pending_ids = (
-        {int(instruction.res.id) for instruction in pending
-         if instruction.res is not None}
-        if len(function.blocks) == 1 else set()
-    )
-    for block in function.blocks.values():
+    if pending_block is None and len(function.blocks) == 1:
+        pending_block = next(iter(function.blocks))
+    pending_ids = {int(instruction.res.id) for instruction in pending
+                   if instruction.res is not None}
+    for block_key, block in function.blocks.items():
         instructions = (
             *(instruction for instruction in block.instrs
               if instruction.res is None
               or int(instruction.res.id) not in pending_ids),
             *pending,
-        ) if len(function.blocks) == 1 else block.instrs
+        ) if block_key == pending_block else block.instrs
         for index, instruction in enumerate(instructions):
             if instruction.res is not None:
                 identity = int(instruction.res.id)
@@ -5579,7 +5582,8 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         if execution is None or fact[5] != ids:
             return None
         evidence = tuple(_dynamic_tensor_geometry_evidence(
-            module, function, operand, pending=pending, _ancestors=(*_ancestors, value_id),
+            module, function, operand, pending=pending, pending_block=pending_block,
+            _ancestors=(*_ancestors, value_id),
         ) for operand in fact[1:4])
         if any(item is None or tuple(int(value.id) for value in item[0]) != triple
                for item, triple in zip(evidence, fact[5:8])):
@@ -5653,12 +5657,14 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         scalar = posted_ssa_value_fact(function, fact[2], book=book) if len(fact) == 6 else None
         execution = _elementwise_extent_execution(
             module, function, instruction, fact, book=book,
+            definitions=tuple((name, candidate) for group in definitions.values()
+                              for name, _index, candidate in group),
         )
         if (execution is None or len(fact) == 6 and (scalar is None
                 or scalar.storage != "scalar" or scalar.rank != 0)):
             return None
         evidence = _dynamic_tensor_geometry_evidence(
-            module, function, fact[1], pending=pending,
+            module, function, fact[1], pending=pending, pending_block=pending_block,
             _ancestors=(*_ancestors, value_id),
         )
         causes = {cause for cause, _ in book.edges_into(inherited)}
@@ -5682,7 +5688,7 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         if anchor == int(value_id):
             return None
         evidence = _dynamic_tensor_geometry_evidence(
-            module, function, anchor, pending=pending,
+            module, function, anchor, pending=pending, pending_block=pending_block,
             _ancestors=(*_ancestors, value_id),
         )
         if evidence is None or tuple(int(value.id) for value in evidence[0]) != ids:
@@ -16658,7 +16664,7 @@ def lower_tensor_calls_to_repository_ssa(
                             # rewrite (see _dynamic_tensor_geometry_evidence).
                             evidence = _dynamic_tensor_geometry_evidence(
                                 module, function, int(span.id),
-                                pending=(*rewritten, *prefix),
+                                pending=(*rewritten, *prefix), pending_block=block_name,
                             )
                             if evidence is not None:
                                 scalar_geometry = (span, scalar, evidence)
@@ -16958,12 +16964,12 @@ def lower_tensor_calls_to_repository_ssa(
                         narrow_descriptor = tensor_table.by_id(int(narrow.id))
                         descriptors = (wide_descriptor, narrow_descriptor)
                         wide_evidence = (
-                            _dynamic_tensor_geometry_evidence(module, function, int(wide.id), pending=(*rewritten, *prefix))
+                            _dynamic_tensor_geometry_evidence(module, function, int(wide.id), pending=(*rewritten, *prefix), pending_block=block_name)
                             if wide_descriptor is not None and wide_descriptor.metadata_state == "dynamic"
                             else None
                         )
                         narrow_evidence = (
-                            _dynamic_tensor_geometry_evidence(module, function, int(narrow.id), pending=(*rewritten, *prefix))
+                            _dynamic_tensor_geometry_evidence(module, function, int(narrow.id), pending=(*rewritten, *prefix), pending_block=block_name)
                             if narrow_descriptor is not None and narrow_descriptor.metadata_state == "dynamic"
                             else None
                         )
@@ -17507,7 +17513,6 @@ def lower_tensor_calls_to_repository_ssa(
                     and len(data_args) == 1
                     and not scalar_result
                     and source is not None
-                    and int(source.id) in function_argument_ids
                     and source_descriptor is not None
                     and source_descriptor.metadata_state == "unresolved"
                     and shape_unknown(source)
@@ -17541,10 +17546,10 @@ def lower_tensor_calls_to_repository_ssa(
                             function_scope_of(function), int(source.id),
                         )
                     ) or _unbound_pointer_formal(module, function, int(source.id))
-                    if not _unary_declared_input:
+                    if int(source.id) not in function_argument_ids or not _unary_declared_input:
                         shortfalls.append(TensorSSALoweringShortfall(
                             function_name, block_name, operation,
-                            "unary source formal awaits its producer's "
+                            "unary source awaits its producer's "
                             "transported runtime metadata",
                         ))
                         rewritten.extend(prefix)
@@ -17582,12 +17587,26 @@ def lower_tensor_calls_to_repository_ssa(
                     # the result names those same three values.
                     dynamic_extents[int(result.id)] = unary_shared_extents
                 unary_geometry = (
-                    _dynamic_tensor_geometry_evidence(module, function, int(source.id), pending=(*rewritten, *prefix))
+                    _dynamic_tensor_geometry_evidence(module, function, int(source.id), pending=(*rewritten, *prefix), pending_block=block_name)
                     if opcode_contract is not None and opcode_contract[0] == "unary"
                     and len(data_args) == 1 and source_descriptor is not None
                     and source_descriptor.metadata_state == "dynamic"
                     else None
                 )
+                # A checked binary producer can publish its descriptor before
+                # its validation control edges are booked. Preserve the unary
+                # instruction until that producer's exact proof is available.
+                if (opcode_contract is not None and opcode_contract[0] == "unary"
+                        and len(data_args) == 1 and source_descriptor is not None
+                        and source_descriptor.metadata_state == "dynamic"
+                        and unary_geometry is None and not scalar_result):
+                    shortfalls.append(TensorSSALoweringShortfall(
+                        function_name, block_name, operation,
+                        "unary source awaits its checked runtime geometry",
+                    ))
+                    rewritten.extend(prefix)
+                    rewritten.append(instruction)
+                    continue
                 # Program: a dynamic arange span is captured by the next
                 # planned region as a typed formal with display shape ().
                 # _known_count sees that spelling as one scalar, but its

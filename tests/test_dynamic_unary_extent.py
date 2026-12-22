@@ -169,3 +169,46 @@ def test_dynamic_float64_unary_uses_exact_native_geometry(tmp_path):
         data = np.asarray(values, dtype=np.float64)
         actual = artifact.prepare_execution({parameter: data}).run().buffers[output]
         np.testing.assert_array_equal(actual, (-data).sum())
+
+
+def test_runtime_flux_activation_inherits_checked_geometry(tmp_path):
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    parameters = ("target", "source", "edge_pulse", "edge_weight")
+    contract = ExtractionContract("extraction_contracts/program_extraction.yaml").with_program_abi({
+        "values": [{"function": "root", "parameter": name, "storage": "span",
+                    "dtype": "float64", "rank": 1,
+                    "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+                   for name in parameters],
+        "records": {}, "bindings": [],
+    })
+    module, _, exports = lower_ast_source_to_ssa(
+        "def root(target: AbstractTensor, source: AbstractTensor, edge_pulse: AbstractTensor, edge_weight: AbstractTensor):\n"
+        "    edge_raw = target - source + 0.35 * edge_pulse\n"
+        "    edge_activation = (edge_raw.tanh() * 0.55 + edge_raw * 0.45) * edge_weight\n"
+        "    return edge_activation.sum().item()\n",
+        "root", name="runtime_flux_activation", extraction_contract=contract,
+        python_bindings={"AbstractTensor": AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        progress=lambda _: None, progress_bars=False,
+    )
+    assert not CorrelationTable.build(module).findings(module)
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, artifact.shortfalls
+    native = compile_artifact(artifact, directory=tmp_path / "runtime_flux_activation")
+    root = module.functions[exports[0]]
+    names = dict(root.metadata["parameter_names"])
+    output, = [value.id for block in root.blocks.values() for instruction in block.instrs
+               if instruction.op == "Ret" for value in instruction.args]
+    for case in (([1., 2.], [4., 1.], [0.], [1., 2.]),
+                 ([3.], [2., 1., 7.], [.1, .5, .7], [1.]),
+                 ([], [], [], [])):
+        target, source, pulse, weight = map(np.asarray, case)
+        raw = target - source + .35 * pulse
+        expected = ((np.tanh(raw) * .55 + raw * .45) * weight).sum()
+        actual = prepare_artifact_execution(native, dict(zip(
+            (names[name] for name in parameters), (target, source, pulse, weight),
+        ))).run().buffers[output]
+        np.testing.assert_allclose(actual, expected)
