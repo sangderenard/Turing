@@ -2828,6 +2828,9 @@ void main() {""")
     image_ranges = {}
     register = ObjectRegister()
     instance_records = 0
+    avatar_hit_groups=data.get("avatar_hit_groups",{})
+    resident_slot=next((index for index,person in enumerate(data.get("map_occupants",()))
+                        if person["identity"]=="Resident"),None)
     library_assignments, shape_measures = [], {}
     with (out / "geometry.f32").open("wb") as geometry_out:
         def mesh_range(offset, count, *, reservation=0, owner=None):
@@ -2887,6 +2890,14 @@ void main() {""")
             if not identity:
                 raise ValueError(f"Placement {placed} ({name}) names no part: every mesh is a part or belongs to one")
             register.place(identity, instance_records)
+            avatar_slot=(int(part.rsplit("/",1)[-1]) if part and part.startswith("@avatar-slot/")
+                         else resident_slot if resident and part==resident else None)
+            if avatar_slot is not None and avatar_hit_groups:
+                group=avatar_hit_groups.get(identity.rsplit("/",1)[-1])
+                if group and group["zone"] in ("core","limb") and 0 < float(group["weight"]) <= 1:
+                    add("map_avatar_hit_group",instance_records,avatar_slot,quoted(group["zone"]),float(group["weight"]))
+                else:
+                    raise ValueError(f"Missing authored avatar hit group for {identity}")
             # What the instance is made of, for the material library: its bridge material (the export writes it after the
             # part's identity), its triangles, its area and, closed, its volume, in the world (the instance's frame).
             bridge = readout[9] if len(readout) > 9 and readout[9] else None
