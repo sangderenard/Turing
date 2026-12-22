@@ -5053,6 +5053,17 @@ TENSOR_RUNTIME_BROADCAST_VALIDITY = declare_page(
         RowField("result", K.VALUE_ID),
     ), tuple,
 )                                    # DERIVED(imported helper/SSA/control); CONCORD
+#: A ternary selection composes the same checked pair helper with a third
+#: independent runtime span. Fact is (third operand, shape, rank, count,
+#: aligned third shape, first helper's output shape, second helper status,
+#: first invalid predicate, second invalid predicate). The primary validity
+#: row names the final output shape and the shared guarded continuation.
+TENSOR_RUNTIME_BROADCAST_EXTENSION = declare_page(
+    "tensor_runtime_broadcast_extension", (
+        RowField("function_scope", K.SCOPE), RowField("function", K.NAME),
+        RowField("result", K.VALUE_ID),
+    ), tuple,
+)
 #: A dynamic tensor's logical element identity, native data carrier, and
 #: allocation owner. Fact is (data id, owner id, count id, element dtype).
 #: The unique owned-heap Alloca defines the carrier from the exact count and

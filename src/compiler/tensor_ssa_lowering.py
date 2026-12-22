@@ -5505,7 +5505,7 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
         BindingKind, CONTROL_VALUE_BINDING, ControlBinding,
         TENSOR_ELEMENTWISE_EXTENT_BINDING,
         TENSOR_METADATA_CALL_BINDING, TENSOR_METADATA_RESULT_BINDING,
-        TENSOR_RUNTIME_BROADCAST_VALIDITY, TENSOR_SHAPE_CONCORDANCE,
+        TENSOR_RUNTIME_BROADCAST_VALIDITY, TENSOR_RUNTIME_BROADCAST_EXTENSION, TENSOR_SHAPE_CONCORDANCE,
     )
     from .ssa_record_return_state import (
         function_scope_of, metadata_result_caller_value,
@@ -5626,9 +5626,18 @@ def _dynamic_tensor_geometry_evidence(module, function, value_id, *, pending=(),
                    in _RUNTIME_COMPARISON_OPERATIONS
                    and fact[0] in _RUNTIME_COMPARISON_OPERATIONS
                    and len(instruction.args) == 2)
-        if signature is None or signature[0] != "binary" or not (raw or native or compare):
+        selection = (fact[0] == "where" and (
+            (instruction.op != "Call" and str(instruction.attributes.get("tensor_operation") or instruction.op) == "where"
+             and len(instruction.args) == 3)
+            or (instruction.op == "Call" and instruction.attributes.get("callee") == "where_double"
+                and instruction.attributes.get("ssa_output_argument") == 3 and len(instruction.args) == 5
+                and int(instruction.args[3].id) == descriptor.data_value_id
+                and int(instruction.args[4].id) == ids[2])
+        ))
+        if not selection and (signature is None or signature[0] != "binary" or not (raw or native or compare)):
             return None
-        return metadata, (*cells, broadcast)
+        extension = book.latest_ref(TENSOR_RUNTIME_BROADCAST_EXTENSION, broadcast.row)
+        return metadata, (*cells, broadcast, *(() if extension is None else (extension,)))
     inherited = book.latest_ref(TENSOR_ELEMENTWISE_EXTENT_BINDING, (
         function_scope_of(function), function.name, value_id,
     ))
@@ -16801,6 +16810,7 @@ def lower_tensor_calls_to_repository_ssa(
                 # runtime geometry before the selection runs over it.
                 broadcast_pair = tuple(data_args)
                 select_group_members = {}
+                select_extra = None
                 checked_float_equal = False
                 if (operation == "where" and len(data_args) == 3
                         and select_geometry is None
@@ -16833,7 +16843,7 @@ def lower_tensor_calls_to_repository_ssa(
                         # of a group is conformed to the checked output.
                         _select_evidence = tuple(
                             (value, _dynamic_tensor_geometry_evidence(
-                                module, function, int(value.id), pending=prefix,
+                                module, function, int(value.id), pending=(*rewritten, *prefix),
                             )) for value in _select_spans
                         )
                         if all(evidence is not None for _value, evidence in _select_evidence):
@@ -16874,6 +16884,18 @@ def lower_tensor_calls_to_repository_ssa(
                                         select_group_members[int(value.id)] = (
                                             members[0][0], evidence,
                                         )
+                            elif len(_select_groups) == 3:
+                                # An independently shaped mask and both arms
+                                # require two compositions of the existing
+                                # authored pair extent law. Include the highest
+                                # ranked operand in the first composition.
+                                first = max(_select_spans, key=lambda value: int(
+                                    _select_fact(function, int(value.id), book=book).rank
+                                ))
+                                others = tuple(value for value in _select_spans if value is not first)
+                                broadcast_pair = (first, others[0])
+                                select_extra = next((value, evidence) for value, evidence in _select_evidence
+                                                    if value is others[1])
                             else:
                                 shortfalls.append(TensorSSALoweringShortfall(
                                     function_name, block_name, operation,
@@ -16950,6 +16972,7 @@ def lower_tensor_calls_to_repository_ssa(
                         geometry_cells = tuple(dict.fromkeys((
                             *(cell for evidence in (
                                 wide_evidence, narrow_evidence,
+                                *((select_extra[1],) if select_extra is not None else ()),
                                 *(member_evidence for _representative, member_evidence
                                   in select_group_members.values()),
                             ) if evidence is not None for cell in evidence[1]),
@@ -16959,6 +16982,8 @@ def lower_tensor_calls_to_repository_ssa(
                               if (cell := ssa_value_identity_cell(
                                   function, member_id, book=book,
                               )) is not None),
+                            *((ssa_value_identity_cell(function, int(select_extra[0].id), book=book),)
+                              if select_extra is not None else ()),
                         )))
                         static_operands = tuple(
                             (value, descriptor, fact)
@@ -17127,33 +17152,39 @@ def lower_tensor_calls_to_repository_ssa(
                                     "mixed static broadcast lost its scoped value proof"
                                 )
                             static_cells.append(static_cell)
-                        aligned = narrow_metadata[0]
                         alignment_values = []
-                        padding = broadcast_rank - narrow_rank
-                        if padding:
-                            aligned, aligned_def = int_vector(
-                                (1,) * padding + (0,) * narrow_rank, physical=vector32,
+                        def align_shape(metadata, operand_rank):
+                            padding = broadcast_rank - operand_rank
+                            if not padding:
+                                return metadata[0]
+                            aligned_shape, aligned_def = int_vector(
+                                (1,) * padding + (0,) * operand_rank, physical=vector32,
                             )
                             prefix.append(aligned_def)
-                            for axis in range(narrow_rank):
-                                narrow_address = fresh(dtype="ptr")
-                                narrow_dim = fresh(dtype="int32", physical=scalar32)
+                            for axis in range(operand_rank):
+                                operand_address = fresh(dtype="ptr")
+                                operand_dim = fresh(dtype="int32", physical=scalar32)
                                 aligned_address = fresh(dtype="ptr")
                                 prefix.extend((
-                                    Instr("GetElementPtr", [narrow_metadata[0], axis_indices[axis]],
-                                          narrow_address),
-                                    Instr("Load", [narrow_address], narrow_dim),
-                                    Instr("GetElementPtr", [aligned, axis_indices[padding + axis]],
-                                          aligned_address),
-                                    Instr("Store", [narrow_dim, aligned_address], None),
+                                    Instr("GetElementPtr", [metadata[0], axis_indices[axis]], operand_address),
+                                    Instr("Load", [operand_address], operand_dim),
+                                    Instr("GetElementPtr", [aligned_shape, axis_indices[padding + axis]], aligned_address),
+                                    Instr("Store", [operand_dim, aligned_address], None),
                                 ))
-                                alignment_values.extend((
-                                    narrow_address, narrow_dim, aligned_address,
-                                ))
+                                alignment_values.extend((operand_address, operand_dim, aligned_address))
+                            return aligned_shape
+
+                        aligned = align_shape(narrow_metadata, narrow_rank)
+                        first_output = output_shape
+                        if select_extra is not None:
+                            first_output, first_def = int_vector(
+                                (0,) * broadcast_rank, physical=vector32,
+                            )
+                            prefix.append(first_def)
                         helper, actuals, imported_cells = authored_broadcast_call_actuals(
                             reference, {"rank": rank, "start": start,
                                         "left": wide_metadata[0], "right": aligned,
-                                        "output": output_shape},
+                                        "output": first_output},
                         )
                         status = fresh(dtype="int64", physical={
                             "physical_dtype": "int64", "storage": "scalar", "rank": 0,
@@ -17168,11 +17199,41 @@ def lower_tensor_calls_to_repository_ssa(
                         invalid = fresh(dtype="bool", physical={
                             "physical_dtype": "bool", "storage": "scalar", "rank": 0,
                         })
+                        prefix.extend((zero_def, Instr("Eq", [status, zero], invalid)))
+                        extra_values = ()
+                        if select_extra is not None:
+                            extra, extra_evidence = select_extra
+                            extra_metadata = extra_evidence[0]
+                            extra_rank = int(posted_ssa_value_fact(function, int(extra.id), book=book).rank)
+                            extra_aligned = align_shape(extra_metadata, extra_rank)
+                            second_helper, second_actuals, second_imports = authored_broadcast_call_actuals(
+                                reference, {"rank": rank, "start": start,
+                                            "left": first_output, "right": extra_aligned,
+                                            "output": output_shape},
+                            )
+                            if second_helper.name != helper.name:
+                                raise ValueError("selection extension changed its authored broadcast helper")
+                            second_status = fresh(dtype="int64", physical={
+                                "physical_dtype": "int64", "storage": "scalar", "rank": 0,
+                            })
+                            second_call = call(helper.name, list(second_actuals), second_status, instruction)
+                            second_call.attributes["callee_input_ids"] = helper_call.attributes["callee_input_ids"]
+                            second_invalid = fresh(dtype="bool", physical={
+                                "physical_dtype": "bool", "storage": "scalar", "rank": 0,
+                            })
+                            combined = fresh(dtype="bool", physical={
+                                "physical_dtype": "bool", "storage": "scalar", "rank": 0,
+                            })
+                            prefix.extend((second_call, Instr("Eq", [second_status, zero], second_invalid),
+                                           Instr("LOr", [invalid, second_invalid], combined)))
+                            extra_values = (extra, *extra_metadata, extra_aligned, first_output,
+                                            second_status, invalid, second_invalid)
+                            invalid = combined
+                            imported_cells = tuple(dict.fromkeys((*imported_cells, *second_imports)))
                         guard = Instr("CondBr", [invalid], None, attributes={
                             "runtime_broadcast_error": BROADCAST_INCOMPATIBLE_SHAPE,
                         })
-                        prefix.extend((zero_def, Instr("Eq", [status, zero], invalid),
-                                       guard))
+                        prefix.append(guard)
                         dimensions = []
                         for index in axis_indices:
                             address = fresh(dtype="ptr")
@@ -17266,7 +17327,7 @@ def lower_tensor_calls_to_repository_ssa(
                             invalid, helper, imported_cells,
                             (*geometry_cells, *static_cells),
                             (*axis_indices, *alignment_values,
-                             *dimensions, *count_values),
+                             *dimensions, *count_values, *extra_values), extra_values,
                         ))
                         result_fact = posted_ssa_value_fact(function, int(result.id), book=book)
                         checked_float_equal = (
@@ -17293,6 +17354,12 @@ def lower_tensor_calls_to_repository_ssa(
                                 function_scope_of as _conform_scope,
                             )
                             pair_ids = {int(value.id) for value in broadcast_pair}
+                            if select_extra is not None:
+                                extra, extra_evidence = select_extra
+                                pair_ids.add(int(extra.id))
+                                dynamic_extents[int(extra.id)] = dict(zip(
+                                    ("shape", "rank", "element_count"), extra_evidence[0], strict=True,
+                                ))
                             for member_id, (_representative, member_evidence) in (
                                     select_group_members.items()):
                                 # A span sharing its group's exact geometry is
@@ -21870,7 +21937,7 @@ def lower_tensor_calls_to_repository_ssa(
             guarded_block, guard, source_instruction, ordered_operands,
             wide, narrow, wide_metadata, narrow_metadata, aligned,
             output_shape, rank, count, status, invalid, helper,
-            imported_cells, binding_cells, program_values,
+            imported_cells, binding_cells, program_values, extra_values,
         ) in pending_runtime_broadcast_guards:
             if guard not in guarded_block.instrs:
                 # The original binary remains visible with a named shortfall.
@@ -21878,7 +21945,8 @@ def lower_tensor_calls_to_repository_ssa(
             from ..transmogrifier.ssa import BasicBlock
             from .concordance_declarations import (
                 SSA_BLOCK, SSA_CONTROL_EDGE, SSABlockKind,
-                TENSOR_RUNTIME_BROADCAST_VALIDITY, TENSOR_SSA_LOWERING,
+                TENSOR_RUNTIME_BROADCAST_VALIDITY, TENSOR_RUNTIME_BROADCAST_EXTENSION,
+                TENSOR_SSA_LOWERING,
             )
             from .identity_concordance import Derived, Mode
             from .ssa_record_return_state import (
@@ -21991,6 +22059,16 @@ def lower_tensor_calls_to_repository_ssa(
                                     *edge_cells)),
                 mode=Mode.CONCORD,
             )
+            if extra_values:
+                row = (scope, function.name, int(source_instruction.res.id))
+                validity = book.latest_ref(TENSOR_RUNTIME_BROADCAST_VALIDITY, row)
+                book.post(
+                    TENSOR_RUNTIME_BROADCAST_EXTENSION, row,
+                    tuple(int(value.id) for value in extra_values),
+                    stage=TENSOR_SSA_LOWERING,
+                    provenance=Derived((validity, *causes, before, fail_cell, pass_cell, *edge_cells)),
+                    mode=Mode.CONCORD,
+                )
 
         for (guarded_block, guard, scatter_call, operands, operand_geometry,
              axis, axis_value, guard_values, invalid) in pending_runtime_scatter_guards:

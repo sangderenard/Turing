@@ -617,6 +617,7 @@ PAGE_LIFECYCLE: dict[str, PageLifecycle] = {
     "tensor_output_capacity_bound": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "tensor_owned_heap_binding": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "tensor_runtime_broadcast_validity": PageLifecycle(EMISSION, EMISSION, EMISSION),
+    "tensor_runtime_broadcast_extension": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "tensor_runtime_prefix_slice_geometry": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "tensor_runtime_reshape_validity": PageLifecycle(EMISSION, EMISSION, EMISSION),
     "tensor_runtime_scan_geometry": PageLifecycle(REPAIRS, REPAIRS, REPAIRS),
