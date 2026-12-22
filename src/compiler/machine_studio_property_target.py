@@ -2056,6 +2056,16 @@ void main() {""")
                 add("inventory_portable",index,*bounds[0],*bounds[1],quoted(entry.get("interaction_tool","")))
                 if wall := entry.get("portable_wall"):
                     add("inventory_portable_wall",index,*wall)
+            if game_item := entry.get("game_item"):
+                kind, mode, loaded = game_item["kind"], game_item["mode"], game_item["loaded"]
+                if (
+                    not entry.get("portable_bounds") or kind not in ("pistol", "case", "slug", "primer", "filler")
+                    or not isinstance(mode, str) or bool(mode) != (kind in ("pistol", "case", "slug"))
+                    or len(mode.encode("utf-8")) >= 32 or "\0" in mode or type(loaded) is not bool
+                    or (loaded and kind != "pistol")
+                ):
+                    raise ValueError(f"Invalid game inventory item for {entry['part']}")
+                add("inventory_game_item", index, quoted(kind), quoted(mode), int(loaded))
             if entry.get("output_item") and entry.get("programmer_socket"):
                 add("inventory_programmer_socket",index,entry["programmer_socket"],indexes[entry["pickup_bin"]])
             elif entry.get("output_item"):
