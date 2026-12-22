@@ -996,11 +996,46 @@ def write_browser_render_scene(lines, destination: Path) -> None:
         "material", "vertices", "instance", "emitter_surface", "mesh_detail",
         "minimum", "maximum", "phong_led", "light_mesh_center", "lab_tv", "hdr_monitor",
         "blueprint_screen", "wall_projector", "monitor", "monitor_roster", "light_profile_display",
+        "map_avatar_pose", "resident",
     }
     with destination.open("w", encoding="utf-8", newline="\n") as stream:
         for line in lines:
             if line.partition(" ")[0] in raster_records:
                 stream.write(line + "\n")
+
+
+def _package_avatar_poses(data, owners, next_pose, add):
+    """Reserve projector-owned body resources for MapState's actual occupant slots."""
+    resident = data.get("resident", {}).get("placement")
+    occupants = data.get("map_occupants", ())
+    if not resident or resident not in owners or not occupants or not data.get("map_machine"):
+        return next_pose
+    state_chip, = (chip for board in data["map_machine"]["circuit"]["boards"] for chip in board["chips"]
+                   if chip["kind"] == "nodus" and chip["settings"].get("class") == "MapState")
+    capacity = state_chip["settings"]["occupants"]["capacity"]
+    if len(occupants) > capacity:
+        raise ValueError("Avatar bodies exceed the map's occupant slots")
+    projector = data["resident_rack"]["avatar_projector"].rsplit("/", 1)[0]
+    body = [placement for placement in data["placements"] if placement[3] == resident]
+    if not body:
+        raise ValueError("The Avatar Projector has no authored body mesh")
+    for slot in range(capacity):
+        person = occupants[slot] if slot < len(occupants) else None
+        if person and person["identity"] == "Resident":
+            continue  # The existing Resident pose carries yaw and stance already.
+        owner = f"@avatar-slot/{slot}"
+        owners[owner] = next_pose
+        add("map_avatar_pose", slot, next_pose, int(bool(person and person.get("local_player"))))
+        next_pose += 1
+        for placement in body:
+            # Share the exact geometry ranges. Only the pose, presentation group,
+            # and resource identity differ. The slot's room belongs to MapState.
+            copy = list(placement)
+            copy[3] = owner
+            copy[11] = owner
+            copy[14] = f"{projector}/body-slot-{slot}/{placement[14].rsplit('/', 1)[-1]}"
+            data["placements"].append(copy)
+    return next_pose
 
 
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
@@ -2216,6 +2251,7 @@ void main() {""")
         owners[resident] = next_pose
         add("resident", next_pose)
         next_pose += 1
+        next_pose = _package_avatar_poses(data, owners, next_pose, add)
     garden = data.get("garden_play") if data.get("map_machine") else None
     terrain = {}
     if garden:
