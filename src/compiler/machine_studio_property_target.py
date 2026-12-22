@@ -949,6 +949,69 @@ def _package_sodium_luminaires(data, out, add, quoted):
             add("map_sodium_parameter", quoted(lamp["group"]), quoted(name), value)
 
 
+def _package_projectile_boards(data, out, products, add, quoted):
+    boards=data.get("projectile_boards", ())
+    if not boards:
+        return
+    import sys
+    engine=Path(os.environ.get("ENGINE_TOY_ROOT",Path(__file__).resolve().parents[3]/"engine_toy"))
+    sys.path.insert(0,str(engine))
+    from projectile_machine import write_controller
+    from projectile_laws import compile_law
+    kinds={entry["kind"]:entry for entry in boards}
+    if len(boards)!=5 or set(kinds)!={"trigger","trajectory","impact","tumble","area"}:
+        raise ValueError("The projectile controller needs its five placed boards")
+    batch=kinds["trigger"]["batch"]
+    if not isinstance(batch,int) or batch<2 or any(b["batch"]!=batch for b in boards):
+        raise ValueError("The projectile boards must share a batch width")
+    directory=write_controller(out/"projectile",batch)
+    add("map_projectile_trigger_board",quoted(kinds["trigger"]["board"]),quoted("projectile/trigger.settings"))
+    for kind in ("trajectory","impact","tumble","area"):
+        declaration=kinds[kind]
+        chip,=(chip for board in declaration["circuit"]["boards"] for chip in board["chips"] if chip["kind"]=="sympy")
+        law=chip["name"]
+        add("map_projectile_law_board",quoted(declaration["board"]),quoted(kind),quoted(law),batch,
+            quoted(f"projectile/{law}.class.txt"),quoted("projectile/batch.settings"))
+        expected_inputs={pin["name"] for pin in chip["pins"] if pin["direction"]=="in"}
+        expected_outputs={pin["name"] for pin in chip["pins"] if pin["direction"]=="out"}
+        for width in (1,batch):
+            target=directory/f"{kind}-b{width}"
+            target.mkdir(parents=True,exist_ok=True)
+            if products is None:
+                product=compile_law(law,target,batch=width)
+                manifest=Path(product["manifest"])
+            else:
+                folder=products/(f"{law}-b1" if width==1 else f"{kind}-b{width}")
+                manifest=folder/f"{law}.law-row.txt"
+            rows=manifest.read_text(encoding="utf-8").splitlines()
+            if not rows or rows[0]!="nodus.cpu-law-row.v1":
+                raise ValueError(f"Invalid projectile law manifest {manifest}")
+            fields={}; inputs=[]; outputs=[]; aliases=[]
+            for line in rows[1:]:
+                key,_,value=line.partition(" ")
+                if key in ("input","output"):
+                    index,feed,column,role=value.split()
+                    if int(index)!=len(inputs)+len(outputs) or index!=feed or role!="sample":
+                        raise ValueError(f"Invalid projectile law buffer {line}")
+                    (inputs if key=="input" else outputs).append(column)
+                elif key=="passthrough":
+                    aliases.append(tuple(value.split()))
+                elif key in ("law","dll","entry","batch"):
+                    fields[key]=value
+                else:
+                    raise ValueError(f"Unsupported projectile law declaration {line}")
+            if fields.get("law")!=law or int(fields["batch"])!=width or set(inputs)!=expected_inputs or \
+                set(outputs)|{name for name,_ in aliases}!=expected_outputs:
+                raise ValueError(f"Projectile law product does not match {law} board pins")
+            source=manifest.parent/Path(fields["dll"]).name
+            dll=target/source.name
+            if source.resolve()!=dll.resolve():
+                _package_static_file(source,dll)
+            add("map_projectile_kernel",quoted(law),width,quoted(dll.relative_to(out).as_posix()),
+                quoted(fields["entry"]),len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs),
+                len(aliases),*(f"{quoted(dst)} {quoted(src)}" for dst,src in aliases))
+
+
 def _package_mv_backbone(data, out, add, quoted):
     """The estate's 12.47 kV backbone: its port law and compiled solve (engine_toy mv_backbone_model), and the
     city's source at its service point."""
@@ -1044,6 +1107,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    ray_receipt: Path | None = None,
                    rest_route: tuple[Path, Path] | None = None,
                    tone_table: Path | None = None, learning_table: Path | None = None,
+                   projectile_products: Path | None = None,
                    standalone_walk: bool = False) -> Path:
     import numpy as np
 
@@ -1472,6 +1536,7 @@ void main() {""")
         add("map_chip", quoted(kind), quoted(source))
         if kind=="nodus" and source=="data_dish":
             add("map_chip", quoted("nodus"), quoted("tcp_byte_stream"))
+    _package_projectile_boards(data,out,projectile_products,add,quoted)
     if data.get("map_machine"):
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
         if clearance := data.get("edit_clearance"):
@@ -3077,6 +3142,7 @@ def main() -> None:
     parser.add_argument("--map-product", type=Path)
     parser.add_argument("--compute-spring", type=Path, nargs=2, metavar=("CPU_LIBRARY", "VULKAN_SPIRV"))
     parser.add_argument("--compute-ray-bvh", type=Path, metavar="SPECTRAL_RECEIPT")
+    parser.add_argument("--projectile-products", type=Path, metavar="CERTIFIED_LAW_DIRECTORY")
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
     parser.add_argument("--learning-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
@@ -3085,6 +3151,7 @@ def main() -> None:
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
                                   map_origin=args.map_origin, map_product=args.map_product,
                                   compute_programs=args.compute_spring, ray_receipt=args.compute_ray_bvh,
+                                  projectile_products=args.projectile_products,
                                   rest_route=args.rest_route, tone_table=args.tone_table, learning_table=args.learning_table,
                                   standalone_walk=args.standalone_walk)))
 
