@@ -40,7 +40,7 @@ export function createStudioPhongGl(gl) {
     const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    const result={data,table,update:null,original:data.slice(),ensureRows(rows){
+    const result={data,table,update:null,original:data.slice(),dispose:()=>gl.deleteTexture(tex),ensureRows(rows){
       const needed=rows*table.floats_per_record;
       if(needed<=data.length)return;
       const maxHeight=gl.getParameter(gl.MAX_TEXTURE_SIZE);
@@ -120,7 +120,7 @@ export function createStudioPhongGl(gl) {
     if(!Number.isSafeInteger(first)||first<0||!(vertices instanceof Float32Array)||vertices.length%6||
        !vertices.length||!(instances instanceof Uint8Array)||instances.length%stride||!instances.length)
       throw new Error('Invalid native Studio range');
-    const count=vertices.length/6,instanceCount=instances.length/stride;
+    const count=vertices.length/6,instanceCount=instances.length/stride;let drawCount=count;
     const vao=gl.createVertexArray(),meshBuffer=gl.createBuffer(),instanceBuffer=gl.createBuffer();
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER,meshBuffer);
@@ -145,7 +145,8 @@ export function createStudioPhongGl(gl) {
     gl.vertexAttribPointer(15,1,gl.FLOAT,false,stride,80);
     gl.vertexAttribDivisor(15,1);
     gl.bindVertexArray(null);
-    return {vao,buffers:[meshBuffer,instanceBuffer],first,count,instanceCount,
+    return {vao,buffers:[meshBuffer,instanceBuffer],first,count,instanceCount,get drawCount(){return drawCount;},
+      setDrawCount(vertices){if(!Number.isSafeInteger(vertices)||vertices<0||vertices>count)throw Error("Native mesh draw exceeds its authored range");drawCount=vertices;},
       writeSlice(sliceFirst,values) {
         const begin=Math.max(first,sliceFirst),end=Math.min(first+count,sliceFirst+values.length/6);
         if(end<=begin)return;
@@ -167,7 +168,7 @@ export function createStudioPhongGl(gl) {
         gl.vertexAttribI4i(4,0,0,0,0);
         gl.vertexAttribI4i(5,1,0,0,0);
         gl.vertexAttribI4ui(7,0,0,0,0);
-        gl.drawArraysInstanced(gl.TRIANGLES,0,count,drawInstances);
+        gl.drawArraysInstanced(gl.TRIANGLES,0,drawCount,drawInstances);
       }};
   }
   function nativePoseRows(count) {
@@ -246,16 +247,17 @@ export function applyNativeGeometry(packet,ranges,poseRows) {
   }
   for(let i=0;i<sliceCount;i++) {
     if(at+16>size)throw new Error('Incomplete data-dish slice');
-    const first=view.getUint32(at,true),length=view.getUint32(at+4,true);
+    const first=view.getUint32(at,true),length=view.getUint32(at+4,true),revision=view.getBigUint64(at+8,true);
     at+=16;
     if(BigInt(first)+BigInt(length)>vertices||at+length*24>size)
       throw new Error('Invalid data-dish mesh range');
-    slices.push([first,new Float32Array(packet,at,length*6)]);
+    slices.push([first,new Float32Array(packet,at,length*6),revision]);
     at+=length*24;
   }
   if(at!==size)throw new Error('Unexpected data-dish bytes');
+  for(const [first,values] of slices)for(const range of ranges)if(first===range.first&&range.setDrawCount&&values.length/6>range.count)throw Error("Native mesh draw exceeds its authored range");
   for(const [pose,matrix] of poses)poseRows.write(pose,matrix);
-  for(const [first,values] of slices)for(const range of ranges)range.writeSlice(first,values);
+  for(const [first,values,revision] of slices)for(const range of ranges){range.writeSlice(first,values,revision);if(first===range.first&&range.setDrawCount)range.setDrawCount(values.length/6);}
   return sequence;
 }
 
@@ -272,7 +274,7 @@ export function nativeStudioPlacements(source) {
       const transform=new Float32Array(16);
       for(let col=0;col<3;col++) transform.set(fields.slice(11+col*3,14+col*3),col*4);
       transform.set(fields.slice(8,11),12);transform[15]=1;
-      placements.push({first,count,material,pose,opaque:opaque!==0,transform,
+      placements.push({first,count,material,pose,opaque:opaque!==0,transform,center:fields.slice(5,8),
         phongSegment:fields[20]??-1,lightSurface:fields[21]??0,emitterGain:1});
     } else if(line.startsWith('mesh_detail ')&&placements.length) {
       const [first,count]=line.trim().split(/\s+/).slice(1).map(Number);

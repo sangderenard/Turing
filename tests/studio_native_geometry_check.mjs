@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {createStudioPhongGl,applyNativeGeometry,nativeStudioPlacements,packNativeStudioInstances} from '../examples/meowdoku/web/studio_phong_gl.js';
 
+import {createStudioPhongLiveRenderer} from '../examples/meowdoku/web/studio_phong_preview_worker.js';
+
 const uploads=[],draws=[];
 let boundBuffer;
 const gl={ARRAY_BUFFER:1,DYNAMIC_DRAW:2,FLOAT:3,INT:4,TRIANGLES:5,MAX_TEXTURE_SIZE:6,
@@ -48,3 +50,37 @@ assert.throws(()=>applyNativeGeometry(packet.slice(0,-1),[resident],poses));
 assert.equal(uploads.length,before);
 studio.dispose(resident);poses.dispose();
 console.log('Native Studio geometry: resident slice and pose updates passed');
+
+// The direct renderer must need only static authored assets and native SGD1
+// state. It draws the same resident range and never reads a rendered frame
+// back or asks the server for a volunteer work item.
+Object.assign(gl,{ACTIVE_UNIFORMS:100,MAX_RENDERBUFFER_SIZE:101,NO_ERROR:0,
+  createShader:()=>({}),shaderSource(){},compileShader(){},getShaderParameter:()=>true,
+  createProgram:()=>({}),attachShader(){},linkProgram(){},getProgramParameter:(_program,kind)=>kind===100?0:true,
+  useProgram(){},getUniformLocation:()=>({}),uniform1i(){},uniformMatrix4fv(){},
+  texImage2D(){},texImage3D(){},texStorage3D(){},enable(){},disable(){},viewport(){},clearColor(){},clear(){},
+  blendFunc(){},depthMask(){},getError:()=>0,deleteProgram(){}});
+globalThis.window={devicePixelRatio:1};
+globalThis.requestAnimationFrame=callback=>setTimeout(callback,0);
+globalThis.cancelAnimationFrame=clearTimeout;
+const paths=[];
+const canvas={width:640,height:360,getBoundingClientRect:()=>({width:640,height:360}),getContext:()=>gl};
+let frameDone;const rendered=new Promise(resolve=>{frameDone=resolve;});
+const direct=await createStudioPhongLiveRenderer({canvas,status:()=>{},onFrame:frameDone,request:async path=>{
+  paths.push(path);
+  if(path.endsWith('render-scene.sdl.txt'))return new Response('instance 10 3 0 0 1 0 0 0 4 5 6 1 0 0 0 1 0 0 0 1 -1 0\n');
+  if(path.endsWith('geometry.f32'))return new Response(new Float32Array(20*6).buffer);
+  if(path.endsWith('studio.vert.glsl'))return new Response('#version 300 es\n');
+  if(path.endsWith('studio.frag.glsl'))return new Response('uniform bool uStudioAlbedoOnly;');
+  if(path.endsWith('.f32'))return new Response(new Float32Array(path.endsWith('enamel.f32')?8:16).buffer);
+  if(path.endsWith('/geometry/0'))return new Response(packet);
+  if(path.endsWith('/geometry/1'))return new Response(null,{status:204});
+  throw Error(`Unexpected renderer request ${path}`);
+}});
+const drawnBefore=draws.length;
+direct.setView({eye:[9,11,8],direction:[0,0,1],actor_slot:2});
+assert.equal((await rendered).frames,1);
+assert.deepEqual(draws.slice(drawnBefore),[[gl.TRIANGLES,0,3,1]]);
+assert(paths.every(path=>path.startsWith('/api/render/assets/')||path.startsWith('/api/render/shaders/')||path.startsWith('/api/render/geometry/')));
+direct.close();delete globalThis.window;delete globalThis.requestAnimationFrame;delete globalThis.cancelAnimationFrame;
+console.log('Direct Studio browser: native assets, SGD1, local canvas draw passed without a render loan');
