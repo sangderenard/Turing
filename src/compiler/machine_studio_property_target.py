@@ -1085,7 +1085,7 @@ def _package_projectile_boards(data, out, products, add, quoted):
                             copy_function=_package_static_file)
             add("map_projectile_classification_product",quoted((target/receipt.name).relative_to(out).as_posix()))
 
-        preparation_product=Path(products)/"prepare_impact_geometry_columns-v2"
+        preparation_product=Path(products)/"prepare_impact_geometry_columns-v3"
         if preparation_product.is_dir() and (preparation_product/"nodus-row-tool-product.receipt").is_file():
             import ballistics
             import engine_rays
