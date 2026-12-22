@@ -164,9 +164,23 @@ def prepare(args):
     return 0
 
 
-def run_turn(home, prompt, timeout_seconds, exe, resume=None):
-    """One headless Hermes turn in `home` (cwd = home). Returns the exit code, TIMEOUT_EXIT after the tree was killed."""
+def hermes_environment(home, hal_mcp_token_file=None):
     environment = dict(os.environ, HERMES_HOME=str(home), PYTHONUTF8="1")
+    environment.pop("NODUS_HAL_MCP_TOKEN_FILE", None)
+    if hal_mcp_token_file:
+        try:
+            token = Path(hal_mcp_token_file).read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError):
+            raise SystemExit("Cannot read HAL MCP token file") from None
+        if not token or any(not 33 <= ord(char) <= 126 for char in token):
+            raise SystemExit("HAL MCP token file must contain one printable token")
+        environment["NODUS_REMOTE_TOKEN"] = token
+    return environment
+
+
+def run_turn(home, prompt, timeout_seconds, exe, resume=None, *, hal_mcp_token_file=None):
+    """One headless Hermes turn in `home` (cwd = home). Returns the exit code, TIMEOUT_EXIT after the tree was killed."""
+    environment = hermes_environment(home, hal_mcp_token_file)
     # Hermes loads context files (AGENTS.md, .hermes.md, .cursorrules) from its working directory: start it in the
     # account's own home so no repository's guidance becomes the agent's (2026-11-20: turing's AGENTS.md leaked in).
     command = [str(exe), "chat", "-q", prompt] + (["--resume", str(resume)] if resume else [])
@@ -352,7 +366,7 @@ def cycle(args, pending_check=None, session_probe=None, sleep=time.sleep, clock=
                 wake_baseline = None
             log(f"wake cycle={int(state.get('cycles') or 0) + 1} session={session or 'new'}")
             work_code = run_turn(home, LATER_WAKE if session else FIRST_WAKE, args.work_seconds - args.wind_down_seconds,
-                                 exe, session)
+                                 exe, session, hal_mcp_token_file=getattr(args,"hal_mcp_token_file",None))
             found = probe(home, session, wake_wall - 2)
             if found is None and session:
                 log(f"session {session} not found in Hermes' state; the next wake starts a new one")
@@ -362,7 +376,8 @@ def cycle(args, pending_check=None, session_probe=None, sleep=time.sleep, clock=
             wind_code = None
             if session:
                 log(f"wind-down session={session} work_exit={work_code}")
-                wind_code = run_turn(home, WIND_DOWN, args.wind_down_seconds, exe, session)
+                wind_code = run_turn(home, WIND_DOWN, args.wind_down_seconds, exe, session,
+                                     hal_mcp_token_file=getattr(args,"hal_mcp_token_file",None))
                 found = probe(home, session, wake_wall - 2) or found
             else:
                 log(f"wind-down skipped: no session exists (work_exit={work_code})")
@@ -451,6 +466,7 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
         # Hermes resolves the bearer header from the inherited environment;
         # its generated configuration never contains the credential itself.
         hal_mcp_url=os.environ.get("NODUS_HAL_MCP_URL") if getattr(args,"ready_on_stdout",False) else None
+        hal_mcp_token_file=os.environ.get("NODUS_HAL_MCP_TOKEN_FILE") if hal_mcp_url else None
         prepared = parser.parse_args(["prepare", *base, "--provider", "custom", "--model", args.alias,
                                       "--base-url", f"http://127.0.0.1:{args.port}/v1",
                                       "--speaktome-hermes", str(args.speaktome_hermes), "--secrets-dir", str(args.secrets_dir),
@@ -467,8 +483,8 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
             token = Path(args.discord_token_file).read_text(encoding="utf-8-sig").strip()
             if not token or any(char.isspace() for char in token):
                 raise SystemExit("Discord token file must contain one token")
-            environment = dict(os.environ, HERMES_HOME=str(Path(args.hermes_root) / args.account),
-                               DISCORD_BOT_TOKEN=token, PYTHONUTF8="1")
+            environment = hermes_environment(Path(args.hermes_root) / args.account, hal_mcp_token_file)
+            environment["DISCORD_BOT_TOKEN"] = token
             gateway = popen([str(_program(DEFAULT_PROGRAM)), "gateway", "run", "--external-supervisor"],
                             env=environment, cwd=str(Path(args.hermes_root) / args.account), **spawn_kwargs())
             del token, environment
@@ -489,6 +505,7 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
             sleep(seconds)
 
         cycle_args = parser.parse_args(["cycle", *base, "--cycles", str(args.cycles)])
+        cycle_args.hal_mcp_token_file=hal_mcp_token_file
         return cycle(cycle_args, **({"sleep": supervised_sleep} if gateway is not None else {}))
     finally:
         if gateway is not None:
