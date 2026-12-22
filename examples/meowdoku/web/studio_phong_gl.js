@@ -47,10 +47,12 @@ export function createStudioPhongGl(gl) {
       if(Math.ceil(needed/width)>maxHeight)throw new Error(`Imported material table exceeds this GPU's ${maxHeight}-row texture capacity`);
       const grown=new Float32Array(needed);grown.set(data);data=grown;result.data=data;
     }};
+    let allocatedHeight=0;
     const update = () => { const height=Math.max(1,Math.ceil(data.length/width));
       const padded = new Float32Array(width * height); padded.set(data);
       gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, padded); };
+      if(allocatedHeight===height)gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,width,height,gl.RED,gl.FLOAT,padded);
+      else {gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, padded);allocatedHeight=height;} };
     result.update=update;update();return result;
   }
   function flatArray(unit, pixel, size=1) {
@@ -149,6 +151,10 @@ export function createStudioPhongGl(gl) {
         if(end<=begin)return;
         gl.bindBuffer(gl.ARRAY_BUFFER,meshBuffer);
         gl.bufferSubData(gl.ARRAY_BUFFER,(begin-first)*24,values.subarray((begin-sliceFirst)*6,(end-sliceFirst)*6));
+      },
+      writeInstances(values) {
+        if(!(values instanceof Uint8Array)||values.length!==instanceCount*stride)throw Error('Native instance extent changed');
+        gl.bindBuffer(gl.ARRAY_BUFFER,instanceBuffer);gl.bufferSubData(gl.ARRAY_BUFFER,0,values);
       },
       draw() {
         gl.bindVertexArray(vao);
