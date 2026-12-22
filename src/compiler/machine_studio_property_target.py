@@ -2959,6 +2959,8 @@ void main() {""")
             # What the instance is made of, for the material library: its bridge material (the export writes it after the
             # part's identity), its triangles, its area and, closed, its volume, in the world (the instance's frame).
             bridge = readout[9] if len(readout) > 9 and readout[9] else None
+            if data.get("projectile_boards"):
+                add("map_projectile_part", instance_records, quoted(identity), quoted(bridge or ""))
             if bridge is not None:
                 area, volume = _mesh_measure(coordinates[offset:offset + count], np.asarray(axes), shape_measures,
                                              (offset, count))
