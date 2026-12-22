@@ -198,7 +198,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     const names = hasTeam ? ticket.assignees.map(person => person.username) : [];
     team.append(el("p", hasTeam ? (names.join(", ") || "No operators assigned.") : incompleteTeam));
     let restoreTeam = null;
-    if (can_assign && hasTeam) {
+    if (can_assign === true && hasTeam) {
       try {
         const roster = await request("/api/issues/operators");
         if (superseded()) return;
