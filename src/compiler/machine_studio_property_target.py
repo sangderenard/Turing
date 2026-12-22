@@ -1085,6 +1085,36 @@ def _package_projectile_boards(data, out, products, add, quoted):
                             copy_function=_package_static_file)
             add("map_projectile_classification_product",quoted((target/receipt.name).relative_to(out).as_posix()))
 
+        preparation_product=Path(products)/"prepare_impact_geometry_columns-v2"
+        if preparation_product.is_dir() and (preparation_product/"nodus-row-tool-product.receipt").is_file():
+            import ballistics
+            import engine_rays
+            name="prepare_impact_geometry_columns"
+            manifest=json.loads((preparation_product/"nodus-row-tool-product.json").read_text(encoding="utf-8"))
+            receipt=preparation_product/"nodus-row-tool-product.receipt"
+            authored=ast.parse((preparation_product/"authored-source.py").read_text(encoding="utf-8"))
+            functions=[getattr(ballistics,function) for function in ("resisting_thickness_columns","impact_path_lengths",
+                "impact_incidence","impact_direction_after","_dot","_unit","_reflect")]
+            functions.extend((engine_rays.impact_path_from_ray,engine_rays.prepare_impact_geometry_columns))
+            actual={node.name:node for node in authored.body if isinstance(node,ast.FunctionDef)}
+            expected={function.__name__:ast.parse(inspect.getsource(function)).body[0] for function in functions}
+            inputs=[("crossed_m","f64",[]),("segment_direction","f64",[3]),("projectile_velocity","f64",[3]),
+                ("normal","f64",[3]),("has_shell","bool",[]),("shell_wall_m","f64",[])]
+            outputs=[(column,"f64",[]) for column in ("resisting","fluid_path","incidence_cos","incidence_angle",
+                "direction_x","direction_y","direction_z","reflected_x","reflected_y","reflected_z")]
+            columns=[(column["name"],column["role"],column["dtype"],column["shape"]) for column in manifest["columns"]]
+            if (manifest.get("schema")!="nodus-turing-row-tool-product-v1" or not manifest.get("loadable")
+                    or manifest.get("backend")!="llvm" or manifest.get("row_entry")!=name
+                    or actual.keys()!=expected.keys() or any(ast.dump(actual[key])!=ast.dump(node) for key,node in expected.items())
+                    or columns!=[(column,"input",dtype,shape) for column,dtype,shape in inputs]
+                            +[(column,"output",dtype,shape) for column,dtype,shape in outputs]):
+                raise ValueError("The native projectile preparation product does not match the authored ray and impact laws")
+            target=directory/name
+            shutil.copytree(preparation_product,target,dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("compiler-work","*.pdb","*.lib"),
+                            copy_function=_package_static_file)
+            add("map_projectile_preparation_product",quoted((target/receipt.name).relative_to(out).as_posix()))
+
 
 def _package_mv_backbone(data, out, add, quoted):
     """The estate's 12.47 kV backbone: its port law and compiled solve (engine_toy mv_backbone_model), and the
@@ -3029,6 +3059,9 @@ void main() {""")
                  for feed in data.get("house_electrical",{}).get("feeders",[])
                  for suffix in (".grip",".blade_-1",".blade_1")}
         keys={button["part"]:key for key,button in data.get("hal_panel",{}).get("keys",{}).items()}
+        if data.get("projectile_boards"):
+            from ballistics import ATMOSPHERIC_PRESSURE_PA, declared_terminal_profile, inferred_fluid
+            terminal_profiles={name:declared_terminal_profile(name) for name in data.get("material_physics",{})}
         for placed, (offset, count, name, part, axes, translation, *readout) in enumerate(data["placements"]):
             if resident and part == resident and part not in owners:
                 continue
@@ -3081,6 +3114,11 @@ void main() {""")
             bridge = readout[9] if len(readout) > 9 and readout[9] else None
             if data.get("projectile_boards"):
                 add("map_projectile_part", instance_records, quoted(identity), quoted(bridge or ""))
+                terminal=terminal_profiles.get(bridge)
+                fluid=inferred_fluid(identity,terminal[0]) if terminal is not None else None
+                add("map_projectile_fluid",instance_records,int(fluid is not None),
+                    fluid.density_kg_m3 if fluid else 0.,fluid.drag_coefficient if fluid else 0.,
+                    fluid.pressure_pa if fluid else ATMOSPHERIC_PRESSURE_PA)
             if bridge is not None:
                 area, volume = _mesh_measure(coordinates[offset:offset + count], np.asarray(axes), shape_measures,
                                              (offset, count))
