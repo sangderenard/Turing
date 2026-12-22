@@ -21,7 +21,12 @@ function floats(t,shape) {
 export async function createStudioPhongPreviewWorker({canvas,vertexSource,fragmentSource,programId}) {
   const gl=canvas.getContext('webgl2',{preserveDrawingBuffer:true,alpha:false});
   if(!gl)throw Error('This browser has no qualified WebGL2 context');
-  const studio=createStudioPhongGl(gl),program=studio.program(vertexSource,fragmentSource);
+  // Specialize the canonical shader's existing albedo exposure at link time.
+  // Otherwise an adapter must allocate every full-HDR sampler even though
+  // the preview always returned before any of those samples were used.
+  const albedo=fragmentSource.replace(/\buniform\s+bool\s+uStudioAlbedoOnly\s*;/,'const bool uStudioAlbedoOnly = true;');
+  if(albedo===fragmentSource)throw Error('The compiled Studio shader has no albedo exposure');
+  const studio=createStudioPhongGl(gl),program=studio.program(vertexSource,albedo);
   gl.useProgram(program);studio.bindStudioPhongSamplers(program);
   const material=new Map(),stride=[16,16,8,16];
   // The canonical albedo path does not sample these layers. Bind the same
@@ -46,7 +51,6 @@ export async function createStudioPhongPreviewWorker({canvas,vertexSource,fragme
     gl.useProgram(program);poses.bind();
     gl.uniformMatrix4fv(gl.getUniformLocation(program,'uMV'),false,modelView);
     gl.uniformMatrix4fv(gl.getUniformLocation(program,'uMVP'),false,mvp);
-    gl.uniform1i(gl.getUniformLocation(program,'uStudioAlbedoOnly'),1);
     gl.enable(gl.DEPTH_TEST);gl.viewport(0,0,width,height);gl.clearColor(.035,.075,.12,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     for(const range of ranges.values())range.draw(0,range.opaque);
     gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
