@@ -956,7 +956,8 @@ def _package_projectile_boards(data, out, products, add, quoted):
     import sys
     engine=Path(os.environ.get("ENGINE_TOY_ROOT",Path(__file__).resolve().parents[3]/"engine_toy"))
     sys.path.insert(0,str(engine))
-    from projectile_machine import write_controller,write_flight_profiles
+    from projectile_machine import write_controller,write_flight_profiles,write_projectile_clock
+    from projectiles import ProjectileField
     from projectile_laws import compile_law
     kinds={entry["kind"]:entry for entry in boards}
     if len(boards)!=5 or set(kinds)!={"trigger","trajectory","impact","tumble","area"}:
@@ -966,7 +967,8 @@ def _package_projectile_boards(data, out, products, add, quoted):
         raise ValueError("The projectile boards must share a batch width")
     directory=write_controller(out/"projectile",batch)
     add("map_projectile_trigger_board",quoted(kinds["trigger"]["board"]),quoted("projectile/trigger.settings"))
-    terminal_profiles=write_flight_profiles(directory,data.get("material_physics",{}))
+    terminal_profiles=write_flight_profiles(directory,data.get("material_physics",{}),
+                                            max_flight_s=ProjectileField.max_flight_s)
     add("map_projectile_flight_settings",quoted("projectile/flight.settings"))
     for name,key,profile in terminal_profiles:
         add("map_projectile_material",quoted(name),quoted(key),profile.toughness_j_m3,
@@ -1016,6 +1018,72 @@ def _package_projectile_boards(data, out, products, add, quoted):
             add("map_projectile_kernel",quoted(law),width,quoted(dll.relative_to(out).as_posix()),
                 quoted(fields["entry"]),len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs),
                 len(aliases),*(f"{quoted(dst)} {quoted(src)}" for dst,src in aliases))
+
+    ray_product = Path(products) / "posed-ray" if products is not None else None
+    if ray_product is not None and ray_product.is_dir():
+        import ast
+        import inspect
+        from engine_rays import RayMesh, ray_triangle_columns
+
+        manifest = json.loads((ray_product/"nodus-row-tool-product.json").read_text(encoding="utf-8"))
+        receipt = ray_product/"nodus-row-tool-product.receipt"
+        if (manifest.get("schema") != "nodus-turing-row-tool-product-v1"
+                or not manifest.get("loadable") or manifest.get("backend") != "llvm"
+                or manifest.get("row_entry") != "ray_triangle_columns" or not receipt.is_file()):
+            raise ValueError("The posed projectile query requires a compiled native ray-row receipt")
+        authored = ast.parse((ray_product/"authored-source.py").read_text(encoding="utf-8"))
+        actual = next(node for node in authored.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "ray_triangle_columns")
+        expected = ast.parse(inspect.getsource(ray_triangle_columns)).body[0]
+        if ast.dump(actual) != ast.dump(expected):
+            raise ValueError("The posed projectile row does not retain the actual Engine Sim ray law")
+        columns = manifest["columns"]
+        width = columns[0]["shape"][0]
+        declarations = [
+            *[(name, "input", "f64", [width,3]) for name in ("v0","e1","e2")],
+            *[(name, "input", "f64", [3]) for name in ("origin","direction")],
+            ("t_min","input","f64",[]),
+            ("t","output","f64",[width]),("mask","output","bool",[width]),
+        ]
+        if (not isinstance(width,int) or width<1 or
+              [(column["name"],column["role"],column["dtype"],column["shape"])
+               for column in columns] != declarations):
+            raise ValueError("The posed projectile ray row has the wrong column ABI")
+        target = directory/"posed-ray"
+        shutil.copytree(ray_product,target,dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("compiler-work","*.pdb","*.lib"),
+                        copy_function=_package_static_file)
+        t_min = inspect.signature(RayMesh.hits).parameters["t_min"].default
+        add("map_projectile_ray_product",
+            quoted((target/receipt.name).relative_to(out).as_posix()),width,repr(float(t_min)))
+        write_projectile_clock(directory)
+        add("map_projectile_clock_settings",quoted("projectile/clock.settings"))
+
+        classification_product = Path(products)/"impact_classification_columns"
+        if classification_product.is_dir():
+            from ballistics import impact_classification_columns
+            name="impact_classification_columns"
+            manifest=json.loads((classification_product/"nodus-row-tool-product.json").read_text(encoding="utf-8"))
+            receipt=classification_product/"nodus-row-tool-product.receipt"
+            authored=ast.parse((classification_product/"authored-source.py").read_text(encoding="utf-8"))
+            expected=ast.parse(inspect.getsource(impact_classification_columns)).body[0]
+            actual=next(node for node in authored.body if isinstance(node,ast.FunctionDef) and node.name==name)
+            inputs=list(inspect.signature(impact_classification_columns).parameters)
+            outputs=[("mode","i64"),("perforated","bool"),("ricocheted","bool"),
+                     *[(column,"f64") for column in ("penetration_depth","energy_spent","fluid_energy_after",
+                       "speed_after","yaw_after","tumble_after","integrity_after")],("disrupted","bool")]
+            columns=[(column["name"],column["role"],column["dtype"],column["shape"]) for column in manifest["columns"]]
+            if (manifest.get("schema")!="nodus-turing-row-tool-product-v1" or not manifest.get("loadable")
+                    or manifest.get("backend")!="llvm" or manifest.get("row_entry")!=name or not receipt.is_file()
+                    or ast.dump(actual)!=ast.dump(expected)
+                    or columns!=[(column,"input","f64",[]) for column in inputs]
+                            +[(column,"output",dtype,[]) for column,dtype in outputs]):
+                raise ValueError("The native projectile classification product does not match the authored law")
+            target=directory/name
+            shutil.copytree(classification_product,target,dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("compiler-work","*.pdb","*.lib"),
+                            copy_function=_package_static_file)
+            add("map_projectile_classification_product",quoted((target/receipt.name).relative_to(out).as_posix()))
 
 
 def _package_mv_backbone(data, out, add, quoted):
