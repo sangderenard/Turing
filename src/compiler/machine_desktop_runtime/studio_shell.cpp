@@ -286,8 +286,8 @@ int main(int argc, char** argv) {
     // the nested canvases, which is done at a quiescent boundary.
     Port input{nodus_shell_input}, display_info{nodus_shell_display_info}, display{nodus_shell_display},
         clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing}, audio{nodus_shell_audio},
-        pointer{nodus_shell_pointer};
-    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio, &pointer})
+        pointer{nodus_shell_pointer},wheel{nodus_shell_wheel};
+    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio, &pointer,&wheel})
         p->canvas = nodus::shell::find_port(house, p->name);
 
     // ---- the window ----------------------------------------------------------------------------------------------
@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
     Screen screen;
     NodusShellPointer pointer_color{};
     Pads pads;
-    double mouse_dx = 0.0, mouse_dy = 0.0;
+    double mouse_dx = 0.0, mouse_dy = 0.0, wheel_y=0.0;
     bool captured = false, quit = false;
     const auto start = std::chrono::steady_clock::now();
     while (!quit) {
@@ -337,6 +337,8 @@ int main(int argc, char** argv) {
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
             else if (e.type == SDL_EVENT_MOUSE_MOTION && captured) { mouse_dx += e.motion.xrel; mouse_dy += e.motion.yrel; }
+            else if (e.type == SDL_EVENT_MOUSE_WHEEL && captured)
+                wheel_y+=(e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED?-1.:1.)*e.wheel.y;
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !captured) {
                 captured = SDL_SetWindowRelativeMouseMode(window, true);   // a click takes the pointer ...
             } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && captured) {
@@ -347,6 +349,8 @@ int main(int argc, char** argv) {
                 captured = false;
             } else if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) pads.refresh();
         }
+        if(wheel.canvas && wheel_y!=0. && nodus_headless_canvas_port_publish(wheel.canvas,wheel.name,&wheel_y,sizeof(wheel_y)))
+            wheel_y=0.;
         if (!pads.open[0] && !pads.open[1]) pads.refresh();
 
         // shell.input: what the devices are now; motion counts go with the record the port accepts.
