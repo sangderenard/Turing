@@ -82,8 +82,8 @@ async function load(append = false) {
       };
       rows.set(ticket.id, row);
     }
-    byId("all-option").hidden = !result.can_review_all;
-    byId("assigned-option").hidden = !result.can_view_assigned;
+    byId("all-option").hidden = result.can_review_all !== true;
+    byId("assigned-option").hidden = result.can_view_assigned !== true;
     if (!append) {
       listedRows.clear();
       byId("list").replaceChildren();
