@@ -28,7 +28,7 @@ export function createStudioPhongGl(gl) {
   function bindStudioPhongSamplers(shader) {
     gl.useProgram(shader);
     for (const [name,unit] of Object.entries({turing_ssbo_pbr:0,turing_ssbo_phong:1,turing_ssbo_enamel:2,turing_ssbo_texstack:3,
-      uEmitUv:4,uColorUv:5,uDepthUv:6,uRemitUv:7,uFieldVolume:8,uShadowMaps:9,turing_ssbo_thermal_k:10})) gl.uniform1i(gl.getUniformLocation(shader,name),unit);
+      uEmitUv:4,uColorUv:5,uDepthUv:6,uRemitUv:7,uFieldVolume:8,uShadowMaps:9,turing_ssbo_thermal_k:10,uPoseRows:11})) gl.uniform1i(gl.getUniformLocation(shader,name),unit);
   }
   function floatTexture(table, unit, authoredRows = table.data.length / table.floats_per_record) {
     // 20 spare records reserved for runtime-authored materials (the Studio
@@ -111,6 +111,70 @@ export function createStudioPhongGl(gl) {
     gl.bindVertexArray(null);
     return {vao,buffers,count,categoryRuns:[{first:0,count,category:null}]};
   }
+  // Same interleaved vertex and instance records as the native Studio raster.
+  // A range is allocated once; data-dish slices update its resident overlap.
+  function nativePackedRange(first,vertices,instances) {
+    const stride=84;
+    if(!Number.isSafeInteger(first)||first<0||!(vertices instanceof Float32Array)||vertices.length%6||
+       !vertices.length||!(instances instanceof Uint8Array)||instances.length%stride||!instances.length)
+      throw new Error('Invalid native Studio range');
+    const count=vertices.length/6,instanceCount=instances.length/stride;
+    const vao=gl.createVertexArray(),meshBuffer=gl.createBuffer(),instanceBuffer=gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,meshBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);
+    for(const slot of [0,1]) {
+      gl.enableVertexAttribArray(slot);
+      gl.vertexAttribPointer(slot,3,gl.FLOAT,false,24,slot*12);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER,instanceBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,instances,gl.DYNAMIC_DRAW);
+    for(let col=0;col<4;col++) {
+      gl.enableVertexAttribArray(8+col);
+      gl.vertexAttribPointer(8+col,4,gl.FLOAT,false,stride,16*col);
+      gl.vertexAttribDivisor(8+col,1);
+    }
+    for(const [slot,offset] of [[2,64],[12,68],[13,72],[14,76]]) {
+      gl.enableVertexAttribArray(slot);
+      gl.vertexAttribIPointer(slot,1,gl.INT,stride,offset);
+      gl.vertexAttribDivisor(slot,1);
+    }
+    gl.enableVertexAttribArray(15);
+    gl.vertexAttribPointer(15,1,gl.FLOAT,false,stride,80);
+    gl.vertexAttribDivisor(15,1);
+    gl.bindVertexArray(null);
+    return {vao,buffers:[meshBuffer,instanceBuffer],first,count,instanceCount,
+      writeSlice(sliceFirst,values) {
+        const begin=Math.max(first,sliceFirst),end=Math.min(first+count,sliceFirst+values.length/6);
+        if(end<=begin)return;
+        gl.bindBuffer(gl.ARRAY_BUFFER,meshBuffer);
+        gl.bufferSubData(gl.ARRAY_BUFFER,(begin-first)*24,values.subarray((begin-sliceFirst)*6,(end-sliceFirst)*6));
+      },
+      draw() {
+        gl.bindVertexArray(vao);
+        gl.vertexAttribI4i(4,0,0,0,0);
+        gl.vertexAttribI4i(5,1,0,0,0);
+        gl.drawArraysInstanced(gl.TRIANGLES,0,count,instanceCount);
+      }};
+  }
+  function nativePoseRows(count) {
+    const max=gl.getParameter(gl.MAX_TEXTURE_SIZE),width=Math.min(256,max-max%4);
+    const height=Math.ceil(count*4/width);
+    if(!Number.isSafeInteger(count)||count<1||width<4||height>max)
+      throw new Error('Native Studio poses exceed the adapter texture capacity');
+    const texture=gl.createTexture();
+    const bind=()=>{gl.activeTexture(gl.TEXTURE0+11);gl.bindTexture(gl.TEXTURE_2D,texture);};
+    bind();
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,width,height);
+    return {count,texture,bind,dispose:()=>gl.deleteTexture(texture),write(pose,matrix) {
+      if(pose<0||pose>=count||matrix.length!==16)throw new Error('Invalid native pose row');
+      const row=pose*4;
+      bind();
+      gl.texSubImage2D(gl.TEXTURE_2D,0,row%width,Math.floor(row/width),4,1,gl.RGBA,gl.FLOAT,matrix);
+    }};
+  }
   function dispose(mesh) {
     if (!mesh) return;
     gl.deleteVertexArray(mesh.vao); for (const buffer of mesh.buffers) gl.deleteBuffer(buffer);
@@ -141,7 +205,45 @@ export function createStudioPhongGl(gl) {
       setCategory(run.category);gl.drawElements(gl.TRIANGLES,run.count,gl.UNSIGNED_INT,run.first*4);
     } else gl.drawElements(gl.TRIANGLES,result.count,gl.UNSIGNED_INT,0);
   }
-  return {program,bindStudioPhongSamplers,floatTexture,flatArray,mesh,packedMesh,dispose,transparentMesh,drawTransparent};
+  return {program,bindStudioPhongSamplers,floatTexture,flatArray,mesh,packedMesh,nativePackedRange,nativePoseRows,dispose,transparentMesh,drawTransparent};
+}
+
+// The little-endian native geometry packet is carried unchanged by the data
+// dish. Validate the complete packet before touching any resident resources.
+export function applyNativeGeometry(packet,ranges,poseRows) {
+  const view=new DataView(packet),size=view.byteLength;
+  if(size<48||view.getUint32(0,true)!==0x31444753||view.getUint32(4,true)!==1)
+    throw new Error('Invalid data-dish geometry header');
+  const flags=view.getUint32(8,true),count=view.getUint32(12,true),sequence=view.getBigUint64(16,true);
+  const base=view.getBigUint64(24,true),vertices=view.getBigUint64(32,true);
+  const poseCount=view.getUint32(40,true),sliceCount=view.getUint32(44,true);
+  if(flags>1||!sequence||count!==poseRows.count||poseCount>count||
+     (flags===1&&(base!==0n||poseCount!==count))||
+     (flags===0&&sequence!==base+1n)||ranges.some(range=>BigInt(range.first+range.count)>vertices))
+    throw new Error('Invalid data-dish geometry contract');
+  let at=48;
+  const poses=[],slices=[],seen=new Set();
+  for(let i=0;i<poseCount;i++) {
+    if(at+72>size)throw new Error('Incomplete data-dish pose');
+    const pose=view.getUint32(at,true),mode=view.getUint32(at+4,true);
+    if(pose>=count||mode!==0||seen.has(pose))throw new Error('Invalid data-dish pose');
+    seen.add(pose);
+    poses.push([pose,new Float32Array(packet,at+8,16)]);
+    at+=72;
+  }
+  for(let i=0;i<sliceCount;i++) {
+    if(at+16>size)throw new Error('Incomplete data-dish slice');
+    const first=view.getUint32(at,true),length=view.getUint32(at+4,true);
+    at+=16;
+    if(BigInt(first)+BigInt(length)>vertices||at+length*24>size)
+      throw new Error('Invalid data-dish mesh range');
+    slices.push([first,new Float32Array(packet,at,length*6)]);
+    at+=length*24;
+  }
+  if(at!==size)throw new Error('Unexpected data-dish bytes');
+  for(const [pose,matrix] of poses)poseRows.write(pose,matrix);
+  for(const [first,values] of slices)for(const range of ranges)range.writeSlice(first,values);
+  return sequence;
 }
 
 // The Studio's runtime material rows (fixture, shop, optics emitters and the

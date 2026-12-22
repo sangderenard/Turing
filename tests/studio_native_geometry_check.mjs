@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict';
+import {createStudioPhongGl,applyNativeGeometry} from '../examples/meowdoku/web/studio_phong_gl.js';
+
+const uploads=[],draws=[];
+let boundBuffer;
+const gl={ARRAY_BUFFER:1,DYNAMIC_DRAW:2,FLOAT:3,INT:4,TRIANGLES:5,MAX_TEXTURE_SIZE:6,
+  TEXTURE_2D:7,TEXTURE0:20,RGBA32F:8,RGBA:9,TEXTURE_MIN_FILTER:10,TEXTURE_MAG_FILTER:11,NEAREST:12,
+  createVertexArray:()=>({}),createBuffer:()=>({}),createTexture:()=>({}),
+  bindVertexArray(){},bindBuffer(_target,buffer){boundBuffer=buffer;},enableVertexAttribArray(){},
+  vertexAttribPointer(){},vertexAttribIPointer(){},vertexAttribDivisor(){},vertexAttribI4i(){},
+  bufferData(_target,data){uploads.push(['allocate',boundBuffer,data.length]);},
+  bufferSubData(_target,offset,data){uploads.push(['vertices',boundBuffer,offset,Array.from(data)]);},
+  getParameter:()=>1024,activeTexture(){},bindTexture(){},texParameteri(){},
+  texStorage2D(_target,_levels,_format,width,height){uploads.push(['texture',width,height]);},
+  texSubImage2D(_target,_level,x,y,width,height,_format,_type,data){uploads.push(['pose',x,y,width,height,Array.from(data)]);},
+  drawArraysInstanced(...args){draws.push(args);},deleteVertexArray(){},deleteBuffer(){},deleteTexture(){}};
+
+const studio=createStudioPhongGl(gl);
+const resident=studio.nativePackedRange(10,new Float32Array(18),new Uint8Array(84));
+const poses=studio.nativePoseRows(1);
+const allocations=uploads.length;
+const packet=new ArrayBuffer(48+72+16+72);
+const header=new DataView(packet);
+header.setUint32(0,0x31444753,true);header.setUint32(4,1,true);header.setUint32(8,1,true);
+header.setUint32(12,1,true);header.setBigUint64(16,1n,true);header.setBigUint64(32,20n,true);
+header.setUint32(40,1,true);header.setUint32(44,1,true);
+const matrix=new Float32Array(packet,56,16);
+matrix.set([1,0,0,0,0,1,0,0,0,0,1,0,5,6,7,1]);
+header.setUint32(120,9,true);header.setUint32(124,3,true);
+const slice=new Float32Array(packet,136,18);
+slice.set(Array.from({length:18},(_,i)=>i));
+assert.equal(applyNativeGeometry(packet,[resident],poses),1n);
+assert.deepEqual(uploads.slice(allocations),[
+  ['pose',0,0,4,1,Array.from(matrix)],
+  ['vertices',resident.buffers[0],0,Array.from(slice.subarray(6))],
+]);
+resident.draw();
+assert.deepEqual(draws,[[gl.TRIANGLES,0,3,1]]);
+// A truncated packet must leave both the vertex and pose allocations untouched.
+const before=uploads.length;
+assert.throws(()=>applyNativeGeometry(packet.slice(0,-1),[resident],poses));
+assert.equal(uploads.length,before);
+studio.dispose(resident);poses.dispose();
+console.log('Native Studio geometry: resident slice and pose updates passed');
