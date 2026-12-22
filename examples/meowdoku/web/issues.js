@@ -30,7 +30,13 @@ async function request(path, body) {
   return result;
 }
 function status(message) { byId("message").textContent = message; }
-function openForm() { byId("create-panel").hidden = false; syncLeaveWarning(); byId("title").focus(); }
+function hasReportDraft() { return byId("title").value !== "" || byId("description").value !== ""; }
+function openForm() {
+  byId("create-panel").hidden = false;
+  byId("new-ticket").textContent = "Report issue";
+  syncLeaveWarning();
+  byId("title").focus();
+}
 
 const validPeople = people => Array.isArray(people) &&
   people.every(person => Number.isSafeInteger(person?.id) && person.id > 0 &&
@@ -116,7 +122,7 @@ const reopenAdvice = 'Use “Open latest ticket” above to check History and Ti
 let activeEditor = null;
 function hasUnsavedChanges() {
   return sending || activeEditor?.hasChanges() ||
-    (!byId("create-panel").hidden && (byId("title").value !== "" || byId("description").value !== ""));
+    (!byId("create-panel").hidden && hasReportDraft());
 }
 function warnBeforeLeaving(event) {
   if (!hasUnsavedChanges()) return;
@@ -463,6 +469,7 @@ byId("cancel").onclick = () => {
   if (sending) return;
   byId("create-panel").hidden = true;
   syncLeaveWarning();
+  byId("new-ticket").textContent = hasReportDraft() ? "Resume draft" : "Report issue";
   const warning = consumeNewFlag();
   if (warning) status(warning.trim());
   byId("new-ticket").focus();
