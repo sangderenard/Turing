@@ -156,12 +156,18 @@ export function createStudioPhongGl(gl) {
         if(!(values instanceof Uint8Array)||values.length!==instanceCount*stride)throw Error('Native instance extent changed');
         gl.bindBuffer(gl.ARRAY_BUFFER,instanceBuffer);gl.bufferSubData(gl.ARRAY_BUFFER,0,values);
       },
-      draw() {
-        gl.bindVertexArray(vao);
+      draw(firstInstance=0,drawInstances=instanceCount) {
+        if(!drawInstances)return;
+        if(firstInstance<0||drawInstances<0||firstInstance+drawInstances>instanceCount)throw Error('Invalid native instance draw range');
+        gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,instanceBuffer);
+        const at=firstInstance*stride;
+        for(let col=0;col<4;col++)gl.vertexAttribPointer(8+col,4,gl.FLOAT,false,stride,at+16*col);
+        for(const [slot,offset] of [[2,64],[12,68],[13,72],[14,76]])gl.vertexAttribIPointer(slot,1,gl.INT,stride,at+offset);
+        gl.vertexAttribPointer(15,1,gl.FLOAT,false,stride,at+80);
         gl.vertexAttribI4i(4,0,0,0,0);
         gl.vertexAttribI4i(5,1,0,0,0);
         gl.vertexAttribI4ui(7,0,0,0,0);
-        gl.drawArraysInstanced(gl.TRIANGLES,0,count,instanceCount);
+        gl.drawArraysInstanced(gl.TRIANGLES,0,count,drawInstances);
       }};
   }
   function nativePoseRows(count) {

@@ -19,7 +19,7 @@ function floats(t,shape) {
 }
 
 export async function createStudioPhongPreviewWorker({canvas,vertexSource,fragmentSource,programId}) {
-  const gl=canvas.getContext('webgl2',{preserveDrawingBuffer:true});
+  const gl=canvas.getContext('webgl2',{preserveDrawingBuffer:true,alpha:false});
   if(!gl)throw Error('This browser has no qualified WebGL2 context');
   const studio=createStudioPhongGl(gl),program=studio.program(vertexSource,fragmentSource);
   gl.useProgram(program);studio.bindStudioPhongSamplers(program);
@@ -38,7 +38,7 @@ export async function createStudioPhongPreviewWorker({canvas,vertexSource,fragme
     const unit=u.type===gl.SAMPLER_2D?0:u.type===gl.SAMPLER_2D_ARRAY?9:u.type===gl.UNSIGNED_INT_SAMPLER_2D?12:u.type===gl.SAMPLER_3D?8:null;
     if(unit!==null)gl.uniform1i(gl.getUniformLocation(program,u.name),unit);
   }
-  let ranges=new Map(),poses=null,base=null,first=null,rangeCount=0;
+  let ranges=new Map(),glassDraws=[],poses=null,base=null,first=null,rangeCount=0;
   const draw=({modelView,mvp,width,height})=>{
     if(!ranges.size||!poses||material.size!==4)throw Error('Studio preview resident data incomplete');
     if(width<1||height<1||width>gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)||height>gl.getParameter(gl.MAX_RENDERBUFFER_SIZE))throw Error('Preview exceeds the qualified adapter extent');
@@ -47,8 +47,11 @@ export async function createStudioPhongPreviewWorker({canvas,vertexSource,fragme
     gl.uniformMatrix4fv(gl.getUniformLocation(program,'uMV'),false,modelView);
     gl.uniformMatrix4fv(gl.getUniformLocation(program,'uMVP'),false,mvp);
     gl.uniform1i(gl.getUniformLocation(program,'uStudioAlbedoOnly'),1);
-    gl.enable(gl.DEPTH_TEST);gl.viewport(0,0,width,height);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-    for(const range of ranges.values())range.draw();
+    gl.enable(gl.DEPTH_TEST);gl.viewport(0,0,width,height);gl.clearColor(.035,.075,.12,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    for(const range of ranges.values())range.draw(0,range.opaque);
+    gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+    for(const {range,index} of glassDraws)range.draw(index,1);
+    gl.depthMask(true);gl.disable(gl.BLEND);
     const bytes=new Uint8Array(width*height*4);gl.readPixels(0,0,width,height,gl.RGBA,gl.UNSIGNED_BYTE,bytes);
     const error=gl.getError();if(error!==gl.NO_ERROR)throw Error('Studio preview GL error '+error);
     // Native RGBA frames use top-to-bottom rows; GL returns bottom-to-top.
@@ -70,23 +73,28 @@ export async function createStudioPhongPreviewWorker({canvas,vertexSource,fragme
     if(geometry||instances||descriptors) {
       if(!geometry||!instances||!descriptors)throw Error('Native mesh, instance and draw ranges must be paired');
       const positions=floats(geometry,[null,6]),instanceBytes=tensor(instances,U8,[null,84],Number(instances.shape[0])*84);
-      const plan=tensor(descriptors,U64,[count,5],count*40),planView=new DataView(plan.buffer,plan.byteOffset,plan.byteLength);
-      const next=new Map();let expectedVertex=0,expectedInstance=0;
+      const plan=tensor(descriptors,U64,[count,7],count*56),planView=new DataView(plan.buffer,plan.byteOffset,plan.byteLength);
+      const next=new Map(),transparent=[];let expectedVertex=0,expectedInstance=0;
       for(let i=0;i<count;i++) {
-        const at=i*40,[globalFirst,vertexOffset,vertexCount,instanceOffset,instanceCount]=Array.from({length:5},(_,j)=>Number(planView.getBigUint64(at+j*8,true)));
-        if(![globalFirst,vertexOffset,vertexCount,instanceOffset,instanceCount].every(Number.isSafeInteger)||!vertexCount||!instanceCount||
-           vertexOffset!==expectedVertex||instanceOffset!==expectedInstance||vertexOffset+vertexCount>positions.length/6||
-           instanceOffset+instanceCount>instanceBytes.length/84||next.has(globalFirst))throw Error('Invalid native selected draw range');
+        const at=i*56,[globalFirst,vertexOffset,vertexCount,instanceOffset,instanceCount,opaque,glass]=Array.from({length:7},(_,j)=>Number(planView.getBigUint64(at+j*8,true)));
+        if(![globalFirst,vertexOffset,vertexCount,instanceOffset,instanceCount,opaque,glass].every(Number.isSafeInteger)||!vertexCount||!instanceCount||opaque>instanceCount||glass>1)throw Error('Invalid native selected draw range');
+        if(glass) {
+          const range=next.get(globalFirst),index=range?instanceOffset-range.instanceOffset:-1;
+          if(!range||instanceCount!==1||opaque!==0||vertexOffset!==range.vertexOffset||vertexCount!==range.count||index<range.opaque||index>=range.instanceCount)throw Error('Invalid native glass draw');
+          transparent.push({range,index});continue;
+        }
+        if(transparent.length||vertexOffset!==expectedVertex||instanceOffset!==expectedInstance||vertexOffset+vertexCount>positions.length/6||instanceOffset+instanceCount>instanceBytes.length/84||next.has(globalFirst))throw Error('Invalid native selected draw range');
         expectedVertex+=vertexCount;expectedInstance+=instanceCount;
         const vertices=positions.subarray(vertexOffset*6,(vertexOffset+vertexCount)*6),packed=instanceBytes.subarray(instanceOffset*84,(instanceOffset+instanceCount)*84);
         let range=ranges.get(globalFirst);
         if(range&&range.count===vertexCount&&range.instanceCount===instanceCount){range.writeSlice(globalFirst,vertices);range.writeInstances(packed);}
         else {if(range)studio.dispose(range);range=studio.nativePackedRange(globalFirst,vertices,packed);}
+        range.opaque=opaque;range.vertexOffset=vertexOffset;range.instanceOffset=instanceOffset;
         next.set(globalFirst,range);
       }
       if(expectedVertex!==positions.length/6||expectedInstance!==instanceBytes.length/84)throw Error('Unused native preview ranges');
       for(const [key,range] of ranges)if(!next.has(key))studio.dispose(range);
-      ranges=next;first=start;rangeCount=count;
+      ranges=next;glassDraws=transparent;first=start;rangeCount=count;
     }
     if(first!==start||rangeCount!==count)throw Error('Draw refers to another native mesh range');
     if(poseTensor) {
