@@ -95,9 +95,11 @@ async function load(append = false) {
       else byId("list").append(row);
       listedRows.set(id, row);
     }
-    if (!append && !result.tickets.length) byId("list").append(el("p", "No matching tickets."));
     nextOffset = result.next_offset; byId("more").hidden = nextOffset === null;
-    status("Tickets are up to date.");
+    if (!listedRows.size && nextOffset === null) byId("list").append(el("p", "No matching tickets."));
+    status(!listedRows.size && nextOffset !== null
+      ? "No tickets on this page. Select Load more to keep looking."
+      : "Tickets are up to date.");
     return generation;
   } catch (error) { if (generation === listGeneration) status(error.message); }
   finally { if (generation === listGeneration) byId("more").disabled = false; }
