@@ -46,7 +46,7 @@ export function encodeLibraryOutputs({id,status,rowOutput,state=[],elapsedMs=0})
 const emptyOutput={dtype:0,shape:[],bytes:new Uint8Array()};
 
 export class NodusLibraryVolunteer {
-  constructor({controlUrl,bulkUrl,controlTicket,bulkTicket,account,program,execute,settings,onReceipt=()=>{},onError=()=>{},WebSocketClass=globalThis.WebSocket}) {
+  constructor({controlUrl,bulkUrl,controlTicket,bulkTicket,account,program,execute,settings,qualified=false,onReceipt=()=>{},onError=()=>{},WebSocketClass=globalThis.WebSocket}) {
     if(!WebSocketClass||typeof execute!=='function')throw Error('A qualified browser work program is required');
     Object.assign(this,{account:BigInt(account),program:BigInt(program),execute,onReceipt,onError});
     this.streams=new Map();this.lastIncoming=0n;this.nextStream=0n;this.closed=false;this.active=null;
@@ -56,6 +56,12 @@ export class NodusLibraryVolunteer {
       socket.addEventListener('open',()=>{try{
         const data=exactBytes(ticket);if(data.length!==128)throw Error('Invalid native Link ticket');
         socket.send(data);
+        if(socket===this.control && qualified) {
+          // Existing Link volunteer instruction: definition accepted, status 0.
+          const packet=new Uint8Array(256),d=view(packet);d.setUint32(0,CONTROL_MAGIC,true);
+          d.setUint16(4,1,true);d.setUint32(12,24,true);d.setBigUint64(16,1n,true);
+          d.setBigUint64(24,this.program,true);d.setBigUint64(32,0n,true);socket.send(packet);
+        }
         if(socket===this.bulk && settings)this.sendTyped(1,1n,exactBytes(settings)).catch(error=>this.fail(error));
       }catch(error){this.fail(error);}});
       socket.addEventListener('close',()=>this.close());

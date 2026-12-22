@@ -10,7 +10,7 @@ try {
   const [vertexSource,fragmentSource]=await Promise.all(['studio.vert.glsl','studio.frag.glsl'].map(name=>fetch(new URL('browser-shaders/'+name,root)).then(r=>r.text())));
   const preview=await createStudioPhongPreviewWorker({canvas,vertexSource,fragmentSource,programId:grant.program});
   let own=0,accepted=0,lastError='';
-  const volunteer=new NodusLibraryVolunteer({...grant,controlTicket:Uint8Array.from(atob(grant.controlTicket),x=>x.charCodeAt(0)),bulkTicket:Uint8Array.from(atob(grant.bulkTicket),x=>x.charCodeAt(0)),
+  const volunteer=new NodusLibraryVolunteer({...grant,qualified:true,controlTicket:Uint8Array.from(atob(grant.controlTicket),x=>x.charCodeAt(0)),bulkTicket:Uint8Array.from(atob(grant.bulkTicket),x=>x.charCodeAt(0)),
     execute:async work=>{const result=await preview.execute(work);own++;
       status.textContent=`Rendered own view ${own}; waiting for native library receipt`;return result;},
     onReceipt({accepted:ok}){if(!ok){status.textContent='FAIL: native library refused browser result '+lastError;return;}
