@@ -154,6 +154,7 @@ export function createStudioPhongGl(gl) {
         gl.bindVertexArray(vao);
         gl.vertexAttribI4i(4,0,0,0,0);
         gl.vertexAttribI4i(5,1,0,0,0);
+        gl.vertexAttribI4ui(7,0,0,0,0);
         gl.drawArraysInstanced(gl.TRIANGLES,0,count,instanceCount);
       }};
   }
@@ -244,6 +245,42 @@ export function applyNativeGeometry(packet,ranges,poseRows) {
   for(const [pose,matrix] of poses)poseRows.write(pose,matrix);
   for(const [first,values] of slices)for(const range of ranges)range.writeSlice(first,values);
   return sequence;
+}
+
+// Parse the raster's authored instance records. Geometry is fetched separately
+// by vertex range and the native data dish supplies subsequent pose changes.
+export function nativeStudioPlacements(source) {
+  const placements=[];
+  for(const line of source.split(/\r?\n/)) {
+    if(line.startsWith('instance ')) {
+      const fields=line.trim().split(/\s+/).slice(1).map(Number);
+      if(fields.length<20||fields.length>22||fields.some(value=>!Number.isFinite(value)))
+        throw new Error('Invalid authored Studio instance');
+      const [first,count,material,pose,opaque]=fields;
+      const transform=new Float32Array(16);
+      for(let col=0;col<3;col++) transform.set(fields.slice(11+col*3,14+col*3),col*4);
+      transform.set(fields.slice(8,11),12);transform[15]=1;
+      placements.push({first,count,material,pose,opaque:opaque!==0,transform,
+        phongSegment:fields[20]??-1,lightSurface:fields[21]??0,emitterGain:1});
+    } else if(line.startsWith('mesh_detail ')&&placements.length) {
+      const [first,count]=line.trim().split(/\s+/).slice(1).map(Number);
+      const placement=placements[placements.length-1];
+      placement.detailFirst=first;placement.detailCount=count;
+    }
+  }
+  return placements;
+}
+
+export function packNativeStudioInstances(placements) {
+  const stride=84,bytes=new Uint8Array(placements.length*stride),view=new DataView(bytes.buffer);
+  placements.forEach((placement,index)=>{
+    const at=index*stride;
+    for(let col=0;col<16;col++)view.setFloat32(at+4*col,placement.transform[col],true);
+    view.setInt32(at+64,placement.material,true);view.setInt32(at+68,placement.pose,true);
+    view.setInt32(at+72,placement.phongSegment,true);view.setInt32(at+76,placement.lightSurface,true);
+    view.setFloat32(at+80,placement.emitterGain,true);
+  });
+  return bytes;
 }
 
 // The Studio's runtime material rows (fixture, shop, optics emitters and the

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {createStudioPhongGl,applyNativeGeometry} from '../examples/meowdoku/web/studio_phong_gl.js';
+import {createStudioPhongGl,applyNativeGeometry,nativeStudioPlacements,packNativeStudioInstances} from '../examples/meowdoku/web/studio_phong_gl.js';
 
 const uploads=[],draws=[];
 let boundBuffer;
@@ -7,7 +7,7 @@ const gl={ARRAY_BUFFER:1,DYNAMIC_DRAW:2,FLOAT:3,INT:4,TRIANGLES:5,MAX_TEXTURE_SI
   TEXTURE_2D:7,TEXTURE0:20,RGBA32F:8,RGBA:9,TEXTURE_MIN_FILTER:10,TEXTURE_MAG_FILTER:11,NEAREST:12,
   createVertexArray:()=>({}),createBuffer:()=>({}),createTexture:()=>({}),
   bindVertexArray(){},bindBuffer(_target,buffer){boundBuffer=buffer;},enableVertexAttribArray(){},
-  vertexAttribPointer(){},vertexAttribIPointer(){},vertexAttribDivisor(){},vertexAttribI4i(){},
+  vertexAttribPointer(){},vertexAttribIPointer(){},vertexAttribDivisor(){},vertexAttribI4i(){},vertexAttribI4ui(){},
   bufferData(_target,data){uploads.push(['allocate',boundBuffer,data.length]);},
   bufferSubData(_target,offset,data){uploads.push(['vertices',boundBuffer,offset,Array.from(data)]);},
   getParameter:()=>1024,activeTexture(){},bindTexture(){},texParameteri(){},
@@ -16,7 +16,13 @@ const gl={ARRAY_BUFFER:1,DYNAMIC_DRAW:2,FLOAT:3,INT:4,TRIANGLES:5,MAX_TEXTURE_SI
   drawArraysInstanced(...args){draws.push(args);},deleteVertexArray(){},deleteBuffer(){},deleteTexture(){}};
 
 const studio=createStudioPhongGl(gl);
-const resident=studio.nativePackedRange(10,new Float32Array(18),new Uint8Array(84));
+const [placement]=nativeStudioPlacements('instance 10 3 66 0 1 0 0 0 4 5 6 1 0 0 0 1 0 0 0 1 -1 0\nmesh_detail 8 6\n');
+assert.deepEqual(Array.from(placement.transform),[1,0,0,0,0,1,0,0,0,0,1,0,4,5,6,1]);
+assert.equal(placement.detailFirst,8);
+const packed=packNativeStudioInstances([placement]);
+assert.equal(new DataView(packed.buffer).getInt32(64,true),66);
+assert.equal(new DataView(packed.buffer).getFloat32(80,true),1);
+const resident=studio.nativePackedRange(10,new Float32Array(18),packed);
 const poses=studio.nativePoseRows(1);
 const allocations=uploads.length;
 const packet=new ArrayBuffer(48+72+16+72);
