@@ -956,7 +956,7 @@ def _package_projectile_boards(data, out, products, add, quoted):
     import sys
     engine=Path(os.environ.get("ENGINE_TOY_ROOT",Path(__file__).resolve().parents[3]/"engine_toy"))
     sys.path.insert(0,str(engine))
-    from projectile_machine import write_controller
+    from projectile_machine import write_controller,write_flight_profiles
     from projectile_laws import compile_law
     kinds={entry["kind"]:entry for entry in boards}
     if len(boards)!=5 or set(kinds)!={"trigger","trajectory","impact","tumble","area"}:
@@ -966,6 +966,12 @@ def _package_projectile_boards(data, out, products, add, quoted):
         raise ValueError("The projectile boards must share a batch width")
     directory=write_controller(out/"projectile",batch)
     add("map_projectile_trigger_board",quoted(kinds["trigger"]["board"]),quoted("projectile/trigger.settings"))
+    terminal_profiles=write_flight_profiles(directory,data.get("material_physics",{}))
+    add("map_projectile_flight_settings",quoted("projectile/flight.settings"))
+    for name,key,profile in terminal_profiles:
+        add("map_projectile_material",quoted(name),quoted(key),profile.toughness_j_m3,
+            profile.yield_strength_pa,profile.hardness_pa,profile.density_kg_m3,profile.ductility,
+            profile.ricochet_angle_deg,int(profile.shell_wall_m is not None),profile.shell_wall_m or 0.)
     for kind in ("trajectory","impact","tumble","area"):
         declaration=kinds[kind]
         chip,=(chip for board in declaration["circuit"]["boards"] for chip in board["chips"] if chip["kind"]=="sympy")
