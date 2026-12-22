@@ -1067,6 +1067,26 @@ def write_browser_render_scene(lines, destination: Path) -> None:
                 stream.write(line + "\n")
 
 
+def _package_avatar_reward(out, manifest, add, quoted):
+    """Install the certified game-design reward CPU product once for all carriers."""
+    manifest=Path(manifest).resolve()
+    product=json.loads(manifest.read_text(encoding="utf-8"))
+    inputs=("alive","confirmed_hits","discount","future_value","hit_penalty","hit_reward",
+            "received_hits","seconds","survival_rate")
+    outputs=("step_reward","training_target")
+    library=Path(product["library"])
+    if (tuple(product["inputs"])!=inputs or tuple(product["outputs"])!=outputs or
+        not product["entry"] or library.is_absolute() or library.name!=str(library)):
+        raise ValueError("Avatar reward product does not match the authored law ABI")
+    package=out/"avatar-reward"
+    package.mkdir(parents=True,exist_ok=True)
+    target=package/library
+    shutil.copyfile(manifest.parent/library,target)
+    shutil.copyfile(manifest,package/"avatar-reward-product.json")
+    add("map_avatar_reward_law",quoted(target.relative_to(out).as_posix()),quoted(product["entry"]),
+        len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs))
+
+
 def _package_avatar_poses(data, owners, next_pose, add):
     """Reserve projector-owned body resources for MapState's actual occupant slots."""
     resident = data.get("resident", {}).get("placement")
@@ -1108,6 +1128,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    rest_route: tuple[Path, Path] | None = None,
                    tone_table: Path | None = None, learning_table: Path | None = None,
                    avatar_learning_table: Path | None = None,
+                   avatar_reward_product: Path | None = None,
                    projectile_products: Path | None = None,
                    standalone_walk: bool = False) -> Path:
     import numpy as np
@@ -1613,6 +1634,18 @@ void main() {""")
             for rack in racks:
                 if rack["identity"] not in occupants:raise ValueError("An avatar NN has no native map occupant")
                 add("map_avatar_learning",quoted(rack["identity"]),quoted(rack["owner"]),quoted("avatar-learning/"+avatar_learning_table.name))
+            if avatar_reward_product is None:
+                turing=Path(__file__).resolve().parents[2]
+                engine=Path(os.environ.get("ENGINE_TOY_ROOT",turing.parent/"engine_toy"))
+                sys.path.insert(0,str(engine))
+                try:
+                    from avatar_learning import compile_game_reward
+                    reward_directory=out/"avatar-reward-build"
+                    compile_game_reward(reward_directory)
+                    avatar_reward_product=reward_directory/"avatar-reward-product.json"
+                finally:
+                    sys.path.pop(0)
+            _package_avatar_reward(out,avatar_reward_product,add,quoted)
         if programmer := data.get("chip_programmer"):
             canvas = programmer["canvas"]
             if Path(canvas).name != canvas:
@@ -3176,6 +3209,7 @@ def main() -> None:
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
     parser.add_argument("--learning-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--avatar-learning-table",type=Path,metavar="MACHINE_TABLE")
+    parser.add_argument("--avatar-reward-product",type=Path,metavar="PRODUCT_MANIFEST")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--standalone-walk", action="store_true")
     args = parser.parse_args()
@@ -3185,6 +3219,7 @@ def main() -> None:
                                   projectile_products=args.projectile_products,
                                   rest_route=args.rest_route, tone_table=args.tone_table, learning_table=args.learning_table,
                                   avatar_learning_table=args.avatar_learning_table,
+                                  avatar_reward_product=args.avatar_reward_product,
                                   standalone_walk=args.standalone_walk)))
 
 
