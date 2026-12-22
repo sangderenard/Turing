@@ -39,10 +39,10 @@ const output=encodeLibraryOutputs({id,status:0,rowOutput:{dtype:14,shape:[1n],by
 assert.equal(dataView(output).getUint32(0,true),0x3154554f);assert.equal(dataView(output).getBigUint64(4,true),id);
 assert.equal(dataView(output).getBigUint64(output.length-8,true),1250000n);
 
-let calls=0,receipt=null;
+let calls=0,receipt=null;const progress=[];
 const volunteer=new NodusLibraryVolunteer({controlUrl:'wss://fixture/control',bulkUrl:'wss://fixture/bulk',controlTicket:new Uint8Array(128),bulkTicket:new Uint8Array(128),account,program,WebSocketClass:MockSocket,
   execute(item){calls++;const bytes=new Uint8Array(8);u64(dataView(bytes),0,dataView(item.inputs[0].bytes).getBigUint64(0,true)*3n);return {rowOutput:{dtype:14,shape:[1n],bytes}};},
-  onReceipt(value){receipt=value;},onError(error){throw error;}});
+  onReceipt(value){receipt=value;},onProgress(value){progress.push(value);},onError(error){throw error;}});
 volunteer.control.open();volunteer.bulk.open();
 assert.equal(volunteer.control.sent[0].length,128);assert.equal(volunteer.bulk.sent[0].length,128);
 const loan=[id,card,program,id,generation,account,30000n];
@@ -59,4 +59,6 @@ assert.equal(dataView(volunteer.bulk.sent[2]).getUint32(40,true),0x3154554f);
 assert.equal(dataView(volunteer.bulk.sent[2]).getBigUint64(40+44,true),51n);
 assert.equal(receipt,null);volunteer.control.message(control(4,[0n,0n,0n,0n,generation,account,0n],1n));
 assert.deepEqual(receipt,{id,accepted:true});volunteer.close();
+assert.deepEqual(progress.map(p=>p.stage),['loan','receiving','receiving','receiving','rendering','returning','settling']);
+assert.deepEqual(progress.filter(p=>p.stage==='receiving').map(p=>[p.bytes,p.total]),[[0,input.length],[16,input.length],[input.length,input.length]]);
 console.log('Nodus browser volunteer wire, exact 64-bit identity, typed output and native settlement passed.');

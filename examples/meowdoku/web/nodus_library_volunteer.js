@@ -46,9 +46,9 @@ export function encodeLibraryOutputs({id,status,rowOutput,state=[],elapsedMs=0})
 const emptyOutput={dtype:0,shape:[],bytes:new Uint8Array()};
 
 export class NodusLibraryVolunteer {
-  constructor({controlUrl,bulkUrl,controlTicket,bulkTicket,account,program,execute,settings,qualified=false,onReceipt=()=>{},onError=()=>{},WebSocketClass=globalThis.WebSocket}) {
+  constructor({controlUrl,bulkUrl,controlTicket,bulkTicket,account,program,execute,settings,qualified=false,onReceipt=()=>{},onProgress=()=>{},onClose=()=>{},onError=()=>{},WebSocketClass=globalThis.WebSocket}) {
     if(!WebSocketClass||typeof execute!=='function')throw Error('A qualified browser work program is required');
-    Object.assign(this,{account:BigInt(account),program:BigInt(program),execute,onReceipt,onError});
+    Object.assign(this,{account:BigInt(account),program:BigInt(program),execute,onReceipt,onProgress,onClose,onError});
     this.streams=new Map();this.lastIncoming=0n;this.nextStream=0n;this.closed=false;this.active=null;
     this.control=new WebSocketClass(controlUrl);this.bulk=new WebSocketClass(bulkUrl);
     for(const [socket,ticket] of [[this.control,controlTicket],[this.bulk,bulkTicket]]) {
@@ -70,7 +70,7 @@ export class NodusLibraryVolunteer {
     this.control.addEventListener('message',event=>{try{this.receiveControl(exactBytes(event.data));}catch(error){this.fail(error);}});
     this.bulk.addEventListener('message',event=>{try{this.receiveBulk(exactBytes(event.data));}catch(error){this.fail(error);}});
   }
-  close(){if(this.closed)return;this.closed=true;this.active=null;this.streams.clear();this.control.close();this.bulk.close();}
+  close(){if(this.closed)return;this.closed=true;this.active=null;this.streams.clear();this.control.close();this.bulk.close();this.onClose();}
   fail(error){if(this.closed)return;this.onError(error);this.close();}
   sendContract(kind,loan,value=0n) {
     const frame=new Uint8Array(256),d=view(frame);
@@ -87,7 +87,7 @@ export class NodusLibraryVolunteer {
     const kind=d.getUint32(20,true),loan=Array.from({length:7},(_,i)=>d.getBigUint64(24+i*8,true)),value=d.getBigUint64(80,true);
     if(loan[5]!==this.account)return;
     if(kind===1 && !this.active && loan[2]===this.program) {
-      this.active={loan,started:false,submitted:false};this.sendContract(2,loan);
+      this.active={loan,started:false,submitted:false};this.sendContract(2,loan);this.onProgress({stage:'loan',id:loan[0]});
     } else if(kind===4 && this.active?.submitted && loan[4]===this.active.loan[4]) {
       const completed=this.active;this.active=null;this.onReceipt({id:completed.loan[0],accepted:value===1n});
     }
@@ -101,12 +101,13 @@ export class NodusLibraryVolunteer {
         throw Error('Invalid Nodus bulk stream descriptor');
       this.lastIncoming=id;
       const typed=view(payload),record={kind:typed.getUint32(4,true),id:typed.getBigUint64(8,true),total,offset:0n,bytes:new Uint8Array(Number(total))};
-      this.streams.set(id,record);return;
+      this.streams.set(id,record);if(record.kind===7)this.onProgress({stage:'receiving',id:record.id,bytes:0,total:Number(total)});return;
     }
     const stream=this.streams.get(id);if(!stream||stream.total!==total||stream.offset!==offset)throw Error('Mismatched Nodus bulk stream');
     if(kind===2) {
       if(!payload.length||payload.length>CHUNK||offset+BigInt(payload.length)>total)throw Error('Invalid Nodus bulk slice');
-      stream.bytes.set(payload,Number(offset));stream.offset+=BigInt(payload.length);return;
+      stream.bytes.set(payload,Number(offset));stream.offset+=BigInt(payload.length);
+      if(stream.kind===7)this.onProgress({stage:'receiving',id:stream.id,bytes:Number(stream.offset),total:Number(total)});return;
     }
     this.streams.delete(id);
     if(kind===4)return;
@@ -133,14 +134,14 @@ export class NodusLibraryVolunteer {
     const active=this.active;if(!active||active.started||active.loan[0]!==id)throw Error('WorkItem has no accepted native loan');
     const item=decodeLibraryWork(bytes);
     if(item.id!==id||item.definition!==this.program||item.card!==active.loan[1])throw Error('WorkItem differs from its accepted loan');
-    active.started=true;
+    active.started=true;this.onProgress({stage:'rendering',id,bytes:bytes.length});
     const start=performance.now();let result,status=0;
     try {result=await this.execute(item);if(!result?.rowOutput)throw Error('Renderer produced no typed output');}
     catch(error){status=1;result={rowOutput:emptyOutput};this.onError(error);}
     if(this.closed||this.active!==active)return;
     const output=encodeLibraryOutputs({...result,id,status,elapsedMs:performance.now()-start});
-    await this.sendTyped(8,id,output);
+    this.onProgress({stage:'returning',id,bytes:output.length});await this.sendTyped(8,id,output);
     if(this.closed||this.active!==active)return;
-    active.submitted=true;this.sendContract(3,active.loan,BigInt(status));
+    active.submitted=true;this.sendContract(3,active.loan,BigInt(status));this.onProgress({stage:'settling',id});
   }
 }
