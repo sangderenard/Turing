@@ -11615,6 +11615,35 @@ def lower_tensor_calls_to_repository_ssa(
                     for value in (*instruction.args, instruction.res)
                     if value is not None
                 )
+                # The planner decomposes a two-sided clamp into Max then Min.
+                # Its result feeds ordinary scalar integration arithmetic.
+                # Exact typed scalar operands establish the scalar geometry
+                # of these raw float64 operations even if the source result
+                # has not yet acquired its physical layout.
+                scalar_arity = {"Max": 2, "Min": 2, "Add": 2, "Sub": 2,
+                                "Mul": 2, "Div": 2, "Neg": 1, "Exp": 1}.get(instruction.op)
+                if (scalar_arity == len(instruction.args)
+                        and instruction.res is not None and len(scalar_facts) == scalar_arity + 1
+                        and all(fact is not None and fact.storage == "scalar" and fact.rank == 0
+                                and fact.physical_dtype == "float64" for fact in scalar_facts[:-1])
+                        and scalar_facts[-1] is not None
+                        and scalar_facts[-1].storage is None and scalar_facts[-1].rank is None
+                        and scalar_facts[-1].physical_dtype in (None, "float64")
+                        and instruction.res.dtype == "float64" and not tuple(instruction.res.shape)):
+                    from .concordance_declarations import TENSOR_SSA_LOWERING
+                    from .ssa_record_return_state import (
+                        revise_ssa_value, ssa_value_identity_cell, ssa_block_identity_cell,
+                    )
+                    causes = tuple(ssa_value_identity_cell(function, int(value.id), book=book)
+                                   for value in (*instruction.args, instruction.res))
+                    block_cause = ssa_block_identity_cell(function, block.name, book=book)
+                    if block_cause is not None and all(cause is not None for cause in causes):
+                        revise_ssa_value(function, int(instruction.res.id), dtype="float64", shape=(),
+                                         stage=TENSOR_SSA_LOWERING, sources=(*causes, block_cause), book=book,
+                                         physical={"physical_dtype": "float64", "storage": "scalar", "rank": 0})
+                        scalar_facts = (*scalar_facts[:-1], posted_ssa_value_fact(
+                            function, int(instruction.res.id), book=book,
+                        ))
                 if (
                     instruction.op in _SHAPED_SSA_OPERATIONS
                     or c_tensor_opcode(str(instruction.op)) is not None
