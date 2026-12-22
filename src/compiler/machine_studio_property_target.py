@@ -989,6 +989,20 @@ def _package_static_file(source, destination):
     return os.fspath(destination)
 
 
+def write_browser_render_scene(lines, destination: Path) -> None:
+    """Publish the authored raster inputs without the house's machine graph."""
+    raster_records = {
+        "nodus.machine-studio-property.v1", "sun", "emissive_light", "grouped_emissive_light",
+        "material", "vertices", "instance", "emitter_surface", "mesh_detail",
+        "minimum", "maximum", "phong_led", "light_mesh_center", "lab_tv", "hdr_monitor",
+        "blueprint_screen", "wall_projector", "monitor", "monitor_roster", "light_profile_display",
+    }
+    with destination.open("w", encoding="utf-8", newline="\n") as stream:
+        for line in lines:
+            if line.partition(" ")[0] in raster_records:
+                stream.write(line + "\n")
+
+
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    map_origin: Path | None = None, map_product: Path | None = None,
                    compute_programs: tuple[Path, Path] | None = None,
@@ -3000,6 +3014,7 @@ void main() {""")
     if print_catalogue:
         (out / "printer-catalogue.json").write_text(json.dumps(print_catalogue,ensure_ascii=False),encoding="utf-8")
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_browser_render_scene(lines, out / "render-scene.sdl.txt")
     return target
 
 
