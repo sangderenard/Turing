@@ -494,7 +494,9 @@ try {
     await load();
     // A later selection or submission takes priority over the initial link.
     const id = params.get("id");
-    if (detailGeneration === detailAtStartup && submissionGeneration === submissionAtStartup &&
-        id && /^[a-f0-9]{32}$/.test(id)) await show(id);
+    if (detailGeneration === detailAtStartup && submissionGeneration === submissionAtStartup && id !== null) {
+      if (/^[a-f0-9]{32}$/.test(id)) await show(id);
+      else byId("detail").replaceChildren(el("p", "This ticket link is invalid. Check the link or select a ticket from the list."));
+    }
   }
 } catch (error) { status(error.message); }
