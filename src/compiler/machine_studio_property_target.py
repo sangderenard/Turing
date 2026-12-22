@@ -1127,6 +1127,20 @@ def _package_avatar_poses(data, owners, next_pose, add):
     return next_pose
 
 
+def _package_avatar_circulation_law(out, add, quoted):
+    """Build the shared certified fictional circulation transport product."""
+    engine = Path(__file__).resolve().parents[3] / "engine_toy"
+    if str(engine) not in sys.path:
+        sys.path.insert(0, str(engine))
+    from avatar_circulation_law import compile_law
+    package = out / "avatar-circulation"
+    product = compile_law(package)
+    library = Path(product["dll"])
+    if product["batch"] != 64 or set(product["outputs"]) != {"transfer", "system_pressure", "is_unconscious"}:
+        raise ValueError("Circulation product disagrees with the native transport ABI")
+    add("map_avatar_circulation_law", quoted(library.relative_to(out).as_posix()), quoted(product["entry"]),
+        len(product["inputs"]), *map(quoted, product["inputs"]), len(product["outputs"]), *map(quoted, product["outputs"]))
+
 def _package_avatar_circulation(data, add, quoted):
     """Retain the one authored body-local conduit network for all avatar poses."""
     regions=set()
@@ -2917,6 +2931,8 @@ void main() {""")
     instance_records = 0
     avatar_hit_groups=data.get("avatar_hit_groups",{})
     avatar_circulation_regions=_package_avatar_circulation(data,add,quoted)
+    if avatar_circulation_regions:
+        _package_avatar_circulation_law(out,add,quoted)
     resident_slot=next((index for index,person in enumerate(data.get("map_occupants",()))
                         if person["identity"]=="Resident"),None)
     library_assignments, shape_measures = [], {}
