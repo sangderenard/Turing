@@ -10,6 +10,7 @@
 //   shell.gpu           IN   the adapter the shell opened, once (NodusShellGpu)
 //   shell.display       OUT  8-byte handles of U8 [h, w, 4] RGBA tensors: the newest is presented, every one pulled
 //                            is destroyed (a handle the shell pulled is the shell's)
+//   shell.pointer       OUT  optional centered pointer color for the captured system pointer
 //   shell.audio         OUT  8-byte handles of F32 [frames, 2] tensors (left, right interleaved), 48000 Hz: each is played
 //                            in order and destroyed. The sound card's queue is kept to a few blocks: a block that would
 //                            lengthen it past that is dropped, as the old shell kept the bench only a few frames ahead.
@@ -177,6 +178,21 @@ void present(const Screen& screen, int window_width, int window_height) {
     glDisable(GL_TEXTURE_2D);
 }
 
+// Present the graph's pointer color as a small dot. No targeting or interaction state is determined here.
+void present_pointer(const NodusShellPointer& pointer) {
+    if (!pointer.rgba[3]) return;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_POINT_SMOOTH);
+    glPointSize(5.f);
+    glColor4ubv(pointer.rgba);
+    glBegin(GL_POINTS);
+    glVertex2f(0.f, 0.f);
+    glEnd();
+    glDisable(GL_POINT_SMOOTH);
+    glDisable(GL_BLEND);
+}
+
 double axis_of(SDL_Gamepad* pad, SDL_GamepadAxis axis) {
     return std::clamp(double(SDL_GetGamepadAxis(pad, axis)) / 32767.0, -1.0, 1.0);
 }
@@ -269,8 +285,9 @@ int main(int argc, char** argv) {
     // The contract's ports wherever the tree declares them. Found before the clock starts: finding a port hands out
     // the nested canvases, which is done at a quiescent boundary.
     Port input{nodus_shell_input}, display_info{nodus_shell_display_info}, display{nodus_shell_display},
-        clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing}, audio{nodus_shell_audio};
-    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio})
+        clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing}, audio{nodus_shell_audio},
+        pointer{nodus_shell_pointer};
+    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio, &pointer})
         p->canvas = nodus::shell::find_port(house, p->name);
 
     // ---- the window ----------------------------------------------------------------------------------------------
@@ -310,6 +327,7 @@ int main(int argc, char** argv) {
     }
 
     Screen screen;
+    NodusShellPointer pointer_color{};
     Pads pads;
     double mouse_dx = 0.0, mouse_dy = 0.0;
     bool captured = false, quit = false;
@@ -392,6 +410,13 @@ int main(int argc, char** argv) {
         // shell.display: the newest frame, or the last one again
         take_frames(display, screen);
         present(screen, width, height);
+        if (pointer.canvas) {
+            NodusShellPointer latest{};
+            std::size_t written{};
+            while (nodus_headless_canvas_port_consume(pointer.canvas, pointer.name, &latest, sizeof(latest), &written))
+                if (written==sizeof(latest)) pointer_color=latest;
+            if (captured && screen.texture) present_pointer(pointer_color);
+        }
         SDL_GL_SwapWindow(window);
     }
 
