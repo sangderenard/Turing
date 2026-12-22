@@ -1435,6 +1435,8 @@ void main() {""")
     # 2026-12-19); a table holding any other programming is paused (nodus tools/house_build pause_non_chips).
     for kind, source in sorted({tuple(chip) for machine in data.get("machine_health", ()) for chip in machine.get("chips", ())}):
         add("map_chip", quoted(kind), quoted(source))
+        if kind=="nodus" and source=="data_dish":
+            add("map_chip", quoted("nodus"), quoted("tcp_byte_stream"))
     if data.get("map_machine"):
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
         if clearance := data.get("edit_clearance"):
