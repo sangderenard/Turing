@@ -67,6 +67,9 @@ def norm(x: AbstractTensor, ord: Union[int, str] = 2, dim: Optional[int] = None,
         return abs(x).max(dim=d, keepdim=keepdim)
     raise NotImplementedError(f"norm ord={ord} with dim implemented for 1,2,inf only")
 
+CROSS_COMPONENT_PAIRS = ((1, 2), (2, 0), (0, 1))
+
+
 def cross(a: AbstractTensor, b: AbstractTensor, dim: int = -1) -> AbstractTensor:
     """
     Vector cross product with axis auto-detection per input.
@@ -89,20 +92,20 @@ def cross(a: AbstractTensor, b: AbstractTensor, dim: int = -1) -> AbstractTensor
     da = _axis3(a, dim)  # component axis in a
     db = _axis3(b, dim)  # component axis in b
 
-    ax = _take_along_dim(a, da, 0); ay = _take_along_dim(a, da, 1); az = _take_along_dim(a, da, 2)
-    bx = _take_along_dim(b, db, 0); by = _take_along_dim(b, db, 1); bz = _take_along_dim(b, db, 2)
-
-    cx = ay * bz - az * by
-    cy = az * bx - ax * bz
-    cz = ax * by - ay * bx
+    left = tuple(_take_along_dim(a, da, index) for index in range(3))
+    right = tuple(_take_along_dim(b, db, index) for index in range(3))
+    components = [
+        left[i] * right[j] - left[j] * right[i]
+        for i, j in CROSS_COMPONENT_PAIRS
+    ]
 
     # ``_take_along_dim`` legitimately produces scalar tensor values for a
     # bare ``(3,)`` vector.  Stack is an AbstractTensor constructor, not an
     # operation that requires one component to retain a non-scalar instance
     # method surface.  Calling it through ``ax`` made the most ordinary cross
     # product fail while batched vectors happened to work.
-    result = AbstractTensor.stack([cx, cy, cz], dim=da)
-    component_shape = list(AbstractTensor.get_tensor(cx).get_shape())
+    result = AbstractTensor.stack(components, dim=da)
+    component_shape = list(AbstractTensor.get_tensor(components[0]).get_shape())
     component_shape.insert(da, 3)
     target_shape = tuple(component_shape)
     # Some backends represent a stack of rank-zero values as ``(N, 1)``.
