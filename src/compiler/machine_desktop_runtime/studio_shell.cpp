@@ -286,8 +286,8 @@ int main(int argc, char** argv) {
     // the nested canvases, which is done at a quiescent boundary.
     Port input{nodus_shell_input}, display_info{nodus_shell_display_info}, display{nodus_shell_display},
         clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing}, audio{nodus_shell_audio},
-        pointer{nodus_shell_pointer},wheel{nodus_shell_wheel};
-    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio, &pointer,&wheel})
+        pointer{nodus_shell_pointer},wheel{nodus_shell_wheel},input_v2{nodus_shell_input_v2};
+    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio, &pointer,&wheel,&input_v2})
         p->canvas = nodus::shell::find_port(house, p->name);
 
     // ---- the window ----------------------------------------------------------------------------------------------
@@ -330,6 +330,7 @@ int main(int argc, char** argv) {
     NodusShellPointer pointer_color{};
     Pads pads;
     double mouse_dx = 0.0, mouse_dy = 0.0, wheel_y=0.0;
+    std::uint64_t mouse_presses[5]{};
     bool captured = false, quit = false;
     const auto start = std::chrono::steady_clock::now();
     while (!quit) {
@@ -341,6 +342,8 @@ int main(int argc, char** argv) {
                 wheel_y+=(e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED?-1.:1.)*e.wheel.y;
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !captured) {
                 captured = SDL_SetWindowRelativeMouseMode(window, true);   // a click takes the pointer ...
+            } else if (captured && e.type==SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button>=1 && e.button.button<=5) {
+                ++mouse_presses[e.button.button-1];
             } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && captured) {
                 SDL_SetWindowRelativeMouseMode(window, false);             // ... Escape gives it back
                 captured = false;
@@ -354,7 +357,7 @@ int main(int argc, char** argv) {
         if (!pads.open[0] && !pads.open[1]) pads.refresh();
 
         // shell.input: what the devices are now; motion counts go with the record the port accepts.
-        if (input.canvas) {
+        if (input.canvas || input_v2.canvas) {
             NodusShellInput record{};
             int key_count = 0;
             const bool* held = SDL_GetKeyboardState(&key_count);
@@ -379,7 +382,16 @@ int main(int argc, char** argv) {
                     if (SDL_GetGamepadButton(pad, SDL_GamepadButton(b))) buttons |= std::uint64_t(1) << b;
                 out.buttons = double(buttons);
             }
-            if (nodus_headless_canvas_port_publish(input.canvas, input.name, &record, sizeof(record))) mouse_dx = mouse_dy = 0.0;
+            bool accepted=false;
+            if(input_v2.canvas) {
+                NodusShellInputV2 sample{record,{}};
+                std::copy(std::begin(mouse_presses),std::end(mouse_presses),sample.mouse_presses);
+                accepted=nodus_headless_canvas_port_publish(input_v2.canvas,input_v2.name,&sample,sizeof(sample))!=0;
+            } else accepted=nodus_headless_canvas_port_publish(input.canvas,input.name,&record,sizeof(record))!=0;
+            if(accepted) {
+                mouse_dx=mouse_dy=0.;
+                std::fill(std::begin(mouse_presses),std::end(mouse_presses),0);
+            }
         }
 
         // shell.display_info
