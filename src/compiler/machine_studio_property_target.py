@@ -1107,6 +1107,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    ray_receipt: Path | None = None,
                    rest_route: tuple[Path, Path] | None = None,
                    tone_table: Path | None = None, learning_table: Path | None = None,
+                   avatar_learning_table: Path | None = None,
                    projectile_products: Path | None = None,
                    standalone_walk: bool = False) -> Path:
     import numpy as np
@@ -1594,6 +1595,24 @@ void main() {""")
             for action,position in rack["actions"].items():
                 # The two front keys extend 6 mm in front of the actuator centre.
                 add("learning_control",quoted(action),*position[:2],position[2]+.006)
+        if racks := data.get("avatar_learning_racks"):
+            if avatar_learning_table is None:
+                turing=Path(__file__).resolve().parents[2]
+                engine=Path(os.environ.get("ENGINE_TOY_ROOT",turing.parent/"engine_toy"))
+                sys.path.insert(0,str(engine))
+                try:
+                    from avatar_learning import reference_product
+                    product=reference_product(out/"avatar-learning-build",Path(os.environ.get("NODUS_ROOT",turing.parent/"nodus")),turing)
+                    avatar_learning_table=Path(product["machine_table"])
+                finally:
+                    sys.path.pop(0)
+            package=out/"avatar-learning"
+            shutil.copytree(avatar_learning_table.parent,package,dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("module_library","*.pdb","*.lib"))
+            occupants={person["identity"] for person in data.get("map_occupants",())}
+            for rack in racks:
+                if rack["identity"] not in occupants:raise ValueError("An avatar NN has no native map occupant")
+                add("map_avatar_learning",quoted(rack["identity"]),quoted(rack["owner"]),quoted("avatar-learning/"+avatar_learning_table.name))
         if programmer := data.get("chip_programmer"):
             canvas = programmer["canvas"]
             if Path(canvas).name != canvas:
@@ -3156,6 +3175,7 @@ def main() -> None:
     parser.add_argument("--projectile-products", type=Path, metavar="CERTIFIED_LAW_DIRECTORY")
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
     parser.add_argument("--learning-table", type=Path, metavar="MACHINE_TABLE")
+    parser.add_argument("--avatar-learning-table",type=Path,metavar="MACHINE_TABLE")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--standalone-walk", action="store_true")
     args = parser.parse_args()
@@ -3164,6 +3184,7 @@ def main() -> None:
                                   compute_programs=args.compute_spring, ray_receipt=args.compute_ray_bvh,
                                   projectile_products=args.projectile_products,
                                   rest_route=args.rest_route, tone_table=args.tone_table, learning_table=args.learning_table,
+                                  avatar_learning_table=args.avatar_learning_table,
                                   standalone_walk=args.standalone_walk)))
 
 
