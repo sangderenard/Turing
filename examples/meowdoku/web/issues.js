@@ -269,11 +269,16 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     const validCursor = value => Number.isSafeInteger(value) && value > 0;
     let before = ticket.next_before_version;
     older.type = "button"; older.hidden = !validCursor(before);
-    const actorName = event => event.actor_username || `account ${event.actor_id}`;
+    const actorName = event => {
+      const name = event.actor_username;
+      if (name && typeof name !== "string") return null;
+      if (name && name.trim()) return name;
+      return Number.isSafeInteger(event.actor_id) ? `account ${event.actor_id}` : null;
+    };
     const validHistoryEvent = event => event && Number.isFinite(event.created_at) &&
       Number.isFinite(new Date(event.created_at * 1000).getTime()) &&
       typeof event.status === "string" && event.status.trim() !== "" && typeof event.note === "string" &&
-      (event.actor_username ? typeof event.actor_username === "string" : Number.isSafeInteger(event.actor_id));
+      actorName(event) !== null;
     const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
     // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
     const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
