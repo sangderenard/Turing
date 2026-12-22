@@ -46,6 +46,17 @@ def test_prepare_shape_and_regeneration(tmp_path):
     assert not (home / "SOUL.md").exists()  # no accounts db: warned, continued
 
 
+def test_hal_mcp_registration_keeps_bearer_in_environment():
+    config=A.render_config("llama","custom","model","http://127.0.0.1:11437/v1","SECRET_FILE",
+                           "https://example.test","PY","API",["whoami"],hal_mcp_url="http://127.0.0.1:8765/mcp/hal")
+    assert "url: http://127.0.0.1:8765/mcp/hal" in config
+    assert 'Authorization: "Bearer ${NODUS_REMOTE_TOKEN}"' in config
+    assert "include: [hal_navigation_order, hal_navigation_reply]" in config
+    with pytest.raises(SystemExit):
+        A.render_config("llama","custom","model","http://127.0.0.1:11437/v1","SECRET_FILE",
+                        "https://example.test","PY","API",["whoami"],hal_mcp_url="https://example.test/mcp/hal")
+
+
 def test_discord_prepare_uses_mention_gate_without_storing_token(tmp_path):
     home, _ = _prepare(tmp_path)
     token_file = tmp_path / "discord.token"
