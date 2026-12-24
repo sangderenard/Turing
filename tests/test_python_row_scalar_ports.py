@@ -139,3 +139,49 @@ def test_int_port_and_not_int_port_as_a_predicate(width, tmp_path):
     assert _assert_parity(
         EDGE_FLAG, {"flag": width, "seen": width, "x": "float64"}, tmp_path,
     ) == 16
+
+
+# The row's entry is ``step``; so is a function of a module it calls.  Pursuit
+# rebinds the spelling in the FunctionTable, and the runtime closure was seeded
+# by that spelling: the other module's ``step`` got the only shell and the
+# lowering stopped with "runtime-only deployment has no exact source-pursuit
+# activation root" (``freight_lift_control.step`` with engine_toy's
+# ``HydraulicPowerUnit.step``).
+ENTRY_NAMED_LIKE_A_PURSUED_FUNCTION = '''
+import rowlib_same_name
+
+def step(x):
+    return rowlib_same_name.step(x, 2.5) + 1.
+'''
+
+
+def test_entry_sharing_its_name_with_a_pursued_function(tmp_path, monkeypatch):
+    library = tmp_path / "rowlib_same_name.py"
+    library.write_text(
+        "def step(x, gain):\n    return x * gain\n", encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    contract = ExtractionContract(
+        ROOT / "extraction_contracts" / "program_extraction.yaml"
+    ).with_sources([("rowlib_same_name", library)]).with_program_abi({
+        "records": {}, "bindings": [], "values": [{
+            "function": "step", "parameter": "x", "storage": "scalar",
+            "dtype": "float64", "rank": 0, "python_type": "builtins.float",
+        }],
+    })
+    module, outputs, exports = lower_ast_source_to_ssa(
+        ENTRY_NAMED_LIKE_A_PURSUED_FUNCTION, "step", name="row_entry",
+        source_module="row_entry", extraction_contract=contract,
+        progress=lambda _: None, progress_bars=False,
+    )
+    assert exports == ("row_entry__step",)
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.shortfalls == ()
+    built = compile_artifact(artifact, directory=tmp_path / "native")
+    parameter = dict(module.functions[exports[0]].metadata["parameter_names"])["x"]
+    result, = (int(value.id) for value in outputs[exports[0]])
+    for x in (0., 1., -3.5):
+        execution = prepare_artifact_execution(
+            built, {parameter: np.array([x])},
+        ).run()
+        assert float(np.asarray(execution.buffers[result]).reshape(-1)[0]) == x * 2.5 + 1.

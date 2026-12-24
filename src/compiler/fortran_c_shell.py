@@ -68042,6 +68042,59 @@ def _emit_class_surface_module(
     return emitted, export_symbols
 
 
+def _exact_pursuit_root_address(graph: Any, entrypoint: str) -> "int | str":
+    """The FunctionTable address of the definition ``entrypoint`` demanded.
+
+    A spelling can be bound to several definitions once pursuit has ingested
+    other modules (three ``step``s).  The submitted entry is the one whose
+    ``source_pursuit_activation`` cell has the ``(PURSUIT_ROOT, entrypoint)``
+    demand among its causes.  Returns ``entrypoint`` itself when no entry
+    has such a cell; raises when more than one does.
+    """
+
+    from .concordance_declarations import (
+        CONTRACT_DEMAND_PAGE, DemandKind, SOURCE_PURSUIT_ACTIVATION,
+    )
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    roots: list[int] = []
+    for entry in graph.function_table:
+        source_node = entry.metadata.get("source_node")
+        if source_node is None or int(source_node) not in graph.G:
+            continue
+        definition = graph.G.nodes[int(source_node)].get("expr_obj")
+        source_identity = getattr(definition, "_python_source_identity", None)
+        if not (
+            isinstance(source_identity, tuple) and len(source_identity) == 2
+        ):
+            module_name = getattr(definition, "_turing_source_module", None)
+            qualified_name = getattr(
+                definition, "_turing_source_qualname", None,
+            )
+            if module_name is None or qualified_name is None:
+                continue
+            source_identity = (module_name, qualified_name)
+        activation_cell = book.latest_ref(
+            SOURCE_PURSUIT_ACTIVATION, tuple(map(str, source_identity)),
+        )
+        if activation_cell is None:
+            continue
+        if any(
+            source.page == CONTRACT_DEMAND_PAGE
+            and tuple(source.row) == (DemandKind.PURSUIT_ROOT, entrypoint)
+            for source, _stage in book.edges_into(activation_cell)
+        ):
+            roots.append(int(entry.reference.address))
+    roots = list(dict.fromkeys(roots))
+    if len(roots) > 1:
+        raise ValueError(
+            f"entry {entrypoint!r} has more than one exact pursuit root: "
+            f"FunctionTable addresses {roots!r}"
+        )
+    return roots[0] if roots else entrypoint
+
+
 def _lower_resolved_process_graph_deployment(
     graph: Any,
     entrypoint: str | None,
@@ -68178,9 +68231,23 @@ def _lower_resolved_process_graph_deployment(
         runtime_closure_only = True
         entrypoint = activation_names[0]
     elif runtime_closure_only and not whole_source:
+        # Program: nodus ``freight_lift_control.step`` (a Python row's entry)
+        # with engine_toy's ``actuators`` and ``bench`` admitted as sources.
+        # Pursuit ingests ``LinearActuator.step`` and
+        # ``HydraulicPowerUnit.step``; each rebinds the spelling ``step`` in
+        # the FunctionTable.  Wrong record: the runtime closure was seeded by
+        # ``function_table.entry("step")``, the LAST definition so spelled,
+        # so ``dependency_regions.runtime`` was (HydraulicPowerUnit.step,)
+        # and the submitted entry got no shell ("runtime-only deployment has
+        # no exact source-pursuit activation root").  Rule: the seed is the
+        # exact FunctionTable address of the definition whose
+        # ``source_pursuit_activation`` cell was caused by the entry's own
+        # PURSUIT_ROOT demand -- the join deployment makes for its roots
+        # (``strategize_shell_deployment``).  A program with no such cell
+        # keeps the spelling it submitted.
         dependency_regions = build_map_dependency_regions(
             graph,
-            str(entrypoint),
+            _exact_pursuit_root_address(graph, str(entrypoint)),
             extra_seeds=dependency_seeds,
         )
         map_ir = dict(graph.G.graph.get("map_ir") or {})

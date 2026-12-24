@@ -50,3 +50,38 @@ Not green / not done:
   (`int8`, `int16`, `uint16`, `uint32`) are unobserved and unchanged.
 - An arithmetic result handed in as a reducer identity with no class is
   unchanged (only comparison and logical operators state bool).
+
+Later the same day, second commit (freight_lift_control.step, printer_wifi_frame):
+
+5. `freight_lift_control.step` with engine_toy's `actuators`, `bench`,
+   `freight_access` and `machines` admitted by name and path (`with_sources`).
+   Pursuit ingested `LinearActuator.step` and `HydraulicPowerUnit.step`; the
+   runtime closure was seeded by `function_table.entry("step")`, the last
+   definition so spelled, so the only deployment shell was
+   `HydraulicPowerUnit.step` ("runtime-only deployment has no exact
+   source-pursuit activation root"). The seed is now the exact FunctionTable
+   address of the definition whose `source_pursuit_activation` cell was caused
+   by the entry's own PURSUIT_ROOT demand (`_exact_pursuit_root_address`).
+   Test `test_entry_sharing_its_name_with_a_pursued_function`: stops with that
+   message when the seed is the bare name, passes now.
+   `tests/test_python_row_scalar_ports.py`: 4 passed, 89.56 s.
+
+`fab_chips.printer_wifi_frame` (`return request`, int64 port) lowered from its
+own three lines, built and matched Python on 7 values including the int64
+extremes.
+
+Not green:
+- `freight_lift_control.step` now stops at 66 s: "region value 3 (input 'UP' in
+  function 'step') has no settled dtype". `UP` is bound by the module line
+  `IDLE, UP, DOWN, STOP, RAIL_LOCK = range(5)`. Three-line repro: the same
+  line with `range(3)` stops the same way; written `= 0, 1, 2` it builds and
+  matches Python. Not repaired.
+- `_nodus_dt_policy.steer` did not finish in two minutes: three stack samples
+  40 s apart were in three different phases (source ingestion, entry digest,
+  deployment strategy), so it is the size of the pursued dt system
+  (`step_with_dt_control_used`), not one spinning loop. Stopped, not run longer.
+- The whole 990-line `fab_chips.py` text as the submitted source ran past 100 s
+  (60 functions ingested for a three-line entry). Not diagnosed.
+- A timed `faulthandler.dump_traceback_later` dump crashes the compiling
+  process with an access violation (seen twice). A watchdog thread that prints
+  `sys._current_frames()` does not.
