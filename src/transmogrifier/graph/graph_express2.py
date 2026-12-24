@@ -3170,6 +3170,33 @@ def _resolved_ast_literal(node, bindings):
             return constructor(argument)
         except (TypeError, ValueError):
             return _UNRESOLVED_LITERAL
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"float", "int", "bool"}
+        and not node.keywords
+        and len(node.args) == 1
+        and bindings.get(
+            node.func.id, getattr(builtins, node.func.id),
+        ) is getattr(builtins, node.func.id)
+    ):
+        # ``MAGIC, VERSION = float(0x4B505450), 1.0`` (engine_toy
+        # ``fab_kpath``, read by ``unpack`` under the fabricator's Nodus
+        # Python rows).  Unresolved, ``MAGIC`` was a public Input of
+        # ``unpack`` with no class ("region value 0 (input 'MAGIC' in
+        # function 'unpack') has no settled dtype") while ``VERSION`` was the
+        # constant 1.0.  Rule: a builtin scalar constructor applied to one
+        # already-resolved int/float/bool literal is that literal converted;
+        # a string or any other operand is left to the ordinary source path.
+        argument = _resolved_ast_literal(node.args[0], bindings)
+        if argument is _UNRESOLVED_LITERAL or type(argument) not in {
+            int, float, bool,
+        }:
+            return _UNRESOLVED_LITERAL
+        try:
+            return getattr(builtins, node.func.id)(argument)
+        except (ArithmeticError, TypeError, ValueError):
+            return _UNRESOLVED_LITERAL
     if isinstance(node, ast.BinOp):
         # ``SERIAL_BITS = (1 << 57) - 1`` (``id_space``) is a literal
         # constant too.  Unresolved, the name became a public Input of every
@@ -3270,6 +3297,26 @@ def _import_ast_bindings(tree, bindings, package=None):
     # assignments as globals lets a class field default (for example
     # ``symbols = None``) shadow a method parameter with the same spelling.
     module_body = tree.body if isinstance(tree, ast.Module) else ()
+    # ``freight_lift_control`` (a Nodus Python row) numbers its commands with
+    # ``IDLE, UP, DOWN, STOP, RAIL_LOCK = range(5)``.  Assignment
+    # normalization spells that ``t = range(5)`` and ``UP = t[1]``; neither
+    # was literal structure here, so ``UP`` stayed a public Input of ``step``
+    # with no class and no dtype ("region value 3 (input 'UP' in function
+    # 'step') has no settled dtype"), while ``= 0, 1, 2, 3, 4`` bound the
+    # same five ints.  Rule: the builtin ``range`` over literal ints is
+    # immutable literal structure, and its element at a literal position is a
+    # literal.  The range itself is held only for those positions and is not
+    # published as a binding; nothing is executed but ``range`` itself.
+    range_is_builtin = (
+        resolved.get("range", builtins.range) is builtins.range
+        and not any(
+            isinstance(statement, (
+                ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+            )) and statement.name == "range"
+            for statement in module_body
+        )
+    )
+    literal_ranges: dict[str, range] = {}
     for statement in module_body:
         if isinstance(statement, ast.Assign):
             value_node = statement.value
@@ -3279,7 +3326,50 @@ def _import_ast_bindings(tree, bindings, package=None):
             continue
         if value_node is None:
             continue
+        assigned_names = tuple(
+            target.id
+            for target in (
+                statement.targets if isinstance(statement, ast.Assign)
+                else (statement.target,)
+            )
+            if isinstance(target, ast.Name)
+        )
         value = _resolved_ast_literal(value_node, resolved)
+        if (
+            value is _UNRESOLVED_LITERAL
+            and isinstance(value_node, ast.Subscript)
+            and isinstance(value_node.value, ast.Name)
+            and value_node.value.id in literal_ranges
+        ):
+            position = _resolved_ast_literal(value_node.slice, resolved)
+            if type(position) is int:
+                try:
+                    value = literal_ranges[value_node.value.id][position]
+                except IndexError:
+                    value = _UNRESOLVED_LITERAL
+        for name in assigned_names:
+            literal_ranges.pop(name, None)
+        if (
+            value is _UNRESOLVED_LITERAL
+            and range_is_builtin
+            and isinstance(value_node, ast.Call)
+            and isinstance(value_node.func, ast.Name)
+            and value_node.func.id == "range"
+            and not value_node.keywords
+            and 1 <= len(value_node.args) <= 3
+        ):
+            bounds = tuple(
+                _resolved_ast_literal(argument, resolved)
+                for argument in value_node.args
+            )
+            if all(type(bound) is int for bound in bounds):
+                try:
+                    literal_range = range(*bounds)
+                except ValueError:
+                    literal_range = None
+                if literal_range is not None:
+                    for name in assigned_names:
+                        literal_ranges[name] = literal_range
         if value is _UNRESOLVED_LITERAL:
             continue
         if isinstance(statement, ast.Assign):

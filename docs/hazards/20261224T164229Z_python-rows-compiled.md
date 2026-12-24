@@ -85,3 +85,61 @@ Not green:
 - A timed `faulthandler.dump_traceback_later` dump crashes the compiling
   process with an access violation (seen twice). A watchdog thread that prints
   `sys._current_frames()` does not.
+
+Third commit (module constants through builtins; a map of where the engine_toy
+pieces the rows call stop):
+
+6. `graph_express2._import_ast_bindings` / `_resolved_ast_literal`: a module
+   line `IDLE, UP, DOWN, STOP, RAIL_LOCK = range(5)` (freight_lift_control) and
+   `MAGIC, VERSION = float(0x4B505450), 1.0` (engine_toy `fab_kpath`) left
+   their names as public Inputs with no class ("region value 3 (input 'UP' in
+   function 'step') has no settled dtype"). The builtin `range` over literal
+   ints is now literal structure whose element at a literal position is a
+   literal; `float`/`int`/`bool` over one resolved scalar literal is that
+   literal converted. Test `test_module_constants_spelled_through_builtins`.
+
+Stops observed after that, each one run, none repaired:
+
+- `freight_lift_control.step` (73 s): "value 67 (GetAttr in function 'step')
+  was consumed as a host scalar but class resolution returned
+  missing_source_value_class": `pack.oil_l`, where
+  `pack = freight_lift_cabinet().hpu`. The call result has no class row.
+- Reduced: a factory returning `Machine(identity=..., hpu=Pack(...))` refuses
+  with "record constructor requires a complete physical schema, but only an
+  exact projection view is available: record='Machine'". `Machine` declares
+  `parts: list`; `_authored_annotation_field_receipt` answers None for bare
+  `list`, bare `dict`, a quoted annotation and `list[Record]`, and one such
+  field refuses the whole dataclass constructor. engine_toy `machines.Machine`
+  has seven such fields.
+- Reduced: a dataclass whose method stores into `self`, then a field read
+  (`s = pack.step(dt, 2.); pack.oil_l`): "local record field read after a call
+  that may store into it has no reloaded value ... (record_stored_by_call)".
+  This is the refusal `tests/test_class_construction_refusals.py` pins for a
+  dataclass ("The dataclass constructor currently has no class-navigation
+  slot"); a class with an authored `__init__` reloads. Every engine_toy object
+  the rows reach (`HydraulicPowerUnit`, `LinearActuator`, `Machine`) is a
+  dataclass with storing methods: bench 4, actuators 7, machines 9, pcb 13.
+  A dataclass constructed and only read/written field by field in one
+  function compiles and matches Python (repro `H_direct_object_fields`).
+- `fab_kpath.fraction`: lowers and emits complete LLVM from the whole module.
+- `fab_kpath.unpack` (27 s): "List 61 lacks one exact element producer":
+  `deltas = [body[k * s:(k + 1) * s] for k in range(a)]`, a comprehension of
+  array slices with a run-time count.
+- `fab_chips.home_cycle` behind a one-function wrapper (28 s): "returned
+  sequence views disagree about dynamic capacity: caller ... sequence=12,
+  callee ... sequence=64" (the returned `base` list).
+- `fab_chips._lanes` behind the wrapper, bytes port (12 s): final concordance,
+  5 findings on the `isinstance(x, (bytes, bytearray))` union parameter
+  ("accounting.native_type_tag_value_id ... names no value of this function").
+- `office_printer.print_packet` behind the wrapper, `pcb` admitted (13.5 s):
+  final concordance, "the source returns 1 value(s), but a Ret in block entry
+  returns none": the bytes from `pcb.pack` (`b"".join(struct.pack(...))`).
+- `_nodus_slime_stage.stage` as written, four bytes ports (14 s): "bytes
+  snapshot before its authored return requires independent storage"
+  (`_immutable_bytes_result_source`); the numpy calls before it were ingested.
+- The whole 990-line `fab_chips.py` as the submitted text does not finish in
+  two minutes: three samples were in the source-evidence digest (45 s) and
+  twice in `_planned_scalar_dtypes` under callsite folding (75 s, 105 s),
+  every function of the module being reduced. A one-function wrapper that
+  imports the callable, with `fab_chips` admitted by name and path, lowers
+  `printer_wifi_frame` in 9 s (only what the entry reaches is pursued).

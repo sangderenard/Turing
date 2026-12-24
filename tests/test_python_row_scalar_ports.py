@@ -61,7 +61,23 @@ def root(flag, seen, x):
     return (x, seen)
 '''
 
+# Module constants spelled through a builtin: ``freight_lift_control`` numbers
+# its commands with ``range(5)``, engine_toy ``fab_kpath`` writes its tape
+# magic as ``float(0x4B505450)``.  Neither was literal structure to the module
+# binding pass, so the names were public Inputs of the function reading them,
+# with no class ("region value 0 (input 'UP' in function 'root') has no
+# settled dtype").
+MODULE_CONSTANTS_THROUGH_BUILTINS = '''
+IDLE, UP, DOWN = range(3)
+MAGIC, VERSION = float(0x4B505450), 1.0
+def root(command, x):
+    if command == UP:
+        x += MAGIC
+    return (x * VERSION, int(command) + DOWN)
+'''
+
 GRIDS = {
+    "command": (0., 1., 2.),
     "a": (-1., .5, .9, .95, 1.5, 1.9, 1.94, 1.96, 2.05, 2.11, 3.),
     "mode": (0., 1., 2.),
     "flag": (0, 1, 7, 200),
@@ -132,6 +148,13 @@ def test_port_rebound_to_module_constants_in_a_helper(tmp_path):
     assert _assert_parity(
         MODE_FROM_CONSTANTS, {"a": "float64", "mode": "float64"}, tmp_path,
     ) == 33
+
+
+def test_module_constants_spelled_through_builtins(tmp_path):
+    assert _assert_parity(
+        MODULE_CONSTANTS_THROUGH_BUILTINS,
+        {"command": "float64", "x": "float64"}, tmp_path,
+    ) == 6
 
 
 @pytest.mark.parametrize("width", ["int64", "uint8"])
