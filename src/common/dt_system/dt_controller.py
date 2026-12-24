@@ -593,6 +593,7 @@ def run_superstep(state,
                   rollback: bool = False,
                   distribution=None,
                   schedule_lattice_steps: int = 0,
+                  on_accepted=None,
                   max_iters: int = 100_000):
     if rollback_threshold_multiplier < 1.0:
         raise ValueError("rollback_threshold_multiplier must be >= 1.0")
@@ -728,6 +729,8 @@ def run_superstep(state,
             # clock, so report the same incomplete-window condition as a
             # collapsed proposal instead of spending the iteration allowance.
             break
+        if on_accepted is not None:
+            on_accepted(state, float(total.item()))
         if substep == "pinned":
             # Held at the requested constant; the controller's proposal and its
             # CFL ceiling are both irrelevant here by construction.
@@ -804,7 +807,7 @@ def run_superstep_plan(state,
                        targets: Targets,
                        ctrl: STController,
                        advance,
-                       distribution=None) -> SuperstepResult:
+                       distribution=None, *, on_accepted=None) -> SuperstepResult:
     attempt_log: list[dict] = []
     total, dt_next, metrics = run_superstep(
         state,
@@ -822,6 +825,7 @@ def run_superstep_plan(state,
         rollback=plan.rollback,
         distribution=distribution,
         schedule_lattice_steps=plan.schedule_lattice_steps,
+        on_accepted=on_accepted,
     )
     total_val = float(total.item() if isinstance(total, AbstractTensor) else total)
     dt_next_val = float(dt_next.item() if isinstance(dt_next, AbstractTensor) else dt_next)

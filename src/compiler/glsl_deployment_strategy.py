@@ -7676,6 +7676,19 @@ def _build_shell_hierarchy_plan(
                         int(node_id), {},
                     )["mode"] = mode_literal
                     continue
+                if (
+                    operation == "einsum"
+                    and str(role) == "arg:0"
+                    and (node_data.get("attributes") or {}).get(
+                        "static_python_reference"
+                    ) in {"np.einsum", "numpy.einsum"}
+                    and isinstance(_constant_value(parent_data), str)
+                    and planned_descriptor(int(node_id)) is not None
+                ):
+                    numerical_contract_keyword_metadata.setdefault(
+                        int(node_id), {},
+                    )["equation"] = _constant_value(parent_data)
+                    continue
                 identity_row = attributes.get("source_python_identity_row")
                 if identity_row is not None:
                     from .concordance_declarations import (
@@ -13304,6 +13317,15 @@ def _dispatch_metadata_rule(graph: Any, node_id: int) -> Any:
         # compile (tests/test_llvm_training_runtime, 2026-11-22, case
         # 9f272724).
         contract_value = _constant_value(parent_data)
+        if (
+            str(data.get("op") or node_type) == "einsum"
+            and str(role) == "arg:0"
+            and isinstance(contract_value, str)
+            and (data.get("attributes") or {}).get("static_python_reference")
+                in {"np.einsum", "numpy.einsum"}
+            and _tensor_descriptor(graph, int(node_id)) is not None
+        ):
+            continue
         if isinstance(contract_value, str) and contract_value in (
             _OPERATOR_CONTRACT_STRING_KEYWORDS.get(
                 (str(data.get("op") or node_type), str(role)), frozenset()
@@ -29968,6 +29990,30 @@ def _tensor_descriptor_rule(
         or attributes.get("static_python_reference")
         or ""
     )
+    if scalar_cast_identity in {"np.cross", "numpy.cross", "np.einsum", "numpy.einsum"}:
+        from .hierarchical_plan import static_numpy_cross_shape, static_trailing_einsum_shape
+
+        roles = {str(role): int(parent) for parent, role in data.get("parents", ())}
+        is_cross = scalar_cast_identity.endswith(".cross")
+        expected = {"arg:0", "arg:1"} if is_cross else {"arg:0", "arg:1", "arg:2"}
+        if set(roles) == expected:
+            first, second = ("arg:0", "arg:1") if is_cross else ("arg:1", "arg:2")
+            sides = tuple(_tensor_descriptor(graph, roles[role], seen)
+                          for role in (first, second))
+            if all(side is not None
+                   and side.get("dtype") == "float64"
+                   and descriptor_states_a_shape(side)
+                   and side.get("metadata_state") != "dynamic"
+                   for side in sides):
+                shapes = [tuple(side.get("shape", ())) for side in sides]
+                if is_cross:
+                    result_shape = static_numpy_cross_shape(*shapes)
+                else:
+                    equation = graph.G.nodes[roles["arg:0"]].get("constant")
+                    result_shape = static_trailing_einsum_shape(equation, *shapes)
+                if result_shape is not None:
+                    return {"shape": result_shape, "dtype": "float64",
+                            "rank": len(result_shape)}
     scalar_cast_dtype = {
         "builtins.bool": "bool", "bool": "bool",
         "builtins.float": "float64", "float": "float64",
@@ -35660,6 +35706,30 @@ def _fold_callsite_structural_values(
                     ):
                         source_rank = max(int(base_fact.rank or 0), len(leaves))
                         result_rank = max(0, source_rank - len(leaves))
+                # Program: flux_spring_step's ``position[edge_source]`` and
+                # ``position[self_rows]`` (position (n, 3), edge_source (e,),
+                # self_rows (n, k), int64 spans).  Wrong record: the bare-name
+                # selector was read as one scalar axis, so both gathers were
+                # posted rank 1 (they are (e, 3) and (n, k, 3)), and the
+                # runtime Indexed lowering found a result rank that disagreed
+                # with its source.  Rule: a single selector whose own fact is
+                # an integer span of rank r is an integer-array index on the
+                # leading axis: it consumes one axis and contributes its r
+                # axes, so the result rank is r + source_rank - 1.
+                if (
+                    not isinstance(expression.slice, ast.Tuple)
+                    and len(index_parents) == 1
+                ):
+                    selector_fact = known.get(index_parents[0], unresolved)
+                    if (
+                        isinstance(selector_fact, _ProgramABIValueFact)
+                        and selector_fact.storage == "span"
+                        and str(selector_fact.dtype) in {"int32", "int64"}
+                        and isinstance(selector_fact.rank, int)
+                        and selector_fact.rank >= 1
+                    ):
+                        source_rank = max(int(base_fact.rank or 0), 1)
+                        result_rank = int(selector_fact.rank) + source_rank - 1
                 if base is not None and int(base) in graph.G:
                     base_data = graph.G.nodes[int(base)]
                     base_attributes = dict(base_data.get("attributes") or {})

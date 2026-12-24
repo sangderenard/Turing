@@ -496,6 +496,14 @@ def emit_ssa_scalar_to_glsl_compute(
     This is a direct SSA lowering: no SPIR-V to GLSL decompilation occurs.
     Unsupported instructions refuse emission rather than changing the law.
     """
+    from .runtime_indexed_shader import indexed_glsl_source, runtime_indexed_plan
+    returned = tuple(arg for block in function.blocks.values() for instruction in block.instrs
+                     if instruction.op == "Ret" for arg in instruction.args)
+    indexed = runtime_indexed_plan(function, returned)
+    if indexed is not None:
+        if feed_reads or control_fields or local_size < 1:
+            raise ValueError("runtime indexed GLSL requires its recorded port and control layout")
+        return indexed_glsl_source(function, returned[0], indexed, local_size)
     if set(function.blocks) != {"entry"} or local_size < 1:
         raise ValueError("direct scalar GLSL requires one straight-line entry block")
     feed_reads = dict(feed_reads or {})

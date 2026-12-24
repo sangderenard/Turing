@@ -15,6 +15,22 @@ from src.common.dt_system.dt_scaler import Metrics
 from src.common.dt_system.state_table import StateTable
 
 
+def test_seeded_independent_groups_keep_causal_children_in_order():
+    plan = SuperstepPlan(round_max=0.1, dt_init=0.1)
+    ctrl = ControllerNode(STController(), Targets(1., 1., 1.), 1.)
+    leaves = [AdvanceNode(lambda state, dt: None, StateNode(None), label=str(i))
+              for i in range(5)]
+    causal = RoundNode(plan, ctrl, leaves[:2], schedule="sequential", label="causal")
+    root = RoundNode(plan, ctrl, [causal, *leaves[2:]], schedule="parallel", random_order_seed=1)
+    order = root.children_in_order()
+    assert [child.label for child in order] != [child.label for child in root.children]
+    assert order == root.children_in_order()
+    assert causal.children_in_order() == leaves[:2]
+    causal.random_order_seed = 2
+    with pytest.raises(ValueError, match="independent"):
+        causal.children_in_order()
+
+
 class Ctr:
     def __init__(self):
         self.calls = []

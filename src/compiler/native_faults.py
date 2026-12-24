@@ -108,6 +108,10 @@ BROADCAST_INCOMPATIBLE_SHAPE = 100
 #: A tensor integer selector lies outside -axis_extent <= index < axis_extent.
 TENSOR_INDEX_OUT_OF_RANGE = 101
 
+#: Scatter updates must have the destination's shape with the selected axis
+#: replaced by the length of the selector span.
+SCATTER_INCOMPATIBLE_SHAPE = 102
+
 
 class NativeIndexError(RuntimeError, IndexError):
     """``IndexError`` raised from a native validation code."""
@@ -247,4 +251,6 @@ def validation_fault(code: int, runtime_message: str) -> RuntimeError:
         return NativeValueError(f"invalid reshape shape ({runtime_message})")
     if int(code) == BROADCAST_INCOMPATIBLE_SHAPE:
         return NativeValueError(f"incompatible broadcast shapes ({runtime_message})")
+    if int(code) == SCATTER_INCOMPATIBLE_SHAPE:
+        return NativeValueError(f"incompatible scatter update shape ({runtime_message})")
     return RuntimeError(runtime_message)

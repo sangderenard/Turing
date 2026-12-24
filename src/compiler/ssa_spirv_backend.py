@@ -1762,6 +1762,7 @@ class SPIRVDeployableShader:
     #: Reduction mode: the whole-span reduction one invocation computes by
     #: looping over ``element_count`` elements (``None`` otherwise).
     reduction: str | None = None
+    indexed_plan: Any = None
     product_kind = DEPLOYABLE_SHADER
 
     @property
@@ -1824,6 +1825,11 @@ def emit_deployable_compute_shader(
             f"invocation; {function.name} names none",
         ))
         return refused()
+    from .runtime_indexed_shader import runtime_indexed_plan
+    indexing = runtime_indexed_plan(function, outputs)
+    if indexing is not None:
+        return _emit_runtime_indexed_shader(function, outputs[0], indexing,
+                                            local=local, name=name, module=module)
     # Reduction mode: one whole-span reduction of a runtime-sized span runs
     # in ONE invocation, which loops over the host's element count.
     reduction, reason = _runtime_reduction(function, outputs)
@@ -2156,6 +2162,162 @@ def emit_deployable_compute_shader(
         capabilities=tuple(sorted(builder.capabilities)),
         component_abi=component_abi, api=api,
     )
+
+
+def _emit_runtime_indexed_shader(function, output, plan, *, local, name, module):
+    """One output element per invocation, with ordered duplicate accumulation."""
+    shortfalls = _precision_shortfalls(module if module is not None else function, (function.name,)).get(function.name, ())
+    if shortfalls:
+        return SPIRVDeployableShader(name, "", function.name, local, (), tuple(shortfalls))
+    builder = _ModuleBuilder(linkage=False)
+    uint, boolean, void = builder.uint_type(), builder.scalar_type("bool"), builder.void_type()
+    signed = builder.scalar_type("int64")
+    unsigned64 = "%indexed_uint64"
+    builder.type_lines.append(f"{unsigned64} = OpTypeInt 64 0")
+    zero, one = builder.uint_constant(0), builder.uint_constant(1)
+    signed_zero = builder.constant("int64", 0)
+    decorations = ["OpDecorate %gid BuiltIn GlobalInvocationId"]
+    builder.type_lines.append(f"%v3uint = OpTypeVector {uint} 3")
+    builder.type_lines.append(f"%gid = OpVariable {builder.pointer_type('Input', '%v3uint')} Input")
+    block_types = {}
+    bindings = []
+    variables = []
+    for index, value in enumerate((*function.args, output)):
+        role = "output" if index == len(function.args) else "feed"
+        dtype = value.dtype
+        spelling, stride = _STORAGE_ELEMENT[dtype]
+        element = builder.scalar_type(dtype)
+        if element not in block_types:
+            array, block = builder.fresh("rtarr"), builder.fresh("blk")
+            builder.type_lines.extend((f"{array} = OpTypeRuntimeArray {element}", f"{block} = OpTypeStruct {array}"))
+            decorations.extend((f"OpDecorate {array} ArrayStride {stride}", f"OpDecorate {block} Block", f"OpMemberDecorate {block} 0 Offset 0"))
+            block_types[element] = block
+        block = block_types[element]
+        variable = f"%buffer_{index}"
+        ptr = builder.pointer_type("StorageBuffer", element)
+        builder.type_lines.append(f"{variable} = OpVariable {builder.pointer_type('StorageBuffer', block)} StorageBuffer")
+        decorations.extend((f"OpDecorate {variable} DescriptorSet 0", f"OpDecorate {variable} Binding {index}"))
+        if role == "feed":
+            decorations.append(f"OpDecorate {variable} NonWritable")
+        variables.append((variable, ptr, element))
+        bindings.append(SPIRVStorageBinding(index, f"feed_{value.id}" if role == "feed" else "output_0",
+            role, spelling, stride, "read" if role == "feed" else "read_write", int(value.id),
+            runtime_rank=_declared_rank(value), broadcast=not _runtime_sized(value)))
+    control_binding = len(bindings)
+    control_type = builder.fresh("ctl")
+    control_count = sum(len(derivation) for _name, derivation in plan.controls(len(bindings)))
+    control_pointer = builder.pointer_type("StorageBuffer", uint)
+    builder.type_lines.append(f"{control_type} = OpTypeStruct " + " ".join([uint] * control_count))
+    decorations.extend((f"OpDecorate {control_type} Block", "OpDecorate %control DescriptorSet 0",
+                        f"OpDecorate %control Binding {control_binding}"))
+    decorations.extend(f"OpMemberDecorate {control_type} {index} Offset {index * 4}" for index in range(control_count))
+    builder.type_lines.append(f"%control = OpVariable {builder.pointer_type('StorageBuffer', control_type)} StorageBuffer")
+    bindings.append(SPIRVStorageBinding(control_binding, "control", "control", "u32", 4, "read_write"))
+    main_type = builder.function_type(void, ())
+    body = [f"%main = OpFunction {void} None {main_type}", "%entry = OpLabel",
+            "%global = OpLoad %v3uint %gid", f"%index = OpCompositeExtract {uint} %global 0"]
+    for index, field in enumerate(("element_count", "source_extent", "inner_extent", "selector_count", "output_count", "status")):
+        body.append(f"%{field}_ptr = OpAccessChain {control_pointer} %control {builder.uint_constant(index)}")
+        if field != "status":
+            body.append(f"%{field} = OpLoad {uint} %{field}_ptr")
+
+    def load(slot, offset, label):
+        variable, ptr, element = variables[slot]
+        body.extend((f"%{label}_ptr = OpAccessChain {ptr} {variable} {zero} {offset}",
+                     f"%{label} = OpLoad {element} %{label}_ptr"))
+        return f"%{label}"
+
+    def store_output(value):
+        variable, ptr, _element = variables[-1]
+        body.extend((f"%out_ptr = OpAccessChain {ptr} {variable} {zero} %index",
+                     f"OpStore %out_ptr {value}"))
+
+    def fault(label):
+        body.append(f"%{label} = OpAtomicOr {uint} %status_ptr {one} {zero} {one}")
+
+    if plan.axis_slot is not None:
+        axis = load(plan.axis_slot, zero, "actual_axis")
+        rank = builder.constant("int64", plan.source_rank)
+        expected = builder.constant("int64", plan.axis)
+        body.extend((f"%axis_negative = OpSLessThan {boolean} {axis} {signed_zero}",
+                     f"%axis_wrapped = OpIAdd {signed} {axis} {rank}",
+                     f"%axis = OpSelect {signed} %axis_negative %axis_wrapped {axis}",
+                     f"%axis_valid = OpIEqual {boolean} %axis {expected}",
+                     "OpSelectionMerge %axis_merge None", "OpBranchConditional %axis_valid %axis_good %axis_bad",
+                     "%axis_bad = OpLabel"))
+        fault("axis_fault")
+        body.extend(("OpReturn", "%axis_good = OpLabel", "OpBranch %axis_merge", "%axis_merge = OpLabel"))
+    body.extend((f"%active = OpULessThan {boolean} %index %element_count", "OpSelectionMerge %main_merge None",
+                 "OpBranchConditional %active %work %main_merge", "%work = OpLabel",
+                 f"%source_extent_unsigned = OpUConvert {unsigned64} %source_extent",
+                 f"%source_extent64 = OpBitcast {signed} %source_extent_unsigned"))
+    if plan.operation == "gather":
+        body.extend((f"%empty_width = OpIEqual {boolean} %inner_extent {zero}",
+                     f"%width = OpSelect {uint} %empty_width {one} %inner_extent",
+                     f"%selector = OpUDiv {uint} %index %width"))
+        idx = load(plan.selector_slot, "%selector", "selected_index")
+        body.extend((f"%negative = OpSLessThan {boolean} {idx} {signed_zero}",
+                     f"%wrapped = OpIAdd {signed} {idx} %source_extent64",
+                     f"%selected = OpSelect {signed} %negative %wrapped {idx}",
+                     f"%below = OpSLessThan {boolean} %selected {signed_zero}",
+                     f"%above = OpSGreaterThanEqual {boolean} %selected %source_extent64",
+                     f"%invalid = OpLogicalOr {boolean} %below %above",
+                     "OpSelectionMerge %gather_merge None", "OpBranchConditional %invalid %gather_bad %gather_good",
+                     "%gather_bad = OpLabel"))
+        fault("index_fault")
+        body.extend(("OpBranch %gather_merge", "%gather_good = OpLabel",
+                     f"%has_output = OpULessThan {boolean} %index %output_count", "OpSelectionMerge %output_merge None",
+                     "OpBranchConditional %has_output %write %output_merge", "%write = OpLabel",
+                     f"%selected_unsigned = OpBitcast {unsigned64} %selected",
+                     f"%row = OpUConvert {uint} %selected_unsigned", f"%column = OpUMod {uint} %index %width",
+                     f"%row_base = OpIMul {uint} %row %width", f"%source_index = OpIAdd {uint} %row_base %column"))
+        store_output(load(plan.source_slot, "%source_index", "gather_value"))
+        body.extend(("OpBranch %output_merge", "%output_merge = OpLabel", "OpBranch %gather_merge", "%gather_merge = OpLabel"))
+    else:
+        element = variables[plan.source_slot][2]
+        body.extend((f"%row_linear = OpUDiv {uint} %index %inner_extent", f"%row = OpUMod {uint} %row_linear %source_extent",
+                     f"%row_unsigned = OpUConvert {unsigned64} %row", f"%row64 = OpBitcast {signed} %row_unsigned",
+                     f"%batch = OpUDiv {uint} %row_linear %source_extent",
+                     f"%column = OpUMod {uint} %index %inner_extent"))
+        initial = load(plan.source_slot, "%index", "initial")
+        body.extend(("OpBranch %loop_head", "%loop_head = OpLabel", f"%k = OpPhi {uint} {zero} %work %next %loop_continue",
+                     f"%accumulator = OpPhi {element} {initial} %work %new_accumulator %loop_continue",
+                     f"%loop_active = OpULessThan {boolean} %k %selector_count", "OpLoopMerge %loop_merge %loop_continue None",
+                     "OpBranchConditional %loop_active %loop_body %loop_merge", "%loop_body = OpLabel"))
+        selected = load(plan.selector_slot, "%k", "scatter_index")
+        body.extend((f"%matches = OpIEqual {boolean} {selected} %row64", "OpSelectionMerge %item_merge None",
+                     "OpBranchConditional %matches %match %skip", "%match = OpLabel",
+                     f"%batch_base = OpIMul {uint} %batch %selector_count", f"%item = OpIAdd {uint} %batch_base %k",
+                     f"%item_base = OpIMul {uint} %item %inner_extent", f"%update_index = OpIAdd {uint} %item_base %column"))
+        updated = load(plan.updates_slot, "%update_index", "update")
+        body.extend((f"%sum = OpFAdd {element} %accumulator {updated}", "OpBranch %item_merge", "%skip = OpLabel",
+                     "OpBranch %item_merge", "%item_merge = OpLabel",
+                     f"%new_accumulator = OpPhi {element} %sum %match %accumulator %skip", "OpBranch %loop_continue",
+                     "%loop_continue = OpLabel", f"%next = OpIAdd {uint} %k {one}", "OpBranch %loop_head", "%loop_merge = OpLabel"))
+        store_output("%accumulator")
+        decorations.append("OpDecorate %sum NoContraction")
+    body.extend(("OpBranch %main_merge", "%main_merge = OpLabel", "OpReturn", "OpFunctionEnd"))
+    lines = [f"OpCapability {capability}" for capability in sorted(builder.capabilities)]
+    lines.extend(("OpMemoryModel Logical GLSL450", 'OpEntryPoint GLCompute %main "main" %gid',
+                  f"OpExecutionMode %main LocalSize {local[0]} {local[1]} {local[2]}",
+                  *decorations, *builder.decorations, *builder.type_lines, *body))
+    from .compiled_program_api import CompiledProgramAPI, EntryPoint
+    from .shader_component_abi import component_abi_from_layout
+    from .shader_stages import COMPUTE, BufferBinding, ShaderIOLayout
+
+    def port(item):
+        return BufferBinding(item.name, item.role, item.dtype, item.binding, item.value_id)
+    layout = ShaderIOLayout(COMPUTE.name, feeds=tuple(port(item) for item in bindings if item.role == "feed"),
+                            outputs=tuple(port(item) for item in bindings if item.role == "output"))
+    component = component_abi_from_layout(name, "spirv", layout, decorations={
+        "execution_model": "GLCompute", "workgroup_size": local,
+        "sentinel_policy": "validate-before-dispatch/publish-after-dispatch",
+    })
+    api = CompiledProgramAPI(module=name, language="spirv", entry="main",
+        entry_points=(EntryPoint("main", "main", "numerical"),), metadata={"stage": COMPUTE.name,
+            "io_layout": layout.to_mapping(), "component_abi": component.to_mapping()})
+    return SPIRVDeployableShader(name, "\n".join(lines) + "\n", function.name, local, tuple(bindings),
+        capabilities=tuple(sorted(builder.capabilities)), component_abi=component, api=api, indexed_plan=plan)
 
 
 def _emit_runtime_reduction_shader(

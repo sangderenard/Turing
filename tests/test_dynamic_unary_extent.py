@@ -169,3 +169,99 @@ def test_dynamic_float64_unary_uses_exact_native_geometry(tmp_path):
         data = np.asarray(values, dtype=np.float64)
         actual = artifact.prepare_execution({parameter: data}).run().buffers[output]
         np.testing.assert_array_equal(actual, (-data).sum())
+
+
+def test_runtime_flux_activation_inherits_checked_geometry(tmp_path):
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    parameters = ("target", "source", "edge_pulse", "edge_weight")
+    contract = ExtractionContract("extraction_contracts/program_extraction.yaml").with_program_abi({
+        "values": [{"function": "root", "parameter": name, "storage": "span",
+                    "dtype": "float64", "rank": 1,
+                    "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+                   for name in parameters],
+        "records": {}, "bindings": [],
+    })
+    module, _, exports = lower_ast_source_to_ssa(
+        "def root(target: AbstractTensor, source: AbstractTensor, edge_pulse: AbstractTensor, edge_weight: AbstractTensor):\n"
+        "    edge_raw = target - source + 0.35 * edge_pulse\n"
+        "    edge_activation = (edge_raw.tanh() * 0.55 + edge_raw * 0.45) * edge_weight\n"
+        "    return edge_activation.sum().item()\n",
+        "root", name="runtime_flux_activation", extraction_contract=contract,
+        python_bindings={"AbstractTensor": AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        progress=lambda _: None, progress_bars=False,
+    )
+    assert not CorrelationTable.build(module).findings(module)
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, artifact.shortfalls
+    native = compile_artifact(artifact, directory=tmp_path / "runtime_flux_activation")
+    root = module.functions[exports[0]]
+    names = dict(root.metadata["parameter_names"])
+    output, = [value.id for block in root.blocks.values() for instruction in block.instrs
+               if instruction.op == "Ret" for value in instruction.args]
+    for case in (([1., 2.], [4., 1.], [0.], [1., 2.]),
+                 ([3.], [2., 1., 7.], [.1, .5, .7], [1.]),
+                 ([], [], [], [])):
+        target, source, pulse, weight = map(np.asarray, case)
+        raw = target - source + .35 * pulse
+        expected = ((np.tanh(raw) * .55 + raw * .45) * weight).sum()
+        actual = prepare_artifact_execution(native, dict(zip(
+            (names[name] for name in parameters), (target, source, pulse, weight),
+        ))).run().buffers[output]
+        np.testing.assert_allclose(actual, expected)
+
+
+def test_flux_adaptive_step_keeps_scalar_clamp_layout(tmp_path):
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    spans = ("position", "velocity", "force")
+    scalars = ("dt", "damping", "target", "minimum", "maximum")
+    contract = ExtractionContract("extraction_contracts/program_extraction.yaml").with_program_abi({
+        "values": [
+            *({"function": "root", "parameter": name, "storage": "span",
+               "dtype": "float64", "rank": 2,
+               "python_type": "src.common.tensors.abstraction.AbstractTensor"} for name in spans),
+            *({"function": "root", "parameter": name, "storage": "scalar",
+               "dtype": "float64", "rank": 0, "python_type": "builtins.float"} for name in scalars),
+        ],
+        "records": {}, "bindings": [],
+    })
+    module, _, exports = lower_ast_source_to_ssa(
+        "def root(position: AbstractTensor, velocity: AbstractTensor, force: AbstractTensor, "
+        "dt: float, damping: float, target: float, minimum: float, maximum: float):\n"
+        "    speed = (velocity * velocity).sum(dim=1).sqrt()\n"
+        "    largest = speed.max().clamp_min(1.0e-6)\n"
+        "    step = dt * (target / largest).clamp(minimum, maximum)\n"
+        "    new_velocity = (velocity + force * step) * (-damping * step).exp()\n"
+        "    new_position = position + new_velocity * step\n"
+        "    return new_position.sum().item()\n",
+        "root", name="flux_adaptive_step", extraction_contract=contract,
+        python_bindings={"AbstractTensor": AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        progress=lambda _: None, progress_bars=False,
+    )
+    assert not CorrelationTable.build(module).findings(module)
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, artifact.shortfalls
+    native = compile_artifact(artifact, directory=tmp_path / "flux_adaptive_step")
+    root = module.functions[exports[0]]
+    names = dict(root.metadata["parameter_names"])
+    output, = [value.id for block in root.blocks.values() for instruction in block.instrs
+               if instruction.op == "Ret" for value in instruction.args]
+    for size in (2, 4):
+        position = np.arange(size * 3, dtype=np.float64).reshape(size, 3) * .2
+        velocity = np.cos(position)
+        force = np.sin(position)
+        dt, damping, target, minimum, maximum = .04, .2, 1., .5, 2.
+        step = dt * np.clip(target / max(np.linalg.norm(velocity, axis=1).max(), 1.e-6), minimum, maximum)
+        expected = (position + (velocity + force * step) * np.exp(-damping * step) * step).sum()
+        actual = prepare_artifact_execution(native, dict(zip(
+            (names[name] for name in (*spans, *scalars)),
+            (position, velocity, force, dt, damping, target, minimum, maximum),
+        ))).run().buffers[output]
+        np.testing.assert_allclose(actual, expected)

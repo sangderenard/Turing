@@ -25,6 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -94,7 +95,7 @@ def kill_tree(process):
 
 
 def render_config(account, provider, model, base_url, secret_file, base, mcp_python, mcp_api, tools,
-                  discord=False):
+                  discord=False, hal_mcp_url=None):
     if provider == "custom" and not base_url:
         raise SystemExit("--base-url is required for --provider custom")
     lines = [f"# {GENERATED}",
@@ -112,6 +113,14 @@ def render_config(account, provider, model, base_url, secret_file, base, mcp_pyt
     lines += ["mcp_servers:", "  speaktome:", f"    command: {mcp_python}", "    args:", f"      - {mcp_api}", "    env:",
               f"      SPEAKTOME_USER: {account}", f"      SPEAKTOME_SECRET_FILE: {secret_file}", f"      SPEAKTOME_BASE: {base}",
               "    tools:", f"      include: [{', '.join(tools)}]"]
+    if hal_mcp_url:
+        endpoint=urllib.parse.urlsplit(hal_mcp_url)
+        if (endpoint.scheme!="http" or endpoint.hostname!="127.0.0.1" or not endpoint.port or
+                endpoint.path!="/mcp/hal" or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment):
+            raise SystemExit("HAL MCP requires the same local house gateway's /mcp/hal endpoint")
+        lines += ["  marble_studio_hal:", f"    url: {hal_mcp_url}", "    headers:",
+                  '      Authorization: "Bearer ${NODUS_REMOTE_TOKEN}"', "    tools:",
+                  "      include: [hal_navigation_order, hal_navigation_reply]"]
     if discord:
         # The gateway uses the same restricted toolsets and SpeakToMe MCP as headless turns.
         lines += ["discord:", "  require_mention: true", "  thread_require_mention: true",
@@ -133,7 +142,7 @@ def prepare(args):
     mcp_python = args.mcp_python or _venv_python(DEFAULT_SPEAKTOME)
     mcp_api = args.mcp_api or DEFAULT_SPEAKTOME / "speaktome_mcp" / "api.py"
     config = render_config(args.account, args.provider, args.model, args.base_url, secret, args.speaktome_base,
-                           mcp_python, mcp_api, tools, bool(args.discord_token_file))
+                           mcp_python, mcp_api, tools, bool(args.discord_token_file), getattr(args,"hal_mcp_url",None))
     hermes_soul.write_atomic(home / "config.yaml", config)
     hermes_soul.write_atomic(home / ".env", render_env(args.account, secret, args.speaktome_base, root))
     (home / "plugins").mkdir(parents=True, exist_ok=True)
@@ -155,9 +164,23 @@ def prepare(args):
     return 0
 
 
-def run_turn(home, prompt, timeout_seconds, exe, resume=None):
-    """One headless Hermes turn in `home` (cwd = home). Returns the exit code, TIMEOUT_EXIT after the tree was killed."""
+def hermes_environment(home, hal_mcp_token_file=None):
     environment = dict(os.environ, HERMES_HOME=str(home), PYTHONUTF8="1")
+    environment.pop("NODUS_HAL_MCP_TOKEN_FILE", None)
+    if hal_mcp_token_file:
+        try:
+            token = Path(hal_mcp_token_file).read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError):
+            raise SystemExit("Cannot read HAL MCP token file") from None
+        if not token or any(not 33 <= ord(char) <= 126 for char in token):
+            raise SystemExit("HAL MCP token file must contain one printable token")
+        environment["NODUS_REMOTE_TOKEN"] = token
+    return environment
+
+
+def run_turn(home, prompt, timeout_seconds, exe, resume=None, *, hal_mcp_token_file=None):
+    """One headless Hermes turn in `home` (cwd = home). Returns the exit code, TIMEOUT_EXIT after the tree was killed."""
+    environment = hermes_environment(home, hal_mcp_token_file)
     # Hermes loads context files (AGENTS.md, .hermes.md, .cursorrules) from its working directory: start it in the
     # account's own home so no repository's guidance becomes the agent's (2026-11-20: turing's AGENTS.md leaked in).
     command = [str(exe), "chat", "-q", prompt] + (["--resume", str(resume)] if resume else [])
@@ -343,7 +366,7 @@ def cycle(args, pending_check=None, session_probe=None, sleep=time.sleep, clock=
                 wake_baseline = None
             log(f"wake cycle={int(state.get('cycles') or 0) + 1} session={session or 'new'}")
             work_code = run_turn(home, LATER_WAKE if session else FIRST_WAKE, args.work_seconds - args.wind_down_seconds,
-                                 exe, session)
+                                 exe, session, hal_mcp_token_file=getattr(args,"hal_mcp_token_file",None))
             found = probe(home, session, wake_wall - 2)
             if found is None and session:
                 log(f"session {session} not found in Hermes' state; the next wake starts a new one")
@@ -353,7 +376,8 @@ def cycle(args, pending_check=None, session_probe=None, sleep=time.sleep, clock=
             wind_code = None
             if session:
                 log(f"wind-down session={session} work_exit={work_code}")
-                wind_code = run_turn(home, WIND_DOWN, args.wind_down_seconds, exe, session)
+                wind_code = run_turn(home, WIND_DOWN, args.wind_down_seconds, exe, session,
+                                     hal_mcp_token_file=getattr(args,"hal_mcp_token_file",None))
                 found = probe(home, session, wake_wall - 2) or found
             else:
                 log(f"wind-down skipped: no session exists (work_exit={work_code})")
@@ -438,21 +462,29 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
             sleep(3)
         parser = build_parser()
         base = ["--account", args.account, "--hermes-root", str(args.hermes_root)]
+        # Only the graph-owned HAL service supplies this deployment endpoint.
+        # Hermes resolves the bearer header from the inherited environment;
+        # its generated configuration never contains the credential itself.
+        hal_mcp_url=os.environ.get("NODUS_HAL_MCP_URL") if getattr(args,"ready_on_stdout",False) else None
+        hal_mcp_token_file=os.environ.get("NODUS_HAL_MCP_TOKEN_FILE") if hal_mcp_url else None
         prepared = parser.parse_args(["prepare", *base, "--provider", "custom", "--model", args.alias,
                                       "--base-url", f"http://127.0.0.1:{args.port}/v1",
                                       "--speaktome-hermes", str(args.speaktome_hermes), "--secrets-dir", str(args.secrets_dir),
                                       "--speaktome-base", args.speaktome_base, "--tools-include", args.tools_include,
+                                      *(["--hal-mcp-url",hal_mcp_url] if hal_mcp_url else []),
                                       *(["--discord-token-file", str(args.discord_token_file)] if args.discord_token_file else []),
                                       *(["--mcp-python", str(args.mcp_python)] if args.mcp_python else [])])
         code = prepare(prepared)
         if code != 0:
             return code
+        if getattr(args, "ready_on_stdout", False):
+            print("HAL_MODEL_READY", flush=True)
         if args.discord_token_file:
             token = Path(args.discord_token_file).read_text(encoding="utf-8-sig").strip()
             if not token or any(char.isspace() for char in token):
                 raise SystemExit("Discord token file must contain one token")
-            environment = dict(os.environ, HERMES_HOME=str(Path(args.hermes_root) / args.account),
-                               DISCORD_BOT_TOKEN=token, PYTHONUTF8="1")
+            environment = hermes_environment(Path(args.hermes_root) / args.account, hal_mcp_token_file)
+            environment["DISCORD_BOT_TOKEN"] = token
             gateway = popen([str(_program(DEFAULT_PROGRAM)), "gateway", "run", "--external-supervisor"],
                             env=environment, cwd=str(Path(args.hermes_root) / args.account), **spawn_kwargs())
             del token, environment
@@ -473,6 +505,7 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
             sleep(seconds)
 
         cycle_args = parser.parse_args(["cycle", *base, "--cycles", str(args.cycles)])
+        cycle_args.hal_mcp_token_file=hal_mcp_token_file
         return cycle(cycle_args, **({"sleep": supervised_sleep} if gateway is not None else {}))
     finally:
         if gateway is not None:
@@ -501,6 +534,7 @@ def build_parser():
     p.add_argument("--accounts-db", type=Path, default=DEFAULT_ACCOUNTS_DB)
     p.add_argument("--mcp-python", type=Path, help="python for the SpeakToMe MCP server (default: live speaktome .venv)")
     p.add_argument("--mcp-api", type=Path, help="speaktome_mcp/api.py (default: live speaktome tree)")
+    p.add_argument("--hal-mcp-url", help="Local native house HAL MCP URL (HAL service only)")
     p.add_argument("--soul-from-rest", action="store_true",
                    help="build SOUL.md from the account's own orientation over REST (automatic when accounts.db is unreadable)")
     p.add_argument("--discord-token-file", type=Path, help="enable Discord in generated Hermes config; token remains in its file")
@@ -531,6 +565,7 @@ def build_parser():
     v.add_argument("--device", default="CUDA0")
     v.add_argument("--context", type=int, default=65536)
     v.add_argument("--health-seconds", type=float, default=600)
+    v.add_argument("--ready-on-stdout", action="store_true", help="publish readiness to the owning HAL process row")
     v.add_argument("--state-dir", type=Path, required=True, help="where the llama-server logs go")
     v.add_argument("--speaktome-hermes", type=Path, default=DEFAULT_SPEAKTOME / "speaktome_hermes")
     v.add_argument("--secrets-dir", type=Path, default=DEFAULT_SECRETS)

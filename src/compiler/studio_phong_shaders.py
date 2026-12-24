@@ -73,3 +73,29 @@ def studio_sources(root: Path | None = None) -> tuple[str, str]:
     """The Marble Studio program as desktop GLSL 4.30."""
     vertex, fragment = webgl_sources(root)
     return desktop(vertex), desktop(fragment)
+
+
+#: The live shaders (base, cartoon with its ink pass, the lamp block fill and
+#: the screens): written fresh beside ``base_material`` in spectral-analyzer.
+#: They are not variants of Studio Phong and take no defines. (file, stage)
+LIVE_SHADERS = (
+    ("live_base.vert.glsl", "vertex"), ("live_base.frag.glsl", "fragment"),
+    ("live_cel.frag.glsl", "fragment"), ("live_cel_ink.frag.glsl", "fragment"),
+    ("live_fullscreen.vert.glsl", "vertex"), ("live_lamps.frag.glsl", "fragment"),
+    ("live_screen.vert.glsl", "vertex"), ("live_screen_copy.frag.glsl", "fragment"),
+    ("live_screen_linear.frag.glsl", "fragment"), ("live_screen_layers.frag.glsl", "fragment"),
+)
+
+
+def live_sources(root: Path | None = None) -> dict[str, tuple[str, str]]:
+    """The live shaders as desktop GLSL 4.30: ``{file name: (text, stage)}``.
+
+    The desktop text is the authored source as it is; the browser's comes from
+    the same source through the GLSL project translation, at the caller.
+    Empty when the spectral-analyzer tree does not hold all of them (a tree
+    from before they were written): a package then carries Studio Phong alone.
+    """
+    shaders = (root or spectral_root()) / "csrc" / "shaders"
+    if not all((shaders / name).is_file() for name, _ in LIVE_SHADERS):
+        return {}
+    return {name: ((shaders / name).read_text(encoding="utf-8"), stage) for name, stage in LIVE_SHADERS}

@@ -17,6 +17,38 @@ from ..transmogrifier.dtype_layout import python_float_result_dtype
 from ..transmogrifier.ssa import Instr, SSAValue
 
 
+def static_numpy_cross_shape(left, right):
+    """Default-axis NumPy three-vector cross geometry, for settled shapes."""
+    if not left or not right or left[-1] != 3 or right[-1] != 3:
+        return None
+    from numpy import broadcast_shapes
+    return (*broadcast_shapes(left[:-1], right[:-1]), 3)
+
+
+def static_trailing_einsum_shape(equation, left, right):
+    """A two-input explicit trailing contraction, with no diagonal axes."""
+    if not isinstance(equation, str):
+        return None
+    import re
+    match = re.fullmatch(r"([a-zA-Z]+),([a-zA-Z]+)->([a-zA-Z]*)", equation)
+    if match is None:
+        return None
+    left_labels, right_labels, output_labels = match.groups()
+    if (
+        len(left_labels) != len(left) or len(right_labels) != len(right)
+        or len(set(left_labels)) != len(left_labels)
+        or len(set(right_labels)) != len(right_labels)
+    ):
+        return None
+    long_labels, short_labels = sorted(
+        (left_labels, right_labels), key=len, reverse=True,
+    )
+    if not long_labels.endswith(short_labels) or output_labels != long_labels[:-1]:
+        return None
+    from numpy import broadcast_shapes
+    return tuple(broadcast_shapes(left, right))[:-1]
+
+
 @dataclass(frozen=True)
 class PlanLine:
     opcode: str
@@ -461,6 +493,46 @@ def plan_region_to_ssa_instrs(
             }
         )
 
+    def numpy_cross_shape(item: PlanLine) -> tuple[int, ...] | None:
+        """The default trailing-axis three-vector source contract."""
+        attributes = dict(item.attributes)
+        operands = semantic_input_ids(item)
+        if (
+            str(item.opcode).casefold() != "cross"
+            or attributes.get("static_python_reference") not in {"np.cross", "numpy.cross"}
+            or len(operands) != 2
+            or item.input_roles != ("arg:0", "arg:1")
+        ):
+            return None
+        shapes = [shape_of.get(operand, ()) for operand in operands]
+        if any(
+            not shape or shape[-1] != 3
+            or rank_of.get(operand, len(shape)) != len(shape)
+            or dtype_of.get(operand) != "float64"
+            for operand, shape in zip(operands, shapes, strict=True)
+        ):
+            return None
+        return static_numpy_cross_shape(*shapes)
+
+    def numpy_einsum_shape(item: PlanLine) -> tuple[int, ...] | None:
+        attributes = dict(item.attributes)
+        operands = semantic_input_ids(item)
+        if (
+            str(item.opcode).casefold() != "einsum"
+            or attributes.get("static_python_reference") not in {"np.einsum", "numpy.einsum"}
+            or len(operands) != 2
+            or item.input_roles != ("arg:1", "arg:2")
+        ):
+            return None
+        shapes = [shape_of.get(operand, ()) for operand in operands]
+        if any(
+            not shape or rank_of.get(operand, len(shape)) != len(shape)
+            or dtype_of.get(operand) != "float64"
+            for operand, shape in zip(operands, shapes, strict=True)
+        ):
+            return None
+        return static_trailing_einsum_shape(attributes.get("equation"), *shapes)
+
     def source_result_class(value_id: int) -> str | None:
         """Read the source class through this value's exact identity edges."""
 
@@ -767,6 +839,18 @@ def plan_region_to_ssa_instrs(
                         for value_id in semantic_input_ids(item)
                     )
                 )
+            elif opcode == "cross":
+                cross_shape = numpy_cross_shape(item)
+                if cross_shape is not None:
+                    shape_of[output_id] = cross_shape
+                    rank_of[output_id] = len(cross_shape)
+                    inferred = "float64"
+            elif opcode == "einsum":
+                einsum_shape = numpy_einsum_shape(item)
+                if einsum_shape is not None:
+                    shape_of[output_id] = einsum_shape
+                    rank_of[output_id] = len(einsum_shape)
+                    inferred = "float64"
             elif opcode in dtype_preserving_ops:
                 inferred = (
                     authored_scalar_result_dtype(output_id)
@@ -881,7 +965,7 @@ def plan_region_to_ssa_instrs(
         return made
 
     values: dict[int, SSAValue] = {}
-    def fresh_like(result: SSAValue) -> SSAValue:
+    def fresh_like(result: SSAValue, *, shape=None) -> SSAValue:
         from .concordance_declarations import CANONICAL_VALUE
 
         source = (
@@ -905,16 +989,17 @@ def plan_region_to_ssa_instrs(
                 book.latest_ref(SSA_VALUE, (function_scope, int(result.id)))
                 or _function_root_cell(book, function_scope)
             )
+        component_shape = tuple(result.shape if shape is None else shape)
         value_id = _mint_ssa_id(
             book, function_scope, FRESH_LIKE, (source,),
-            dtype=result.dtype, shape=tuple(result.shape),
+            dtype=result.dtype, shape=component_shape,
             stage=PLANNER_HIERARCHY,
         )
         made = SSAValue(
             value_id,
             dtype=result.dtype,
-            shape=tuple(result.shape),
-            accounting=dict(result.accounting or {}),
+            shape=component_shape,
+            accounting=dict(result.accounting or {}) if shape is None else {},
         )
         values[value_id] = made
         return made
@@ -1128,6 +1213,69 @@ def plan_region_to_ssa_instrs(
 
         opcode = str(item.opcode)
         attributes = dict(item.attributes)
+        if opcode.casefold() == "einsum" and numpy_einsum_shape(item) is not None:
+            from numpy import broadcast_shapes
+
+            left, right = (value(value_id) for value_id in semantic_inputs)
+            product = fresh_like(
+                result, shape=broadcast_shapes(left.shape, right.shape),
+            )
+            instructions.append(Instr(
+                "Mul", [left, right], product,
+                arg_roles=["left", "right"],
+                attributes={"source_operator": "einsum"},
+            ))
+            fork_operand_read(item, 0, product, "left", left)
+            fork_operand_read(item, 1, product, "right", right)
+            instructions.append(Instr(
+                "sum", [product], result,
+                attributes={"tensor_candidate": "sum", "dim": -1,
+                            "source_operator": "einsum"},
+            ))
+            continue
+        if opcode.casefold() == "cross" and numpy_cross_shape(item) is not None:
+            from ..common.tensors.linalg import CROSS_COMPONENT_PAIRS
+
+            operands = [value(value_id) for value_id in semantic_inputs]
+            components = []
+            for position, operand in enumerate(operands):
+                selected = []
+                for component_index in range(3):
+                    component = fresh_like(result, shape=operand.shape[:-1])
+                    axes = tuple(
+                        (tuple(range(extent)), False)
+                        for extent in operand.shape[:-1]
+                    ) + (((component_index,), True),)
+                    instructions.append(Instr(
+                        "Indexed", [operand], component, arg_roles=["base"],
+                        attributes={
+                            "basic_index_axes": axes,
+                            "basic_index_source_shape": tuple(operand.shape),
+                            "tensor_candidate": "basic_index",
+                            "source_operator": "cross",
+                        },
+                    ))
+                    fork_operand_read(item, position, component, "base", operand)
+                    selected.append(component)
+                components.append(selected)
+            left, right = components
+            products = []
+            for i, j in CROSS_COMPONENT_PAIRS:
+                positive = fresh_like(result, shape=result.shape[:-1])
+                negative = fresh_like(result, shape=result.shape[:-1])
+                component = fresh_like(result, shape=result.shape[:-1])
+                instructions.extend((
+                    Instr("Mul", [left[i], right[j]], positive),
+                    Instr("Mul", [left[j], right[i]], negative),
+                    Instr("Sub", [positive, negative], component),
+                ))
+                products.append(component)
+            instructions.append(Instr(
+                "stack", products, result,
+                attributes={"tensor_candidate": "stack", "dim": -1,
+                            "source_operator": "cross"},
+            ))
+            continue
         if opcode.casefold() in scalar_cast_dtypes:
             attributes.setdefault("source_operator", opcode)
             attributes.setdefault(

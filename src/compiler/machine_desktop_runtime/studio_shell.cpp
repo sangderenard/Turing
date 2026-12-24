@@ -10,9 +10,12 @@
 //   shell.gpu           IN   the adapter the shell opened, once (NodusShellGpu)
 //   shell.display       OUT  8-byte handles of U8 [h, w, 4] RGBA tensors: the newest is presented, every one pulled
 //                            is destroyed (a handle the shell pulled is the shell's)
+//   shell.pointer       OUT  optional centered pointer color for the captured system pointer
 //   shell.audio         OUT  8-byte handles of F32 [frames, 2] tensors (left, right interleaved), 48000 Hz: each is played
 //                            in order and destroyed. The sound card's queue is kept to a few blocks: a block that would
 //                            lengthen it past that is dropped, as the old shell kept the bench only a few frames ahead.
+//   shell.link          OUT  whether the house a device peer shows is connected: while it is not, the last picture stays
+//                            up, dimmed, with a note, and no input is offered; the peer's streams reconnect by themselves
 //   shell.timing        IN   declared by no house today: skipped, as the contract says of a port nobody declared
 //   the exec rows       the system calls the host declares (NODUS_EXEC_ROWS): the HDR still save, whose program the
 //                       Nodus build makes (nodus_still_save). The row starts the program; the shell only declares it.
@@ -27,6 +30,7 @@
 #include "nodus_shell_contract.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "house/hdr_board.h"
+#include "stb_easy_font.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
@@ -177,6 +181,51 @@ void present(const Screen& screen, int window_width, int window_height) {
     glDisable(GL_TEXTURE_2D);
 }
 
+// Present the graph's pointer color as a small dot. No targeting or interaction state is determined here.
+void present_pointer(const NodusShellPointer& pointer) {
+    if (!pointer.rgba[3]) return;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_POINT_SMOOTH);
+    glPointSize(5.f);
+    glColor4ubv(pointer.rgba);
+    glBegin(GL_POINTS);
+    glVertex2f(0.f, 0.f);
+    glEnd();
+    glDisable(GL_POINT_SMOOTH);
+    glDisable(GL_BLEND);
+}
+
+// The last picture dimmed, with a line saying why it stands still.
+void present_waiting(const char* text, int window_width, int window_height) {
+    if (!window_width || !window_height) return;
+    static float quads[4096 * 4];
+    unsigned char white[4] = {235, 240, 245, 255};
+    std::string line = text;
+    const int count = stb_easy_font_print(0.f, 0.f, line.data(), white, quads, sizeof(quads));
+    const float scale = std::max(1.f, float(window_height) / 240.f);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0., window_width, window_height, 0., -1., 1.);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(0.f, 0.f, 0.f, 0.55f);
+    glRectf(0.f, 0.f, float(window_width), float(window_height));
+    glDisable(GL_BLEND);
+    glTranslatef((float(window_width) - scale * float(stb_easy_font_width(line.data()))) * .5f, float(window_height) * .5f - scale * 4.f, 0.f);
+    glScalef(scale, scale, 1.f);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glVertexPointer(3, GL_FLOAT, 16, quads);
+    glColorPointer(4, GL_UNSIGNED_BYTE, 16, reinterpret_cast<const unsigned char*>(quads) + 12);
+    glDrawArrays(GL_QUADS, 0, count * 4);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glLoadIdentity();
+}
+
 double axis_of(SDL_Gamepad* pad, SDL_GamepadAxis axis) {
     return std::clamp(double(SDL_GetGamepadAxis(pad, axis)) / 32767.0, -1.0, 1.0);
 }
@@ -253,6 +302,14 @@ int main(int argc, char** argv) {
     // ---- the house ---------------------------------------------------------------------------------------------
     NodusHeadlessGraph* house = nodus_headless_create();
     if (!house) return fail("cannot create a graph");
+    // Optional system diagnostics belong to the runtime. The shell supplies the file and launch
+    // identity before loading, and reports whether it left normally; it never reads live graph tables.
+    bool graph_report = false;
+    if (const char* path = std::getenv("HOUSE_RUN_GRAPH"); path && *path) {
+        graph_report = nodus_headless_graph_report_begin(house, path, std::getenv("HOUSE_RUN_ID"),
+                                                       std::getenv("HOUSE_RUN_LABEL")) != 0;
+        if (!graph_report) std::fprintf(stderr, "studio_shell: cannot start graph report for %s\n", path);
+    }
     if (!nodus_headless_load_file(house, canvas_file.string().c_str())) {
         nodus_headless_destroy(house);
         return fail("cannot load " + canvas_file.string());
@@ -261,8 +318,9 @@ int main(int argc, char** argv) {
     // The contract's ports wherever the tree declares them. Found before the clock starts: finding a port hands out
     // the nested canvases, which is done at a quiescent boundary.
     Port input{nodus_shell_input}, display_info{nodus_shell_display_info}, display{nodus_shell_display},
-        clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing}, audio{nodus_shell_audio};
-    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio})
+        clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing}, audio{nodus_shell_audio},
+        pointer{nodus_shell_pointer},wheel{nodus_shell_wheel},input_v2{nodus_shell_input_v2},link{nodus_shell_link};
+    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio, &pointer,&wheel,&input_v2,&link})
         p->canvas = nodus::shell::find_port(house, p->name);
 
     // ---- the window ----------------------------------------------------------------------------------------------
@@ -302,17 +360,27 @@ int main(int argc, char** argv) {
     }
 
     Screen screen;
+    NodusShellPointer pointer_color{};
     Pads pads;
-    double mouse_dx = 0.0, mouse_dy = 0.0;
+    double mouse_dx = 0.0, mouse_dy = 0.0, wheel_y=0.0;
+    std::uint64_t mouse_presses[5]{};
     bool captured = false, quit = false;
+    std::int32_t connected = link.canvas ? 0 : 1;   // a house in this program is always there
+    bool was_connected = false;                     // it has been, so it is expected back
+    const auto title = [&] { SDL_SetWindowTitle(window, connected ? "Studio" : was_connected ? "Studio - the house is restarting" : "Studio - waiting for the house"); };
+    if (!connected) title();
     const auto start = std::chrono::steady_clock::now();
     while (!quit) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
             else if (e.type == SDL_EVENT_MOUSE_MOTION && captured) { mouse_dx += e.motion.xrel; mouse_dy += e.motion.yrel; }
+            else if (e.type == SDL_EVENT_MOUSE_WHEEL && captured)
+                wheel_y+=(e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED?-1.:1.)*e.wheel.y;
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !captured) {
                 captured = SDL_SetWindowRelativeMouseMode(window, true);   // a click takes the pointer ...
+            } else if (captured && e.type==SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button>=1 && e.button.button<=5) {
+                ++mouse_presses[e.button.button-1];
             } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && captured) {
                 SDL_SetWindowRelativeMouseMode(window, false);             // ... Escape gives it back
                 captured = false;
@@ -321,10 +389,26 @@ int main(int argc, char** argv) {
                 captured = false;
             } else if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) pads.refresh();
         }
+        if (link.canvas) {
+            std::int32_t now = 0;
+            std::size_t written = 0;
+            while (nodus_headless_canvas_port_consume(link.canvas, link.name, &now, sizeof(now), &written)) {
+                if (written != sizeof(now) || now == connected) continue;
+                connected = now;
+                was_connected = was_connected || connected;
+                title();
+            }
+            if (!connected) {   // what the hands do meanwhile is for nobody: it must not arrive all at once later
+                mouse_dx = mouse_dy = wheel_y = 0.;
+                std::fill(std::begin(mouse_presses), std::end(mouse_presses), 0);
+            }
+        }
+        if(wheel.canvas && wheel_y!=0. && nodus_headless_canvas_port_publish(wheel.canvas,wheel.name,&wheel_y,sizeof(wheel_y)))
+            wheel_y=0.;
         if (!pads.open[0] && !pads.open[1]) pads.refresh();
 
         // shell.input: what the devices are now; motion counts go with the record the port accepts.
-        if (input.canvas) {
+        if (connected && (input.canvas || input_v2.canvas)) {
             NodusShellInput record{};
             int key_count = 0;
             const bool* held = SDL_GetKeyboardState(&key_count);
@@ -349,7 +433,16 @@ int main(int argc, char** argv) {
                     if (SDL_GetGamepadButton(pad, SDL_GamepadButton(b))) buttons |= std::uint64_t(1) << b;
                 out.buttons = double(buttons);
             }
-            if (nodus_headless_canvas_port_publish(input.canvas, input.name, &record, sizeof(record))) mouse_dx = mouse_dy = 0.0;
+            bool accepted=false;
+            if(input_v2.canvas) {
+                NodusShellInputV2 sample{record,{}};
+                std::copy(std::begin(mouse_presses),std::end(mouse_presses),sample.mouse_presses);
+                accepted=nodus_headless_canvas_port_publish(input_v2.canvas,input_v2.name,&sample,sizeof(sample))!=0;
+            } else accepted=nodus_headless_canvas_port_publish(input.canvas,input.name,&record,sizeof(record))!=0;
+            if(accepted) {
+                mouse_dx=mouse_dy=0.;
+                std::fill(std::begin(mouse_presses),std::end(mouse_presses),0);
+            }
         }
 
         // shell.display_info
@@ -384,6 +477,14 @@ int main(int argc, char** argv) {
         // shell.display: the newest frame, or the last one again
         take_frames(display, screen);
         present(screen, width, height);
+        if (pointer.canvas) {
+            NodusShellPointer latest{};
+            std::size_t written{};
+            while (nodus_headless_canvas_port_consume(pointer.canvas, pointer.name, &latest, sizeof(latest), &written))
+                if (written==sizeof(latest)) pointer_color=latest;
+            if (captured && screen.texture && connected) present_pointer(pointer_color);
+        }
+        if (!connected) present_waiting(was_connected ? "The house is restarting" : "Waiting for the house", width, height);
         SDL_GL_SwapWindow(window);
     }
 
@@ -400,6 +501,7 @@ int main(int argc, char** argv) {
     SDL_GL_DestroyContext(gl);
     SDL_DestroyWindow(window);
     SDL_Quit();
+    if (graph_report) nodus_headless_graph_report_finish(house, code == 0 ? 1 : 0);
     nodus_headless_destroy(house);
     return code;
 }

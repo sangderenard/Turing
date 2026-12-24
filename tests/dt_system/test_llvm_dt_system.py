@@ -105,3 +105,38 @@ def test_llvm_piece_steps_under_the_dt_system(tmp_path):
     for _total, dt_next, _metrics in results[1:]:
         assert float(dt_next) <= 0.01 + 1e-12, dt_next
     np.testing.assert_allclose(columns["x"], x0 + 0.15 * velocity, rtol=0, atol=1e-12)
+
+
+def test_native_piece_columns_across_managed_exposures(tmp_path):
+    from llvm_dt_system import instantiate_state
+    from src.common.dt_system.time_runtime import ManagedTimeRuntime, TimeWindowRequest
+    from src.common.dt_system.dt_controller import Targets
+
+    x, v, dt = sp.symbols("x v dt")
+    law = compile_sympy_equations([
+        sp.Eq(sp.Symbol("x_next"), x + dt * v, evaluate=False),
+        sp.Eq(sp.Symbol("dt_limit"), sp.Float(0.01) + 0 * x, evaluate=False),
+    ], name="exposure_drift")
+    piece = piece_from_law(law, "exposure_drift", 2, directory=tmp_path)
+    targets = Targets(1., 1., 1.)
+    state = instantiate_state([piece], {"x": np.zeros(2), "v": np.zeros(2)}, targets=targets)
+    owned_x = state.x
+
+    def prepare(value, actor, start, end, committed):
+        value.v[...] = 0.
+        value.v[actor] = actor + 1.
+        for exposure in committed:
+            times = np.array([key[0] for key in exposure.samples.available_t_vectors()])
+            samples = [exposure.samples.select((time,)) for time in times]
+            # This fixture's law is constant-velocity motion.
+            value.x[exposure.actor] = np.interp(start, times, samples)
+
+    runtime = ManagedTimeRuntime(state, state.program["advance_pieces"], dx=1., targets=targets)
+    runtime.begin_exposures(.03, (0, 1), capture=lambda s, a: float(s.x[a]), prepare=prepare)
+    runtime.advance(TimeWindowRequest(1, 0, 0., .03, .01))
+    runtime.accept_exposure()
+    runtime.advance(TimeWindowRequest(2, 0, 0., .03, .01))
+    tracks = runtime.accept_exposure()
+    assert state.x is owned_x
+    np.testing.assert_allclose(state.x, [.03, .06], rtol=0, atol=1e-12)
+    assert len(tracks[0].samples.available_t_vectors()) >= 4

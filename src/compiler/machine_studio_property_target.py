@@ -302,6 +302,16 @@ vec2 inputUv(vec2 uv) { return (uv*uSize-uInputTile.xy)/uInputTile.zw; }""")
         (out / f"studio-camera-dof.{ext}.glsl").write_text(shader_source, encoding="utf-8")
 
 
+def _portal_path(link):
+    """The two walkable ends and the distance between them, in connection order."""
+    if link["kind"] not in ("stair", "lift"):
+        return ()
+    path = link["path_m"]
+    start, end = link.get("approaches_m", (path[0], path[-1]))
+    points = [start, *path, end]
+    return (*start, *end, sum(math.dist(a, b) for a, b in zip(points, points[1:])))
+
+
 def _package_map_machine(data, out: Path, origin: Path | None, product: Path | None, add, quoted) -> None:
     from src.compiler.machine_product import load_machine_origin
     from src.compiler.machine_studio_map_product import compile_map_product, write_map_origin
@@ -395,7 +405,7 @@ def _package_map_machine(data, out: Path, origin: Path | None, product: Path | N
     for edge in model["tracks"]:
         link = connections[edge["relationship"]]
         waypoint = link["path_m"][-1] if link["kind"] == "stair" else link["threshold_m"]
-        add("map_edge", quoted(edge["relationship"]), quoted(edge["source"]), quoted(edge["target"]), *waypoint)
+        add("map_edge", quoted(edge["relationship"]), quoted(edge["source"]), quoted(edge["target"]), *waypoint, *_portal_path(link))
 
 
 def write_faceplate_cache(data, target):
@@ -533,6 +543,13 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             # The TV's picture reaches the Phong raster row as frames on its own port (the house builder's video wiring).
         if map_video:
             add("map_video_console_buffer", quoted(buffers[2]["board"]), quoted(plugs[map_video["jacket"]]))
+        if vcr := matrix.get("vcr_video"):
+            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
+            if (vcr["format"] != "DVI-D"
+                    or not vcr["from"].startswith(phong.rsplit("/", 1)[0]+"/")
+                    or not vcr["to"].startswith(vcr["board"].rsplit("/", 1)[0]+"/")):
+                raise ValueError("Lab VCR DVI must connect Phong to the placed recorder")
+            add("map_video_lab_vcr", quoted(vcr["board"]), quoted(plugs[vcr["jacket"]]))
         if slime_video:
             slime = rack["slime"]
             core, geometry = (slime[key] for key in ("slime-core", "slime-geometry"))
@@ -546,13 +563,6 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
                     or not local_video["from"].startswith(geometry.rsplit("/", 1)[0]+"/")
                     or not local_video["to"].startswith(mixer_owner)):
                 raise ValueError("Slime Geometry must feed the placed DT rack mixer")
-            phong, = (name for name, card in rack["boards"].items() if card["name"] == "phong-renderer")
-            if vcr := matrix.get("vcr_video"):
-                if (vcr["format"] != "DVI-D" or vcr["pixels"] != slime_video["pixels"]
-                        or not vcr["from"].startswith(phong.rsplit("/", 1)[0]+"/")
-                        or not vcr["to"].startswith(vcr["board"].rsplit("/", 1)[0]+"/")):
-                    raise ValueError("Lab VCR DVI must connect Phong to the placed recorder")
-                add("map_video_lab_vcr", quoted(vcr["board"]), quoted(plugs[vcr["jacket"]]))
             add("map_video_slime_buffer", quoted(matrix["buffers"]["slime"]["board"]),
                 quoted(plugs[slime_video["jacket"]]))
             links = {(link["from"].split("/")[0],link["to"].split("/")[0]):link for link in slime["links"]}
@@ -916,6 +926,196 @@ def _package_house_electrical(electric, native, out, add, quoted):
             add("house_power_rack_outlet", outlet["index"], quoted(outlet["owner"]), outlet["admittance"])
 
 
+def _package_sodium_luminaires(data, out, add, quoted):
+    lamps = data.get("sodium_luminaires", ())
+    if not lamps:
+        return
+    import sys
+    engine = Path(os.environ.get("ENGINE_TOY_ROOT", Path(__file__).resolve().parents[3]/"engine_toy"))
+    sys.path.insert(0, str(engine))
+    from light_thermal import _compile
+    from sodium_lamp_law import stage_laws
+
+    directory = out/"sodium-luminaire"
+    for stage, equations in stage_laws().items():
+        product = _compile(equations, "sodium_s55_"+stage, directory/stage)
+        add("map_sodium_law", quoted(stage), quoted(product.library_path.relative_to(out).as_posix()),
+            quoted(product.name), len(product.input_names), *map(quoted, product.input_names),
+            len(product.output_names), *map(quoted, product.output_names))
+    for lamp in lamps:
+        add("map_sodium_luminaire", quoted(lamp["group"]), quoted(lamp["profile"]), quoted(lamp["branch"]),
+            quoted(lamp["room"]), *lamp["sensor"])
+        for name, value in lamp["law"]["params"].items():
+            add("map_sodium_parameter", quoted(lamp["group"]), quoted(name), value)
+
+
+def _package_projectile_boards(data, out, products, add, quoted):
+    boards=data.get("projectile_boards", ())
+    if not boards:
+        return
+    import sys
+    engine=Path(os.environ.get("ENGINE_TOY_ROOT",Path(__file__).resolve().parents[3]/"engine_toy"))
+    sys.path.insert(0,str(engine))
+    from projectile_machine import write_controller,write_flight_profiles,write_projectile_clock
+    from projectiles import ProjectileField
+    from projectile_laws import compile_law
+    kinds={entry["kind"]:entry for entry in boards}
+    if len(boards)!=5 or set(kinds)!={"trigger","trajectory","impact","tumble","area"}:
+        raise ValueError("The projectile controller needs its five placed boards")
+    batch=kinds["trigger"]["batch"]
+    if not isinstance(batch,int) or batch<2 or any(b["batch"]!=batch for b in boards):
+        raise ValueError("The projectile boards must share a batch width")
+    directory=write_controller(out/"projectile",batch)
+    add("map_projectile_trigger_board",quoted(kinds["trigger"]["board"]),quoted("projectile/trigger.settings"))
+    terminal_profiles=write_flight_profiles(directory,data.get("material_physics",{}),
+                                            max_flight_s=ProjectileField.max_flight_s)
+    add("map_projectile_flight_settings",quoted("projectile/flight.settings"))
+    for name,key,profile in terminal_profiles:
+        add("map_projectile_material",quoted(name),quoted(key),profile.toughness_j_m3,
+            profile.yield_strength_pa,profile.hardness_pa,profile.density_kg_m3,profile.ductility,
+            profile.ricochet_angle_deg,int(profile.shell_wall_m is not None),profile.shell_wall_m or 0.)
+    for kind in ("trajectory","impact","tumble","area"):
+        declaration=kinds[kind]
+        chip,=(chip for board in declaration["circuit"]["boards"] for chip in board["chips"] if chip["kind"]=="sympy")
+        law=chip["name"]
+        add("map_projectile_law_board",quoted(declaration["board"]),quoted(kind),quoted(law),batch,
+            quoted(f"projectile/{law}.class.txt"),quoted("projectile/batch.settings"))
+        expected_inputs={pin["name"] for pin in chip["pins"] if pin["direction"]=="in"}
+        expected_outputs={pin["name"] for pin in chip["pins"] if pin["direction"]=="out"}
+        for width in (1,batch):
+            target=directory/f"{kind}-b{width}"
+            target.mkdir(parents=True,exist_ok=True)
+            if products is None:
+                product=compile_law(law,target,batch=width)
+                manifest=Path(product["manifest"])
+            else:
+                folder=products/(f"{law}-b1" if width==1 else f"{kind}-b{width}")
+                manifest=folder/f"{law}.law-row.txt"
+            rows=manifest.read_text(encoding="utf-8").splitlines()
+            if not rows or rows[0]!="nodus.cpu-law-row.v1":
+                raise ValueError(f"Invalid projectile law manifest {manifest}")
+            fields={}; inputs=[]; outputs=[]; aliases=[]
+            for line in rows[1:]:
+                key,_,value=line.partition(" ")
+                if key in ("input","output"):
+                    index,feed,column,role=value.split()
+                    if int(index)!=len(inputs)+len(outputs) or index!=feed or role!="sample":
+                        raise ValueError(f"Invalid projectile law buffer {line}")
+                    (inputs if key=="input" else outputs).append(column)
+                elif key=="passthrough":
+                    aliases.append(tuple(value.split()))
+                elif key in ("law","dll","entry","batch"):
+                    fields[key]=value
+                else:
+                    raise ValueError(f"Unsupported projectile law declaration {line}")
+            if fields.get("law")!=law or int(fields["batch"])!=width or set(inputs)!=expected_inputs or \
+                set(outputs)|{name for name,_ in aliases}!=expected_outputs:
+                raise ValueError(f"Projectile law product does not match {law} board pins")
+            source=manifest.parent/Path(fields["dll"]).name
+            dll=target/source.name
+            if source.resolve()!=dll.resolve():
+                _package_static_file(source,dll)
+            add("map_projectile_kernel",quoted(law),width,quoted(dll.relative_to(out).as_posix()),
+                quoted(fields["entry"]),len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs),
+                len(aliases),*(f"{quoted(dst)} {quoted(src)}" for dst,src in aliases))
+
+    ray_product = Path(products) / "posed-ray" if products is not None else None
+    if ray_product is not None and ray_product.is_dir():
+        import ast
+        import inspect
+        from engine_rays import RayMesh, ray_triangle_columns
+
+        manifest = json.loads((ray_product/"nodus-row-tool-product.json").read_text(encoding="utf-8"))
+        receipt = ray_product/"nodus-row-tool-product.receipt"
+        if (manifest.get("schema") != "nodus-turing-row-tool-product-v1"
+                or not manifest.get("loadable") or manifest.get("backend") != "llvm"
+                or manifest.get("row_entry") != "ray_triangle_columns" or not receipt.is_file()):
+            raise ValueError("The posed projectile query requires a compiled native ray-row receipt")
+        authored = ast.parse((ray_product/"authored-source.py").read_text(encoding="utf-8"))
+        actual = next(node for node in authored.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "ray_triangle_columns")
+        expected = ast.parse(inspect.getsource(ray_triangle_columns)).body[0]
+        if ast.dump(actual) != ast.dump(expected):
+            raise ValueError("The posed projectile row does not retain the actual Engine Sim ray law")
+        columns = manifest["columns"]
+        width = columns[0]["shape"][0]
+        declarations = [
+            *[(name, "input", "f64", [width,3]) for name in ("v0","e1","e2")],
+            *[(name, "input", "f64", [3]) for name in ("origin","direction")],
+            ("t_min","input","f64",[]),
+            ("t","output","f64",[width]),("mask","output","bool",[width]),
+        ]
+        if (not isinstance(width,int) or width<1 or
+              [(column["name"],column["role"],column["dtype"],column["shape"])
+               for column in columns] != declarations):
+            raise ValueError("The posed projectile ray row has the wrong column ABI")
+        target = directory/"posed-ray"
+        shutil.copytree(ray_product,target,dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("compiler-work","*.pdb","*.lib"),
+                        copy_function=_package_static_file)
+        t_min = inspect.signature(RayMesh.hits).parameters["t_min"].default
+        add("map_projectile_ray_product",
+            quoted((target/receipt.name).relative_to(out).as_posix()),width,repr(float(t_min)))
+        write_projectile_clock(directory)
+        add("map_projectile_clock_settings",quoted("projectile/clock.settings"))
+
+        classification_product = Path(products)/"impact_classification_columns"
+        if classification_product.is_dir():
+            from ballistics import impact_classification_columns
+            name="impact_classification_columns"
+            manifest=json.loads((classification_product/"nodus-row-tool-product.json").read_text(encoding="utf-8"))
+            receipt=classification_product/"nodus-row-tool-product.receipt"
+            authored=ast.parse((classification_product/"authored-source.py").read_text(encoding="utf-8"))
+            expected=ast.parse(inspect.getsource(impact_classification_columns)).body[0]
+            actual=next(node for node in authored.body if isinstance(node,ast.FunctionDef) and node.name==name)
+            inputs=list(inspect.signature(impact_classification_columns).parameters)
+            outputs=[("mode","i64"),("perforated","bool"),("ricocheted","bool"),
+                     *[(column,"f64") for column in ("penetration_depth","energy_spent","fluid_energy_after",
+                       "speed_after","yaw_after","tumble_after","integrity_after")],("disrupted","bool")]
+            columns=[(column["name"],column["role"],column["dtype"],column["shape"]) for column in manifest["columns"]]
+            if (manifest.get("schema")!="nodus-turing-row-tool-product-v1" or not manifest.get("loadable")
+                    or manifest.get("backend")!="llvm" or manifest.get("row_entry")!=name or not receipt.is_file()
+                    or ast.dump(actual)!=ast.dump(expected)
+                    or columns!=[(column,"input","f64",[]) for column in inputs]
+                            +[(column,"output",dtype,[]) for column,dtype in outputs]):
+                raise ValueError("The native projectile classification product does not match the authored law")
+            target=directory/name
+            shutil.copytree(classification_product,target,dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("compiler-work","*.pdb","*.lib"),
+                            copy_function=_package_static_file)
+            add("map_projectile_classification_product",quoted((target/receipt.name).relative_to(out).as_posix()))
+
+        preparation_product=Path(products)/"prepare_impact_geometry_columns-v3"
+        if preparation_product.is_dir() and (preparation_product/"nodus-row-tool-product.receipt").is_file():
+            import ballistics
+            import engine_rays
+            name="prepare_impact_geometry_columns"
+            manifest=json.loads((preparation_product/"nodus-row-tool-product.json").read_text(encoding="utf-8"))
+            receipt=preparation_product/"nodus-row-tool-product.receipt"
+            authored=ast.parse((preparation_product/"authored-source.py").read_text(encoding="utf-8"))
+            functions=[getattr(ballistics,function) for function in ("resisting_thickness_columns","impact_path_lengths",
+                "impact_incidence","impact_direction_after","_dot","_unit","_reflect")]
+            functions.extend((engine_rays.impact_path_from_ray,engine_rays.prepare_impact_geometry_columns))
+            actual={node.name:node for node in authored.body if isinstance(node,ast.FunctionDef)}
+            expected={function.__name__:ast.parse(inspect.getsource(function)).body[0] for function in functions}
+            inputs=[("crossed_m","f64",[]),("segment_direction","f64",[3]),("projectile_velocity","f64",[3]),
+                ("normal","f64",[3]),("has_shell","bool",[]),("shell_wall_m","f64",[])]
+            outputs=[(column,"f64",[]) for column in ("resisting","fluid_path","incidence_cos","incidence_angle",
+                "direction_x","direction_y","direction_z","reflected_x","reflected_y","reflected_z")]
+            columns=[(column["name"],column["role"],column["dtype"],column["shape"]) for column in manifest["columns"]]
+            if (manifest.get("schema")!="nodus-turing-row-tool-product-v1" or not manifest.get("loadable")
+                    or manifest.get("backend")!="llvm" or manifest.get("row_entry")!=name
+                    or actual.keys()!=expected.keys() or any(ast.dump(actual[key])!=ast.dump(node) for key,node in expected.items())
+                    or columns!=[(column,"input",dtype,shape) for column,dtype,shape in inputs]
+                            +[(column,"output",dtype,shape) for column,dtype,shape in outputs]):
+                raise ValueError("The native projectile preparation product does not match the authored ray and impact laws")
+            target=directory/name
+            shutil.copytree(preparation_product,target,dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("compiler-work","*.pdb","*.lib"),
+                            copy_function=_package_static_file)
+            add("map_projectile_preparation_product",quoted((target/receipt.name).relative_to(out).as_posix()))
+
+
 def _package_mv_backbone(data, out, add, quoted):
     """The estate's 12.47 kV backbone: its port law and compiled solve (engine_toy mv_backbone_model), and the
     city's source at its service point."""
@@ -956,12 +1156,127 @@ def _package_static_file(source, destination):
     return os.fspath(destination)
 
 
+def write_browser_render_scene(lines, destination: Path) -> None:
+    """Publish the authored raster inputs without the house's machine graph."""
+    raster_records = {
+        "nodus.machine-studio-property.v1", "sun", "emissive_light", "grouped_emissive_light",
+        "material", "vertices", "instance", "emitter_surface", "mesh_detail",
+        "minimum", "maximum", "phong_led", "light_mesh_center", "lab_tv", "hdr_monitor",
+        "blueprint_screen", "wall_projector", "monitor", "monitor_roster", "light_profile_display",
+        "map_avatar_pose", "resident",
+    }
+    with destination.open("w", encoding="utf-8", newline="\n") as stream:
+        for line in lines:
+            if line.partition(" ")[0] in raster_records:
+                stream.write(line + "\n")
+
+
+def _package_avatar_reward(out, manifest, add, quoted):
+    """Install the certified game-design reward CPU product once for all carriers."""
+    manifest=Path(manifest).resolve()
+    product=json.loads(manifest.read_text(encoding="utf-8"))
+    inputs=("alive","confirmed_hits","discount","future_value","hit_penalty","hit_reward",
+            "received_hits","seconds","survival_rate")
+    outputs=("step_reward","training_target")
+    library=Path(product["library"])
+    if (tuple(product["inputs"])!=inputs or tuple(product["outputs"])!=outputs or
+        not product["entry"] or library.is_absolute() or library.name!=str(library)):
+        raise ValueError("Avatar reward product does not match the authored law ABI")
+    package=out/"avatar-reward"
+    package.mkdir(parents=True,exist_ok=True)
+    target=package/library
+    shutil.copyfile(manifest.parent/library,target)
+    shutil.copyfile(manifest,package/"avatar-reward-product.json")
+    add("map_avatar_reward_law",quoted(target.relative_to(out).as_posix()),quoted(product["entry"]),
+        len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs))
+
+
+def _package_avatar_poses(data, owners, next_pose, add):
+    """Reserve projector-owned body resources for MapState's actual occupant slots."""
+    resident = data.get("resident", {}).get("placement")
+    occupants = data.get("map_occupants", ())
+    if not resident or resident not in owners or not occupants or not data.get("map_machine"):
+        return next_pose
+    state_chip, = (chip for board in data["map_machine"]["circuit"]["boards"] for chip in board["chips"]
+                   if chip["kind"] == "nodus" and chip["settings"].get("class") == "MapState")
+    capacity = state_chip["settings"]["occupants"]["capacity"]
+    if len(occupants) > capacity:
+        raise ValueError("Avatar bodies exceed the map's occupant slots")
+    projector = data["resident_rack"]["avatar_projector"].rsplit("/", 1)[0]
+    body = [placement for placement in data["placements"] if placement[3] == resident]
+    if not body:
+        raise ValueError("The Avatar Projector has no authored body mesh")
+    for slot in range(capacity):
+        person = occupants[slot] if slot < len(occupants) else None
+        if person and person["identity"] == "Resident":
+            continue  # The existing Resident pose carries yaw and stance already.
+        owner = f"@avatar-slot/{slot}"
+        owners[owner] = next_pose
+        add("map_avatar_pose", slot, next_pose, int(bool(person and person.get("local_player"))))
+        next_pose += 1
+        for placement in body:
+            # Share the exact geometry ranges. Only the pose, presentation group,
+            # and resource identity differ. The slot's room belongs to MapState.
+            copy = list(placement)
+            copy[3] = owner
+            copy[11] = owner
+            copy[14] = f"{projector}/body-slot-{slot}/{placement[14].rsplit('/', 1)[-1]}"
+            data["placements"].append(copy)
+    return next_pose
+
+
+def _package_avatar_circulation_law(out, add, quoted):
+    """Build the shared certified fictional circulation transport product."""
+    engine = Path(__file__).resolve().parents[3] / "engine_toy"
+    if str(engine) not in sys.path:
+        sys.path.insert(0, str(engine))
+    from avatar_circulation_law import compile_law
+    package = out / "avatar-circulation"
+    product = compile_law(package)
+    library = Path(product["dll"])
+    if product["batch"] != 64 or set(product["outputs"]) != {"transfer", "system_pressure", "is_unconscious"}:
+        raise ValueError("Circulation product disagrees with the native transport ABI")
+    add("map_avatar_circulation_law", quoted(library.relative_to(out).as_posix()), quoted(product["entry"]),
+        len(product["inputs"]), *map(quoted, product["inputs"]), len(product["outputs"]), *map(quoted, product["outputs"]))
+
+def _package_avatar_circulation(data, add, quoted):
+    """Retain the one authored body-local conduit network for all avatar poses."""
+    regions=set()
+    identities=set()
+    junctions={}
+    for line in data.get("avatar_circulation_lines",()):
+        region=line["region"].rsplit("/",1)[-1]
+        identity=line["identity"]
+        kind=line["class"]
+        first,last=line["from"],line["to"]
+        a,b=tuple(line["start_m"]),tuple(line["end_m"])
+        diameter=float(line["diameter_m"])
+        if (region not in data.get("avatar_hit_groups",{}) or not identity or identity in identities
+                or kind not in ("arterial","venous","exchange","pump") or not first or not last or first==last
+                or len(a)!=3 or len(b)!=3 or not all(math.isfinite(v) for v in (*a,*b,diameter))
+                or diameter<=0 or math.dist(a,b)<=0):
+            raise ValueError(f"Invalid authored avatar circulation line {identity}")
+        for name,point in ((first,a),(last,b)):
+            if junctions.setdefault(name,point)!=point:
+                raise ValueError(f"Avatar circulation junction {name} has inconsistent coordinates")
+        identities.add(identity)
+        regions.add(region)
+        add("map_avatar_vessel",quoted(region),quoted(identity),quoted(kind),quoted(first),quoted(last),
+            diameter,*a,*b)
+    if regions and regions!=set(data["avatar_hit_groups"]):
+        raise ValueError("Every authored avatar body region needs a circulation binding")
+    return regions
+
+
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    map_origin: Path | None = None, map_product: Path | None = None,
                    compute_programs: tuple[Path, Path] | None = None,
                    ray_receipt: Path | None = None,
                    rest_route: tuple[Path, Path] | None = None,
                    tone_table: Path | None = None, learning_table: Path | None = None,
+                   avatar_learning_table: Path | None = None,
+                   avatar_reward_product: Path | None = None,
+                   projectile_products: Path | None = None,
                    standalone_walk: bool = False) -> Path:
     import numpy as np
 
@@ -978,9 +1293,27 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
     view_rack = data.get("view_rack")
     phong_glyphs = data.get("phong_glyphs")
     walk = data["walk"]
+    for lamp in data.get("sodium_luminaires", ()):
+        if lamp["room"] not in walk["floor_surfaces"]:
+            raise ValueError(f"Unplaced sodium luminaire: {lamp['group']}")
+        data.setdefault("geometry_group_rooms", {})[lamp["group"]]=lamp["room"]
     if (data["schema"], walk["schema"]) != ("machine-sim.studio-property.v1", "engine-toy.house-walk-v1"):
         raise ValueError("Expected an enclosed Machine Sim Studio property")
     assets = json.loads((assets_dir / "assets.json").read_text(encoding="utf-8"))
+    if data.get("sodium_luminaires") and "sodium_arc_envelope" not in assets["material_index"]:
+        # Append the spectral material from the canonical material exporter.
+        # The installed asset table's other row identities are retained.
+        from examples.meowdoku.web_export import studio_assets
+        canonical=studio_assets()
+        source=canonical["material_index"]["sodium_arc_envelope"]
+        assets["material_index"]["sodium_arc_envelope"]=assets["materials"]["pbr"]["records"]
+        for name, table in assets["materials"].items():
+            other=canonical["materials"][name]
+            stride=table["floats_per_record"]
+            if other["floats_per_record"]!=stride:
+                raise ValueError("Sodium emitter material stride differs from installed material catalogue")
+            table["data"].extend(other["data"][source*stride:(source+1)*stride])
+            table["records"]+=1
     out.mkdir(parents=True, exist_ok=True)
     if data.get("house_plan") == "house-plan.json":
         source = manifest.parent / "house-plan.json"
@@ -1025,6 +1358,7 @@ void main() {
     vert = vert.replace("mat3(uMV) * aNorm", "mat3(uMV * model) * aNorm")
     vert = vert.replace("vPosObj     = aPos", "vPosObj     = worldPoint.xyz")
     vert = vert.replace("uMVP * vec4(aPos, 1.0)", "uMVP * worldPoint")
+    vert = _replace(vert, "void main() {", "layout(location=15) in float aEmitterGain;\nflat out float vEmitterGain;\nvoid main() {\n    vEmitterGain = aEmitterGain;")
     light = data.get("compute_rack", {}).get("light")
     if light:
         vert = _replace(vert, "void main() {", """layout(location=14) in int aLightSurface;
@@ -1062,11 +1396,13 @@ void main() {""")
     # The heavens' sky light: the atmosphere board's irradiance from above and below, mixed by the normal, times the
     # open sky above the surface (a top-down depth map of the house: under a roof it is dark).
     frag = _replace(frag, "void main() {", """uniform bool uSkyLight;
+uniform bool uStudioAlbedoOnly;
 uniform sampler2DArray uSkyShadow;
 uniform mat4 uSkyShadowMatrix;
 uniform vec3 uSkyUpView, uSkyIrradianceUp, uSkyIrradianceDown;
 uniform vec2 uSkyShadowTexel;
 float skyOpenness() {
+    if (!uShadowEnabled) return 1.0;
     vec4 c = uSkyShadowMatrix * vec4(vPosObj, 1.0);
     vec3 p = c.xyz / max(c.w, 1e-6) * 0.5 + 0.5;
     if (p.x <= 0.0 || p.x >= 1.0 || p.y <= 0.0 || p.y >= 1.0) return 1.0;
@@ -1330,8 +1666,42 @@ void main() {""")
         anchor = "    float metallic = mat_metallic (id);"
         frag = _replace(frag, anchor, "    if (vLightSurface == 2) albedo *= vec3(.78, .91, 1.0);\n" + anchor)
         frag = _replace(frag, "    float alpha = opacity;", "    if (vLightSurface == 2) opacity = max(opacity, .07);\n    float alpha = opacity;")
+    # A diagnostic view of the same material IDs and geometry. The default
+    # uniform value leaves all normal lighting and display passes intact.
+    anchor = "    float metallic = mat_metallic (id);"
+    frag = _replace(frag, anchor, """    if (uStudioAlbedoOnly) {
+        float coverage = clamp(mat_opacity(id), 0.0, 1.0);
+        FragColor = vec4(albedo * coverage, coverage);
+        return;
+    }
+""" + anchor)
+    frag = _replace(frag, "void main() {", "flat in float vEmitterGain;\nuniform bool uUseEmitterGain;\nvoid main() {")
+    frag = _replace(frag, "vec3  spec_dir =", "if (uUseEmitterGain) emit_dim *= vEmitterGain;\n    vec3  spec_dir =")
     (out / "studio.vert.glsl").write_text(vert, encoding="utf-8")
     (out / "studio.frag.glsl").write_text(frag, encoding="utf-8")
+    # The browser adapter consumes the same authored stages through Turing's
+    # existing GLSL project compiler. Retain the binding manifest for upload.
+    from src.compiler.glsl_project_ir import compile_glsl_project_to_webgl
+    browser_shaders = out / "browser-shaders"
+    browser_shaders.mkdir(exist_ok=True)
+    for filename, source, stage in (("studio.vert.glsl", vert, "vertex"),
+                                    ("studio.frag.glsl", frag, "fragment")):
+        shader = compile_glsl_project_to_webgl(source, source_name=filename, stage_hint=stage)
+        (browser_shaders / (filename + ".json")).write_text(
+            json.dumps(shader.manifest(), indent=2), encoding="utf-8")
+        if shader.complete:
+            (browser_shaders / filename).write_text(shader.source, encoding="utf-8")
+    # The live shaders ride beside Studio Phong: the desktop text as authored,
+    # the browser's from the same source through the same translation. The
+    # raster row takes them as optional, so a package made from a
+    # spectral-analyzer tree without them carries Studio Phong alone.
+    for filename, (source, stage) in studio_phong_shaders.live_sources().items():
+        (out / filename).write_text(source, encoding="utf-8")
+        shader = compile_glsl_project_to_webgl(source, source_name=filename, stage_hint=stage)
+        (browser_shaders / (filename + ".json")).write_text(
+            json.dumps(shader.manifest(), indent=2), encoding="utf-8")
+        if shader.complete:
+            (browser_shaders / filename).write_text(shader.source, encoding="utf-8")
 
     def add(tag, *values):
         lines.append(" ".join((tag, *(str(v) for v in values))))
@@ -1344,6 +1714,9 @@ void main() {""")
     # 2026-12-19); a table holding any other programming is paused (nodus tools/house_build pause_non_chips).
     for kind, source in sorted({tuple(chip) for machine in data.get("machine_health", ()) for chip in machine.get("chips", ())}):
         add("map_chip", quoted(kind), quoted(source))
+        if kind=="nodus" and source=="data_dish":
+            add("map_chip", quoted("nodus"), quoted("tcp_byte_stream"))
+    _package_projectile_boards(data,out,projectile_products,add,quoted)
     if data.get("map_machine"):
         _package_map_machine(data, out, map_origin, map_product, add, quoted)
         if clearance := data.get("edit_clearance"):
@@ -1359,6 +1732,11 @@ void main() {""")
         _package_tone_tables(data, out, tone_table, add, quoted)
         if hal := data.get("hal_panel"):
             add("map_hal_panel",quoted(hal["board"]),quoted(hal["seat"]))
+            if model := hal.get("model_service"):
+                add("map_hal_model_service",quoted(hal["board"]),
+                    *(quoted(model[key]) for key in ("python","runner","llama","model_directory",
+                                                     "state_directory","hermes_home","account","device")),
+                    int(model["port"]),int(model["context"]))
             card=hal["board"].removesuffix(".main")+".net"
             service,=(item for item in data["rest_routes"] if item["chip"]==card+"_rest")
             endpoint=service["interface"]
@@ -1396,6 +1774,36 @@ void main() {""")
             for action,position in rack["actions"].items():
                 # The two front keys extend 6 mm in front of the actuator centre.
                 add("learning_control",quoted(action),*position[:2],position[2]+.006)
+        if racks := data.get("avatar_learning_racks"):
+            if avatar_learning_table is None:
+                turing=Path(__file__).resolve().parents[2]
+                engine=Path(os.environ.get("ENGINE_TOY_ROOT",turing.parent/"engine_toy"))
+                sys.path.insert(0,str(engine))
+                try:
+                    from avatar_learning import reference_product
+                    product=reference_product(out/"avatar-learning-build",Path(os.environ.get("NODUS_ROOT",turing.parent/"nodus")),turing)
+                    avatar_learning_table=Path(product["machine_table"])
+                finally:
+                    sys.path.pop(0)
+            package=out/"avatar-learning"
+            shutil.copytree(avatar_learning_table.parent,package,dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("module_library","*.pdb","*.lib"))
+            occupants={person["identity"] for person in data.get("map_occupants",())}
+            for rack in racks:
+                if rack["identity"] not in occupants:raise ValueError("An avatar NN has no native map occupant")
+                add("map_avatar_learning",quoted(rack["identity"]),quoted(rack["owner"]),quoted("avatar-learning/"+avatar_learning_table.name))
+            if avatar_reward_product is None:
+                turing=Path(__file__).resolve().parents[2]
+                engine=Path(os.environ.get("ENGINE_TOY_ROOT",turing.parent/"engine_toy"))
+                sys.path.insert(0,str(engine))
+                try:
+                    from avatar_learning import compile_game_reward
+                    reward_directory=out/"avatar-reward-build"
+                    compile_game_reward(reward_directory)
+                    avatar_reward_product=reward_directory/"avatar-reward-product.json"
+                finally:
+                    sys.path.pop(0)
+            _package_avatar_reward(out,avatar_reward_product,add,quoted)
         if programmer := data.get("chip_programmer"):
             canvas = programmer["canvas"]
             if Path(canvas).name != canvas:
@@ -1550,12 +1958,12 @@ void main() {""")
             chip, = (chip for chip in card["chips"] if chip["name"] == "walk")
             add("map_walk_board", quoted(walking["board"]), quoted(chip["source"]))
             # The walker's poses to the Phong board's poses input (machines/walk_collide.h, machines/phong_board.cpp):
-            # the newest pose tensor only. Pose data of every moving part: a faculty cable, invisible.
+            # ordered pose tensors for every moving part.
             phong = [placement for placement, machine in data.get("compute_rack", {}).get("boards", {}).items()
                      if machine["name"] == "phong-renderer"]
             if phong:
                 _cable(add, quoted, walking["board"], "poses", phong[0], "poses",
-                       "bytes 8 slots 2 keep 2 type abstract-tensor dtype 16 medium invisible")
+                       "bytes 8 slots 2 keep 0 type abstract-tensor dtype 16 medium invisible")
             if ai := walking.get("ai"):
                 source = ai["board"].removesuffix(".main") + ".control_out."
                 target = walking["board"].removesuffix(".walk_board") + ".ai_input."
@@ -1643,13 +2051,11 @@ void main() {""")
                 link = fiber[line]
                 plug = link["jacket"] + ".tx"
                 fifo = link["fifo"]
-                latest = line not in ("geometry_bounds", "geometry_pose")
                 if (link["transport"] != "nodus-fifo" or not link["from"].startswith(tx) or
                         not link["to"].startswith(rx) or not link["from"].endswith(f".{out_pin}.flange") or
                         not link["to"].endswith(f".{in_pin}.flange") or
                         link["jacket"] not in leads[plug]["members"] or
-                        fifo["slots"] < 1 or (latest and fifo["slots"] != 1) or
-                        fifo["keep"] != int(latest)):
+                        fifo["slots"] < 1 or fifo["keep"] != 0):
                     raise ValueError(f"Incorrect resident rack optical link {line}")
                 add("map_view_fiber", quoted(line), quoted(plug), fifo["slots"], fifo["keep"])
                 _cable(add, quoted, places[tx], out_pin, places[rx], in_pin,
@@ -1675,7 +2081,10 @@ void main() {""")
                    "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible")
             # Walk / Collide's walker to the camera: sent every tick, it advances only when the walker moved.
             _cable(add, quoted, data["walk_machine"]["board"], "walker", places[camera], "walker",
-                   "bytes 8 slots 4 type abstract-tensor dtype 16 on_change 1 medium invisible", "walker")
+                   "bytes 8 slots 2 keep 0 type abstract-tensor dtype 16 medium invisible", "walker")
+            if data.get("compute_rack", {}).get("video_matrix", {}).get("vcr_video"):
+                _cable(add, quoted, data["walk_machine"]["board"], "bake camera", places[camera], "bake walker",
+                       "bytes 8 slots 4 keep 0 type abstract-tensor dtype 16 medium invisible", "bake camera")
             add("map_view_rack", quoted(view_rack["camera"]), quoted(view_rack["geometry-filter"]))
         if rack := data.get("compute_rack"):
             _package_compute(rack, out, compute_programs, ray_receipt, add, quoted, data.get("inventory_parts", ()),
@@ -1763,6 +2172,7 @@ void main() {""")
 
     if (electric := data.get("house_electrical")) and electric.get("kernels"):
         _package_house_electrical(electric,manifest.parent/"native",out,add,quoted)
+        _package_sodium_luminaires(data,out,add,quoted)
     _package_mv_backbone(data, out, add, quoted)
 
     surfaces = [surface for room in walk["floor_surfaces"].values() for surface in room]
@@ -1921,6 +2331,16 @@ void main() {""")
                 add("inventory_portable",index,*bounds[0],*bounds[1],quoted(entry.get("interaction_tool","")))
                 if wall := entry.get("portable_wall"):
                     add("inventory_portable_wall",index,*wall)
+            if game_item := entry.get("game_item"):
+                kind, mode, loaded = game_item["kind"], game_item["mode"], game_item["loaded"]
+                if (
+                    not entry.get("portable_bounds") or kind not in ("pistol", "case", "slug", "primer", "filler")
+                    or not isinstance(mode, str) or bool(mode) != (kind in ("pistol", "case", "slug"))
+                    or len(mode.encode("utf-8")) >= 32 or "\0" in mode or type(loaded) is not bool
+                    or (loaded and kind != "pistol")
+                ):
+                    raise ValueError(f"Invalid game inventory item for {entry['part']}")
+                add("inventory_game_item", index, quoted(kind), quoted(mode), int(loaded))
             if entry.get("output_item") and entry.get("programmer_socket"):
                 add("inventory_programmer_socket",index,entry["programmer_socket"],indexes[entry["pickup_bin"]])
             elif entry.get("output_item"):
@@ -2116,6 +2536,7 @@ void main() {""")
         owners[resident] = next_pose
         add("resident", next_pose)
         next_pose += 1
+        next_pose = _package_avatar_poses(data, owners, next_pose, add)
     garden = data.get("garden_play") if data.get("map_machine") else None
     terrain = {}
     if garden:
@@ -2266,6 +2687,11 @@ void main() {""")
         add("map_joystick_reader",quoted(reader["board"]),quoted(reader["game_io_board"]))
     if (antenna := data.get("antenna_driver")) and data.get("map_machine"):
         add("map_antenna_driver",quoted(antenna["board"]))
+    if data.get("map_machine"):
+        for kind in ("av","data"):
+            if dish := data.get(kind+"_dish"):
+                add("map_"+kind+"_dish",quoted(dish["board"]))
+
     if (game_io := data.get("game_io")) and data.get("map_machine"):
         add("map_game_io",quoted(game_io["part"]))
         for card in game_io["cards"]:
@@ -2446,6 +2872,27 @@ void main() {""")
                 add("box",next_pose,1,0,0,0,.5,.5,.5,1,0,0,0,1,0,0,0,1,1,1)
                 next_pose+=1
             add("grade_piece",next_pose-2,next_pose-1)
+    for link in walk["connections"]:
+        if lift := link.get("lift"):
+            car_pose, gate_pose, west_pose, east_pose = range(next_pose, next_pose + 4)
+            owners.update(dict.fromkeys(lift["car_members"], car_pose))
+            owners[lift["gate"]]=gate_pose
+            owners.update(zip(lift["leaves"], (west_pose, east_pose)))
+            terrain[link["car"]]=car_pose
+            add("map_freight_lift",car_pose,gate_pose,west_pose,east_pose,
+                *(coordinate for point in lift["controls_m"] for coordinate in point),quoted(lift["controller"]))
+            engine = Path(os.environ.get("ENGINE_TOY_ROOT", Path(__file__).resolve().parents[3] / "engine_toy"))
+            sys.path.insert(0, str(engine))
+            try:
+                from freight_lift_control import write_controller
+                write_controller(out)
+            finally:
+                sys.path.pop(0)
+            add("map_freight_board",quoted(lift["controller"]))
+            add("map_chip",quoted("nodus"),quoted("freight_control_in"))
+            add("map_chip",quoted("nodus"),quoted("freight_control_out"))
+            add("map_chip",quoted("python"),quoted("freight_lift_control:step"))
+            next_pose += 4
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
@@ -2591,6 +3038,12 @@ void main() {""")
     image_ranges = {}
     register = ObjectRegister()
     instance_records = 0
+    avatar_hit_groups=data.get("avatar_hit_groups",{})
+    avatar_circulation_regions=_package_avatar_circulation(data,add,quoted)
+    if avatar_circulation_regions:
+        _package_avatar_circulation_law(out,add,quoted)
+    resident_slot=next((index for index,person in enumerate(data.get("map_occupants",()))
+                        if person["identity"]=="Resident"),None)
     library_assignments, shape_measures = [], {}
     with (out / "geometry.f32").open("wb") as geometry_out:
         def mesh_range(offset, count, *, reservation=0, owner=None):
@@ -2617,6 +3070,9 @@ void main() {""")
                  for feed in data.get("house_electrical",{}).get("feeders",[])
                  for suffix in (".grip",".blade_-1",".blade_1")}
         keys={button["part"]:key for key,button in data.get("hal_panel",{}).get("keys",{}).items()}
+        if data.get("projectile_boards"):
+            from ballistics import ATMOSPHERIC_PRESSURE_PA, declared_terminal_profile, inferred_fluid
+            terminal_profiles={name:declared_terminal_profile(name) for name in data.get("material_physics",{})}
         for placed, (offset, count, name, part, axes, translation, *readout) in enumerate(data["placements"]):
             if resident and part == resident and part not in owners:
                 continue
@@ -2642,15 +3098,38 @@ void main() {""")
             add("instance", first, count // 3, material, owners.get(part, 0),
                 int(opaque), *center, *translation,
                 *(value for axis in axes for value in axis), *readout[:2])
+            if len(readout)>7 and readout[5] and readout[7] and any(pbr["data"][base+8:base+11]):
+                add("emitter_surface", quoted(readout[7]), quoted(readout[5]))
             # The part this mesh is: the export writes every placement's part identity after its material
             # profile; a placement that carries none is named by its owner.
             identity = readout[8] if len(readout) > 8 and readout[8] else part
             if not identity:
                 raise ValueError(f"Placement {placed} ({name}) names no part: every mesh is a part or belongs to one")
             register.place(identity, instance_records)
+            avatar_slot=(int(part.rsplit("/",1)[-1]) if part and part.startswith("@avatar-slot/")
+                         else resident_slot if resident and part==resident else None)
+            if avatar_slot is not None and avatar_hit_groups:
+                region=identity.rsplit("/",1)[-1]
+                group=avatar_hit_groups.get(region)
+                if group and group["zone"] in ("core","limb") and 0 < float(group["weight"]) <= 1:
+                    add("map_avatar_hit_group",instance_records,avatar_slot,quoted(group["zone"]),float(group["weight"]))
+                else:
+                    raise ValueError(f"Missing authored avatar hit group for {identity}")
+                if avatar_circulation_regions:
+                    pose=owners.get(part,0)
+                    if region not in avatar_circulation_regions or pose<=0:
+                        raise ValueError(f"Avatar circulation has no physical pose for {identity}")
+                    add("map_avatar_vessel_part",instance_records,avatar_slot,pose,quoted(region))
             # What the instance is made of, for the material library: its bridge material (the export writes it after the
             # part's identity), its triangles, its area and, closed, its volume, in the world (the instance's frame).
             bridge = readout[9] if len(readout) > 9 and readout[9] else None
+            if data.get("projectile_boards"):
+                add("map_projectile_part", instance_records, quoted(identity), quoted(bridge or ""))
+                terminal=terminal_profiles.get(bridge)
+                fluid=inferred_fluid(identity,terminal[0]) if terminal is not None else None
+                add("map_projectile_fluid",instance_records,int(fluid is not None),
+                    fluid.density_kg_m3 if fluid else 0.,fluid.drag_coefficient if fluid else 0.,
+                    fluid.pressure_pa if fluid else ATMOSPHERIC_PRESSURE_PA)
             if bridge is not None:
                 area, volume = _mesh_measure(coordinates[offset:offset + count], np.asarray(axes), shape_measures,
                                              (offset, count))
@@ -2732,6 +3211,11 @@ void main() {""")
         _package_material_library(out, data, material_ids, library_assignments)
         if law := data.get("brake_wear"):
             add("map_brake_wear", repr(float(law["wear_per_stroke"])), repr(float(law["shortfall_deg_per_wear"])))
+            if "elongation" in law:
+                add("map_brake_ductility", repr(float(law["thickness_m"])), repr(float(law["nose_radius_m"])),
+                    repr(float(law["elongation"])), repr(float(law["elongation_spread"])))
+                for x,y,radius in law["bend_stations"]:
+                    add("map_brake_bend", repr(float(x)), repr(float(y)), repr(float(radius)))
         if curtains := data.get("curtain_poses"):
             with np.load(manifest.parent / curtains["file"],allow_pickle=False) as archive:
                 baked = {}
@@ -2815,9 +3299,17 @@ void main() {""")
                 len(material["composition"]),
                 *(f"{quoted(symbol)} {float(fraction)!r}" for symbol, fraction in material["composition"]),
                 *(f"{float(p)!r} {float(v)!r}" for p, v in zip(material["prop"], material["spread"])))
+        dimensions = ("thickness", "width", "length", "leg_a", "leg_b", "side", "wall", "diameter", "mass_kg")
+        for form in records.get("forms", ()):
+            add("map_stock_form", quoted(form["key"]), quoted(form["material"]), quoted(form["form"]),
+                quoted(form["unit"]), quoted(form["grade"]), quoted(form["marking"]),
+                *(repr(float(form["dimensions"].get(name, 0.))) for name in dimensions))
         for item in records["stock"]:
-            add("map_stock", quoted(item["material"]), quoted(item["heat"]), quoted(item["batch"]),
-                repr(float(item["quantity"])), repr(float(item["received"])))
+            arrival = (quoted(item["material"]), quoted(item["heat"]), quoted(item["batch"]),
+                       repr(float(item["quantity"])), repr(float(item["received"])))
+            if records.get("forms"):
+                arrival += (quoted(item["form"]), quoted(item["object"]))
+            add("map_stock", *arrival)
     # Each fabricator that makes units (engine_toy/manufacture.py): who it is, how it marks what it makes, the products
     # its output row can issue a unit of, and which of its card's jobs makes which product.
     for fabricator in data.get("fabricators", ()):
@@ -2877,6 +3369,7 @@ void main() {""")
     if print_catalogue:
         (out / "printer-catalogue.json").write_text(json.dumps(print_catalogue,ensure_ascii=False),encoding="utf-8")
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_browser_render_scene(lines, out / "render-scene.sdl.txt")
     return target
 
 
@@ -2889,15 +3382,21 @@ def main() -> None:
     parser.add_argument("--map-product", type=Path)
     parser.add_argument("--compute-spring", type=Path, nargs=2, metavar=("CPU_LIBRARY", "VULKAN_SPIRV"))
     parser.add_argument("--compute-ray-bvh", type=Path, metavar="SPECTRAL_RECEIPT")
+    parser.add_argument("--projectile-products", type=Path, metavar="CERTIFIED_LAW_DIRECTORY")
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
     parser.add_argument("--learning-table", type=Path, metavar="MACHINE_TABLE")
+    parser.add_argument("--avatar-learning-table",type=Path,metavar="MACHINE_TABLE")
+    parser.add_argument("--avatar-reward-product",type=Path,metavar="PRODUCT_MANIFEST")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--standalone-walk", action="store_true")
     args = parser.parse_args()
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
                                   map_origin=args.map_origin, map_product=args.map_product,
                                   compute_programs=args.compute_spring, ray_receipt=args.compute_ray_bvh,
+                                  projectile_products=args.projectile_products,
                                   rest_route=args.rest_route, tone_table=args.tone_table, learning_table=args.learning_table,
+                                  avatar_learning_table=args.avatar_learning_table,
+                                  avatar_reward_product=args.avatar_reward_product,
                                   standalone_walk=args.standalone_walk)))
 
 

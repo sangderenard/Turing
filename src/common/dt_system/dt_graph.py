@@ -25,6 +25,7 @@ from __future__ import annotations
 from ..tensors import AbstractTensor
 
 import copy
+import random
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -154,6 +155,17 @@ class RoundNode:
     label: str = "round"
     # Reference to the state_table, only set at the root
     state_table: Any = None
+    # Explicit opt-in on independent child groups. Nested sequential rounds
+    # retain their internal causal order. The seed fixes the order on retries.
+    random_order_seed: int | None = None
+
+    def children_in_order(self):
+        children = list(self.children)
+        if self.random_order_seed is not None:
+            if self.schedule != "parallel":
+                raise ValueError("random dt ordering requires independent child groups")
+            random.Random(self.random_order_seed).shuffle(children)
+        return children
 
 
 # 
@@ -675,7 +687,7 @@ class MetaLoopRunner:
                 raise TypeError(f"Unsupported child node type: {type(child)}")
 
         sched = parent_round.schedule or "sequential"
-        children = list(parent_round.children)
+        children = parent_round.children_in_order()
         if not children:
             observed.append(Metrics(0.0, 0.0, 0.0, 0.0))
         elif sched == "sequential":

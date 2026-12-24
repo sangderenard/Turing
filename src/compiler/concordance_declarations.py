@@ -4969,7 +4969,9 @@ __all__ += [
 #: ``_publish_exact_ssa_call_shapes``: one row per exact call edge position
 #: ``(callee, formal id, caller, actual id)`` -> ``(extents, dtype)``, REVISE
 #: (a later round may state a different contract), DERIVED(the actual's and
-#: the formal's ``ssa_value`` cells).  ``ssa_call_shape_evidence`` names, on
+#: the formal's ``ssa_value`` cells, and the native result contract's
+#: callee output and call-record projection where applicable).
+#: ``ssa_call_shape_evidence`` names, on
 #: the same row, which source the extents were read from (``str``), DERIVED
 #: from the same cells.
 SSA_CALL_SHAPE = declare_page("ssa_call_shape", (
@@ -5001,6 +5003,15 @@ TENSOR_METADATA_RESULT_BINDING = declare_page("tensor_metadata_result_binding", 
 #: unchanged element count. Its branch and fault are live SSA, not a static
 #: target-shape guess or an alternative tensor ABI.
 TENSOR_RUNTIME_RESHAPE_VALIDITY = declare_page("tensor_runtime_reshape_validity", (
+    RowField("function_scope", K.SCOPE), RowField("function", K.NAME),
+    RowField("result", K.VALUE_ID),
+), tuple)                              # DERIVED(SSA values/control edges); CONCORD
+#: A runtime scatter retains the destination's geometry. Each update axis
+#: must equal the destination's extent, except the selected axis which must
+#: equal the number of selectors. Fact is (reduction, destination, selector,
+#: updates, axis, destination extent triple, selector extent triple, updates
+#: extent triple, invalid predicate, fault block, passing block).
+TENSOR_RUNTIME_SCATTER_VALIDITY = declare_page("tensor_runtime_scatter_validity", (
     RowField("function_scope", K.SCOPE), RowField("function", K.NAME),
     RowField("result", K.VALUE_ID),
 ), tuple)                              # DERIVED(SSA values/control edges); CONCORD
@@ -5042,6 +5053,17 @@ TENSOR_RUNTIME_BROADCAST_VALIDITY = declare_page(
         RowField("result", K.VALUE_ID),
     ), tuple,
 )                                    # DERIVED(imported helper/SSA/control); CONCORD
+#: A ternary selection composes the same checked pair helper with a third
+#: independent runtime span. Fact is (third operand, shape, rank, count,
+#: aligned third shape, first helper's output shape, second helper status,
+#: first invalid predicate, second invalid predicate). The primary validity
+#: row names the final output shape and the shared guarded continuation.
+TENSOR_RUNTIME_BROADCAST_EXTENSION = declare_page(
+    "tensor_runtime_broadcast_extension", (
+        RowField("function_scope", K.SCOPE), RowField("function", K.NAME),
+        RowField("result", K.VALUE_ID),
+    ), tuple,
+)
 #: A dynamic tensor's logical element identity, native data carrier, and
 #: allocation owner. Fact is (data id, owner id, count id, element dtype).
 #: The unique owned-heap Alloca defines the carrier from the exact count and
