@@ -1503,6 +1503,13 @@ def reconcile_conditional_phi_continuations(module):
                 preserved_positions = frozenset(attributes.get(
                     "preserved_name_binding_arm_positions", (),
                 ))
+                # An arm an operand also reads as a value, through no name
+                # binding (``_conditional_value_read_sources``: a module
+                # constant assigned in the arm and compared against after
+                # the merge), is that reader's; this merge does not version it.
+                preserved_positions |= frozenset(attributes.get(
+                    "preserved_value_reader_arm_positions", (),
+                ))
                 # An arm a later settlement replaced with a resident value
                 # is that resident's identity, which this merge does not
                 # version.  Program: ``r1 = Rec(n, 3); if n > 7:
@@ -1568,6 +1575,8 @@ def reconcile_conditional_phi_continuations(module):
                     # operand position.
                     if position in preserved_positions or int(arm.id) in attributes.get(
                         'preserved_name_binding_value_ids', (),
+                    ) or int(arm.id) in attributes.get(
+                        'preserved_value_reader_value_ids', (),
                     ):
                         continue
                     candidates.setdefault(id(arm), []).append(candidate)
