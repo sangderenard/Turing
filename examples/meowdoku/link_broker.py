@@ -54,6 +54,8 @@ HOST, DIALER = link_tickets.HOST, link_tickets.DIALER
 ROLE_OF_DIRECTION = {"host": HOST, "engine": DIALER}
 PORT = 47702                            # inside the router's forwarded range 47700-47763
 LIFE = 300
+HELLO_EVERY = 0.5                       # a waiting side says HELLO this often (nodus_link_udp.h kUdpHelloMs)
+PRESENT = 4 * HELLO_EVERY               # a side heard within four of its hellos is still there to be introduced
 HELLO_HEAD = struct.Struct("<IBBH16sQ4sH")
 INTRO_HEAD = struct.Struct("<IBBH16s")
 STATUS_FILE = "link_broker.json"        # <state>/run/: counts only, no addresses and no keys
@@ -116,7 +118,7 @@ class Broker:
 
     def __init__(self, server_key: bytes):
         self.server_key = server_key
-        self.waiting = {}       # prefix -> {role: (link_id, ip, port, key, expires)}
+        self.waiting = {}       # prefix -> {role: (link_id, ip, port, key, expires, local ip, local port, heard)}
         self.paired = {}        # link_id -> (intro datagram, ip, port, expires)
         self.counts = {"hellos": 0, "refused": 0, "pairs": 0, "intros": 0}
 
@@ -134,8 +136,14 @@ class Broker:
             self.counts["intros"] += 1
             return [(ip, port, done[0])]
         slots = self.waiting.setdefault(prefix, {})
-        slots[role] = (link_id, ip, port, key, expires, local_ip, local_port)
-        other = slots.get(DIALER if role == HOST else HOST)
+        slots[role] = (link_id, ip, port, key, expires, local_ip, local_port, now)
+        other_role = DIALER if role == HOST else HOST
+        other = slots.get(other_role)
+        # A side that stopped saying HELLO gave its attempt up (it timed out, or its process ended): nobody listens at
+        # its address any more. Introducing this side to it would spend this side's whole attempt on a dead address.
+        if other is not None and now - other[7] > PRESENT:
+            del slots[other_role]
+            other = None
         if other is None or other[0] == link_id:
             return []
         del self.waiting[prefix]
