@@ -208,3 +208,36 @@ def test_entry_sharing_its_name_with_a_pursued_function(tmp_path, monkeypatch):
             built, {parameter: np.array([x])},
         ).run()
         assert float(np.asarray(execution.buffers[result]).reshape(-1)[0]) == x * 2.5 + 1.
+
+
+# A ``bytes`` port (ABI v2: one U8 tensor in, one out) returned as it
+# arrived: ``def printer_wifi_frame(request): return request`` (engine_toy
+# ``fab_chips``).  The formal's type row said ``builtins.bytes |
+# AbstractTensor`` and the final audit refused two unaccounted formals.
+def test_bytes_port_returned_as_it_arrived(tmp_path):
+    contract = ExtractionContract(
+        ROOT / "extraction_contracts" / "program_extraction.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [{
+        "function": "root", "parameter": "request", "storage": "span",
+        "dtype": "int64", "rank": 1, "python_type": "builtins.bytes",
+    }]})
+    module, outputs, exports = lower_ast_source_to_ssa(
+        "def root(request):\n    return request\n", "root",
+        name="row_bytes", source_module="row_bytes",
+        extraction_contract=contract, progress=lambda _: None,
+        progress_bars=False,
+    )
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.shortfalls == ()
+    built = compile_artifact(artifact, directory=tmp_path)
+    root = module.functions[exports[0]]
+    parameter = dict(root.metadata["parameter_names"])["request"]
+    result, = (int(value.id) for value in outputs[exports[0]])
+    assert len(root.args) == 1
+    for payload in (b"", b"\x00", bytes(range(7)) + b"\xff\x00\x80"):
+        execution = prepare_artifact_execution(built, {
+            parameter: np.frombuffer(payload, np.uint8).astype(np.int64),
+        }).run()
+        assert bytes(
+            np.asarray(execution.buffers[result]).astype(np.uint8)
+        ) == payload

@@ -143,3 +143,38 @@ Stops observed after that, each one run, none repaired:
   every function of the module being reduced. A one-function wrapper that
   imports the callable, with `fab_chips` admitted by name and path, lowers
   `printer_wifi_frame` in 9 s (only what the entry reaches is pursued).
+
+Fourth commit (a bytes port):
+
+7. `def printer_wifi_frame(request): return request` with `request` declared a
+   `builtins.bytes` span (`dtype: int64`, as every existing bytes test
+   declares one; a `uint8` declaration stops the same way). The formal's
+   `value_type_abi` row said `builtins.bytes | AbstractTensor`, the formal
+   entered as two union arms and a tag, and the final audit refused two
+   unaccounted formals. `_class_surface_ssa_program` already held the rule for
+   a declared `numpy.ndarray` span input ("the additional tensor span was the
+   numerical lowering's carrier, not an authored runtime alternative"); a
+   declared `builtins.bytes` span input now follows the same rule. Test
+   `test_bytes_port_returned_as_it_arrived` (builds, three payloads).
+   `printer_wifi_frame` with a bytes port lowers and emits complete LLVM.
+
+Corrections to the list above: the bytes probes there declared `uint8`; with
+`int64` elements `office_printer.print_packet` stops the same way (the bytes
+from `pcb.pack`, i.e. `b"".join(struct.pack(...))`, have no value at the
+return). Nothing found in the compiler lowers `struct.pack`,
+`struct.iter_unpack`, `np.frombuffer(..., dtype)` or `ndarray.tobytes()`:
+reading a bytes port as float64 or int64 words is not available, and every
+bytes-port row but the pass-through needs it. Read, not run exhaustively.
+
+Two existing bytes tests fail at this head with and without change 7 (each
+run both ways): `tests/test_dynamic_byte_tensor_view.py::
+test_public_octets_same_dtype_uses_proved_dynamic_sequence_view`
+(`root.metadata["value_aliases"][8]`: KeyError 8, a written value number) and
+`tests/test_forwarded_local_bytes.py::
+test_direct_bytes_forwarding_executes_owned_native_result` ("type ABI does not
+derive from its value identity", 4 findings). So change 7 has no passing older
+bytes test behind it, only its own.
+
+Built: `fab_chips.printer_wifi_frame` (int64 port) for windows-amd64
+(187,904 bytes) and linux-arm64 (1,848 bytes, AArch64 ELF, entry symbol
+present). Its one buffer is both the input and the result.

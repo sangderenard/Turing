@@ -30657,8 +30657,19 @@ def _class_surface_ssa_program(
             # the source class at this boundary, not the compiler's
             # AbstractTensor numerical implementation. A generic tensor
             # span inferred by planning cannot admit a second source class.
-            declared_numpy_inputs = {
-                int(data.get("value_id", node_id))
+            # Program: ``def printer_wifi_frame(request): return request``
+            # (engine_toy ``fab_chips``, a Nodus Python row) with ``request``
+            # declared a ``builtins.bytes`` span.  Wrong record: the formal's
+            # ``value_type_abi`` row said ``builtins.bytes |
+            # AbstractTensor``, so it entered as two union arms and a tag and
+            # the final audit found two unaccounted formals.  Rule: the one
+            # the NumPy input below already follows.  A span input the
+            # contract declares as exactly one class is that class; the
+            # tensor span beside it is the numerical lowering's carrier.
+            declared_exact_span_inputs = {
+                int(data.get("value_id", node_id)): str(
+                    declaration.get("python_type")
+                )
                 for node_id, data in planned_graph.nodes(data=True)
                 if data.get("type") == "Input"
                 and (
@@ -30667,7 +30678,9 @@ def _class_surface_ssa_program(
                     ).get(str((data.get("attributes") or {}).get("binding_name")))
                 )
                 and declaration.get("storage") == "span"
-                and declaration.get("python_type") == "numpy.ndarray"
+                and declaration.get("python_type") in {
+                    "numpy.ndarray", "builtins.bytes",
+                }
                 and not declaration.get("type_expectations")
             }
             for node_id, data in planned_graph.nodes(data=True):
@@ -30724,22 +30737,26 @@ def _class_surface_ssa_program(
                         if contract.get("python_type") is not None else ())
                     )
                 )))
+                declared_exact_class = declared_exact_span_inputs.get(
+                    int(value_id)
+                )
                 if (
-                    int(value_id) in declared_numpy_inputs
-                    and alternatives == (
-                        "numpy.ndarray", "src.common.tensors.abstraction.AbstractTensor",
-                    )
+                    declared_exact_class is not None
+                    and alternatives == tuple(sorted((
+                        declared_exact_class,
+                        "src.common.tensors.abstraction.AbstractTensor",
+                    )))
                     and shape_identity_book.latest_ref(
                         _SOURCE_VALUE_CLASS,
                         (_source_numeric_scope(planned_graph), int(value_id)),
                     ) is None
                 ):
-                    # The declared input is the exact NumPy class; the
+                    # The declared input is the exact declared class; the
                     # additional tensor span was the numerical lowering's
                     # carrier, not an authored runtime alternative.
-                    contract["python_type"] = "numpy.ndarray"
+                    contract["python_type"] = declared_exact_class
                     contract.pop("python_types", None)
-                    alternatives = ("numpy.ndarray",)
+                    alternatives = (declared_exact_class,)
                 if len(alternatives) > 1:
                     # Program: ``dt_net_medium_edge`` with ``rollback`` a
                     # runtime field.  The contract binds every ``spans``
