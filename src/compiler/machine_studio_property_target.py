@@ -1691,6 +1691,17 @@ void main() {""")
             json.dumps(shader.manifest(), indent=2), encoding="utf-8")
         if shader.complete:
             (browser_shaders / filename).write_text(shader.source, encoding="utf-8")
+    # The live shaders ride beside Studio Phong: the desktop text as authored,
+    # the browser's from the same source through the same translation. The
+    # raster row takes them as optional, so a package made from a
+    # spectral-analyzer tree without them carries Studio Phong alone.
+    for filename, (source, stage) in studio_phong_shaders.live_sources().items():
+        (out / filename).write_text(source, encoding="utf-8")
+        shader = compile_glsl_project_to_webgl(source, source_name=filename, stage_hint=stage)
+        (browser_shaders / (filename + ".json")).write_text(
+            json.dumps(shader.manifest(), indent=2), encoding="utf-8")
+        if shader.complete:
+            (browser_shaders / filename).write_text(shader.source, encoding="utf-8")
 
     def add(tag, *values):
         lines.append(" ".join((tag, *(str(v) for v in values))))

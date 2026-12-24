@@ -613,7 +613,20 @@ _UNIFORM_INITIALIZER = re.compile(
 )
 
 
-def _webgl_storage_preamble(buffers: Iterable[GLSLStorageBuffer]) -> list[str]:
+_SHADOW_SAMPLERS = ("sampler2DShadow", "sampler2DArrayShadow", "samplerCubeShadow")
+
+
+def _shadow_sampler_precisions(project) -> list[str]:
+    """WebGL 2 gives a shadow sampler no default precision, and a fragment
+    stage that declares one without it does not compile. Name the precision
+    for each kind the source declares; a source with none is unchanged."""
+    text = "\n".join(instruction.text for instruction in project.instructions)
+    return [f"precision highp {kind};" for kind in _SHADOW_SAMPLERS
+            if re.search(rf"\b{kind}\b", text)]
+
+
+def _webgl_storage_preamble(buffers: Iterable[GLSLStorageBuffer],
+                            shadow_precisions: Iterable[str] = ()) -> list[str]:
     lines = [
         "precision highp float;",
         "precision highp int;",
@@ -622,6 +635,7 @@ def _webgl_storage_preamble(buffers: Iterable[GLSLStorageBuffer]) -> list[str]:
         "precision highp sampler3D;",
         "precision highp isampler2D;",
         "precision highp usampler2D;",
+        *shadow_precisions,
         "",
         "// Turing WebGL storage transport generated from project IR.",
     ]
@@ -666,7 +680,7 @@ def emit_webgl_from_glsl_project(
         text = instruction.text
         if instruction.kind == "directive" and text.lstrip().startswith("#version"):
             emitted.append("#version 300 es")
-            emitted.extend(_webgl_storage_preamble(project.storage_buffers))
+            emitted.extend(_webgl_storage_preamble(project.storage_buffers, _shadow_sampler_precisions(project)))
             emitted.append(f"#line {instruction.line + 1}")
             inserted_preamble = True
             continue
@@ -711,7 +725,9 @@ def emit_webgl_from_glsl_project(
         diagnostics.append(GLSLProjectDiagnostic(
             "GLSL_VERSION", 1, "shader has no #version directive"
         ))
-        emitted = ["#version 300 es", *_webgl_storage_preamble(project.storage_buffers), "#line 1", *emitted]
+        emitted = ["#version 300 es",
+                   *_webgl_storage_preamble(project.storage_buffers, _shadow_sampler_precisions(project)),
+                   "#line 1", *emitted]
     source = "\n".join(emitted)
     if not source.endswith("\n"):
         source += "\n"
