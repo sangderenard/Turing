@@ -255,18 +255,38 @@ console.log(JSON.stringify({full:register(faces,pbr), grouped:register(faces,pbr
                 json.dumps(light["profile"]), json.dumps(light["triangleGroup"]))
 
 
-def _package_camera_optics(optics, out):
+def _package_camera_optics(optics, out, spectral_root=None):
     from examples.meowdoku.marble_camera_back import BACK_PRESETS, BACK_SCHEMA, apply_camera_back
-    from examples.meowdoku.marble_lens_contract import SELECTION_SCHEMA, SENSOR_HEIGHT_M, apply_lens_selection
+    from examples.meowdoku.marble_lens_contract import (
+        PUPIL_RADIUS_MAX_M, SELECTION_SCHEMA, SENSOR_HEIGHT_M, SPECTRAL_ROOT, apply_lens_selection, lens_catalog)
 
     columns = ("focal_mm","focus_m","f_numbers","backs")
+    # A named lens is a product of the lens collection. As on the lens itself, its iris stops at its widest opening
+    # and its focus ring at its nearest distance, whatever the dial asks for beyond them.
+    names = optics.get("lenses") or [None]*len(optics["focal_mm"])
+    root = spectral_root or SPECTRAL_ROOT
+    products = {row["key"]:row for row in lens_catalog(root)["profiles"]} if any(names) else {}
+    lenses = {}
+    for focal, name in zip(optics["focal_mm"],names,strict=True):
+        product = products[name]["controls"] if name else {}
+        opening = product.get("aperture",{})
+        if name and abs(product["focal_length"]["default"]*1000-focal) > 1e-9:
+            raise ValueError(f"the {name} lens is not a {focal} mm lens")
+        lenses[focal] = (name,product.get("focus_distance",{}).get("minimum") or 0.,
+                         [stop for stop in sorted(optics["f_numbers"])
+                          if (opening.get("minimum") or 0) <= stop <= (opening.get("maximum") or math.inf)
+                          and focal/2000/stop <= PUPIL_RADIUS_MAX_M])
     with (out / "camera-optics.txt").open("w", encoding="utf-8") as target:
         target.write("studio-camera-optics-v1\n")
         target.write(" ".join(str(len(optics[column])) for column in columns) + "\n")
         for focal, focus, iris, back_key in itertools.product(*(optics[column] for column in columns)):
-            lens = {"schema":SELECTION_SCHEMA,"key":None,"source_sha256":None,
+            name, nearest, stops = lenses[focal]
+            iris = next((stop for stop in stops if stop >= iris),stops[-1])
+            focus = max(focus,nearest)
+            lens = {"schema":SELECTION_SCHEMA,"key":name,
+                    "source_sha256":products[name]["source_sha256"] if name else None,
                     "focal_length_m":focal/1000,"f_number":iris,"sensor_height_m":SENSOR_HEIGHT_M}
-            camera = apply_lens_selection({"focus_distance_m":focus},lens)
+            camera = apply_lens_selection({"focus_distance_m":focus},lens,root)
             width, height = BACK_PRESETS[back_key]
             back = {"schema":BACK_SCHEMA,"key":back_key,"width_m":width,"height_m":height,"fit":"center_crop"}
             camera = apply_camera_back(camera,back,aspect=width/height)
@@ -447,6 +467,121 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 int(control.get("rear", False)), *control["face_center"], *control["face_half"],
                 int(bool(control.get("control_positions"))),shifted_controls.get(control["id"],0),
                 retrofit_controls.get(control["id"],-1))
+
+
+def photo_subjects(faceplates, binders, parts):
+    """What the photo desk can order a square-on photograph of: each side of a machine that carries controls or
+    connectors, and each rack's front and back as one elevation.  `parts` is every drawn instance: its part's
+    identity, its instance record, and its box in the house.
+
+    A subject is its name, its title, which side, the side's bearing (yaw 0 looks along +z), the middle and half size
+    of the face, the box of the whole, and the instance records that draw it as (first, count) runs."""
+    import numpy as np
+
+    records = {}
+    for identity, record, low, high in parts:
+        # a part belongs to every owner its path passes through; a machine's serial (name@maker:model:...) is not its name
+        identity = re.sub(r"(?<=[^/])@[^/]*", "", identity)
+        end = identity.rfind("/")
+        while end > 0:
+            records.setdefault(identity[:end], []).append((record, low, high, identity))
+            end = identity.rfind("/", 0, end)
+
+    def subject(name, title, side, yaw, corners, drawn):
+        low, high = np.min([d[1] for d in drawn], axis=0), np.max([d[2] for d in drawn], axis=0)
+        right = np.asarray((math.cos(math.radians(yaw)), 0., -math.sin(math.radians(yaw))))
+        normal = np.asarray((math.sin(math.radians(yaw)), 0., math.cos(math.radians(yaw))))
+        across, up, out = corners @ right, corners[:, 1], corners @ normal
+        middle = right*(across.min()+across.max())/2 + normal*out.max()
+        middle[1] = (up.min()+up.max())/2
+        runs = []
+        for record in sorted({d[0] for d in drawn}):
+            if runs and sum(runs[-1]) == record:
+                runs[-1][1] += 1
+            else:
+                runs.append([record, 1])
+        return {"name": name, "title": title, "side": side, "yaw": yaw, "middle": middle.tolist(),
+                "half": [float(np.ptp(across))/2, float(np.ptp(up))/2], "low": low.tolist(), "high": high.tolist(),
+                "runs": runs}
+
+    def sides(regions):
+        """The level sides of a machine: bearing -> the corners of every face on it, and whether it is its back."""
+        faces = {}
+        for region in regions:
+            normal = region["normal"]
+            if abs(normal[1]) > .02:
+                continue
+            yaw = round(math.degrees(math.atan2(normal[0], normal[2]))) % 360
+            center, right, up = (np.asarray(region[key]) for key in ("center", "right", "up"))
+            face_right = np.asarray((math.cos(math.radians(yaw)), 0., -math.sin(math.radians(yaw))))
+            corners, _ = faces.setdefault(yaw, ([], []))
+            corners += [center+right*region["half"][0]*a+up*region["half"][1]*b for a in (-1, 1) for b in (-1, 1)]
+            # the panel the control is on, at the control's own depth
+            panel = np.asarray(region["face_center"], dtype=float)
+            panel += np.asarray(normal)*np.dot(center-panel, normal)
+            corners += [panel+face_right*region["face_half"][0]*a+np.asarray((0., region["face_half"][1]*b, 0.))
+                        for a in (-1, 1) for b in (-1, 1)]
+            faces[yaw][1].append(bool(region.get("rear")))
+        return faces
+
+    subjects = []
+    for owner, regions in faceplates.items():
+        if not (drawn := records.get(owner)):
+            continue
+        title = owner.rpartition("/")[2].replace("_", " ").replace("-", " ")
+        for yaw, (corners, rear) in sorted(sides(regions).items()):
+            side = "rear" if all(rear) else "front" if not any(rear) else f"{yaw}"
+            subjects.append(subject(owner, title, side, yaw, np.asarray(corners), drawn))
+    for binder in binders:
+        rack = binder["rack"]
+        scopes = {"rack", *(machine["identity"] for machine in binder["machines"])}
+        # the elevation of the old rack photographs: the rack and what is mounted in it, without its side panels
+        drawn = [d for d in records.get(rack, ()) if d[3][len(rack)+1:].partition("/")[0] in scopes and ".side_binder" not in d[3]]
+        if not drawn:
+            continue
+        fronts = {}
+        for machine in binder["machines"]:
+            for yaw, (_, rear) in sides(faceplates.get(f"{rack}/{machine['identity']}", ())).items():
+                fronts[yaw] = fronts.get(yaw, 0) + sum(not r for r in rear)
+        if not fronts:
+            continue
+        yaw = max(fronts, key=fronts.get)
+        low, high = np.min([d[1] for d in drawn], axis=0), np.max([d[2] for d in drawn], axis=0)
+        box = np.asarray([[(low, high)[i][0], (low, high)[j][1], (low, high)[k][2]]
+                          for i in (0, 1) for j in (0, 1) for k in (0, 1)])
+        subjects.append(subject(rack, binder["title"], "front", yaw, box, drawn))
+        subjects.append(subject(rack, binder["title"], "rear", (yaw+180) % 360, box, drawn))
+    return subjects
+
+
+def standing_room(subject, floors):
+    """The room a machine's side is worked from: the one with floor a step or so in front of it, or "" for none."""
+    import numpy as np
+
+    out = np.asarray((math.sin(math.radians(subject["yaw"])), 0., math.cos(math.radians(subject["yaw"]))))
+    for distance in (.65, .8, 1., 1.25, 1.5):          # where the pather stands to face an object
+        at = np.asarray(subject["middle"]) + out * distance
+        found = []
+        for room, surfaces in floors.items():
+            for surface in surfaces:
+                polygon = np.asarray(surface["polygon_m"], dtype=float)
+                corner, edges = polygon[0], np.stack((polygon[1] - polygon[0], polygon[-1] - polygon[0]))
+                if abs(np.linalg.det(edges[:, [0, 2]])) < 1e-9:
+                    continue
+                share = np.linalg.solve(edges[:, [0, 2]].T, (at - corner)[[0, 2]])
+                height = at[1] - (corner + share @ edges)[1]
+                if share.min() >= 0 and share.max() <= 1 and -.05 <= height <= 2.5:
+                    found.append((height, room))
+        if found:
+            return min(found)[1]
+    return ""
+
+
+def _package_photo_subjects(subjects, add, quoted, floors=None):
+    for s in subjects:
+        add("photo_subject", quoted(s["name"]), quoted(s["title"]), quoted(s["side"]), s["yaw"], *s["middle"], *s["half"],
+            *s["low"], *s["high"], len(s["runs"]), *(value for run in s["runs"] for value in run),
+            quoted(standing_room(s, floors or {})))
 
 
 def _package_dt_law(circuit, out, *, driver, law, lanes, scalar_outputs, state_width, control_width, program):
@@ -1163,7 +1298,7 @@ def write_browser_render_scene(lines, destination: Path) -> None:
         "material", "vertices", "instance", "emitter_surface", "mesh_detail",
         "minimum", "maximum", "phong_led", "light_mesh_center", "lab_tv", "hdr_monitor",
         "blueprint_screen", "wall_projector", "monitor", "monitor_roster", "light_profile_display",
-        "map_avatar_pose", "resident",
+        "map_avatar_pose", "resident", "studio_set", "light_pose",
     }
     with destination.open("w", encoding="utf-8", newline="\n") as stream:
         for line in lines:
@@ -1189,6 +1324,77 @@ def _package_avatar_reward(out, manifest, add, quoted):
     shutil.copyfile(manifest,package/"avatar-reward-product.json")
     add("map_avatar_reward_law",quoted(target.relative_to(out).as_posix()),quoted(product["entry"]),
         len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs))
+
+
+def _package_photo_desk(data, add, quoted):
+    """The Bright Studio's photo desk (engine_toy/photo_desk.py): its card, its studio's free floor and set, the lens
+    that stands there, and every monitor glass a row can draw on, all in the house's metres."""
+    if desk := data.get("photo_desk"):
+        add("map_photo_desk", quoted(desk["board"]))
+        add("photo_room", *(desk["room"][key] for key in (
+            "floor", "ceiling", "left", "right", "back", "front", "stage_x", "stage_z", "table_height",
+            "table_width", "table_depth", "aside_x", "aside_z")))
+        if lens := desk.get("lens"):
+            add("photo_lens", *(lens[key] for key in (
+                "shortest_mm", "longest_mm", "gate_width_mm", "gate_height_mm", "nearest_m")))
+    for lamp in data.get("studio_lamps", ()):
+        add("studio_lamp", json.dumps(lamp["group"]), json.dumps(lamp["profile"]), lamp["full"], lamp["level"])
+    for screen in data.get("panel_screens", ()):
+        add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
+            *screen["half"], *screen["pixels"], quoted(screen.get("shows", "")))
+
+
+def _package_studio_units(units, placements, assets, light_scopes, owners, shifted_controls, next_pose, add, quoted):
+    """One pose a movable studio unit, and the light groups that move with it.  A pose is relative: identity is as built."""
+    unit_poses = set()
+    for unit in units:
+        if taken := [part for part in unit["members"] if part in owners]:
+            raise ValueError(f"Studio unit {unit['unit']} has parts that already move: {taken[:3]}")
+        add("studio_set", quoted(unit["unit"]), next_pose, *unit["at"], unit["yaw_deg"])
+        owners.update(dict.fromkeys(unit["members"], next_pose))
+        # a face control names its pose in its own face_control line
+        shifted_controls.update(dict.fromkeys(unit["members"], next_pose))
+        unit_poses.add(next_pose)
+        next_pose += 1
+    if not units:
+        return next_pose
+    pbr = assets["materials"]["pbr"]
+    stride = pbr["floats_per_record"]
+    groups = {}
+    # The same emitting meshes and group names as _package_emissive_lights.
+    for _, _, name, part, _, _, *details in placements:
+        material = assets["material_index"][name]
+        if part == "@resident":
+            continue
+        scope = details[3] if len(details) > 3 else None
+        if scope in light_scopes:      # a named photographic emitter (house_power_light)
+            groups.setdefault(scope, set()).add(owners.get(part, 0))
+        if any(value > 0 for value in pbr["data"][material*stride+8:material*stride+11]):
+            group = details[5] if len(details) > 5 else scope
+            groups.setdefault(group or "House", set()).add(owners.get(part, 0))
+    for group, poses in groups.items():
+        if not poses & unit_poses:
+            continue
+        if len(poses) != 1:
+            raise ValueError(f"Light group {group} is split between poses {sorted(poses)}")
+        # json.dumps: the light lines' own spelling of a group
+        add("light_pose", json.dumps(group), *poses)
+    return next_pose
+
+
+def _package_studio_cords(cords, owners, next_pose, add, quoted):
+    """Two poses a stand's floor cord, one for each of its straight runs: the photo desk lays the cord to where the stand is."""
+    for cord in cords:
+        first = next_pose
+        for link in cord["links"]:
+            if not link or any(part in owners for part in link):
+                raise ValueError(f"The floor cord of {cord['stand']} is empty or already moves")
+            owners.update(dict.fromkeys(link, next_pose))
+            next_pose += 1
+        if next_pose != first + 2:
+            raise ValueError(f"The floor cord of {cord['stand']} needs two links")
+        add("studio_cord", quoted(cord["stand"]), first, first + 1, *cord["anchor"], *cord["foot"], *cord["elbow"])
+    return next_pose
 
 
 def _package_avatar_poses(data, owners, next_pose, add):
@@ -1846,6 +2052,18 @@ void main() {""")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(manifest.parent / path, target)
             add("map_generator_card", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
+        if cell := data.get("dyno_cell"):
+            # the dyno desk's console card: Engine Sim on the garage's two drums as a Python chip on the house canvas
+            card = cell["card"]
+            paths = [Path(card[key]) for key in ("class", "descriptor")]
+            for path in paths:
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid dyno cell card package path {path}")
+                target = out / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(manifest.parent / path, target)
+            add("map_dyno_cell", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
+        _package_photo_desk(data, add, quoted)
         if plant := data.get("cat_plant"):
             # the estate plant's control panel card, and the pad-mount that steps it up onto the backbone
             card = plant["card"]
@@ -2542,6 +2760,9 @@ void main() {""")
     if garden:
         soil = garden["wheelbarrow"]
         add("garden_soil", quoted(garden["shovel"]["part"]), soil["capacity_l"], soil["initial_l"])
+        for stratum in garden.get("ground_strata", ()):
+            # what the lot's ground is made of by depth: depth, material, vein and the vein's share (house_terrain)
+            add("ground_stratum", *stratum)
         if meter := garden.get("water_meter"):
             add("irrigation_controls", *garden["programmer"], *meter["position"], *soil["position"],
                 meter["regulated_kpa"], meter["min_kpa"], meter["rated_l_s"], meter["flow_coefficient"],
@@ -2773,7 +2994,11 @@ void main() {""")
         x,y,z = region["center"]
         reach = region["intake_radius"] * .7071
         add("box",floor_pose,1,x,y-.02,z,reach,.02,reach,1,0,0,0,1,0,0,0,1,1,1)
-        add("surface",x-reach,y,z-reach,x+reach,y,z-reach,x-reach,y,z+reach,floor_pose)
+        # The bottom out to the step on the basin's side, on the tile's pose: it goes when the pond is dug.
+        for bottom in walk.get("pond_floor") or [
+                {"polygon_m":[[x+i*reach,y,z+j*reach] for i,j in ((-1,-1),(1,-1),(1,1),(-1,1))]}]:
+            polygon = bottom["polygon_m"]
+            add("surface", *polygon[0], *polygon[1], *polygon[-1], floor_pose)
         for kind, inputs, outputs in (
             ("balance", ("pore_water_l","free_water_l","pore_capacity_l","incoming_l","infiltration_limit_l",
                          "drainage_limit_l","free_capacity_l"),("pore_next_l","free_next_l","spill_l","drained_l")),
@@ -2893,6 +3118,10 @@ void main() {""")
             add("map_chip",quoted("nodus"),quoted("freight_control_out"))
             add("map_chip",quoted("python"),quoted("freight_lift_control:step"))
             next_pose += 4
+    next_pose = _package_studio_units(data.get("studio_units", ()), data["placements"], assets,
+                                      data.get("house_electrical", {}).get("light_branches", {}),
+                                      owners, shifted_controls, next_pose, add, quoted)
+    next_pose = _package_studio_cords(data.get("studio_cords", ()), owners, next_pose, add, quoted)
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
@@ -3045,6 +3274,7 @@ void main() {""")
     resident_slot=next((index for index,person in enumerate(data.get("map_occupants",()))
                         if person["identity"]=="Resident"),None)
     library_assignments, shape_measures = [], {}
+    photo_parts = []
     with (out / "geometry.f32").open("wb") as geometry_out:
         def mesh_range(offset, count, *, reservation=0, owner=None):
             nonlocal vertex_count
@@ -3108,6 +3338,10 @@ void main() {""")
             register.place(identity, instance_records)
             avatar_slot=(int(part.rsplit("/",1)[-1]) if part and part.startswith("@avatar-slot/")
                          else resident_slot if resident and part==resident else None)
+            if avatar_slot is None:    # a person is not part of the machine that casts their body
+                box = np.asarray(axes)
+                box_middle, box_half = mid @ box + translation, half @ np.abs(box)
+                photo_parts.append((identity, instance_records, box_middle-box_half, box_middle+box_half))
             if avatar_slot is not None and avatar_hit_groups:
                 region=identity.rsplit("/",1)[-1]
                 group=avatar_hit_groups.get(region)
@@ -3287,6 +3521,8 @@ void main() {""")
                         bounds.append([*mid,float(np.linalg.norm(world-mid,axis=1).max()),1.])
                         visibility_layout.append([first,count,0,0,0,material,*at,
                                                   *(lane for axis in axes for lane in axis)])
+    _package_photo_subjects(photo_subjects(data.get("faceplates", {}), data.get("rack_binders", ()), photo_parts), add, quoted,
+                            data["walk"]["floor_surfaces"])
     register.write(out, add, quoted, data.get("units", ()))
     # The records cabinet and the stock it holds (engine_toy/house_stock.py): the database the house builder lays
     # (nodus/tools/house_build/build_records.cpp) and the mill that certifies each heat of stock.

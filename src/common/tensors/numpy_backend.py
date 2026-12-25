@@ -28,6 +28,7 @@
 # AbstractTensor. Backend implementations provide only the raw
 # tensor operations.
 
+import sys
 from typing import Any, Tuple, List, Optional
 
 
@@ -40,15 +41,6 @@ try:
     from numpy.lib.stride_tricks import sliding_window_view
 except ModuleNotFoundError:  # pragma: no cover - optional dependency
     np = None  # type: ignore
-
-try:
-    import torch
-except ModuleNotFoundError:  # pragma: no cover - optional dependency
-    torch = None  # type: ignore
-except Exception:
-    import sys
-    print("NumPy backend failed to import")
-    sys.exit(1)
 
 def _to_tuple2(x):
     """Normalize an int or 2-tuple to a 2-tuple."""
@@ -477,18 +469,19 @@ class NumPyTensorOperations(AbstractTensor):
     def _torch_dtype_to_numpy(self, dtype):
         if dtype is None:
             return None
-        if torch is None:
-            return np.dtype(dtype)
-        if dtype == torch.float32:
-            return np.float32
-        if dtype == torch.int64:
-            return np.int64
-        if dtype == torch.float64:
-            return np.float64
-        if dtype == torch.int32:
-            return np.int32
-        if dtype == torch.bool:
-            return np.bool_
+        # A torch dtype exists only where torch is already loaded.
+        torch = sys.modules.get("torch")
+        if torch is not None:
+            if dtype == torch.float32:
+                return np.float32
+            if dtype == torch.int64:
+                return np.int64
+            if dtype == torch.float64:
+                return np.float64
+            if dtype == torch.int32:
+                return np.int32
+            if dtype == torch.bool:
+                return np.bool_
         # NumPy dtype objects and ordinary dtype strings are already a valid
         # backend-neutral spelling.  This also preserves the dtype requested
         # by TensorPool instead of silently allocating its buffers as float64.

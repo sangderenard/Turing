@@ -55,7 +55,7 @@
       "system_events": true,
       "mail_prefix": "mail",
       "firewall": [
-        {"protocol": "TCP", "port": 8766, "program": "C:/dev/Powershell/srv/python/python.exe"}
+        {"protocol": "TCP", "port": 8766, "program": "F:/nogodsnomasters/srv/python/python.exe"}
       ],
       "env": {
         "SPEAKTOME_AGENT_DAYS": "C:/Users/alber/AgentDays",
@@ -63,7 +63,7 @@
         "SPEAKTOME_PUBLIC_ORIGIN": "https://home.speaktome.dev",
         "SPEAKTOME_PUBLIC_ORIGIN_ALIASES": "https://stichka.duckdns.org:8766",
         "SPEAKTOME_MCP_ALLOWED_ORIGINS": "https://chatgpt.com",
-        "GIT_CONFIG_COUNT": "5",
+        "GIT_CONFIG_COUNT": "10",
         "GIT_CONFIG_KEY_0": "safe.directory",
         "GIT_CONFIG_VALUE_0": "C:/dev/Powershell",
         "GIT_CONFIG_KEY_1": "safe.directory",
@@ -73,7 +73,17 @@
         "GIT_CONFIG_KEY_3": "safe.directory",
         "GIT_CONFIG_VALUE_3": "C:/dev/Powershell/speaktome",
         "GIT_CONFIG_KEY_4": "safe.directory",
-        "GIT_CONFIG_VALUE_4": "C:/dev/Powershell/spectral-analyzer"
+        "GIT_CONFIG_VALUE_4": "C:/dev/Powershell/spectral-analyzer",
+        "GIT_CONFIG_KEY_5": "safe.directory",
+        "GIT_CONFIG_VALUE_5": "F:/nogodsnomasters",
+        "GIT_CONFIG_KEY_6": "safe.directory",
+        "GIT_CONFIG_VALUE_6": "F:/nogodsnomasters/turing",
+        "GIT_CONFIG_KEY_7": "safe.directory",
+        "GIT_CONFIG_VALUE_7": "F:/nogodsnomasters/nodus",
+        "GIT_CONFIG_KEY_8": "safe.directory",
+        "GIT_CONFIG_VALUE_8": "F:/nogodsnomasters/speaktome",
+        "GIT_CONFIG_KEY_9": "safe.directory",
+        "GIT_CONFIG_VALUE_9": "F:/nogodsnomasters/spectral-analyzer"
       }
     },
     {
@@ -117,7 +127,7 @@
       "python": "C:/dev/Powershell/srv/python/python.exe",
       "env": {
         "TURING_ACCELERATOR_CACHE_DIR": "C:/dev/Powershell/srv/state/accelerator-cache",
-        "GIT_CONFIG_COUNT": "5",
+        "GIT_CONFIG_COUNT": "10",
         "GIT_CONFIG_KEY_0": "safe.directory",
         "GIT_CONFIG_VALUE_0": "C:/dev/Powershell",
         "GIT_CONFIG_KEY_1": "safe.directory",
@@ -127,7 +137,17 @@
         "GIT_CONFIG_KEY_3": "safe.directory",
         "GIT_CONFIG_VALUE_3": "C:/dev/Powershell/speaktome",
         "GIT_CONFIG_KEY_4": "safe.directory",
-        "GIT_CONFIG_VALUE_4": "C:/dev/Powershell/spectral-analyzer"
+        "GIT_CONFIG_VALUE_4": "C:/dev/Powershell/spectral-analyzer",
+        "GIT_CONFIG_KEY_5": "safe.directory",
+        "GIT_CONFIG_VALUE_5": "F:/nogodsnomasters",
+        "GIT_CONFIG_KEY_6": "safe.directory",
+        "GIT_CONFIG_VALUE_6": "F:/nogodsnomasters/turing",
+        "GIT_CONFIG_KEY_7": "safe.directory",
+        "GIT_CONFIG_VALUE_7": "F:/nogodsnomasters/nodus",
+        "GIT_CONFIG_KEY_8": "safe.directory",
+        "GIT_CONFIG_VALUE_8": "F:/nogodsnomasters/speaktome",
+        "GIT_CONFIG_KEY_9": "safe.directory",
+        "GIT_CONFIG_VALUE_9": "F:/nogodsnomasters/spectral-analyzer"
       }
     },
     {
@@ -309,7 +329,7 @@
         "GIT_TERMINAL_PROMPT": "0",
         "GCM_INTERACTIVE": "never",
         "TURING_ACCELERATOR_CACHE_DIR": "C:/dev/Powershell/srv/state/accelerator-cache",
-        "GIT_CONFIG_COUNT": "8",
+        "GIT_CONFIG_COUNT": "13",
         "GIT_CONFIG_KEY_0": "safe.directory",
         "GIT_CONFIG_VALUE_0": "C:/dev/Powershell",
         "GIT_CONFIG_KEY_1": "safe.directory",
@@ -325,7 +345,17 @@
         "GIT_CONFIG_KEY_6": "credential.https://github.com.helper",
         "GIT_CONFIG_VALUE_6": "!gh auth git-credential",
         "GIT_CONFIG_KEY_7": "url.https://github.com/.insteadOf",
-        "GIT_CONFIG_VALUE_7": "git@github.com:"
+        "GIT_CONFIG_VALUE_7": "git@github.com:",
+        "GIT_CONFIG_KEY_8": "safe.directory",
+        "GIT_CONFIG_VALUE_8": "F:/nogodsnomasters",
+        "GIT_CONFIG_KEY_9": "safe.directory",
+        "GIT_CONFIG_VALUE_9": "F:/nogodsnomasters/turing",
+        "GIT_CONFIG_KEY_10": "safe.directory",
+        "GIT_CONFIG_VALUE_10": "F:/nogodsnomasters/nodus",
+        "GIT_CONFIG_KEY_11": "safe.directory",
+        "GIT_CONFIG_VALUE_11": "F:/nogodsnomasters/speaktome",
+        "GIT_CONFIG_KEY_12": "safe.directory",
+        "GIT_CONFIG_VALUE_12": "F:/nogodsnomasters/spectral-analyzer"
       }
     },
     {
@@ -336,7 +366,7 @@
       "bind": "0.0.0.0",
       "account": "svc-udp-router",
       "firewall": [
-        {"protocol": "UDP", "port": "47700-47763", "program": "C:/dev/Powershell/nodus/build-router/Release/udp_router.exe"}
+        {"protocol": "UDP", "port": "47700-47763", "program": "F:/nogodsnomasters/nodus/build-router/Release/udp_router.exe"}
       ],
       "leases": [],
       "args": [
@@ -369,7 +399,7 @@
       "federation_from": "nodus-messenger",
       "mail_prefix": "mail",
       "firewall": [
-        {"protocol": "TCP", "port": 47625, "program": "C:/dev/Powershell/srv/python/python.exe"}
+        {"protocol": "TCP", "port": 47625, "program": "F:/nogodsnomasters/srv/python/python.exe"}
       ],
       "leases": [],
       "args": [
