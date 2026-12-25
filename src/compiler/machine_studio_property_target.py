@@ -536,10 +536,34 @@ def photo_subjects(faceplates, binders, parts):
     return subjects
 
 
-def _package_photo_subjects(subjects, add, quoted):
+def standing_room(subject, floors):
+    """The room a machine's side is worked from: the one with floor a step or so in front of it, or "" for none."""
+    import numpy as np
+
+    out = np.asarray((math.sin(math.radians(subject["yaw"])), 0., math.cos(math.radians(subject["yaw"]))))
+    for distance in (.65, .8, 1., 1.25, 1.5):          # where the pather stands to face an object
+        at = np.asarray(subject["middle"]) + out * distance
+        found = []
+        for room, surfaces in floors.items():
+            for surface in surfaces:
+                polygon = np.asarray(surface["polygon_m"], dtype=float)
+                corner, edges = polygon[0], np.stack((polygon[1] - polygon[0], polygon[-1] - polygon[0]))
+                if abs(np.linalg.det(edges[:, [0, 2]])) < 1e-9:
+                    continue
+                share = np.linalg.solve(edges[:, [0, 2]].T, (at - corner)[[0, 2]])
+                height = at[1] - (corner + share @ edges)[1]
+                if share.min() >= 0 and share.max() <= 1 and -.05 <= height <= 2.5:
+                    found.append((height, room))
+        if found:
+            return min(found)[1]
+    return ""
+
+
+def _package_photo_subjects(subjects, add, quoted, floors=None):
     for s in subjects:
         add("photo_subject", quoted(s["name"]), quoted(s["title"]), quoted(s["side"]), s["yaw"], *s["middle"], *s["half"],
-            *s["low"], *s["high"], len(s["runs"]), *(value for run in s["runs"] for value in run))
+            *s["low"], *s["high"], len(s["runs"]), *(value for run in s["runs"] for value in run),
+            quoted(standing_room(s, floors or {})))
 
 
 def _package_dt_law(circuit, out, *, driver, law, lanes, scalar_outputs, state_width, control_width, program):
@@ -3475,7 +3499,8 @@ void main() {""")
                         bounds.append([*mid,float(np.linalg.norm(world-mid,axis=1).max()),1.])
                         visibility_layout.append([first,count,0,0,0,material,*at,
                                                   *(lane for axis in axes for lane in axis)])
-    _package_photo_subjects(photo_subjects(data.get("faceplates", {}), data.get("rack_binders", ()), photo_parts), add, quoted)
+    _package_photo_subjects(photo_subjects(data.get("faceplates", {}), data.get("rack_binders", ()), photo_parts), add, quoted,
+                            data["walk"]["floor_surfaces"])
     register.write(out, add, quoted, data.get("units", ()))
     # The records cabinet and the stock it holds (engine_toy/house_stock.py): the database the house builder lays
     # (nodus/tools/house_build/build_records.cpp) and the mill that certifies each heat of stock.

@@ -53,3 +53,16 @@ def test_a_floor_cord_takes_two_poses():
     assert lines == [("studio_cord", '"key_left"', 7, 8, 1., 0., 2., 3., 0., 2., 2., 0., 3.)]
     with pytest.raises(ValueError):
         _package_studio_cords([cord], owners, 9, lambda *words: None, str)
+
+
+def test_the_room_a_machine_is_worked_from():
+    from src.compiler.machine_studio_property_target import standing_room
+
+    def floor(x0, z0, x1, z1, y=0.):
+        return {"polygon_m": [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]]}
+
+    floors = {"cellar": [floor(0, 0, 9, 9, -2.)], "lab": [floor(4, 2, 6, 6)], "hall": [floor(0, 0, 9, 1.5)]}
+    front, rear = photo_subjects(FACES, [], PARTS)
+    assert standing_room(front, floors) == "lab"        # the lab's floor, not the cellar's under it
+    assert standing_room(rear, floors) == "hall"
+    assert standing_room({"yaw": 0., "middle": [50., 1., 50.]}, floors) == ""
