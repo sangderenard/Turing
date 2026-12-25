@@ -1846,6 +1846,17 @@ void main() {""")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(manifest.parent / path, target)
             add("map_generator_card", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
+        if cell := data.get("dyno_cell"):
+            # the dyno desk's console card: Engine Sim on the garage's two drums as a Python chip on the house canvas
+            card = cell["card"]
+            paths = [Path(card[key]) for key in ("class", "descriptor")]
+            for path in paths:
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Invalid dyno cell card package path {path}")
+                target = out / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(manifest.parent / path, target)
+            add("map_dyno_cell", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
         if plant := data.get("cat_plant"):
             # the estate plant's control panel card, and the pad-mount that steps it up onto the backbone
             card = plant["card"]
@@ -2542,6 +2553,9 @@ void main() {""")
     if garden:
         soil = garden["wheelbarrow"]
         add("garden_soil", quoted(garden["shovel"]["part"]), soil["capacity_l"], soil["initial_l"])
+        for stratum in garden.get("ground_strata", ()):
+            # what the lot's ground is made of by depth: depth, material, vein and the vein's share (house_terrain)
+            add("ground_stratum", *stratum)
         if meter := garden.get("water_meter"):
             add("irrigation_controls", *garden["programmer"], *meter["position"], *soil["position"],
                 meter["regulated_kpa"], meter["min_kpa"], meter["rated_l_s"], meter["flow_coefficient"],

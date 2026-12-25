@@ -207,6 +207,22 @@ def test_a_junction_inside_the_working_folder_is_not_followed(world, tmp_path):
     assert "door" not in [e["name"] for e in call(world, "files", branch="ann/junction")["entries"]]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows thing")
+def test_a_workspace_reached_through_a_junction_keeps_its_checkouts(world, tmp_path):
+    """The whole workspace may move to another drive behind a link: Git then registers folders by their real path."""
+    call(world, "open", branch="ann/before")
+    real, link = world["root"].parent, tmp_path / "linked"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)], check=True, capture_output=True)
+    through = {**world, "root": link / "checkouts"}
+    for branch in ("ann/before", "ann/after"):          # recorded by its real path, then through the link
+        call(through, "open", branch=branch)
+        call(through, "write", branch=branch, path="note.txt", text=branch)
+        assert [change["path"] for change in call(through, "status", branch=branch)["changes"]] == ["note.txt"]
+        call(through, "remove", branch=branch, path="note.txt")
+        assert call(through, "close", branch=branch)["closed"]
+    assert world["db"].execute("SELECT COUNT(*) FROM checkouts").fetchone()[0] == 0
+
+
 def test_partial_removal_preserves_residual_files_until_close_can_finish(world):
     branch = "ann/partial"
     call(world, "open", branch=branch)

@@ -24,12 +24,27 @@ async function request(path, body) {
   }
   if (!response.ok) {
     if (response.status === 401) showSignIn();
-    throw new Error(result.error || `HTTP ${response.status}`);
+    const message = result?.error;
+    throw new Error(typeof message === "string" && message.trim() ? message : `HTTP ${response.status}`);
   }
   return result;
 }
 function status(message) { byId("message").textContent = message; }
-function openForm() { byId("create-panel").hidden = false; syncLeaveWarning(); byId("title").focus(); }
+function hasReportDraft() { return byId("title").value !== "" || byId("description").value !== ""; }
+function openForm() {
+  byId("create-panel").hidden = false;
+  byId("new-ticket").textContent = "Report issue";
+  syncLeaveWarning();
+  byId("title").focus();
+}
+
+const validPeople = people => Array.isArray(people) &&
+  people.every(person => Number.isSafeInteger(person?.id) && person.id > 0 &&
+    typeof person.username === "string" && person.username.trim()) &&
+  new Set(people.map(person => person.id)).size === people.length;
+
+const statuses = ["open", "investigating", "resolved"];
+const listedRows = new Map();
 
 async function load(append = false) {
   const generation = ++listGeneration;
@@ -46,10 +61,17 @@ async function load(append = false) {
       throw new Error(append ? "Incomplete ticket page. Try Load more again." : "Incomplete ticket page. Try Refresh again.");
     }
     // Stage the whole page so a failed render leaves the retry offset and rows together.
-    const rows = result.tickets.map(ticket => {
-      const row = el("button", ticket.title); row.type = "button"; row.className = "row";
-      const team = (ticket.assignees || []).map(person => person.username).join(", ") || "unassigned";
-      row.append(el("small", `${ticket.status} · ${team} · ${new Date(ticket.updated_at * 1000).toLocaleString()}`));
+    const rows = new Map();
+    for (const ticket of result.tickets) {
+      const title = typeof ticket.title === "string" && ticket.title.trim() ? ticket.title : `Ticket ${ticket.id}`;
+      const state = statuses.includes(ticket.status) ? ticket.status : "status unavailable";
+      const updated = Number.isFinite(ticket.updated_at) ? new Date(ticket.updated_at * 1000) : null;
+      const when = Number.isFinite(updated?.getTime()) ? updated.toLocaleString() : "update time unavailable";
+      const row = el("button", title); row.type = "button"; row.className = "row";
+      const team = validPeople(ticket.assignees)
+        ? ticket.assignees.map(person => person.username).join(", ") || "unassigned"
+        : "team unavailable";
+      row.append(el("small", `${state} · ${team} · ${when}`));
       row.onclick = () => {
         if (activeEditor?.saving()) {
           status("Wait for the ticket save to finish before switching tickets.");
@@ -64,15 +86,26 @@ async function load(append = false) {
         }
         return show(ticket.id, null, null, { switching: !!activeEditor });
       };
-      return row;
-    });
-    byId("all-option").hidden = !result.can_review_all;
-    byId("assigned-option").hidden = !result.can_view_assigned;
-    if (append) byId("list").append(...rows);
-    else byId("list").replaceChildren(...rows);
-    if (!append && !result.tickets.length) byId("list").append(el("p", "No matching tickets."));
+      rows.set(ticket.id, row);
+    }
+    byId("all-option").hidden = result.can_review_all !== true;
+    byId("assigned-option").hidden = result.can_view_assigned !== true;
+    if (!append) {
+      listedRows.clear();
+      byId("list").replaceChildren();
+    }
+    // Inserts ahead of an offset can repeat a ticket on the next page.
+    for (const [id, row] of rows) {
+      const previous = listedRows.get(id);
+      if (previous) previous.replaceWith(row);
+      else byId("list").append(row);
+      listedRows.set(id, row);
+    }
     nextOffset = result.next_offset; byId("more").hidden = nextOffset === null;
-    status("Tickets are up to date.");
+    if (!listedRows.size && nextOffset === null) byId("list").append(el("p", "No matching tickets."));
+    status(!listedRows.size && nextOffset !== null
+      ? "No tickets on this page. Select Load more to keep looking."
+      : "Tickets are up to date.");
     return generation;
   } catch (error) { if (generation === listGeneration) status(error.message); }
   finally { if (generation === listGeneration) byId("more").disabled = false; }
@@ -89,7 +122,7 @@ const reopenAdvice = 'Use “Open latest ticket” above to check History and Ti
 let activeEditor = null;
 function hasUnsavedChanges() {
   return sending || activeEditor?.hasChanges() ||
-    (!byId("create-panel").hidden && (byId("title").value !== "" || byId("description").value !== ""));
+    (!byId("create-panel").hidden && hasReportDraft());
 }
 function warnBeforeLeaving(event) {
   if (!hasUnsavedChanges()) return;
@@ -122,11 +155,18 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     (refresh !== undefined && refresh !== listGeneration) ||
     (automatic && submission !== submissionGeneration);
   try {
-    const { ticket, can_assign, max_assignees } = await request(`/api/issues/${encodeURIComponent(id)}`);
+    const { ticket, can_assign, max_assignees } = (await request(`/api/issues/${encodeURIComponent(id)}`)) ?? {};
     if (superseded()) return;
     if (ticket?.id !== id) throw new Error("The reply did not match the requested ticket. Try opening the ticket again.");
     if (!Number.isSafeInteger(ticket.version) || ticket.version < 1) {
       throw new Error("The ticket version is missing or invalid. Try opening the ticket again.");
+    }
+    if (!statuses.includes(ticket.status)) {
+      throw new Error("The ticket status is missing or invalid. Try opening the ticket again.");
+    }
+    if (typeof ticket.title !== "string" || !ticket.title.trim() ||
+        typeof ticket.description !== "string" || !ticket.description.trim()) {
+      throw new Error("The ticket title or description is missing or invalid. Try opening the ticket again.");
     }
     const heading = el("h2", ticket.title), description = el("p", ticket.description);
     const meta = el("p", `${ticket.status} · Ticket ${ticket.id} · version ${ticket.version}`); meta.className = "muted";
@@ -134,7 +174,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     const details = document.createElement("details"); details.append(el("summary", "Submitted diagnostics"), el("pre", JSON.stringify(ticket.diagnostics, null, 2)));
     const form = document.createElement("form"), label = el("label", "Status"), select = document.createElement("select");
     label.htmlFor = "ticket-status"; select.id = "ticket-status";
-    for (const value of ["open", "investigating", "resolved"]) { const option = el("option", value); option.value = value; select.append(option); }
+    for (const value of statuses) { const option = el("option", value); option.value = value; select.append(option); }
     select.value = ticket.status;
     const noteLabel = el("label", "Investigation or resolution note"), note = document.createElement("textarea");
     noteLabel.htmlFor = "update-note"; note.id = "update-note"; note.maxLength = 4000; note.rows = 4; note.required = true;
@@ -159,17 +199,27 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     };
     const team = document.createElement("section"); team.className = "team";
     team.append(el("h3", "Ticket team"));
-    const names = (ticket.assignees || []).map(person => person.username);
-    team.append(el("p", names.length ? names.join(", ") : "No operators assigned."));
+    const hasTeam = validPeople(ticket.assignees);
+    const incompleteTeam = "Team information is incomplete. Use Open latest ticket to reload it in a new tab.";
+    const names = hasTeam ? ticket.assignees.map(person => person.username) : [];
+    team.append(el("p", hasTeam ? (names.join(", ") || "No operators assigned.") : incompleteTeam));
     let restoreTeam = null;
-    if (can_assign) {
+    if (can_assign === true && hasTeam) {
       try {
         const roster = await request("/api/issues/operators");
         if (superseded()) return;
+        // Saving replaces the entire team. Every current member needs a checkbox.
+        if (!validPeople(roster?.operators)) throw new Error(incompleteTeam);
+        const available = new Set(roster.operators.map(person => person.id));
+        if (ticket.assignees.some(person => !available.has(person.id))) throw new Error(incompleteTeam);
         const teamForm = document.createElement("form");
         const checkboxes = [];
-        const assigned = new Set((ticket.assignees || []).map(person => person.id));
-        const limit = max_assignees || roster.max_assignees;
+        const assigned = new Set(ticket.assignees.map(person => person.id));
+        const limit = max_assignees ?? roster.max_assignees;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit < assigned.size ||
+            (roster.max_assignees != null && roster.max_assignees !== limit)) {
+          throw new Error(incompleteTeam);
+        }
         const count = el("p", `${assigned.size} of ${limit} operator slots used`);
         const teamFeedback = el("p", "Check every operator who should work this ticket.");
         teamFeedback.setAttribute("role", "status");
@@ -225,11 +275,16 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     const validCursor = value => Number.isSafeInteger(value) && value > 0;
     let before = ticket.next_before_version;
     older.type = "button"; older.hidden = !validCursor(before);
-    const actorName = event => event.actor_username || `account ${event.actor_id}`;
+    const actorName = event => {
+      const name = event.actor_username;
+      if (name && typeof name !== "string") return null;
+      if (name && name.trim()) return name;
+      return Number.isSafeInteger(event.actor_id) ? `account ${event.actor_id}` : null;
+    };
     const validHistoryEvent = event => event && Number.isFinite(event.created_at) &&
       Number.isFinite(new Date(event.created_at * 1000).getTime()) &&
       typeof event.status === "string" && event.status.trim() !== "" && typeof event.note === "string" &&
-      (event.actor_username ? typeof event.actor_username === "string" : Number.isSafeInteger(event.actor_id));
+      actorName(event) !== null;
     const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
     // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
     const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
@@ -350,6 +405,15 @@ byId("create-form").onsubmit = async event => {
   event.preventDefault(); if (sending) return;
   const content = { title: byId("title").value, description: byId("description").value,
     diagnostics: byId("attach-details").checked ? { url: sourcePath, ua: navigator.userAgent } : {} };
+  // Native required fields accept whitespace. Keep valid text intact for retries.
+  const missingTitle = !content.title.trim();
+  if (missingTitle || !content.description.trim()) {
+    byId("create-status").textContent = missingTitle
+      ? "Enter a title with more than just spaces."
+      : "Describe what happened using more than just spaces.";
+    byId(missingTitle ? "title" : "description").focus();
+    return;
+  }
   const fingerprint = JSON.stringify(content);
   if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) {
     try { pendingSubmission = { fingerprint, key: submissionKey() }; }
@@ -405,6 +469,7 @@ byId("cancel").onclick = () => {
   if (sending) return;
   byId("create-panel").hidden = true;
   syncLeaveWarning();
+  byId("new-ticket").textContent = hasReportDraft() ? "Resume draft" : "Report issue";
   const warning = consumeNewFlag();
   if (warning) status(warning.trim());
   byId("new-ticket").focus();
@@ -418,6 +483,7 @@ byId("refresh").onclick = async () => {
 };
 byId("scope").onchange = byId("filter").onchange = () => {
   // A failed first page must not leave another filter's rows or offset available.
+  listedRows.clear();
   nextOffset = null;
   byId("more").hidden = true;
   byId("list").replaceChildren();
@@ -427,6 +493,9 @@ byId("scope").onchange = byId("filter").onchange = () => {
 byId("more").onclick = () => load(true);
 try {
   const who = await request("/api/whoami");
+  if (typeof who?.signed_in !== "boolean") {
+    throw new Error("Could not confirm your sign-in status. Reload the page to try again.");
+  }
   if (!who.signed_in) { showSignIn(); status("Sign in to use issue tickets."); }
   else {
     byId("account-content").hidden = false;
@@ -437,7 +506,9 @@ try {
     await load();
     // A later selection or submission takes priority over the initial link.
     const id = params.get("id");
-    if (detailGeneration === detailAtStartup && submissionGeneration === submissionAtStartup &&
-        id && /^[a-f0-9]{32}$/.test(id)) await show(id);
+    if (detailGeneration === detailAtStartup && submissionGeneration === submissionAtStartup && id !== null) {
+      if (/^[a-f0-9]{32}$/.test(id)) await show(id);
+      else byId("detail").replaceChildren(el("p", "This ticket link is invalid. Check the link or select a ticket from the list."));
+    }
   }
 } catch (error) { status(error.message); }
