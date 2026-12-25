@@ -1,25 +1,58 @@
-# The 15 Python rows: what the compiler does with each
+# The 15 Python rows: native, with call-outs, or Python
 
-Turing `python-rows-compiled`, compiler source at `618cfe89a`, this PC, system Python 3.11, 2026-12-25. Each callable was
-submitted as written through `submit_row.py`. Seconds are wall time of the lowering. Other sessions' tests ran during most
-of these, so the times are upper values.
+Order for each row (the owner's): compile it native; if that stops, try again with calls left as calls into Python; if that
+does not work or is not better, it stays the Python call it is. `row_order.py` runs that order for one row and keeps a record.
 
-| Row callable | Outcome |
-|---|---|
-| `energy_strategy.strategy` | compiled for windows-amd64 and linux-arm64; run on Oracle, passed (4 ticks x 15 results, reported by the main session) |
-| `fab_chips.printer_wifi_frame` (three descriptors, two libraries) | compiled for both; run on Oracle, passed (6 payloads, reported by the main session) |
-| `fab_chips.sheet_cycle` | stops, 73 s: function 'run_tape' returns different collections in return slot 0 (values (103, 144)) |
-| `fab_chips.sheet_cutter_cycle` | stops, 116 s: the same |
-| `fab_chips.printer_cycle` | stops, 116 s: the same (its first run was cut at the limit while the compiler wrote its log of that failure) |
-| `_nodus_studio_sampled_visibility.sample` | stops, 73 s: loop exit state has no ingested control ownership (`_fold_callsite_structural_values`) |
-| `fab_chips.fabricator_pickup_row` | stops, 62 s: record field read after a call that may store into it: `incoming.files` (`record_stored_by_call`) |
-| `freight_lift_control.step` | stops, 89 s: value 67 (GetAttr in 'step') consumed as a host scalar, missing_source_value_class |
-| `office_printer.print_packet` | stops, 38 s: no call record reaches formal 'order' of 'print_single_sheet'; the source calls it as `print_single_sheet(*packet)` |
-| `_nodus_slime_stage.stage` | stops, 28 s: bytes snapshot before its authored return requires independent storage |
-| `_nodus_dt_policy.steer` | not finished at the two-minute limit, twice (115 processor seconds in the second run); it was planning call specializations |
-| `speaktome_bridge.exchange` | not finished at the limit, twice (121 processor seconds); planning call sites |
-| `generator_engine_chip.three_phase_plant` | not finished at the limit, twice (113 processor seconds); still collecting definitions (`_expand_unresolved_ast_parents`, then `deepcopy`), nothing lowered |
+Run of 2026-12-25, this PC, system Python 3.11, checkout at `31ae61d5f` (Turing `main` at `f4c5c038c` merged), one compile
+at a time, 240 s a try. The submitted text is a one-function wrapper (`from fab_chips import sheet_cycle`, then a call), with
+the row's module admitted by path and unchanged. "Leaving" keeps as calls into Python every call that leaves the row's own
+module; "direct" keeps every call the row's own function makes.
 
-The three unfinished rows are not shown to be loops, and not shown to end: no run was alone from start to finish, and none
-was allowed past the limit. `sample`, `fabricator_pickup_row` and `exchange` cannot run off this PC even if they lower
-(`ROUTES_2_AND_3.md`, section 2). The small programs behind the stops are in `REPROS.md`.
+**3 rows are native, 0 work with call-outs, 12 stay Python.**
+
+| Row callable | Result | Native | With call-outs (leaving / direct) | Today, a call |
+|---|---|---|---|---|
+| `energy_strategy.strategy` | native | built, 38 s: 188,928 bytes, 7.3 ns a call | not needed | 634 ns |
+| `fab_chips.printer_wifi_frame`, int64 (two rows) | native | built, 17 s: 187,392 bytes, 0.9 ns a call | not needed | 42 ns |
+| `fab_chips.printer_wifi_frame`, bytes (paper radio) | Python | stops, 21 s: final concordance refuses 3 findings on the bytes argument handed to `request`; the whole module as text: not finished in 260 s | no call to leave in Python | not timed |
+| `fab_chips.sheet_cycle` | Python | stops, 79 s: `run_tape` returns different collections in return slot 0 | the same / an indexed call-out result has no class (value 119) | 7.2 us |
+| `fab_chips.sheet_cutter_cycle` | Python | stops, 109 s: the same | the same / final concordance refuses 12 findings (type tags of the call-out arguments) | 13.0 us |
+| `fab_chips.printer_cycle` | Python | stops, 120 s: the same | the same / input `cost` has no settled dtype | 11.9 us |
+| `_nodus_studio_sampled_visibility.sample` | Python | stops, 88 s: loop exit state has no ingested control ownership | module global `_scene` has no class / the same | not timed |
+| `fab_chips.fabricator_pickup_row` | Python | stops, 76 s: `incoming.files` read after a call that may store into it (`record_stored_by_call`) | bytes snapshot requires independent storage / an indexed value in `pack` has no settled dtype | not timed |
+| `freight_lift_control.step` | Python | stops, 83 s: GetAttr value 67 read as a number, no class | GetAttr value 114, the same / the same | 12.9 us |
+| `office_printer.print_packet` | Python | stops, 33 s: no call record reaches `order` of `print_single_sheet(*packet)` | the same / an indexed call-out result has no class (value 7) | 1.7 us |
+| `_nodus_slime_stage.stage` | Python | stops, 27 s: bytes snapshot before its authored return requires independent storage | the same / the same | 7.3 us |
+| `speaktome_bridge.exchange` | Python | stops, 185 s: `_dispatch` returns different collections in return slot 0 | the same / `ssa_block_geometry` revised without a changed source | not timed |
+| `_nodus_dt_policy.steer` | Python | not finished in 240 s; still extracting dispatch subgraphs | an indexed call-out result has no settled dtype (value 26) / the same | 973 us |
+| `generator_engine_chip.three_phase_plant` | Python | not finished in 240 s; still collecting definitions, nothing lowered | not finished in 240 s / an indexed call-out result has no settled dtype (value 24) | 16.4 ms |
+
+Reading the numbers:
+
+- **Size.** Today's plugin for a row is 24,064 to 25,088 bytes, and all of them share one `nodus_python_row.dll` and the
+  installed Python. The native libraries are larger than that plugin; what they save is the need for Python.
+- **Time.** Native is the library's own entry called from C (2,000,000 calls, median of nine). Today is the Python callable
+  alone, on fixed inputs with state fed back (`time_rows.py`). Nodus's own cost around a Python row, 0.3 to 0.5 us measured
+  2026-12-24, is in neither.
+- The two limits are not shown to be loops and not shown to end.
+- An earlier version of this table counted the paper radio as compiled. That library came from `build_row.py --def`, a
+  cut-out of the one function, which does not count as compiling the row.
+
+## What a call-out library costs, and what stands in its way
+
+No row built with call-outs, so a control was used: `time.perf_counter() * 0.0 + left / 2.0 + right`, one call into Python.
+
+- It builds: 162,347 bytes, plus 9.3 MB of Python staged beside it. 554 ns a call from a C program, result right. That is a
+  larger file than today's plugin and no faster than one plain Python row.
+- **It does not take Python's lock.** Called in a process where Python already runs and the caller does not hold the lock, it
+  ends in an access violation; with the lock held it is right (612 ns). `cpython_runtime.py` has no `PyGILState_Ensure`.
+  Nodus gives the lock up after starting Python (`PyEval_SaveThread` in `python_row_tool.cpp`) and takes it around each
+  Python row, so a call-out library loaded beside Python rows would be called without it. That case was not run in Nodus.
+- **It cannot call our own modules.** A control calling a function in a plain `.py` file beside it lowers, then the build
+  stops: `failed to harvest CPython module dependencies: module-unavailable`. The build stages installed packages only, so
+  `pcb`, `fab_kpath`, `engine_*`, `freight_access`, `house_stock` and `server_os` would stop there too.
+- A result kept as an opaque handle cannot be indexed or read for a field. That is what the direct tries of the plant
+  engine, the dt policy, `print_packet` and `sheet_cycle` stop on.
+
+`sample`, `fabricator_pickup_row` and `exchange` cannot run off this PC even if they lower (`ROUTES_2_AND_3.md`, section 2).
+The small programs behind the earlier stops are in `REPROS.md`.

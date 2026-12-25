@@ -7,6 +7,8 @@ temporary folder when unset), never into the repository. One compile at a time.
 | File | What it does |
 |---|---|
 | `ROWS.md` | the outcome of each of the 15 rows |
+| `row_order.py PYABI OUT ...` | the owner's order for one row: native, then with call-outs, then Python; keeps a record of each try |
+| `time_rows.py ROW` | time a call of today's Python callable, on `route2.py`'s fixed inputs |
 | `submit_row.py PYABI ...` | submits one row's callable as written and prints LOWERED or the exact stop; stops itself at 118 s |
 | `submit_all.sh [row ...]` | the same for the known rows, one after another |
 | `build_row.py PYABI TARGET` | lowers, links and writes a row library and its buffer record for a target |
