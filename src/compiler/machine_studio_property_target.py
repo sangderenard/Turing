@@ -1340,6 +1340,22 @@ def _package_studio_units(units, placements, assets, light_scopes, owners, shift
     return next_pose
 
 
+def _package_studio_cords(cords, owners, next_pose, add, quoted):
+    """Two poses a stand's floor cord, one for each of its straight links: the photo desk bends the cord to its stand."""
+    for cord in cords:
+        first = next_pose
+        for link in cord["links"]:
+            if not link or any(part in owners for part in link):
+                raise ValueError(f"The floor cord of {cord['stand']} is empty or already moves")
+            owners.update(dict.fromkeys(link, next_pose))
+            next_pose += 1
+        if next_pose != first + 2:
+            raise ValueError(f"The floor cord of {cord['stand']} needs two links")
+        add("studio_cord", quoted(cord["stand"]), first, first + 1, *cord["anchor"], *cord["foot"], *cord["elbow"],
+            cord["length"])
+    return next_pose
+
+
 def _package_avatar_poses(data, owners, next_pose, add):
     """Reserve projector-owned body resources for MapState's actual occupant slots."""
     resident = data.get("resident", {}).get("placement")
@@ -3060,6 +3076,7 @@ void main() {""")
     next_pose = _package_studio_units(data.get("studio_units", ()), data["placements"], assets,
                                       data.get("house_electrical", {}).get("light_branches", {}),
                                       owners, shifted_controls, next_pose, add, quoted)
+    next_pose = _package_studio_cords(data.get("studio_cords", ()), owners, next_pose, add, quoted)
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))

@@ -1,5 +1,6 @@
 """The photo desk's subjects: each side of a machine that carries controls, and each rack's elevation."""
 
+import pytest
 import numpy as np
 
 from src.compiler.machine_studio_property_target import photo_subjects
@@ -39,3 +40,16 @@ def test_a_rack_is_one_elevation_front_and_back_without_its_side_panels():
     assert (front["name"], front["title"], front["yaw"], rear["yaw"]) == ("lab/rack_a", "Rack A", 0, 180)
     assert front["runs"] == [[0, 3], [4, 1]]
     assert np.allclose(front["half"], (.3, 1.)) and np.allclose(front["middle"], (5., 1., 2.02))
+
+
+def test_a_floor_cord_takes_two_poses():
+    from src.compiler.machine_studio_property_target import _package_studio_cords
+
+    cord = {"stand": "key_left", "anchor": [1., 0., 2.], "foot": [3., 0., 2.], "elbow": [2., 0., 3.], "length": 1.5,
+            "links": [["a/jacket", "a/end"], ["b/jacket"]]}
+    owners, lines = {"door": 4}, []
+    assert _package_studio_cords([cord], owners, 7, lambda *words: lines.append(words), lambda text: f'"{text}"') == 9
+    assert owners == {"door": 4, "a/jacket": 7, "a/end": 7, "b/jacket": 8}
+    assert lines == [("studio_cord", '"key_left"', 7, 8, 1., 0., 2., 3., 0., 2., 2., 0., 3., 1.5)]
+    with pytest.raises(ValueError):
+        _package_studio_cords([cord], owners, 9, lambda *words: None, str)
