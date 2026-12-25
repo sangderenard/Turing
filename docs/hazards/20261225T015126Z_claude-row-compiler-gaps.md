@@ -61,7 +61,7 @@ has no exact lexical read scope", 352 s). Its class is no longer rewritten. The
 program passes 105 s of lowering on 618cfe89a too, so it was stopped on both and
 has no verdict on either.
 
-RUN ON THE COMMITTED CODE: `test_row_dataclass_state.py` (new) 11 passed,
+RUN ON fc4352d62: `test_row_dataclass_state.py` (new) 11 passed,
 173.64 s. `test_class_construction_refusals.py` 4 failed (above), 3 passed.
 `test_record_field_rebinding.py` with `test_python_row_scalar_ports.py` 16
 passed. `test_record_return_site_identity.py` 9 failed, 8 errors, 1 passed, and
@@ -69,3 +69,49 @@ the same 17 by name with the four compiler files taken from 618cfe89a: not from
 this branch ("native union result aggregate/reference arm requires its exact
 descriptor-backed frame", and `KeyError: 'qualified_names'`). No corpus, fuzz
 or gate table was run.
+
+CORRECTION, same day. The first commit of this work, fc4352d62, IS NOT SAFE ON
+ITS OWN: take it only with the commit that adds this paragraph. Moving a
+dataclass onto the `__init__` route exposed it to faults that route already
+had, and the tests above held none of these shapes. Measured against 618cfe89a
+and Python, 16 port combinations each (`Acc(total: int)`, `add` stores and
+returns the field):
+
+| program | 618cfe89a | fc4352d62 | now |
+|---|---|---|---|
+| `add(acc, 5)`, a constant argument | refused | 16 wrong | 0 wrong |
+| `if a > b: add(acc, 5)` then read | refused | 6 wrong | 0 wrong |
+| `acc` constructed in both arms, read | 0 wrong | 5 wrong | 0 wrong |
+| the same, then `add(acc, 5)` | 0 wrong | refused | 0 wrong |
+| `Box(Acc(a))`, `box.acc.total` | 0 wrong | refused | 0 wrong |
+
+With an authored `__init__`, 618cfe89a itself was wrong on the constant
+argument (16), the one-arm store (6) and the merged read (5). Four rules, each
+at its writer in `fortran_c_shell.py`:
+
+- One slot, one owner by VALUE: an authored argument and a linked member naming
+  the same caller value no longer split the slot.
+- A merge is a version of an object only when every value it merges is
+  (`object_segments`); the read had taken the last arm's object.
+- Merges of constructed objects are materialized before any call links.
+- A record field holding an object built by its `__init__` links that record.
+
+STILL SILENTLY WRONG, unchanged from 618cfe89a, dataclass and authored alike:
+an object that keeps its own name after it is merged with another.
+`p = Acc(a); q = Acc(b * 2); acc = p` or `q` by `a > b`; then `put(acc, 5)` and
+read `p` and `q` (16 of 16 wrong), or `put(p, 5)` and read `acc` (6 of 16; the
+dataclass form was 16). A merge selects the fields' values, not the object, so
+a later store through one name does not reach the other. Also wrong for an
+authored `Box.__init__` holding the object: `acc = box.acc; add(acc, b)` then
+`box.acc.total` (12 of 16).
+
+RUN ON THE CORRECTED CODE: `test_row_dataclass_state.py` 20 passed (362.46 s).
+`test_class_construction_refusals.py` 4 failed (the four above), 3 passed.
+`test_record_field_rebinding.py` 10 passed, `test_python_row_scalar_ports.py` 6
+passed, `test_native_conditional_call_result.py` 1 passed. Failing here and, by
+the same names, with the four compiler files taken from 618cfe89a:
+`test_ssa_optional_values.py` 3 (14 passed), `test_ssa_object_operations.py` 20
+(13 passed), `test_record_return_site_identity.py` 9 and 8 errors (1 passed).
+`test_process_graph_function_linking.py` does not finish in 900 s.
+Of its tests, the 57 whose names hold record, alias, phi or storage gave 47
+failed and 10 passed, the same by name with the 618cfe89a files.

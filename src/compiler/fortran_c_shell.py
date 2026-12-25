@@ -37597,6 +37597,28 @@ def _class_surface_ssa_program(
                 return str(record_name), record
         return None
 
+    def constructed_child(data: Mapping[str, Any], identity: str) -> bool:
+        """Whether ``data`` is the ``__init__`` construction of ``identity``."""
+
+        attributes = dict(data.get("attributes") or {})
+        candidates = tuple(
+            str(candidate) for candidate in (
+                attributes.get("class_ref"),
+                attributes.get("static_python_reference"),
+            ) if candidate
+        )
+        return (
+            str(data.get("type") or data.get("op") or "").casefold() == "call"
+            and any(
+                candidate == identity
+                or candidate.endswith("." + identity)
+                or identity.endswith("." + candidate)
+                for candidate in candidates
+            )
+            and authored_constructor_method(candidates) is not None
+            and abi_record_for_call(data) is None
+        )
+
     # A value retained for a later source-linked call can be produced inside a
     # numerical region even though it is not a public function result.  The
     # control lowerer cannot see pending PlanCall consumers yet, so extend the
@@ -47910,6 +47932,28 @@ def _class_surface_ssa_program(
                             dtype=child_identity,
                             writable=False,
                         ))
+                    elif value_id is not None and constructed_child(
+                        source_nodes_by_value_id.get(int(value_id), {}),
+                        child_identity,
+                    ):
+                        # Program: ``box = Box(Acc(a)); box.acc.total`` where
+                        # ``Acc`` is constructed by its ``__init__`` (its
+                        # fields are stored into).  Wrong record: the child
+                        # was asked for a row handle's dtype and refused.
+                        # Rule: the child is the object the ``__init__`` call
+                        # builds in this frame; its receiver id is its record
+                        # id ("materialize class constructors and fields"),
+                        # so the field links that record, never a copy.
+                        fields.append(SSARecordFieldDescriptor(
+                            str(field_name), storage,
+                            storage_identity=(
+                                f"{record['identity']}.{field_name}"
+                            ),
+                            value_ids=(),
+                            record_id=int(value_id),
+                            dtype=child_identity,
+                            writable=False,
+                        ))
                     elif value_id is not None and int(value_id) in values:
                         # A keyed-record lookup returns its native row handle,
                         # not a Python object and not a copy of every pooled
@@ -50471,6 +50515,10 @@ def _class_surface_ssa_program(
         return tuple(retained)
 
     compile_substage("materialize class constructors and fields")
+    records_before_constructors = {
+        str(symbol): len(table.records)
+        for symbol, table in all_record_tables.items()
+    }
     if class_table is not None:
         class_definitions = {
             str(record.identity): record for record in class_table.classes
@@ -51492,6 +51540,19 @@ def _class_surface_ssa_program(
                 constructor_anchors[(caller_symbol, int(node_id))] = (
                     later_values[0] if later_values else None
                 )
+
+    # Program: ``if a > b: acc = Acc(a)`` / ``else: acc = Acc(b * 2)`` then
+    # ``add(acc, 5)``, ``add`` returning the field it stores.  Wrong record:
+    # the merge of the two constructed objects had no record while its first
+    # call was linked, so the call took a temporary slot and its operand then
+    # disagreed with the merged field the call record named.  Rule: as for a
+    # late numeral literal (``complete_linked_literals``), merges built from
+    # new records are materialized now, before any call links.
+    for symbol, table in tuple(all_record_tables.items()):
+        if len(table.records) != records_before_constructors.get(
+            str(symbol), 0,
+        ):
+            materialize_record_phis(str(symbol))
 
     compile_substage("source-call records")
     report("building source-call records")
@@ -54452,6 +54513,21 @@ def _class_surface_ssa_program(
                     for parent, role in node.get("parents") or ()
                 )
 
+            def merges_another_object(value_id: int, segment: list[int]) -> bool:
+                """Whether a name version merges a value outside ``segment``."""
+
+                node = graph.nodes.get(int(value_id), {})
+                if str(
+                    node.get("op") or node.get("type") or ""
+                ).casefold() != "phi":
+                    return False
+                return any(
+                    int(graph.nodes[parent].get("value_id", parent))
+                    not in segment
+                    for parent, role in node.get("parents") or ()
+                    if str(role) != "test" and parent in graph
+                )
+
             def object_segments(history_ids: tuple[int, ...]):
                 # Program: ``q = vec2(0.0, 0.0)`` then ``q, n = ident(v,
                 # n)`` and ``q.y``.  Wrong record: ``q``'s history (the
@@ -54462,9 +54538,20 @@ def _class_surface_ssa_program(
                 # names the object the call returned, not the one before;
                 # the history splits there and a descriptor extends only
                 # through the versions of its own object.
+                # Program: ``if a > b: acc = Acc(a)`` / ``else: acc =
+                # Acc(b * 2)`` then ``acc.total``.  Wrong record: the merge
+                # (12) of the two objects (6, 9) joined the last one's
+                # segment, so the read took object 9's storage in both arms
+                # (a=4, b=-3 gave 4, Python 404).  Rule: a merge is a version
+                # of an object only when every value it merges is; otherwise
+                # it names the merged record ``materialize_record_phis``
+                # publishes for it.
                 segment: list[int] = []
                 for value_id in history_ids:
-                    if segment and call_result_object(value_id):
+                    if segment and (
+                        call_result_object(value_id)
+                        or merges_another_object(value_id, segment)
+                    ):
                         yield tuple(segment)
                         segment = []
                     segment.append(int(value_id))
@@ -57377,7 +57464,22 @@ def _class_surface_ssa_program(
                             )
                         )
                         first_owner = owner_by_slot.setdefault(source_id, owner)
-                        if first_owner == owner:
+                        # Program: ``acc = Acc(a); add(acc, 5); acc.total``.
+                        # Wrong record: ``__init__`` received the object (3)
+                        # as its authored argument, ``add``'s one formal is
+                        # the field column proven to be that same caller
+                        # value (linked member 3), and the two spellings of
+                        # one owner split the slot: ``add`` stored into a
+                        # fresh lease nobody reads (a=-3, b=4 gave -296,
+                        # Python 204).  Rule: the owner is the caller value;
+                        # an authored argument and a linked member naming the
+                        # same value are one owner.
+                        if first_owner == owner or (
+                            linked_owner is not None
+                            and first_owner == (
+                                "authored_argument", int(linked_owner),
+                            )
+                        ):
                             distinct_bindings.append((callee_id, kind, source))
                             continue
                         replacement_id = slot_by_owner.get((source_id, owner))

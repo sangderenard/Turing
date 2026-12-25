@@ -197,6 +197,82 @@ def test_alias_reads_the_stored_record(body, tmp_path):
     )
 
 
+CONSTANT_ARGUMENT = '''
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    add(acc, 5)
+    return acc.total * 100 + b
+'''
+STORE_IN_ONE_ARM = '''
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    if a > b:
+        add(acc, 5)
+    return acc.total * 100 + a
+'''
+MERGED_READ = '''
+def root(a: int, b: int) -> int:
+    if a > b:
+        acc = Acc(a)
+    else:
+        acc = Acc(b * 2)
+    return acc.total * 100 + a
+'''
+MERGED_STORE = '''
+def root(a: int, b: int) -> int:
+    if a > b:
+        acc = Acc(a)
+    else:
+        acc = Acc(b * 2)
+    add(acc, 5)
+    return acc.total * 100 + a
+'''
+REBOUND_IN_ONE_ARM = '''
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    add(acc, b)
+    if a > b:
+        acc = Acc(b * 2)
+    return acc.total * 100 + a
+'''
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "authored_init"])
+@pytest.mark.parametrize("body", [CONSTANT_ARGUMENT, MERGED_READ, MERGED_STORE],
+                         ids=["constant_argument", "merged_read", "merged_store"])
+def test_store_reaches_the_object_the_name_holds(prelude, body, tmp_path):
+    # Constant argument: ``__init__``'s authored receiver and ``add``'s
+    # linked field column named one caller value as two owners, and the store
+    # went to a slot nobody reads.  Merge: the read took the last arm's
+    # object in both arms.  Both were wrong for an authored ``__init__``.
+    _answers_as_python(
+        prelude + body, {"a": "int64", "b": "int64"}, "row_named_object",
+        tmp_path,
+    )
+
+
+@pytest.mark.parametrize("body", [STORE_IN_ONE_ARM, REBOUND_IN_ONE_ARM],
+                         ids=["store_in_one_arm", "rebound_in_one_arm"])
+def test_object_changed_in_one_arm(body, tmp_path):
+    _answers_as_python(
+        ACCOUNT + body, {"a": "int64", "b": "int64"}, "row_one_arm", tmp_path,
+    )
+
+
+def test_constructed_object_in_a_dataclass_field(tmp_path):
+    # ``Acc`` is built by its ``__init__`` because ``add`` stores into it;
+    # ``Box``'s literal asked that child for a row handle and refused.
+    _answers_as_python(ACCOUNT + '''
+@dataclass
+class Box:
+    acc: Acc
+def root(a: int, b: int) -> int:
+    box = Box(Acc(a))
+    return box.acc.total * 100 + b
+''', {"a": "int64", "b": "int64"}, "row_nested_object", tmp_path)
+
+
 def test_store_through_an_unannotated_parameter_stays_refused():
     # ``put`` has no class for ``record`` and its store is dropped; with
     # slots the read answered the construction's value (12 of 16 wrong).
