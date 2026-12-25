@@ -419,6 +419,83 @@ def test_returned_field_keeps_the_value_it_was_returned_with(
         + body, {"a": "int64", "b": "int64"}, "row_kept_result", tmp_path)
 
 
+BOX = '''
+from dataclasses import dataclass
+@dataclass
+class Box:
+    acc: Acc
+def look(box: Box) -> int:
+    return box.acc.total
+def touch(box: Box, v: int):
+    box.acc.total = box.acc.total + v
+'''
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+@pytest.mark.parametrize("body", [
+    # Only a plain name was marked as stored into: ``box.acc.total`` answered
+    # the construction's value (12 of 16 wrong at 909ec9241).
+    "    add(box.acc, b)\n    return box.acc.total * 100 + acc.total\n",
+    "    add(acc, b)\n    return look(box) * 100 + a\n",
+    "    t = 0\n    for i in range(3):\n        t = t * 10 + box.acc.total\n"
+    "        add(box.acc, b)\n    return t * 100 + box.acc.total\n",
+    "    box.acc.total = box.acc.total + b\n    add(box.acc, 1)\n"
+    "    return acc.total * 100 + a\n",
+    # The callee's write had no destination and the callee was empty.
+    "    touch(box, b)\n    return acc.total * 100 + a\n",
+], ids=["stored", "stored_before_look", "loop", "written", "callee_writes"])
+def test_object_held_by_another_object(prelude, body, tmp_path):
+    _answers_as_python(
+        prelude + BOX + "def root(a: int, b: int) -> int:\n    acc = Acc(a)\n"
+        "    box = Box(acc)\n" + body,
+        {"a": "int64", "b": "int64"}, "row_held_object", tmp_path)
+
+
+def test_state_stepped_in_a_loop(tmp_path):
+    _answers_as_python(ACCOUNT + '''
+def step(acc: Acc, v: int) -> Acc:
+    return Acc(acc.total + v)
+def root(a: int, b: int) -> int:
+    p = Acc(a)
+    for i in range(3):
+        add(p, 1)
+        p = step(p, b)
+    return p.total * 100 + a
+''', {"a": "int64", "b": "int64"}, "row_stepped_state", tmp_path)
+
+
+PICK = '''    if a > b:
+        acc = p
+    else:
+        acc = q
+'''
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+@pytest.mark.parametrize("body, reason", [
+    # A branch or a loop selects field values, not the object.  Each of these
+    # answered wrongly, also for a written ``__init__`` before this work.
+    (PICK + "    add(acc, 5)\n    return p.total\n", "merged_object_alias"),
+    (PICK + "    add(p, 5)\n    return acc.total\n", "merged_object_alias"),
+    (PICK + "    acc.total = acc.total + 1\n    return acc.total\n",
+     "merged_object_write"),
+    ("    acc = p\n    t = 0\n    for i in range(3):\n"
+     "        t = t * 10 + acc.total\n        acc = q\n    return t\n",
+     "loop_carried_object"),
+], ids=["store_then_other_name", "store_then_merged_name", "written",
+        "rebound_in_loop"])
+def test_selected_object_is_refused_not_misread(prelude, body, reason):
+    with pytest.raises(ValueError, match=reason):
+        lower_ast_source_to_ssa(
+            prelude + "def root(a: int, b: int) -> int:\n    p = Acc(a)\n"
+            "    q = Acc(b * 2)\n" + body,
+            "root", name="row_selected_object",
+            extraction_contract=str(CONTRACT),
+            progress=lambda _message: None)
+
+
 def test_store_through_an_unannotated_parameter_stays_refused():
     # ``put`` has no class for ``record`` and its store is dropped; with
     # slots the read answered the construction's value (12 of 16 wrong).

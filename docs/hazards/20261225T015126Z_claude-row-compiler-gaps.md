@@ -211,3 +211,49 @@ errors, `test_ssa_object_operations.py` 20. NOT RUN:
 `test_loop_composer.py::test_declared_tuple_parameter_resolves_isinstance_
 schema_guard`, stopped after ten minutes here and unfinished after 150 s on the
 618cfe89a files.
+
+FOURTH STEP, 2026-12-25: 909ec9241 HAD A NEW SILENT FAULT. A dataclass held in
+another dataclass was refused at 618cfe89a when a call stored into it; at
+909ec9241 it compiled and answered the construction's value. `p = Acc(a)`,
+`box = Box(p)`, wrong answers out of 16:
+
+| program | 618cfe89a | 909ec9241 | now |
+|---|---|---|---|
+| `add(box.acc, b); return box.acc.total` | refused | 12 | 0 |
+| `box.acc.total = box.acc.total + b; add(box.acc, 1)` | refused | 16 | 0 |
+| the same store in a `range(3)` loop that reads first | 12 | 12 | 0 |
+| `touch(box, b)`, which writes `box.acc.total`; `return p.total` | refused | 12 | 0 |
+| `look(box)`, which returns `box.acc.total` | 12 | 0 | 0 |
+
+- A call marks the object a field operand names, and every object the passed
+  one was built from (`stored_object_values`).
+- A container's record literal names an object this frame built; it no longer
+  declares that object's storage.
+- A callee's write through a held object is stored in the slot its read is
+  (`nested_object`); a write with no read there is refused,
+  `nested_field_write_unstored`.
+- The fields of a held object are collected under every read of it; reads are
+  one storage named by the first, and only that one was searched.
+
+REFUSED BY NAME, silent at 618cfe89a and since: a branch or a loop selects field
+values, not the object. `merged_object_alias` (an object stored through one
+name and used through another), `merged_object_write` (a field written through
+the selected name) and `loop_carried_object` (a name a loop rebinds to an
+object from outside it). They were 6 to 16 wrong of 16. Carrying them needs a
+merge that selects storage. `p = step(p, b)` in a loop is not among them and is
+right.
+- `Box(acc)` as a record literal is not a call a later read waits for. It was,
+  and the read then got no Load and was the live slot: in a loop 12 of 16 wrong.
+  A read whose storing call has no site is now refused,
+  `field_reload_without_call_site`.
+
+RUN ON THIS CODE, one after another: `test_row_dataclass_state.py` 77 passed
+(965.18 s); `test_record_field_rebinding.py` 10, `test_python_row_scalar_ports
+.py` 6, `test_native_conditional_call_result.py` 1,
+`test_frame_aliased_result_concordance.py` 4 passed;
+`test_class_construction_refusals.py` the same 4 failed, 3 passed. Failures the
+same by name as recorded for the 618cfe89a files: `test_precompile_to_ssa.py` 9,
+`test_native_authored_snapshot.py` 6, `test_ssa_optional_values.py` 3,
+`test_loop_composer.py` 20 (one test left out, as above),
+`test_record_return_site_identity.py` 9 and 8 errors,
+`test_ssa_object_operations.py` 20.

@@ -34074,10 +34074,43 @@ def _class_surface_ssa_program(
         scalar_write_sources = set()
         scalar_write_effect_ids = set()
         returned_parameter_aliases = _identity_return_aliases(graph_obj, source_function_table, callsite_callee_graphs)
+        # Program: ``def touch(box: Box, v: int): box.acc.total = box.acc.total
+        # + v``.  Wrong record: only the parameter's own fields were written
+        # through, so this store had no destination and the callee was empty
+        # (a=-3, b=-3 gave -303, Python -603).  Rule: an object a parameter
+        # holds is written through its own field slot, the one its read is.
+        program_records = dict(
+            (graph_obj.graph.get("program_abi") or {}).get("records") or {}
+        )
+        parameter_receivers = []
         for parameter, record in declared_parameter_records.items():
             receivers = set(map(int, identities.get(str(parameter), ())))
             receivers.update(alias for alias, original in returned_parameter_aliases.items()
                              if original in receivers)
+            parameter_receivers.append((parameter, record, receivers, False))
+            held = [(record, receivers, (id(record),))]
+            while held:
+                holder, holders, path = held.pop()
+                for held_name, held_field in dict(holder.get("fields") or {}).items():
+                    held_record = program_records.get(str(held_field.get("record") or ""))
+                    if (
+                        held_field.get("storage") != "record"
+                        or held_record is None or id(held_record) in path
+                    ):
+                        continue
+                    held_values = {
+                        int(node_id) for node_id, data in graph_obj.nodes(data=True)
+                        if str(data.get("type") or data.get("op")).casefold() == "getattr"
+                        and (data.get("attributes") or {}).get("attribute") == held_name
+                        and any(int(parent) in holders and str(role) == "value"
+                                for parent, role in data.get("parents") or ())
+                    }
+                    if held_values:
+                        parameter_receivers.append(
+                            (parameter, held_record, held_values, True)
+                        )
+                        held.append((held_record, held_values, (*path, id(held_record))))
+        for parameter, record, receivers, nested_object in parameter_receivers:
             for field_name, field in dict(record.get("fields") or {}).items():
                 # Program: ``self.n = 0; if c > 0: self.n = 1; return self.n``
                 # (c422, issue a4597efc, case 2d9cac9e).  Wrong record: the
@@ -34093,11 +34126,14 @@ def _class_surface_ssa_program(
                 # the slot injection then claims that Store (``arm_owned``)
                 # instead of hoisting it.  Fields the method never assigns
                 # have no SetAttr below and are skipped.
-                receiver_write = (
+                receiver_write = not nested_object and (
                     str(parameter) == str(_graph_receiver_formal(graph_obj))
                 )
+                # ``_retain_authored_field_writes`` widens the parameter's own
+                # schema only; a held object's written field is the one a
+                # SetAttr below names.
                 if field.get("storage") not in {"scalar", "reference"} or not (
-                    field.get("mutable") or receiver_write
+                    field.get("mutable") or receiver_write or nested_object
                 ):
                     continue
                 # A declared mutable reference field is written at its
@@ -34164,6 +34200,13 @@ def _class_surface_ssa_program(
                     # slot as a formal and refused it); the injection
                     # claims and replaces it.
                     field_id = None
+                elif nested_object:
+                    raise ValueError(
+                        "field of an object a parameter holds is written and "
+                        f"never read, so it has no incoming slot: {parameter}"
+                        f"...{field_name} in {symbol} "
+                        "(nested_field_write_unstored)"
+                    )
                 elif written_cells:
                     # Written, never read (``item.momentum = v`` in a callee
                     # that returns nothing): the Store's destination is the
@@ -46409,9 +46452,15 @@ def _class_surface_ssa_program(
                 if storage == "record":
                     nested_schema = str(field.get("record") or "")
                     nested_record_id = min(candidate_ids)
+                    # Program: ``box.acc.total = box.acc.total + v`` in a
+                    # callee.  Wrong record: the two reads of ``box.acc`` are
+                    # one storage, named by the first; ``total`` is read under
+                    # the second, so the held record had no field, and the
+                    # caller passed private storage for it.  Rule: the held
+                    # object's fields are those read under any of its reads.
                     materialize_nested_record(
                         nested_schema,
-                        set(map(int, candidate_ids)),
+                        {*map(int, candidate_ids), *map(int, field_read_ids)},
                         nested_record_id,
                         str(parameter_name),
                         str(field_name),
@@ -47602,7 +47651,25 @@ def _class_surface_ssa_program(
                     tuple(field.get("columns") or ())
                     if str(field.get("storage") or "") == "table" else ()
                 )
-                for physical_value_id in physical_value_ids:
+                # Program: ``box = Box(Acc(a)); add(box.acc, b); return
+                # box.acc.total``.  Wrong record: the ``Acc`` this frame
+                # builds has its class's own slots; stamping it with the
+                # container's field storage ("record") contradicted the
+                # scalar its one slot is.  Rule: the container names the
+                # object; it does not declare the object's storage.
+                built_member = (
+                    str(field.get("storage") or "") == "record"
+                    and value_id is not None
+                    and constructed_child(
+                        source_nodes_by_value_id.get(int(value_id), {}),
+                        str(dict(abi_records.get(
+                            str(field.get("record") or "")
+                        ) or {}).get("identity") or ""),
+                    )
+                )
+                for physical_value_id in (
+                    () if built_member else physical_value_ids
+                ):
                     value = values[int(physical_value_id)]
                     field_storage = str(field.get("storage") or "")
                     if field_storage == "reference":
@@ -50570,6 +50637,9 @@ def _class_surface_ssa_program(
                 retained.append(int(loop_id))
         return tuple(retained)
 
+    #: ``(function, read) -> calls``: field reads after a storing call whose
+    #: call has no site in the function, so no Load could be ordered after it.
+    unloaded_field_reads: dict[tuple[str, int], frozenset[int]] = {}
     compile_substage("materialize class constructors and fields")
     records_before_constructors = {
         str(symbol): len(table.records)
@@ -54798,10 +54868,32 @@ def _class_surface_ssa_program(
                 receiver_data = graph.nodes.get(receiver_origin_id, {})
                 projection_attributes = data.get("attributes") or {}
                 declared_slot = projection_attributes.get("attribute_slot")
+                # Program: ``acc = Acc(a); box = Box(acc)``, then a loop that
+                # reads ``box.acc.total`` and calls ``add(box.acc, b)``.
+                # Wrong record: ``Box(acc)`` was a call the read waits for; it
+                # is a record literal with no code, so no Load was made and
+                # every read was the live slot (a=-3, b=-3 gave -133212,
+                # Python -36912).  Rule: building a record literal stores
+                # into none of its arguments.
                 causal_calls = {
                     int(parent) for parent, role in data.get("parents") or ()
                     if role == "after_write" and parent in graph
                     and isinstance(graph.nodes[parent].get("expr_obj"), ast.Call)
+                    and not (
+                        (graph.nodes[parent].get("attributes") or {}).get(
+                            "class_ref"
+                        ) is not None
+                        and int(graph.nodes[parent].get("value_id", parent))
+                        in record_table.records
+                        and int(parent) not in {
+                            int(instruction.attributes["plan_callsite_id"])
+                            for block in function.blocks.values()
+                            for instruction in block.instrs
+                            if instruction.op == "Call"
+                            and instruction.attributes.get("plan_callsite_id")
+                            is not None
+                        }
+                    )
                 }
                 live_call_sites = {
                     int(instruction.attributes["plan_callsite_id"])
@@ -54819,6 +54911,19 @@ def _class_surface_ssa_program(
                 # is a Load in source order like any constructed object's.
                 # The reducer declares the slot (``attribute_slot``).
                 resident_value = resident_values.get(resident_id)
+                read_key = (str(function.name), int(projection_id))
+                unloaded_field_reads.pop(read_key, None)
+                if (
+                    declared_slot is not None
+                    and (receiver_data.get("attributes") or {}).get("class_ref")
+                    is not None
+                    and isinstance(receiver_data.get("expr_obj"), ast.Call)
+                    and field.storage is SSARecordFieldStorage.SCALAR
+                    and not causal_calls <= live_call_sites
+                ):
+                    unloaded_field_reads[read_key] = frozenset(
+                        causal_calls - live_call_sites
+                    )
                 returned_object_slot = (
                     resident_value is not None
                     and (receiver_data.get("attributes") or {}).get(
@@ -61323,6 +61428,15 @@ def _class_surface_ssa_program(
     module_metadata["frame_link_rounds"] = frame_round
     report(f"ssa-frame converged after {frame_round} rounds")
     compile_substage("post-frame cleanup")
+    if unloaded_field_reads:
+        (function_name, read_id), calls = next(iter(
+            sorted(unloaded_field_reads.items(), key=lambda item: item[0])
+        ))
+        raise ValueError(
+            "field read after a call that may store into the object, and that "
+            f"call has no site in {function_name}: read {read_id}, calls "
+            f"{tuple(sorted(calls))} (field_reload_without_call_site)"
+        )
     for function_name, function in all_functions.items():
         for block in function.blocks.values():
             for instruction in block.instrs:
