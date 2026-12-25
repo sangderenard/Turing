@@ -134,13 +134,16 @@ def _managed_folder(root, user_id, repository, branch):
 
 def _checkout_present(repo, folder, row):
     """Return False only when both the managed path and Git's registration are gone."""
-    if folder.absolute() != Path(row["path"]).absolute():
+    # Compared by where they lead: the workspace itself may be reached through a link (C:/dev/Powershell is one since
+    # 2026-12-24), and Git registers a folder by its real path. ``_managed_folder`` has already refused a link inside.
+    here = folder.resolve()
+    if here != Path(row["path"]).resolve():
         raise CheckoutError("the checkout record does not match its managed working folder", 409)
     try:
         trees = branch_gate.registered_worktrees(repo)
     except branch_gate.GateError as error:
         raise CheckoutError(str(error), 409) from None
-    tree = next((item for item in trees if Path(item["path"]).absolute() == folder.absolute()), None)
+    tree = next((item for item in trees if Path(item["path"]).resolve() == here), None)
     try:
         folder.lstat()
     except FileNotFoundError:

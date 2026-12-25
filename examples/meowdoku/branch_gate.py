@@ -577,7 +577,7 @@ def carry_closures(policy, db, *, apply, actor=None, now=None, log=print) -> lis
         has_checkouts = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'checkouts'").fetchone()
         checkout = (db.execute("SELECT path FROM checkouts WHERE repository = ? AND branch = ?", (name, branch)).fetchone()
                     if has_checkouts else None)
-        if checkout and not any(Path(tree["path"]) == Path(checkout[0]) for tree in trees):
+        if checkout and not any(Path(tree["path"]).resolve() == Path(checkout[0]).resolve() for tree in trees):
             try:
                 Path(checkout[0]).lstat()
             except FileNotFoundError:
