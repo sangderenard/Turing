@@ -2781,9 +2781,9 @@ void main() {""")
         for stratum in garden.get("ground_strata", ()):
             # what the lot's ground is made of by depth: depth, material, vein and the vein's share (house_terrain)
             add("ground_stratum", *stratum)
-        for material, soil in enumerate(garden.get("ground_soils", ())):
+        for material, numbers in enumerate(garden.get("ground_soils", ())):
             # the material's numbers for packing (excavation_water.GROUND_SOIL)
-            add("ground_soil", material, *soil)
+            add("ground_soil", material, *numbers)
         if backfill := garden.get("ground_backfill"):
             add("ground_backfill", *backfill)
         if meter := garden.get("water_meter"):
