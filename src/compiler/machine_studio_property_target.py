@@ -1339,6 +1339,10 @@ def _package_photo_desk(data, add, quoted):
                 "shortest_mm", "longest_mm", "gate_width_mm", "gate_height_mm", "nearest_m")))
     for lamp in data.get("studio_lamps", ()):
         add("studio_lamp", json.dumps(lamp["group"]), json.dumps(lamp["profile"]), lamp["full"], lamp["level"])
+    if rack := data.get("photo_rack"):          # its card, then each switch's lamp and the sync output that fires it
+        add("map_photo_rack", quoted(rack["board"]))
+        for lamp in rack["lamps"]:
+            add("photo_rack_lamp", json.dumps(lamp["group"]), lamp["output"])
     for screen in data.get("panel_screens", ()):
         add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
             *screen["half"], *screen["pixels"], quoted(screen.get("shows", "")))
