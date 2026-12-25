@@ -1163,7 +1163,7 @@ def write_browser_render_scene(lines, destination: Path) -> None:
         "material", "vertices", "instance", "emitter_surface", "mesh_detail",
         "minimum", "maximum", "phong_led", "light_mesh_center", "lab_tv", "hdr_monitor",
         "blueprint_screen", "wall_projector", "monitor", "monitor_roster", "light_profile_display",
-        "map_avatar_pose", "resident",
+        "map_avatar_pose", "resident", "studio_set", "light_pose",
     }
     with destination.open("w", encoding="utf-8", newline="\n") as stream:
         for line in lines:
@@ -1189,6 +1189,44 @@ def _package_avatar_reward(out, manifest, add, quoted):
     shutil.copyfile(manifest,package/"avatar-reward-product.json")
     add("map_avatar_reward_law",quoted(target.relative_to(out).as_posix()),quoted(product["entry"]),
         len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs))
+
+
+def _package_studio_units(units, placements, assets, light_scopes, owners, shifted_controls, next_pose, add, quoted):
+    """One pose a movable studio unit, and the light groups that move with it.  A pose is relative: identity is as built."""
+    unit_poses = set()
+    for unit in units:
+        if taken := [part for part in unit["members"] if part in owners]:
+            raise ValueError(f"Studio unit {unit['unit']} has parts that already move: {taken[:3]}")
+        add("studio_set", quoted(unit["unit"]), next_pose, *unit["at"], unit["yaw_deg"])
+        owners.update(dict.fromkeys(unit["members"], next_pose))
+        # a face control names its pose in its own face_control line
+        shifted_controls.update(dict.fromkeys(unit["members"], next_pose))
+        unit_poses.add(next_pose)
+        next_pose += 1
+    if not units:
+        return next_pose
+    pbr = assets["materials"]["pbr"]
+    stride = pbr["floats_per_record"]
+    groups = {}
+    # The same emitting meshes and group names as _package_emissive_lights.
+    for _, _, name, part, _, _, *details in placements:
+        material = assets["material_index"][name]
+        if part == "@resident":
+            continue
+        scope = details[3] if len(details) > 3 else None
+        if scope in light_scopes:      # a named photographic emitter (house_power_light)
+            groups.setdefault(scope, set()).add(owners.get(part, 0))
+        if any(value > 0 for value in pbr["data"][material*stride+8:material*stride+11]):
+            group = details[5] if len(details) > 5 else scope
+            groups.setdefault(group or "House", set()).add(owners.get(part, 0))
+    for group, poses in groups.items():
+        if not poses & unit_poses:
+            continue
+        if len(poses) != 1:
+            raise ValueError(f"Light group {group} is split between poses {sorted(poses)}")
+        # json.dumps: the light lines' own spelling of a group
+        add("light_pose", json.dumps(group), *poses)
+    return next_pose
 
 
 def _package_avatar_poses(data, owners, next_pose, add):
@@ -2907,6 +2945,9 @@ void main() {""")
             add("map_chip",quoted("nodus"),quoted("freight_control_out"))
             add("map_chip",quoted("python"),quoted("freight_lift_control:step"))
             next_pose += 4
+    next_pose = _package_studio_units(data.get("studio_units", ()), data["placements"], assets,
+                                      data.get("house_electrical", {}).get("light_branches", {}),
+                                      owners, shifted_controls, next_pose, add, quoted)
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
