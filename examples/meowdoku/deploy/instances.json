@@ -175,7 +175,7 @@
         "--view-graph",
         "house:2000:House",
         "--serve-graph",
-        "47620"
+        "47650"
       ],
       "leases": [],
       "nodus": {
