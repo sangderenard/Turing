@@ -505,7 +505,7 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
       const {width:cssWidth,height:cssHeight}=canvas.getBoundingClientRect(),scale=window.devicePixelRatio||1,limit=gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
       const width=Math.min(limit,Math.max(1,Math.round(cssWidth*scale)||canvas.width||640)),height=Math.min(limit,Math.max(1,Math.round(cssHeight*scale)||canvas.height||360));
       const lens=lensPass&&finder;
-      const camera=liveCamera(lens?{...view,fov:lensField(lens,width/height)}:view,width,height),own=avatars.get(view.actor_slot),glass=[];
+      const camera=liveCamera(lens?{...view,fov:lensField(lens,width/height)}:view,width,height),own=view.through_camera?undefined:avatars.get(view.actor_slot),glass=[];
       const visible=item=>{
         if(item.pose===own)return null;
         const at=item.pose*16;
@@ -563,10 +563,11 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
   function schedule(){if(!closed&&!scheduled&&view)scheduled=requestAnimationFrame(render);}
   const setView=next=>{
     if(closed)return;
-    const {eye,direction,actor_slot}=next, fov=next.fov??62;
+    // Through a camera that stands in the house one's own body is in the picture; from its own eyes it is not.
+    const {eye,direction,actor_slot}=next, fov=next.fov??62, through_camera=!!next.through_camera;
     if(!Array.isArray(eye)||eye.length!==3||!eye.every(Number.isFinite)||!Array.isArray(direction)||direction.length!==3||!direction.every(Number.isFinite)||Math.abs(length3(direction)-1)>1e-5||!Number.isSafeInteger(actor_slot)||actor_slot<0||!(fov>0&&fov<179))throw Error('Invalid native live camera');
-    if(view&&actor_slot===view.actor_slot&&fov===view.fov&&eye.every((value,i)=>value===view.eye[i])&&direction.every((value,i)=>value===view.direction[i]))return;
-    view={eye:[...eye],direction:[...direction],actor_slot,fov};schedule();
+    if(view&&actor_slot===view.actor_slot&&through_camera===view.through_camera&&fov===view.fov&&eye.every((value,i)=>value===view.eye[i])&&direction.every((value,i)=>value===view.direction[i]))return;
+    view={eye:[...eye],direction:[...direction],actor_slot,through_camera,fov};schedule();
   };
   const geometry=async()=>{
     try {
