@@ -100,7 +100,7 @@ class PortView:
     byte_extent: int | Mapping[str, Any] | None
     rank: int
     shape: tuple[int, ...] | None
-    extents_from: str | int | None = None
+    extents_from: str | int | tuple[Mapping[str, int], ...] | None = None
     value_id: int | None = None
     #: The static shape of one instance when the resource holds a run of
     #: instances back to back (deployable SPIR-V); None otherwise.
@@ -115,7 +115,7 @@ class PortView:
             "shape": None if self.shape is None else list(self.shape),
         }
         if self.extents_from is not None:
-            mapping["extents_from"] = self.extents_from
+            mapping["extents_from"] = _plain(self.extents_from)
         if self.value_id is not None:
             mapping["value_id"] = self.value_id
         if self.instance_shape is not None:
@@ -936,6 +936,8 @@ def extracted_shader_component(shader: Any) -> tuple[Any, ShaderDeployment]:
 def spirv_deployment(shader: Any) -> ShaderDeployment:
     """The descriptor ABI a deployable SPIR-V compute module declares."""
 
+    if getattr(shader, "indexed_plan", None) is not None:
+        return _indexed_spirv_deployment(shader)
     abi = shader.component_abi
     ports = {int(port.value_id): port for port in abi.ports if port.value_id is not None}
     first_feed = next((port.slot for port in abi.ports if port.role == "feed"), None)
@@ -1063,6 +1065,53 @@ def spirv_deployment(shader: Any) -> ShaderDeployment:
             "emitter": "ssa_spirv_backend.emit_deployable_compute_shader",
             "ssa_function": shader.function,
         },
+        shortfalls=tuple(Shortfall("emission", item.format()) for item in shader.shortfalls),
+    )
+
+
+def _indexed_spirv_deployment(shader: Any) -> ShaderDeployment:
+    """Extents and storage of one planned runtime gather or scatter region."""
+    abi, plan = shader.component_abi, shader.indexed_plan
+    output_slot = len(abi.ports) - 1
+    control = next(item for item in shader.bindings if item.role == "control")
+    resources = []
+    for port, binding in zip(abi.ports, (b for b in shader.bindings if b.role != "control"), strict=True):
+        rank = int(binding.runtime_rank)
+        extent = (control_ref("port_element_count", port.slot, scale=binding.element_bytes)
+                  if rank else binding.element_bytes)
+        sources = plan.axis_sources(port.slot, output_slot)
+        authority = (tuple({"slot": slot, "axis": axis} for slot, axis in sources)
+                     if sources is not None else "fed") if rank else None
+        resources.append(PhysicalResource(
+            name=binding.name, kind="storage-buffer", access=binding.access, layout="std430",
+            dtype=binding.dtype, element_bytes=binding.element_bytes, set=0, binding=binding.binding,
+            byte_extent=extent, capabilities=tuple(item for item in shader.capabilities if item != "Shader"),
+            realizes=(PortView(port.slot, 0, extent, rank, None if rank else (), authority, port.value_id,
+                               instance_shape=()),),
+        ))
+    controls = []
+    offset = 0
+    for name, derivation in plan.controls(len(abi.ports)):
+        controls.append(LaunchControl(name, "storage-buffer", "u32", derivation,
+                                      binding=control.binding, byte_offset=offset))
+        offset += 4 * len(derivation)
+    local = tuple(shader.local_size)
+    return ShaderDeployment(
+        component_id=abi.component_id, product_kind=shader.product_kind, language="spirv",
+        version=shader.spirv_version, profile=None, stage=abi.stage, entrypoint=shader.entrypoint,
+        target={"client": "vulkan", "environment": shader.target_env, "spirv_version": shader.spirv_version},
+        resources=tuple(resources),
+        launch=LaunchContract(local_size=local,
+            group_count={"rule": "ceil_div", "work": "element_count", "invocations_per_group": local[0],
+                         "groups": None, "axis": "x"},
+            element_count={"source": "storage-word", "control": "element_count", "kind": "element_count",
+                           "rank": plan.output_rank, "shape": None, "value": None},
+            extents={"type": "uint32_t", "order": [
+                {"slot": slot, "buffer": port.slot, "kind": "element_count", "axis": None}
+                for slot, port in enumerate(abi.ports)]},
+            controls=tuple(controls)),
+        provenance={"emitter": "ssa_spirv_backend.emit_deployable_compute_shader", "ssa_function": shader.function,
+                    "indexed_operation": plan.operation, "indexed_axis": plan.axis},
         shortfalls=tuple(Shortfall("emission", item.format()) for item in shader.shortfalls),
     )
 

@@ -48,6 +48,21 @@ def test_pairs_host_and_dialer_and_seals_each_intro():
     assert again == [(socket.inet_aton("5.6.7.8"), 6001, to_dialer)]
 
 
+def test_a_side_that_stopped_saying_hello_is_not_introduced():
+    now = 1_000_000.0
+    broker = lb.Broker(KEY)
+    _, _, _, hhello = _side("host", now=now)
+    _, _, _, dhello = _side("engine", now=now)
+    assert broker.receive(socket.inet_aton("1.2.3.4"), 5000, hhello, now) == []
+    # The host gave its attempt up: its last HELLO is older than a waiting side's would be. The dialer waits.
+    late = now + lb.PRESENT + 1.0
+    assert broker.receive(socket.inet_aton("5.6.7.8"), 6000, dhello, late) == []
+    assert broker.counts["pairs"] == 0
+    # The host says HELLO again while the dialer still does: now they are introduced.
+    out = broker.receive(socket.inet_aton("1.2.3.4"), 5001, hhello, late + lb.HELLO_EVERY)
+    assert sorted(port for _, port, _ in out) == [5001, 6000] and broker.counts["pairs"] == 1
+
+
 def test_refuses_forged_expired_and_same_role():
     now = 1_000_000.0
     broker = lb.Broker(KEY)

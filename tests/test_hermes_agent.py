@@ -46,6 +46,41 @@ def test_prepare_shape_and_regeneration(tmp_path):
     assert not (home / "SOUL.md").exists()  # no accounts db: warned, continued
 
 
+def test_hal_mcp_registration_keeps_bearer_in_environment():
+    config=A.render_config("llama","custom","model","http://127.0.0.1:11437/v1","SECRET_FILE",
+                           "https://example.test","PY","API",["whoami"],hal_mcp_url="http://127.0.0.1:8765/mcp/hal")
+    assert "url: http://127.0.0.1:8765/mcp/hal" in config
+    assert 'Authorization: "Bearer ${NODUS_REMOTE_TOKEN}"' in config
+    assert "include: [hal_navigation_order, hal_navigation_reply]" in config
+    with pytest.raises(SystemExit):
+        A.render_config("llama","custom","model","http://127.0.0.1:11437/v1","SECRET_FILE",
+                        "https://example.test","PY","API",["whoami"],hal_mcp_url="https://example.test/mcp/hal")
+
+
+def test_hal_mcp_token_file_is_read_only_for_the_hermes_child(tmp_path, monkeypatch):
+    token_file=tmp_path/"hal.token"
+    token_file.write_text("fixture-local-bearer\n",encoding="utf-8")
+    monkeypatch.delenv("NODUS_REMOTE_TOKEN",raising=False)
+    monkeypatch.setenv("NODUS_HAL_MCP_TOKEN_FILE",str(token_file))
+    calls=[]
+    class Child:
+        def wait(self,timeout=None):return 0
+    monkeypatch.setattr(A.subprocess,"Popen",lambda command,**kwargs:calls.append((command,kwargs)) or Child())
+    assert A.run_turn(tmp_path,"inspect",1,"hermes",hal_mcp_token_file=token_file)==0
+    command,options=calls[0]
+    assert options["env"]["NODUS_REMOTE_TOKEN"]=="fixture-local-bearer"
+    assert "NODUS_HAL_MCP_TOKEN_FILE" not in options["env"]
+    assert "fixture-local-bearer" not in command and "NODUS_REMOTE_TOKEN" not in os.environ
+    assert "NODUS_REMOTE_TOKEN" not in A.hermes_environment(tmp_path)
+    monkeypatch.setenv("NODUS_REMOTE_TOKEN","legacy-bearer")
+    assert A.hermes_environment(tmp_path)["NODUS_REMOTE_TOKEN"]=="legacy-bearer"
+    assert A.hermes_environment(tmp_path,token_file)["NODUS_REMOTE_TOKEN"]=="fixture-local-bearer"
+    token_file.write_text("two tokens",encoding="utf-8")
+    with pytest.raises(SystemExit,match="one printable token"):
+        A.run_turn(tmp_path,"inspect",1,"hermes",hal_mcp_token_file=token_file)
+    assert len(calls)==1
+
+
 def test_discord_prepare_uses_mention_gate_without_storing_token(tmp_path):
     home, _ = _prepare(tmp_path)
     token_file = tmp_path / "discord.token"
@@ -290,6 +325,25 @@ def test_serve_ties_children_starts_server_prepares_cycles_and_kills_server(tmp_
     assert code == 0
     assert events == ["tie", "popen", ("prepare", "http://127.0.0.1:11436/v1", "m-1"), ("cycle", "fake"), "kill"]
     assert "--load-mode" not in popen_calls[0] and popen_calls[0][popen_calls[0].index("--port") + 1] == "11436"
+
+
+def test_hal_serve_passes_token_file_only_to_its_hermes_cycle(tmp_path,monkeypatch):
+    path=tmp_path/"hal.token"  # no file: the launcher and model server must not read it
+    monkeypatch.setenv("NODUS_HAL_MCP_URL","http://127.0.0.1:8765/mcp/hal")
+    monkeypatch.setenv("NODUS_HAL_MCP_TOKEN_FILE",str(path))
+    monkeypatch.delenv("NODUS_REMOTE_TOKEN",raising=False)
+    prepared=[];cycles=[]
+    monkeypatch.setattr(A,"prepare",lambda a:prepared.append(a) or 0)
+    monkeypatch.setattr(A,"cycle",lambda a:cycles.append(a) or 0)
+    monkeypatch.setattr(A,"kill_tree",lambda p:None)
+    assert A.serve(_serve_args(tmp_path,"--ready-on-stdout"),tie=lambda:"children are tied",listening=lambda p:False,
+                   healthy=lambda p:True,popen=lambda *a,**k:_FakeServer())==0
+    assert prepared[0].hal_mcp_url=="http://127.0.0.1:8765/mcp/hal"
+    assert cycles[0].hal_mcp_token_file==str(path)
+    assert "NODUS_REMOTE_TOKEN" not in os.environ
+    assert A.serve(_serve_args(tmp_path),tie=lambda:"children are tied",listening=lambda p:False,
+                   healthy=lambda p:True,popen=lambda *a,**k:_FakeServer())==0
+    assert prepared[1].hal_mcp_url is None and cycles[1].hal_mcp_token_file is None
 
 
 def test_serve_refuses_a_listening_port_and_kills_server_when_cycle_raises(tmp_path, monkeypatch):

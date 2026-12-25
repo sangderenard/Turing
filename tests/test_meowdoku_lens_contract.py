@@ -140,3 +140,24 @@ def test_specs_only_mirror_fixed_aperture_and_extended_bounds(photo_payload, tmp
     jobs.spectral_root = SPECTRAL_ROOT
     update_live(jobs, digest, {"revision": 1, "camera": camera})
     assert json.loads((directory / "live-control.json").read_text())["camera"]["aperture_radius_m"] == .03125
+
+
+def test_player_camera_table_holds_each_lens_to_its_own_iris_and_nearest_focus(tmp_path):
+    from src.compiler.machine_studio_property_target import _package_camera_optics
+
+    stops = [1.4, 2., 2.8, 4., 5.6, 8., 11.]
+    lenses = {24: "wide_24mm", 35: "standard_35mm", 50: "macro_50mm", 85: "portrait_85mm", 135: "tele_135mm"}
+    optics = dict(focal_mm=list(lenses), lenses=list(lenses.values()), focus_m=[.45, 1., 2., 4., 8.], f_numbers=stops,
+                  backs=["micro_four_thirds", "aps_c", "full_frame", "medium_44x33"])
+    _package_camera_optics(optics, tmp_path, SPECTRAL_ROOT)
+    header, shape, *lines = (tmp_path / "camera-optics.txt").read_text().splitlines()
+    assert (header, shape, len(lines)) == ("studio-camera-optics-v1", "5 5 7 4", 700)
+    rows = [tuple(map(float, line.split())) for line in lines]
+    widest = {focal: min(row[2] for row in rows if row[0] == focal) for focal in lenses}
+    nearest = {focal: min(row[1] for row in rows if row[0] == focal) for focal in lenses}
+    assert widest == {24: 2.8, 35: 1.4, 50: 2.8, 85: 1.4, 135: 2.8}
+    assert nearest == {24: .45, 35: .45, 50: .45, 85: .85, 135: 1.1}
+    # The dials' own order: the last dial, the back, turns fastest.
+    assert [row[2] for row in rows[:len(stops)*4:4]] == [2.8, 2.8, 2.8, 4., 5.6, 8., 11.]
+    with pytest.raises(ValueError):
+        _package_camera_optics({**optics, "lenses": ["tele_135mm", *optics["lenses"][1:]]}, tmp_path, SPECTRAL_ROOT)

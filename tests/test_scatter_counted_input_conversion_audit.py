@@ -15,7 +15,7 @@ from src.compiler.concordance_declarations import (
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import (
-    CorrelationTable, EDGE_PAGE, identity_book,
+    CorrelationTable, identity_book,
 )
 from src.compiler.ssa_record_return_state import (
     function_scope_of, ssa_value_identity_cell,
@@ -77,9 +77,19 @@ def test_counted_scatter_conversion_accepts_exact_span(scatter_product):
     assert CorrelationTable._physical_call_input_conversion_findings(module) == []
 
 
+def replace_receipt_read(monkeypatch, page, ref, replacement):
+    """Present one forged receipt through the packed book's read interface."""
+    original_cell, original_latest = page.cell, page.latest
+    monkeypatch.setattr(page, "cell", lambda row, column, default=None:
+                        replacement if (row, column) == (ref.row, ref.column)
+                        else original_cell(row, column, default))
+    monkeypatch.setattr(page, "latest", lambda row, default=None:
+                        replacement if row == ref.row else original_latest(row, default))
+
+
 @pytest.mark.parametrize("field,replacement", ((3, "int64"), (4, "binary_double")))
 def test_counted_scatter_conversion_rejects_forged_receipt(
-    scatter_product, field, replacement,
+    scatter_product, field, replacement, monkeypatch,
 ):
     module, book, row, _, _, _ = scatter_product
     receipt = book.latest_ref(KERNEL_INPUT_CONVERSION, row)
@@ -87,11 +97,8 @@ def test_counted_scatter_conversion_rejects_forged_receipt(
     original = page.cell(receipt.row, receipt.column)
     changed = list(original)
     changed[field] = replacement
-    page.cells[(receipt.row, receipt.column)] = tuple(changed)
-    try:
-        assert CorrelationTable._physical_call_input_conversion_findings(module)
-    finally:
-        page.cells[(receipt.row, receipt.column)] = original
+    replace_receipt_read(monkeypatch, page, receipt, tuple(changed))
+    assert CorrelationTable._physical_call_input_conversion_findings(module)
 
 
 def test_counted_scatter_conversion_rejects_missing_receipt(
@@ -157,33 +164,23 @@ def test_counted_scatter_conversion_rejects_missing_wrapper_forward(scatter_prod
         forward.args[7] = original
 
 
-def test_counted_scatter_conversion_rejects_wrong_owned_carrier(scatter_product):
+def test_counted_scatter_conversion_rejects_wrong_owned_carrier(scatter_product, monkeypatch):
     module, book, row, function, cast, _ = scatter_product
     owner_row = (row[0], function.name, cast.res.id)
     owner_ref = book.latest_ref(TENSOR_OWNED_HEAP_BINDING, owner_row)
     page = book.page(TENSOR_OWNED_HEAP_BINDING)
     original = page.cell(owner_ref.row, owner_ref.column)
-    page.cells[(owner_ref.row, owner_ref.column)] = (
-        -1, *original[1:],
-    )
-    try:
-        assert CorrelationTable._physical_call_input_conversion_findings(module)
-    finally:
-        page.cells[(owner_ref.row, owner_ref.column)] = original
+    replace_receipt_read(monkeypatch, page, owner_ref, (-1, *original[1:]))
+    assert CorrelationTable._physical_call_input_conversion_findings(module)
 
 
-def test_counted_scatter_conversion_rejects_scalar_converted_fact(scatter_product):
+def test_counted_scatter_conversion_rejects_scalar_converted_fact(scatter_product, monkeypatch):
     module, book, _, function, cast, _ = scatter_product
     converted = ssa_value_identity_cell(function, cast.res.id, book=book)
     page = book.page(SSA_VALUE)
     original = page.cell(converted.row, converted.column)
-    page.cells[(converted.row, converted.column)] = replace(
-        original, storage="scalar", rank=0,
-    )
-    try:
-        assert CorrelationTable._physical_call_input_conversion_findings(module)
-    finally:
-        page.cells[(converted.row, converted.column)] = original
+    replace_receipt_read(monkeypatch, page, converted, replace(original, storage="scalar", rank=0))
+    assert CorrelationTable._physical_call_input_conversion_findings(module)
 
 
 @pytest.mark.parametrize("formal_position", (0, 1))
@@ -197,10 +194,10 @@ def test_counted_scatter_conversion_requires_typed_formal_cause(
         selected, selected.args[formal_position].id, book=book,
     )
     assert formal in {cell for cell, _ in book.edges_into(converted)}
-    edges = book.page(EDGE_PAGE)
-    original = edges.scope_rows
-    monkeypatch.setattr(edges, "scope_rows", lambda scope: tuple(
-        edge for edge in original(scope)
-        if not (scope == converted.key and edge[1] == formal.key)
+    original = book.edges_into
+    monkeypatch.setattr(book, "edges_into", lambda ref: tuple(
+        edge for edge in original(ref)
+        if not (ref == converted and edge[0] == formal)
     ))
+    assert formal not in {cell for cell, _ in book.edges_into(converted)}
     assert CorrelationTable._physical_call_input_conversion_findings(module)

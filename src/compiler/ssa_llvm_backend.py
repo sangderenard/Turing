@@ -4218,6 +4218,65 @@ def _emit_repository_call_module(
             if operation == "extent" and result is not None and instruction.args:
                 source = instruction.args[0]
                 shape = tuple(getattr(source, "shape", ()) or ())
+                kind = str(instruction.attributes.get("extent_kind") or "")
+                target = pointer(result)
+                rank = _declared_span_rank(source)
+                if rank and (len(shape) != rank or not all(isinstance(extent, int) for extent in shape)):
+                    # Program: runtime_float_scatter's declared destination,
+                    # selector and updates. The ABI records rank, with an
+                    # empty static shape. The whole-module emitter previously
+                    # treated that tuple as scalar geometry (rank 0, count
+                    # 1, no axis writes). Read the public span's actual axes
+                    # through the existing call-frame extent origin instead.
+                    public_id = public_span_value(name, int(source.id))
+                    public_formals = {int(formal.id): formal for formal in module.functions[function_name].args}
+                    if kind != "rank" and (
+                        public_id not in public_formals
+                        or _declared_span_rank(public_formals[public_id]) != rank
+                    ):
+                        shortfalls.append(LLVMEmissionShortfall(
+                            name, operation, f"runtime extent for %t{source.id} has no exact public span origin",
+                        ))
+                        continue
+
+                    def measured_extent(axis):
+                        slot = module_extent_slot(public_id, axis)
+                        address = f"%extent.runtime.addr.{tag}.{axis}"
+                        value = f"%extent.runtime.{tag}.{axis}"
+                        body.extend((
+                            f"  {address} = getelementptr i32, ptr %extents, i64 {slot}",
+                            f"  {value} = load i32, ptr {address}, align 4",
+                        ))
+                        return value
+
+                    if kind == "shape":
+                        for axis in range(rank):
+                            value = measured_extent(axis)
+                            slot = f"%extent.shape.slot.{tag}.{axis}"
+                            body.extend((
+                                f"  {slot} = getelementptr i32, ptr {target}, i64 {axis}",
+                                f"  store i32 {value}, ptr {slot}, align 4",
+                            ))
+                    else:
+                        if kind == "rank":
+                            value = str(rank)
+                        elif kind in {"element_count", "numel"}:
+                            value = _span_element_count(name, source, tag, body,
+                                                        public_span_value, module_extent_slot)
+                        elif kind == "dim":
+                            axis = int(instruction.attributes.get("axis", instruction.attributes.get("dim", 0)))
+                            if not -rank <= axis < rank:
+                                shortfalls.append(LLVMEmissionShortfall(name, operation, f"extent axis {axis} is outside rank {rank}"))
+                                continue
+                            value = measured_extent(axis % rank)
+                        else:
+                            shortfalls.append(LLVMEmissionShortfall(name, operation, f"unknown extent kind {kind!r}"))
+                            continue
+                        if value is None or _value_llvm_type(result) != "i32":
+                            shortfalls.append(LLVMEmissionShortfall(name, operation, "runtime extent lacks its int32 metadata contract"))
+                            continue
+                        body.append(f"  store i32 {value}, ptr {target}, align 4")
+                    continue
                 try:
                     concrete_shape = tuple(int(extent) for extent in shape)
                 except (TypeError, ValueError):
@@ -4228,8 +4287,6 @@ def _emit_repository_call_module(
                         "shape contract",
                     ))
                     continue
-                kind = str(instruction.attributes.get("extent_kind") or "")
-                target = pointer(result)
                 if kind == "shape":
                     for axis, extent in enumerate(concrete_shape):
                         slot = f"%extent.shape.slot.{tag}.{axis}"

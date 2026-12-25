@@ -101,3 +101,73 @@ def test_independent_dynamic_updates_do_not_claim_selector_count():
             tensor_ssa_reference=c_backend_repository_ssa_reference(),
             progress=lambda _: None, progress_bars=False,
         )
+
+
+@pytest.mark.parametrize("rank", (1, 2))
+def test_dynamic_float_scatter_checks_update_shape(tmp_path, rank):
+    from src.compiler.concordance_declarations import TENSOR_RUNTIME_SCATTER_VALIDITY
+    from src.compiler.identity_concordance import identity_book
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    contract = ExtractionContract("extraction_contracts/program_extraction.yaml").with_program_abi({
+        "values": [{
+            "function": "root", "parameter": name, "storage": "span",
+            "dtype": dtype, "rank": value_rank,
+            "python_type": "src.common.tensors.abstraction.AbstractTensor",
+        } for name, dtype, value_rank in (
+            ("destination", "float64", rank), ("indices", "int64", 1),
+            ("updates", "float64", rank),
+        )],
+        "records": {}, "bindings": [],
+    })
+    module, _outputs, exports = lower_ast_source_to_ssa(
+        "def root(destination: AbstractTensor, indices: AbstractTensor, updates: AbstractTensor):\n"
+        "    accumulated = AbstractTensor.scatter(destination, indices, updates, dim=0)\n"
+        "    return (accumulated * destination).sum().item()\n",
+        "root", name="runtime_float_scatter", extraction_contract=contract,
+        python_bindings={"AbstractTensor": AbstractTensor},
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        progress=lambda _: None, progress_bars=False,
+    )
+    assert CorrelationTable.build(module).findings(module) == []
+    book = identity_book(module)
+    row, = tuple(book.page(TENSOR_RUNTIME_SCATTER_VALIDITY).rows())
+    function = module.functions[row[1]]
+    guard = next(instruction for block in function.blocks.values() for instruction in block.instrs
+                 if instruction.op == "CondBr" and "runtime_scatter_error" in instruction.attributes)
+    comparison = next(instruction for block in function.blocks.values() for instruction in block.instrs
+                      if instruction.op == "Ne")
+    before = comparison.op
+    try:
+        comparison.op = "Eq"
+        assert CorrelationTable._tensor_runtime_scatter_validity_findings(module)
+    finally:
+        comparison.op = before
+    assert guard.attributes["true_target"].endswith(".scatter_fault")
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, artifact.shortfalls
+    artifact = compile_artifact(artifact, directory=tmp_path / "runtime_float_scatter")
+    root = module.functions[exports[0]]
+    names = dict(root.metadata["parameter_names"])
+    output_id, = [arg.id for block in root.blocks.values()
+                  for instruction in block.instrs if instruction.op == "Ret"
+                  for arg in instruction.args]
+    for n, width, selectors in ((3, 5, (0, 2, 0)), (1, 2, (0, 0)), (2, 3, ())):
+        target_shape = (n,) if rank == 1 else (n, width)
+        update_shape = (len(selectors),) if rank == 1 else (len(selectors), width)
+        destination = np.arange(np.prod(target_shape), dtype=np.float64).reshape(target_shape)
+        indices = np.asarray(selectors, dtype=np.int64)
+        updates = np.arange(np.prod(update_shape), dtype=np.float64).reshape(update_shape) + 0.5
+        expected = destination.copy()
+        np.add.at(expected, indices, updates)
+        feeds = {int(names[k]): v for k, v in (("destination", destination),
+                                               ("indices", indices), ("updates", updates))}
+        result = prepare_artifact_execution(artifact, feeds).run().buffers[output_id]
+        assert np.asarray(result).item() == (expected * destination).sum().item()
+    invalid = np.zeros((3,) if rank == 1 else (3, 2), dtype=np.float64)
+    wrong_update = np.zeros((1,) if rank == 1 else (1, 4), dtype=np.float64)
+    with pytest.raises(ValueError, match="scatter"):
+        prepare_artifact_execution(artifact, {int(names["destination"]): invalid,
+                                    int(names["indices"]): np.array([0, 1], dtype=np.int64),
+                                    int(names["updates"]): wrong_update}).run()

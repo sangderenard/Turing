@@ -1,16 +1,16 @@
 #Requires -Version 7
-# Register the isolated Llama task under its own Windows account; Apache's supervisor owns when it runs.
-param([switch]$Register, [switch]$Status, [switch]$GrantRead, [switch]$Run)
+# Register the isolated Llama task under its own Windows account, disabled until explicitly run.
+param([switch]$Register, [switch]$Status, [switch]$GrantRead, [switch]$Run, [switch]$Disable)
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'AgentAccounts.psm1') -Force
 $account = 'agents-llama'
 $task = 'SpeakToMe hosted llama'
 $workspace = 'C:\dev\Powershell'
-if ($GrantRead -or $Register) {
+if ($GrantRead -or $Register -or $Disable) {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($id)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'GrantRead and Register require an elevated PowerShell after Set-AgentBox created agents-llama'
+        throw 'GrantRead, Register and Disable require an elevated PowerShell'
     }
 }
 if ($GrantRead) {
@@ -61,7 +61,7 @@ if ($Register) {
     }
     $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') `
         -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -File `"$(Join-Path $PSScriptRoot 'Run-HostedLlm.ps1')`""
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+    $settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
     $password = $credential.GetNetworkCredential().Password
     try {
         Register-ScheduledTask -TaskName $task -Action $action -Settings $settings `
@@ -86,10 +86,26 @@ if ($Register) {
         $descriptor.DiscretionaryAcl.InsertAce(0, $ace)
         $registered.SetSecurityDescriptor($descriptor.GetSddlForm([System.Security.AccessControl.AccessControlSections]::Access), 0)
     }
-    Write-Host "Registered $task for $account and allowed svc-meowdoku to start and stop it with the stack."
+    Write-Host "Registered $task for $account, disabled by default."
+    exit 0
+}
+if ($Disable) {
+    Disable-ScheduledTask -TaskName $task -ErrorAction Stop | Out-Null
+    Stop-ScheduledTask -TaskName $task -ErrorAction Stop
+    # Older task runners could leave the model listener behind when stopped.
+    $modelExe = Join-Path $workspace 'srv\tools\llama-cpp\b12416\llama-server.exe'
+    foreach ($listener in @(Get-NetTCPConnection -LocalPort 11435 -State Listen -ErrorAction SilentlyContinue)) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)"
+        if (-not $process -or $process.ExecutablePath -ne $modelExe) {
+            throw 'Port 11435 belongs to a different process.'
+        }
+        Stop-Process -Id $listener.OwningProcess -Force -ErrorAction Stop
+    }
+    Write-Host "Disabled and stopped $task."
     exit 0
 }
 if ($Run) {
+    Enable-ScheduledTask -TaskName $task -ErrorAction Stop | Out-Null
     Start-ScheduledTask -TaskName $task
     Write-Host "Started $task."
     exit 0

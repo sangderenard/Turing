@@ -308,6 +308,10 @@ So:
   `src.compiler.fortran_c_shell.lower_ast_source_to_ssa`. A global-scope
   program becomes compilable by wrapping it in one function that takes the
   columns; you do not pick an inner function and call it "the entry".
+- Say which "abstract tensor" you mean: a **tensor law** is AbstractTensor
+  Python that Turing lowers; a **tensor row** is a Nodus row
+  (`abstract_tensor.*`), and rows joined in a table are a **row program**.
+  `../nodus/docs/TENSOR_NAMES.md` has the full list.
 - `AbstractTensor` and `Precision` are the numerical substrate. Precision
   enters at the AbstractTensor stage by promoting operands
   (`Precision.of`); you do not reimplement it in SymPy or validate around it.

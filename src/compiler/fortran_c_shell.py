@@ -10818,6 +10818,7 @@ def emit_native_c_shell_source(
             "C/Fortran shell has no adapter for external native ABIs: "
             + ", ".join(map(repr, unsupported_external_abis))
         )
+    packet_runtime = bool(getattr(module, "exception_packet_runtime", False))
     private_cpython_adapter = ""
     cpython_thunks = tuple(
         thunk for thunk in external_reference_thunks
@@ -11270,6 +11271,7 @@ static void turing_display_close(void) {
         "#include <stdio.h>",
         "#include <stdlib.h>",
         "#include <string.h>",
+        *(('#include "turing_validation_runtime.h"',) if packet_runtime else ()),
         "#if !defined(_WIN32)",
         "#include <sys/types.h>",
         "#endif",
@@ -11354,6 +11356,16 @@ static int turing_read_file(
         "    void **slots = (void **)context;",
         "    *device_ns = 0;",
         f"    {entry.symbol}({', '.join(call_arguments)});",
+        # A failure the program raised and nobody caught ends the launch; the
+        # zeroed outputs it left are not a result to print.
+        *((
+            "    { turing_error_packet packet;",
+            "      if (turing_validation_error_take_packet(&packet)) {",
+            "        fprintf(stderr, \"native program failed with code %u: %s: %s\\n\", (unsigned)packet.code,",
+            "                packet.exception_type != NULL ? packet.exception_type : \"unnamed\",",
+            "                packet.message != NULL ? packet.message : \"no message\");",
+            "        return 0; } }",
+        ) if packet_runtime else ()),
         "    return 1;",
         "}",
         "",
@@ -11964,6 +11976,15 @@ def compile_fortran_module_c_shell(
             private_cpython_opaque_inputs=opaque_input_files,
         )
     c_path.write_text(c_source, encoding="utf-8")
+    validation_runtime_home = (
+        Path(__file__).resolve().parents[1]
+        / "common/tensors/accelerator_backends/c_backend"
+    )
+    if getattr(module, "exception_packet_runtime", False):
+        shutil.copyfile(
+            validation_runtime_home / "turing_validation_runtime.h",
+            output / "turing_validation_runtime.h",
+        )
     # Pack runtime dependencies into the contract at compile time. The
     # producer knows them here -- the compiler's own bin directory is where a
     # gfortran-built library's support DLLs live -- and a consumer must never
@@ -12109,8 +12130,7 @@ def compile_fortran_module_c_shell(
     validation_runtime_object = output / f"{name}.validation.o"
     if getattr(module, "exception_packet_runtime", False):
         validation_runtime_source = (
-            Path(__file__).resolve().parents[1]
-            / "common/tensors/accelerator_backends/c_backend/turing_validation_runtime.c"
+            validation_runtime_home / "turing_validation_runtime.c"
         )
         commands.append([
             gcc, *c_flags, "-std=c11", "-c", str(validation_runtime_source),
@@ -30653,6 +30673,23 @@ def _class_surface_ssa_program(
                 ValueTypeABIFact as _ValueTypeABIFact,
             )
             copy_scope, _copy_identity_page = _copy_scope(planned_graph)
+            # ProgramABI's exact ndarray parameter declaration describes
+            # the source class at this boundary, not the compiler's
+            # AbstractTensor numerical implementation. A generic tensor
+            # span inferred by planning cannot admit a second source class.
+            declared_numpy_inputs = {
+                int(data.get("value_id", node_id))
+                for node_id, data in planned_graph.nodes(data=True)
+                if data.get("type") == "Input"
+                and (
+                    declaration := (
+                        planned_graph.graph.get("parameter_value_abi") or {}
+                    ).get(str((data.get("attributes") or {}).get("binding_name")))
+                )
+                and declaration.get("storage") == "span"
+                and declaration.get("python_type") == "numpy.ndarray"
+                and not declaration.get("type_expectations")
+            }
             for node_id, data in planned_graph.nodes(data=True):
                 value_id = int(data.get("value_id", node_id))
                 attributes = data.get("attributes") or {}
@@ -30707,6 +30744,22 @@ def _class_surface_ssa_program(
                         if contract.get("python_type") is not None else ())
                     )
                 )))
+                if (
+                    int(value_id) in declared_numpy_inputs
+                    and alternatives == (
+                        "numpy.ndarray", "src.common.tensors.abstraction.AbstractTensor",
+                    )
+                    and shape_identity_book.latest_ref(
+                        _SOURCE_VALUE_CLASS,
+                        (_source_numeric_scope(planned_graph), int(value_id)),
+                    ) is None
+                ):
+                    # The declared input is the exact NumPy class; the
+                    # additional tensor span was the numerical lowering's
+                    # carrier, not an authored runtime alternative.
+                    contract["python_type"] = "numpy.ndarray"
+                    contract.pop("python_types", None)
+                    alternatives = ("numpy.ndarray",)
                 if len(alternatives) > 1:
                     # Program: ``dt_net_medium_edge`` with ``rollback`` a
                     # runtime field.  The contract binds every ``spans``

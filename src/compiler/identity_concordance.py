@@ -1228,6 +1228,27 @@ _UNSOURCED_KINDS = frozenset({"unsourced-fact", "unsourced-identity",
 _IDENTITY_PAGES = frozenset(("canonical_value", "ingestion_value"))
 
 
+def cites_same_row_revision(book, reference, causes):
+    """Whether a receipt cites the exact cell or an ancestor of its row.
+
+    Use after the live fact has been checked. A subsequent revision can
+    retain the same value's identity while recording a changed call edge.
+    Following only its explicit same-row provenance cannot cross into a
+    different value's identity.
+    """
+    seen, pending = set(), [reference]
+    while pending:
+        cell = pending.pop()
+        if cell in causes:
+            return True
+        if cell in seen:
+            continue
+        seen.add(cell)
+        pending.extend(parent for parent, _ in book.edges_into(cell)
+                       if parent.page == reference.page and parent.row == reference.row)
+    return False
+
+
 def heap_view_result(function: Any, row: Any, fact: Any) -> Any:
     """The caller id and Call that keep a receipted consumer's borrowed view.
 
@@ -1681,6 +1702,7 @@ class CorrelationTable:
         found.extend(self._tensor_runtime_view_geometry_findings(module))
         found.extend(self._tensor_runtime_scan_geometry_findings(module))
         found.extend(self._tensor_runtime_broadcast_validity_findings(module))
+        found.extend(self._tensor_runtime_scatter_validity_findings(module))
         found.extend(self._tensor_elementwise_extent_binding_findings(module))
         found.extend(self._tensor_owned_heap_binding_findings(module))
         found.extend(self._tensor_heap_owner_call_binding_findings(module))
@@ -8740,8 +8762,9 @@ class CorrelationTable:
             CALL_INPUT_CONVERSION, KERNEL_INPUT_CONVERSION,
             SSA_CONSTANT_MATERIALIZATION, SSA_CONTROL_EDGE, SSA_VALUE,
             TENSOR_LOWERING_VALUE,
-            TENSOR_RUNTIME_BROADCAST_VALIDITY,
+            TENSOR_RUNTIME_BROADCAST_VALIDITY, TENSOR_RUNTIME_BROADCAST_EXTENSION,
             TENSOR_OWNED_HEAP_BINDING,
+            TENSOR_METADATA_CALL_BINDING, TENSOR_METADATA_RESULT_BINDING,
         )
         from .native_faults import BROADCAST_INCOMPATIBLE_SHAPE
         from .ssa_record_return_state import (
@@ -8755,16 +8778,21 @@ class CorrelationTable:
 
         book = identity_book(module)
         page = book.page(TENSOR_RUNTIME_BROADCAST_VALIDITY)
+        extensions = book.page(TENSOR_RUNTIME_BROADCAST_EXTENSION)
         found = []
         for row in page.rows():
             ref = book.latest_ref(TENSOR_RUNTIME_BROADCAST_VALIDITY, row)
             fact = page.cell(ref.row, ref.column)
+            extension_ref = book.latest_ref(TENSOR_RUNTIME_BROADCAST_EXTENSION, row)
+            extension = None if extension_ref is None else extensions.cell(extension_ref.row, extension_ref.column)
             valid = (
                 isinstance(row, tuple) and len(row) == 3
                 and isinstance(fact, tuple) and len(fact) == 19
                 and isinstance(fact[0], str)
                 and all(type(item) is int for item in fact[1:16])
                 and all(isinstance(item, str) for item in fact[16:])
+                and (extension is None or (isinstance(extension, tuple) and len(extension)==9
+                     and all(type(item) is int for item in extension)))
             )
             function = module.functions.get(str(row[1])) if valid else None
             if valid:
@@ -8775,6 +8803,10 @@ class CorrelationTable:
                  narrow_shape, narrow_rank, narrow_count,
                  aligned, output_shape, output_rank, output_count,
                  status, helper_name, fault_name, pass_name) = fact
+                pair_output_shape = output_shape
+                if extension is not None:
+                    (extra, extra_shape, extra_rank, extra_count, extra_aligned,
+                     pair_output_shape, second_status, first_invalid, second_invalid) = extension
                 table = module.tensor_tables.get(function.name)
                 left_desc = None if table is None else table.by_id(left)
                 right_desc = None if table is None else table.by_id(right)
@@ -8784,12 +8816,20 @@ class CorrelationTable:
                 wide_fact = posted_ssa_value_fact(function, wide, book=book)
                 narrow_fact = posted_ssa_value_fact(function, narrow, book=book)
                 result_fact = posted_ssa_value_fact(function, row[2], book=book)
+                extra_desc = None if extension is None or table is None else table.by_id(extra)
+                extra_fact = None if extension is None else posted_ssa_value_fact(function, extra, book=book)
                 valid = (
                     (operation == "where" or (
                         c_tensor_opcode(operation) is not None
                         and c_tensor_opcode(operation)[0] == "binary"
                     ))
-                    and left != right and {wide, narrow} == {left, right}
+                    # flux_spring_step squares one displacement span. Its
+                    # two operand slots name the same value and therefore
+                    # the same extent triple, which the live calls still
+                    # prove independently. A binary need not use two
+                    # distinct storage identities.
+                    and (left != right or operation != "where")
+                    and {wide, narrow} == {left, right}
                     and all(item is not None for item in (
                         left_desc, right_desc, wide_desc, narrow_desc,
                         output_desc, wide_fact, narrow_fact, result_fact,
@@ -8818,6 +8858,14 @@ class CorrelationTable:
                              output_shape, output_rank, output_count)
                     and fault_name in function.blocks
                     and pass_name in function.blocks
+                    and (extension is None or (
+                        operation == "where" and extra not in {wide, narrow}
+                        and extra_fact is not None and extra_fact.storage == "span"
+                        and type(extra_fact.rank) is int and 0 < extra_fact.rank <= wide_fact.rank
+                        and extra_desc is not None and extra_desc.metadata_state == "dynamic"
+                        and (extra_desc.shape_value_id, extra_desc.rank_value_id,
+                             extra_desc.element_count_value_id) == (extra_shape, extra_rank, extra_count)
+                    ))
                 )
             if valid:
                 definitions = {}
@@ -9336,6 +9384,8 @@ class CorrelationTable:
                             (wide_shape, wide_rank, wide_count): (wide_shape, wide_rank),
                             (narrow_shape, narrow_rank, narrow_count): (narrow_shape, narrow_rank),
                         }
+                        if extension is not None:
+                            groups[(extra_shape, extra_rank, extra_count)] = (extra_shape, extra_rank)
                         selected = []
                         for call in broadcast_calls:
                             operand_id = int(call.args[0].id) if call.args else None
@@ -9367,6 +9417,8 @@ class CorrelationTable:
                         valid = valid and {left, right} <= {
                             operand_id for _call, operand_id, _geometry in arms
                         } and len({operand_id for _call, operand_id, _geometry in arms}) == len(arms)
+                        if extension is not None:
+                            valid = valid and {operand_id for _call, operand_id, _geometry in arms} == {left, right, extra}
                     if valid and selection:
                         # Each arm's kernel is its own element's.
                         arm_kernels = {
@@ -9443,11 +9495,11 @@ class CorrelationTable:
                             == ("float64", "span", wide_fact.rank)
                         )
                         carriers.add(carrier)
-                if valid and narrow_fact.rank == wide_fact.rank:
-                    valid = aligned == narrow_shape
-                elif valid:
-                    aligned_def = definition(aligned, "Const")
-                    padding = wide_fact.rank - narrow_fact.rank
+                def exact_alignment(source_shape, aligned_shape, source_rank):
+                    if source_rank == wide_fact.rank:
+                        return aligned_shape == source_shape
+                    aligned_def = definition(aligned_shape, "Const")
+                    padding = wide_fact.rank - source_rank
                     stores = tuple(instruction for block in function.blocks.values()
                                    for instruction in block.instrs
                                    if instruction.op == "Store" and len(instruction.args) == 2)
@@ -9459,24 +9511,27 @@ class CorrelationTable:
                                           if copied is not None and len(copied.args) == 1 else None)
                         if (destination is None or source_address is None
                                 or len(destination.args) != 2 or len(source_address.args) != 2
-                                or int(destination.args[0].id) != aligned):
+                                or int(destination.args[0].id) != aligned_shape):
                             continue
                         target_index = definition(int(destination.args[1].id), "Const")
                         source_index = definition(int(source_address.args[1].id), "Const")
                         if (target_index is None or source_index is None
-                                or int(source_address.args[0].id) != narrow_shape):
-                            valid = False
-                            break
+                                or int(source_address.args[0].id) != source_shape):
+                            return False
                         copies.append((source_index.attributes.get("constant"),
                                        target_index.attributes.get("constant")))
                         derived_ids.update((int(copied.res.id), int(source_address.res.id),
                                             int(destination.res.id), int(target_index.res.id),
                                             int(source_index.res.id)))
-                    valid = (valid and aligned_def is not None
+                    return (aligned_def is not None
                              and tuple(aligned_def.attributes.get("values", ()))
-                             == (1,) * padding + (0,) * narrow_fact.rank
+                             == (1,) * padding + (0,) * source_rank
                              and sorted(copies) == [(axis, padding + axis)
-                                                    for axis in range(narrow_fact.rank)])
+                                                    for axis in range(source_rank)])
+                if valid:
+                    valid = exact_alignment(narrow_shape, aligned, narrow_fact.rank)
+                    if valid and extension is not None:
+                        valid = exact_alignment(extra_shape, extra_aligned, extra_fact.rank)
             if valid:
                 helper = module.functions.get(helper_name)
                 valid = helper is not None and accepted_ssa_component(helper)
@@ -9489,7 +9544,7 @@ class CorrelationTable:
                         "rank": output_rank,
                         "left": wide_shape,
                         "right": aligned,
-                        "output": output_shape,
+                        "output": pair_output_shape,
                     }
                     start = parameter_names.get("start")
                     valid = (
@@ -9519,6 +9574,28 @@ class CorrelationTable:
                         start_def = definition(int(start_actual.id), "Const")
                         valid = start_def is not None and start_def.attributes.get(
                             "constant") == 0
+                    if valid and extension is not None:
+                        second_call = definition(second_status, "Call")
+                        intermediate_def = definition(pair_output_shape, "Const")
+                        second_expected = dict(expected, left=pair_output_shape,
+                                               right=extra_aligned, output=output_shape)
+                        second_expected["start"] = int(start_actual.id)
+                        valid = (
+                            pair_output_shape != output_shape
+                            and intermediate_def is not None
+                            and tuple(intermediate_def.attributes.get("values", ())) == (0,) * wide_fact.rank
+                            and second_call is not None and second_call.attributes.get("callee") == helper_name
+                            and tuple(map(int, second_call.attributes.get("callee_input_ids", ())))
+                                == tuple(int(formal.id) for formal in helper.args)
+                            and len(second_call.args) == len(helper.args) == 5
+                            and all(int(actual.id) == second_expected[name]
+                                    for name in second_expected
+                                    for actual, formal in zip(second_call.args, helper.args, strict=True)
+                                    if int(formal.id) == parameter_names[name])
+                            and definitions[status][0][0] is definitions[second_status][0][0]
+                            and definitions[status][0][0].instrs.index(helper_call)
+                                < definitions[second_status][0][0].instrs.index(second_call)
+                        )
                 if valid:
                     causes = {cause for cause, _ in book.edges_into(ref)}
                     imported = tuple(cause for cause in causes
@@ -9549,13 +9626,23 @@ class CorrelationTable:
                 for value_id, descriptor, triple in (
                     (wide, wide_desc, (wide_shape, wide_rank, wide_count)),
                     (narrow, narrow_desc, (narrow_shape, narrow_rank, narrow_count)),
+                    *(( (extra, extra_desc, (extra_shape, extra_rank, extra_count)),)
+                      if extension is not None else ()),
                 ):
                     if descriptor.metadata_state != "dynamic":
                         continue
                     evidence = _dynamic_tensor_geometry_evidence(module, function, value_id)
                     valid = (valid and evidence is not None
                              and tuple(int(value.id) for value in evidence[0]) == triple
-                             and set(evidence[1]) <= causes)
+                             # FluxSpring division by length.unsqueeze(1):
+                             # the later metadata fold revises the result and
+                             # call-binding cells for the same transported
+                             # triple. The guarded division names the earlier
+                             # cells that established this region's geometry.
+                             and all(cause in causes or (
+                                 cause.page in {TENSOR_METADATA_CALL_BINDING, TENSOR_METADATA_RESULT_BINDING}
+                                 and cites_same_row_revision(book, cause, causes)
+                             ) for cause in evidence[1]))
             if valid:
                 guard = tuple((block, instruction)
                               for block in function.blocks.values()
@@ -9581,15 +9668,22 @@ class CorrelationTable:
                     == BROADCAST_INCOMPATIBLE_SHAPE
                     and fault.instrs[1].op == "Trap"
                     and fault.instrs[1].attributes.get("fault_exit") is True
-                    and definition(int(guard[0][1].args[0].id), "Eq") is not None
                 )
                 if valid:
-                    predicate = definition(int(guard[0][1].args[0].id), "Eq")
-                    valid = (len(predicate.args) == 2
-                             and int(predicate.args[0].id) == status
-                             and (zero := definition(int(predicate.args[1].id),
-                                                     "Const")) is not None
-                             and zero.attributes.get("constant") == 0)
+                    def status_zero(predicate_id, status_id):
+                        predicate = definition(predicate_id, "Eq")
+                        return (predicate is not None and len(predicate.args) == 2
+                                and int(predicate.args[0].id) == status_id
+                                and (zero := definition(int(predicate.args[1].id), "Const")) is not None
+                                and zero.attributes.get("constant") == 0)
+                    guard_id = int(guard[0][1].args[0].id)
+                    if extension is None:
+                        valid = status_zero(guard_id, status)
+                    else:
+                        combined = definition(guard_id, "LOr")
+                        valid = (combined is not None and tuple(int(value.id) for value in combined.args)
+                                 == (first_invalid, second_invalid)
+                                 and status_zero(first_invalid, status) and status_zero(second_invalid, second_status))
             if valid:
                 before = ssa_block_identity_cell(
                     function, guard[0][0].name, book=book,
@@ -9604,6 +9698,12 @@ class CorrelationTable:
                 )) if all((before, failed, passing)) else ()
                 required_values = {row[2], *fact[1:16], *derived_ids,
                                    int(guard[0][1].args[0].id)}
+                if extension is not None:
+                    required_values.update(extension)
+                    extension_causes = {cause for cause, _stage in book.edges_into(extension_ref)}
+                    extension_cited = {cause.row[1] for cause in extension_causes
+                                       if cause.page == SSA_VALUE and cause.row[0] == row[0]}
+                    valid = ref in extension_causes and set(extension) <= extension_cited
                 cited_values = {cause.row[1] for cause in causes
                                 if cause.page == SSA_VALUE
                                 and cause.row[0] == row[0]}
@@ -9633,7 +9733,7 @@ class CorrelationTable:
                         for other_row in page.rows()
                     )
                 valid = (
-                    all((before, failed, passing))
+                    valid and all((before, failed, passing))
                     and len(edges) == 2 and all(edge is not None for edge in edges)
                     and {before, failed, passing, *edges} <= causes
                     and required_values <= cited_values
@@ -9645,8 +9745,30 @@ class CorrelationTable:
                     "mixed binary lacks exact operands, imported helper, "
                     "metadata pairs, checked geometry, or guarded control",
                 ))
+        for row in extensions.rows():
+            if book.latest_ref(TENSOR_RUNTIME_BROADCAST_VALIDITY, row) is None:
+                found.append(Finding("tensor-runtime-broadcast-validity", str(row[1]), row[2],
+                                     "third-span broadcast has no primary guarded receipt"))
         return found
 
+
+    @staticmethod
+    def _tensor_runtime_scatter_validity_findings(module: Any) -> list[Finding]:
+        """A runtime scatter uses the exact guarded update shape."""
+        from .concordance_declarations import TENSOR_RUNTIME_SCATTER_VALIDITY
+        from .ssa_record_return_state import function_scope_of
+        from .tensor_ssa_lowering import _dynamic_tensor_geometry_evidence
+
+        book = identity_book(module)
+        found = []
+        for row in book.page(TENSOR_RUNTIME_SCATTER_VALIDITY).rows():
+            scope, name, value_id = row
+            function = module.functions.get(name)
+            if (function is None or function_scope_of(function) != scope
+                    or _dynamic_tensor_geometry_evidence(module, function, value_id) is None):
+                found.append(Finding("tensor-runtime-scatter-validity", name, value_id,
+                                     "scatter lacks exact shape checks, input or result geometry"))
+        return found
 
     @staticmethod
     def _tensor_elementwise_extent_binding_findings(module: Any) -> list[Finding]:

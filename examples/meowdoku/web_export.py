@@ -298,6 +298,16 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     for name in MATERIAL_CATALOG:
         if name in deferred_names:
             material_index[name] = db.register(name, MATERIAL_CATALOG[name])
+    # The pole lamps use the existing sodium LightSpec. The shared spectral
+    # material database projects the named emitter to the Phong material table.
+    from camera_designer.studio_named_emitters import named_emitter
+    from material_db import EmissionProfileDatabase
+    _, profile = named_emitter("sodium_vapor_hps")
+    profile.total_power_W = 40.0  # nominal visible radiant power, estimated for S55
+    profiles = EmissionProfileDatabase.instance()
+    index = profiles.register("studio_sodium_vapor_hps_s55", profile)
+    material = dict(MATERIAL_CATALOG["rack_lamp_white"], emit_profile_idx=index)
+    material_index["sodium_arc_envelope"] = db.register("sodium_arc_envelope", material)
     return material_index, material_extras
 
 

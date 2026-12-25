@@ -28,7 +28,7 @@ export function createStudioPhongGl(gl) {
   function bindStudioPhongSamplers(shader) {
     gl.useProgram(shader);
     for (const [name,unit] of Object.entries({turing_ssbo_pbr:0,turing_ssbo_phong:1,turing_ssbo_enamel:2,turing_ssbo_texstack:3,
-      uEmitUv:4,uColorUv:5,uDepthUv:6,uRemitUv:7,uFieldVolume:8,uShadowMaps:9,turing_ssbo_thermal_k:10})) gl.uniform1i(gl.getUniformLocation(shader,name),unit);
+      uEmitUv:4,uColorUv:5,uDepthUv:6,uRemitUv:7,uFieldVolume:8,uShadowMaps:9,turing_ssbo_thermal_k:10,uPoseRows:11})) gl.uniform1i(gl.getUniformLocation(shader,name),unit);
   }
   function floatTexture(table, unit, authoredRows = table.data.length / table.floats_per_record) {
     // 20 spare records reserved for runtime-authored materials (the Studio
@@ -40,17 +40,19 @@ export function createStudioPhongGl(gl) {
     const tex = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    const result={data,table,update:null,original:data.slice(),ensureRows(rows){
+    const result={data,table,update:null,original:data.slice(),dispose:()=>gl.deleteTexture(tex),ensureRows(rows){
       const needed=rows*table.floats_per_record;
       if(needed<=data.length)return;
       const maxHeight=gl.getParameter(gl.MAX_TEXTURE_SIZE);
       if(Math.ceil(needed/width)>maxHeight)throw new Error(`Imported material table exceeds this GPU's ${maxHeight}-row texture capacity`);
       const grown=new Float32Array(needed);grown.set(data);data=grown;result.data=data;
     }};
+    let allocatedHeight=0;
     const update = () => { const height=Math.max(1,Math.ceil(data.length/width));
       const padded = new Float32Array(width * height); padded.set(data);
       gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, padded); };
+      if(allocatedHeight===height)gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,width,height,gl.RED,gl.FLOAT,padded);
+      else {gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, padded);allocatedHeight=height;} };
     result.update=update;update();return result;
   }
   function flatArray(unit, pixel, size=1) {
@@ -111,6 +113,82 @@ export function createStudioPhongGl(gl) {
     gl.bindVertexArray(null);
     return {vao,buffers,count,categoryRuns:[{first:0,count,category:null}]};
   }
+  // Same interleaved vertex and instance records as the native Studio raster.
+  // A range is allocated once; data-dish slices update its resident overlap.
+  function nativePackedRange(first,vertices,instances) {
+    const stride=84;
+    if(!Number.isSafeInteger(first)||first<0||!(vertices instanceof Float32Array)||vertices.length%6||
+       !vertices.length||!(instances instanceof Uint8Array)||instances.length%stride||!instances.length)
+      throw new Error('Invalid native Studio range');
+    const count=vertices.length/6,instanceCount=instances.length/stride;let drawCount=count;
+    const vao=gl.createVertexArray(),meshBuffer=gl.createBuffer(),instanceBuffer=gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,meshBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);
+    for(const slot of [0,1]) {
+      gl.enableVertexAttribArray(slot);
+      gl.vertexAttribPointer(slot,3,gl.FLOAT,false,24,slot*12);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER,instanceBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,instances,gl.DYNAMIC_DRAW);
+    for(let col=0;col<4;col++) {
+      gl.enableVertexAttribArray(8+col);
+      gl.vertexAttribPointer(8+col,4,gl.FLOAT,false,stride,16*col);
+      gl.vertexAttribDivisor(8+col,1);
+    }
+    for(const [slot,offset] of [[2,64],[12,68],[13,72],[14,76]]) {
+      gl.enableVertexAttribArray(slot);
+      gl.vertexAttribIPointer(slot,1,gl.INT,stride,offset);
+      gl.vertexAttribDivisor(slot,1);
+    }
+    gl.enableVertexAttribArray(15);
+    gl.vertexAttribPointer(15,1,gl.FLOAT,false,stride,80);
+    gl.vertexAttribDivisor(15,1);
+    gl.bindVertexArray(null);
+    return {vao,buffers:[meshBuffer,instanceBuffer],first,count,instanceCount,get drawCount(){return drawCount;},
+      setDrawCount(vertices){if(!Number.isSafeInteger(vertices)||vertices<0||vertices>count)throw Error("Native mesh draw exceeds its authored range");drawCount=vertices;},
+      writeSlice(sliceFirst,values) {
+        const begin=Math.max(first,sliceFirst),end=Math.min(first+count,sliceFirst+values.length/6);
+        if(end<=begin)return;
+        gl.bindBuffer(gl.ARRAY_BUFFER,meshBuffer);
+        gl.bufferSubData(gl.ARRAY_BUFFER,(begin-first)*24,values.subarray((begin-sliceFirst)*6,(end-sliceFirst)*6));
+      },
+      writeInstances(values) {
+        if(!(values instanceof Uint8Array)||values.length!==instanceCount*stride)throw Error('Native instance extent changed');
+        gl.bindBuffer(gl.ARRAY_BUFFER,instanceBuffer);gl.bufferSubData(gl.ARRAY_BUFFER,0,values);
+      },
+      draw(firstInstance=0,drawInstances=instanceCount) {
+        if(!drawInstances)return;
+        if(firstInstance<0||drawInstances<0||firstInstance+drawInstances>instanceCount)throw Error('Invalid native instance draw range');
+        gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,instanceBuffer);
+        const at=firstInstance*stride;
+        for(let col=0;col<4;col++)gl.vertexAttribPointer(8+col,4,gl.FLOAT,false,stride,at+16*col);
+        for(const [slot,offset] of [[2,64],[12,68],[13,72],[14,76]])gl.vertexAttribIPointer(slot,1,gl.INT,stride,at+offset);
+        gl.vertexAttribPointer(15,1,gl.FLOAT,false,stride,at+80);
+        gl.vertexAttribI4i(4,0,0,0,0);
+        gl.vertexAttribI4i(5,1,0,0,0);
+        gl.vertexAttribI4ui(7,0,0,0,0);
+        gl.drawArraysInstanced(gl.TRIANGLES,0,drawCount,drawInstances);
+      }};
+  }
+  function nativePoseRows(count) {
+    const max=gl.getParameter(gl.MAX_TEXTURE_SIZE),width=Math.min(256,max-max%4);
+    const height=Math.ceil(count*4/width);
+    if(!Number.isSafeInteger(count)||count<1||width<4||height>max)
+      throw new Error('Native Studio poses exceed the adapter texture capacity');
+    const texture=gl.createTexture();
+    const bind=()=>{gl.activeTexture(gl.TEXTURE0+11);gl.bindTexture(gl.TEXTURE_2D,texture);};
+    bind();
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,width,height);
+    return {count,texture,bind,dispose:()=>gl.deleteTexture(texture),write(pose,matrix) {
+      if(pose<0||pose>=count||matrix.length!==16)throw new Error('Invalid native pose row');
+      const row=pose*4;
+      bind();
+      gl.texSubImage2D(gl.TEXTURE_2D,0,row%width,Math.floor(row/width),4,1,gl.RGBA,gl.FLOAT,matrix);
+    }};
+  }
   function dispose(mesh) {
     if (!mesh) return;
     gl.deleteVertexArray(mesh.vao); for (const buffer of mesh.buffers) gl.deleteBuffer(buffer);
@@ -141,7 +219,82 @@ export function createStudioPhongGl(gl) {
       setCategory(run.category);gl.drawElements(gl.TRIANGLES,run.count,gl.UNSIGNED_INT,run.first*4);
     } else gl.drawElements(gl.TRIANGLES,result.count,gl.UNSIGNED_INT,0);
   }
-  return {program,bindStudioPhongSamplers,floatTexture,flatArray,mesh,packedMesh,dispose,transparentMesh,drawTransparent};
+  return {program,bindStudioPhongSamplers,floatTexture,flatArray,mesh,packedMesh,nativePackedRange,nativePoseRows,dispose,transparentMesh,drawTransparent};
+}
+
+// The little-endian native geometry packet is carried unchanged by the data
+// dish. Validate the complete packet before touching any resident resources.
+export function applyNativeGeometry(packet,ranges,poseRows) {
+  const view=new DataView(packet),size=view.byteLength;
+  if(size<48||view.getUint32(0,true)!==0x31444753||view.getUint32(4,true)!==1)
+    throw new Error('Invalid data-dish geometry header');
+  const flags=view.getUint32(8,true),count=view.getUint32(12,true),sequence=view.getBigUint64(16,true);
+  const base=view.getBigUint64(24,true),vertices=view.getBigUint64(32,true);
+  const poseCount=view.getUint32(40,true),sliceCount=view.getUint32(44,true);
+  if(flags>1||!sequence||count!==poseRows.count||poseCount>count||
+     (flags===1&&(base!==0n||poseCount!==count))||
+     (flags===0&&sequence!==base+1n)||ranges.some(range=>BigInt(range.first+range.count)>vertices))
+    throw new Error('Invalid data-dish geometry contract');
+  let at=48;
+  const poses=[],slices=[],seen=new Set();
+  for(let i=0;i<poseCount;i++) {
+    if(at+72>size)throw new Error('Incomplete data-dish pose');
+    const pose=view.getUint32(at,true),mode=view.getUint32(at+4,true);
+    if(pose>=count||mode!==0||seen.has(pose))throw new Error('Invalid data-dish pose');
+    seen.add(pose);
+    poses.push([pose,new Float32Array(packet,at+8,16)]);
+    at+=72;
+  }
+  for(let i=0;i<sliceCount;i++) {
+    if(at+16>size)throw new Error('Incomplete data-dish slice');
+    const first=view.getUint32(at,true),length=view.getUint32(at+4,true),revision=view.getBigUint64(at+8,true);
+    at+=16;
+    if(BigInt(first)+BigInt(length)>vertices||at+length*24>size)
+      throw new Error('Invalid data-dish mesh range');
+    slices.push([first,new Float32Array(packet,at,length*6),revision]);
+    at+=length*24;
+  }
+  if(at!==size)throw new Error('Unexpected data-dish bytes');
+  for(const [first,values] of slices)for(const range of ranges)if(first===range.first&&range.setDrawCount&&values.length/6>range.count)throw Error("Native mesh draw exceeds its authored range");
+  for(const [pose,matrix] of poses)poseRows.write(pose,matrix);
+  for(const [first,values,revision] of slices)for(const range of ranges){range.writeSlice(first,values,revision);if(first===range.first&&range.setDrawCount)range.setDrawCount(values.length/6);}
+  return sequence;
+}
+
+// Parse the raster's authored instance records. Geometry is fetched separately
+// by vertex range and the native data dish supplies subsequent pose changes.
+export function nativeStudioPlacements(source) {
+  const placements=[];
+  for(const line of source.split(/\r?\n/)) {
+    if(line.startsWith('instance ')) {
+      const fields=line.trim().split(/\s+/).slice(1).map(Number);
+      if(fields.length<20||fields.length>22||fields.some(value=>!Number.isFinite(value)))
+        throw new Error('Invalid authored Studio instance');
+      const [first,count,material,pose,opaque]=fields;
+      const transform=new Float32Array(16);
+      for(let col=0;col<3;col++) transform.set(fields.slice(11+col*3,14+col*3),col*4);
+      transform.set(fields.slice(8,11),12);transform[15]=1;
+      placements.push({first,count,material,pose,opaque:opaque!==0,transform,center:fields.slice(5,8),
+        phongSegment:fields[20]??-1,lightSurface:fields[21]??0,emitterGain:1});
+    } else if(line.startsWith('mesh_detail ')&&placements.length) {
+      const [first,count]=line.trim().split(/\s+/).slice(1).map(Number);
+      const placement=placements[placements.length-1];
+      placement.detailFirst=first;placement.detailCount=count;
+    }
+  }
+  return placements;
+}
+
+export function packNativeStudioInstances(placements) {
+  const stride=84,bytes=new Uint8Array(placements.length*stride),view=new DataView(bytes.buffer);
+  placements.forEach((placement,index)=>{
+    const at=index*stride;
+    for(let col=0;col<16;col++)view.setFloat32(at+4*col,placement.transform[col],true);
+    view.setInt32(at+64,placement.material,true);view.setInt32(at+68,placement.pose,true);
+    view.setInt32(at+72,placement.phongSegment,true);view.setInt32(at+76,placement.lightSurface,true);
+    view.setFloat32(at+80,placement.emitterGain,true);
+  });
+  return bytes;
 }
 
 // The Studio's runtime material rows (fixture, shop, optics emitters and the
