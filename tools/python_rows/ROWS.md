@@ -27,6 +27,13 @@ module; "direct" keeps every call the row's own function makes.
 | `_nodus_dt_policy.steer` | Python | not finished in 240 s; still extracting dispatch subgraphs | an indexed call-out result has no settled dtype (value 26) / the same | 973 us |
 | `generator_engine_chip.three_phase_plant` | Python | not finished in 240 s; still collecting definitions, nothing lowered | not finished in 240 s / an indexed call-out result has no settled dtype (value 24) | 16.4 ms |
 
+**Compared with the Python, 2026-12-25.** In Nodus, by `nodus_row_build <row>.pyabi` (branch `claude/python-row-order`), the
+built row beside the Python row, each value by its bits: 4,000 turns on a stack and 4,000 on a table's fields with their state
+handed on. Energy 120,000 values, each `printer_wifi_frame` 8,000: none differ, none refused. With infinities, not-a-numbers
+and numbers at the ends of the range, 1,000 turns more: none differ, but for 24 of energy's not-a-numbers, which have other
+bits. A turn through Nodus: energy 6.1 us built, 15.4 us Python on a stack, 2.0 and 3.8 us on a table; the printer rows 0.6
+and 2.8 to 3.7 us, 0.2 and 0.5 to 0.7 us. The inputs are drawn, not recorded from the house.
+
 Reading the numbers:
 
 - **Size.** Today's plugin for a row is 24,064 to 25,088 bytes, and all of them share one `nodus_python_row.dll` and the
@@ -44,10 +51,11 @@ No row built with call-outs, so a control was used: `time.perf_counter() * 0.0 +
 
 - It builds: 162,347 bytes, plus 9.3 MB of Python staged beside it. 554 ns a call from a C program, result right. That is a
   larger file than today's plugin and no faster than one plain Python row.
-- **It does not take Python's lock.** Called in a process where Python already runs and the caller does not hold the lock, it
-  ends in an access violation; with the lock held it is right (612 ns). `cpython_runtime.py` has no `PyGILState_Ensure`.
-  Nodus gives the lock up after starting Python (`PyEval_SaveThread` in `python_row_tool.cpp`) and takes it around each
-  Python row, so a call-out library loaded beside Python rows would be called without it. That case was not run in Nodus.
+- **It takes Python's lock itself** since `19f2d2d2f`. Before, a call from a thread that did not hold the lock, in a process
+  where Python already ran, ended in an access violation. `tests/test_cpython_runtime.py` has both cases (four threads beside
+  a running Python; four threads that start it). In Nodus: 4,000 turns on a stack beside the Python row, the same bits.
+- **On a table's fields it does nothing in Nodus**: the wrapper of a Fortran product has no object mode. Nodus's comparison
+  refuses it for that, so a call-out row is not kept today.
 - **It cannot call our own modules.** A control calling a function in a plain `.py` file beside it lowers, then the build
   stops: `failed to harvest CPython module dependencies: module-unavailable`. The build stages installed packages only, so
   `pcb`, `fab_kpath`, `engine_*`, `freight_access`, `house_stock` and `server_os` would stop there too.

@@ -7,12 +7,12 @@
              `direct`   every call the callable's own body makes, its own module's functions included.
 3. If neither works it stays the Python call it is; the record keeps what stopped each try.
 
-Each try is a process of its own with a time limit, one after another. Run from a Turing checkout. The record is
+Each try is a process of its own with a time limit, one after another. The Turing used is the checkout this file stands in. The record is
 OUT/<module>.<callable>[.bytes].json; libraries go in OUT beside it. `--list` prints the call-out lists and submits nothing."""
 import ast, importlib, inspect, json, os, pathlib, subprocess, sys, textwrap, threading, time, traceback, typing
 
 HERE = pathlib.Path(__file__).resolve().parent
-ROOT = pathlib.Path.cwd()
+ROOT = HERE.parents[1]
 ENGINE = pathlib.Path(os.environ.get("ENGINE_TOY", "C:/dev/Powershell/engine_toy"))
 SHEET = ROOT / "extraction_contracts" / "program_extraction.yaml"
 NATIVE_ALREADY = {"builtins", "math"}          # the compiler's own vocabulary; never a call-out
