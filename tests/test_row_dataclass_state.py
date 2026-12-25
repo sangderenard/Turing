@@ -273,6 +273,90 @@ def root(a: int, b: int) -> int:
 ''', {"a": "int64", "b": "int64"}, "row_nested_object", tmp_path)
 
 
+LOOP_THEN_READ = '''
+def root(a: int, b: int) -> int:
+    p = Acc(a)
+    t = 0
+    for i in range(3):
+        t = t * 10 + p.total
+        add(p, b)
+    return t * 100 + p.total
+'''
+
+LOOP_READS_THEN_STORE = '''
+def root(a: int, b: int) -> int:
+    p = Acc(a)
+    t = 0
+    for i in range(3):
+        t = t * 10 + p.total
+    add(p, b)
+    return t * 100 + p.total
+'''
+
+LOOP_IN_LOOP = '''
+def root(a: int, b: int) -> int:
+    p = Acc(a)
+    t = 0
+    for i in range(2):
+        t = t * 7 + p.total
+        for j in range(2):
+            add(p, b)
+            t = t + p.total
+    return t * 100 + p.total
+'''
+
+STORE_AFTER_THE_LOOP = '''
+def root(a: int, b: int) -> int:
+    p = Acc(a)
+    for i in range(2):
+        add(p, b)
+    n = p.total
+    add(p, 5)
+    return p.total * 100 + n
+'''
+
+
+@pytest.mark.parametrize("made", ["constructed", "returned"])
+@pytest.mark.parametrize("body", [
+    LOOP_THEN_READ, LOOP_READS_THEN_STORE, LOOP_IN_LOOP, STORE_AFTER_THE_LOOP,
+], ids=["read_then_store", "reads_only", "nested", "store_after"])
+def test_reads_and_stores_around_a_loop_keep_their_order(body, made, tmp_path):
+    # An unrolled loop's copies have later graph ids than the code after the
+    # loop, so ids are not the order: the read after ``read_then_store``'s
+    # loop was loaded before all three stores (12 of 16 wrong).
+    if made == "returned":
+        body = MAKE + body.replace("Acc(a)", "make(a)")
+    _answers_as_python(ACCOUNT + body, {"a": "int64", "b": "int64"},
+                       "row_loop_order", tmp_path)
+
+
+MAKE = '''
+def make(v: int) -> Acc:
+    return Acc(v)
+'''
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+@pytest.mark.parametrize("body", [
+    # Stored into: the slot was split and the store lost (12 wrong).
+    "    p = make(a)\n    add(p, b)\n    return p.total * 100 + a\n",
+    # The old value kept: both reads were the live slot (12 wrong).
+    "    p = make(a)\n    n = p.total\n    add(p, b)\n"
+    "    return p.total * 100 + n\n",
+    # Written directly: the write was dropped (12 wrong).
+    "    p = make(a)\n    n = p.total\n    p.total = n + b\n"
+    "    return p.total * 100 + n\n",
+    # Two objects of one factory are two objects.
+    "    p = make(a)\n    q = make(a)\n    add(q, b)\n"
+    "    return p.total * 100 + q.total\n",
+], ids=["stored", "kept_value", "written", "two_objects"])
+def test_object_a_function_returns(prelude, body, tmp_path):
+    _answers_as_python(
+        prelude + MAKE + "def root(a: int, b: int) -> int:\n" + body,
+        {"a": "int64", "b": "int64"}, "row_returned_object", tmp_path)
+
+
 def test_store_through_an_unannotated_parameter_stays_refused():
     # ``put`` has no class for ``record`` and its store is dropped; with
     # slots the read answered the construction's value (12 of 16 wrong).

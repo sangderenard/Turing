@@ -13489,12 +13489,35 @@ def _normalize_lexical_values(
                         (int(receiver), str(expression.attr))
                     )
                 )
+                # Program: ``p = make(a); add(p, b); n = p.total; add(p, 5);
+                # return p.total * 100 + n``, ``make`` returning ``Acc(v)``.
+                # Wrong record: only a direct construction (``class_ref``)
+                # was an object here, so no read of ``p.total`` was ordered
+                # after the calls that store into it, nothing needed ``add(p,
+                # 5)`` and it was removed; and ``p.total = n + b`` was
+                # dropped, its later read answering the factory's value.
+                # Rule: an object a call returns is an object of its recorded
+                # class; a field with a declared slot in that class is
+                # reloaded after a storing call and read at its last write.
+                # The factory's own arguments are not field values.
+                returned_object_class = (
+                    lookup_class
+                    if receiver_class is None
+                    and isinstance(receiver_expression, ast.Call)
+                    and lookup_class is not None
+                    and id(expression) not in method_lookup_ids
+                    and _resolve_instance_attribute_slot(
+                        lookup_class, expression.attr,
+                    ) is not None
+                    else None
+                )
+                object_class = receiver_class or returned_object_class
                 call_stored_field = (
                     isinstance(receiver_expression, ast.Call)
-                    and receiver_class is not None
+                    and object_class is not None
                     and isinstance(expression.value, ast.Name)
                     and id(expression) not in method_lookup_ids
-                    and not record_class_is_frozen(str(receiver_class))
+                    and not record_class_is_frozen(str(object_class))
                     and (
                         int(receiver) in storing_call_values
                         or any(
@@ -13509,7 +13532,7 @@ def _normalize_lexical_values(
                     )
                 )
                 call_reload_slot = (
-                    _resolve_instance_attribute_slot(receiver_class, expression.attr)
+                    _resolve_instance_attribute_slot(object_class, expression.attr)
                     if call_stored_field else None
                 )
                 if call_stored_field and call_reload_slot is None:
@@ -13527,7 +13550,10 @@ def _normalize_lexical_values(
                     isinstance(receiver_expression, ast.Call)
                     and not call_stored_field
                     and not stable_method_lookup
-                    and len(matching_records) == 1
+                    and (
+                        len(matching_records) == 1
+                        or returned_object_class is not None
+                    )
                     and isinstance(constructed_state, _FieldState)
                     and constructed_state.kind in {
                         _FieldStateKind.WRITTEN,
@@ -13840,7 +13866,7 @@ def _normalize_lexical_values(
                     # a name invented at this call site.
                     class_identity = parameter_class_names.get(
                         expression.value.id
-                    ) or receiver_class
+                    ) or object_class
                     if class_identity is not None:
                         slot = _resolve_instance_attribute_slot(
                             class_identity, expression.attr

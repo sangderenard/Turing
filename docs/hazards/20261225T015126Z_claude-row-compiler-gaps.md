@@ -115,3 +115,51 @@ the same names, with the four compiler files taken from 618cfe89a:
 `test_process_graph_function_linking.py` does not finish in 900 s.
 Of its tests, the 57 whose names hold record, alias, phi or storage gave 47
 failed and 10 passed, the same by name with the 618cfe89a files.
+
+SECOND CORRECTION, 2026-12-25. f24338fb2, the commit above, ALSO turned
+refused dataclass programs into silent wrong answers. Take it only with the
+commit that adds this paragraph, and note the one that is still open below.
+16 port combinations each, `make(v)` returning `Acc(v)`:
+
+| program | 618cfe89a | f24338fb2 | now |
+|---|---|---|---|
+| read then `add(p, b)` in a loop, read after it | refused | 12 wrong | 0 |
+| `p = make(a); n = p.total; p.total = n + b` | refused | 12 wrong | 0 |
+| `p = make(a); add(p, b)` | refused | refused | 0 |
+| `p.total = p.total + b; add(p, 5)` | refused | 12 wrong | 12 WRONG |
+
+With an authored `__init__`, 618cfe89a was itself wrong on the first (12), the
+second (12) and the fourth (16).
+
+- Field reads and storing calls were ordered by graph id. An unrolled loop's
+  copies have later ids than the code after the loop. The order is now the
+  ingested activity graph's (`ActivitySchedule.position`).
+- An object a called function returns is an object of its recorded class in the
+  reducer: its reads follow the calls that store into it. Without that edge
+  `add(p, 5)` was unused and removed.
+- `_callsite_parameter_records`: a caller's view states a record's layout, not
+  whether the callee stores into it.
+- `_linked_caller_member(follow_results=True)`: a returned record proves slot
+  ownership, as a returned sequence already did. An argument's link wins.
+
+STILL SILENTLY WRONG, and wider than this branch: a direct write to a local
+object followed by a call that receives it. The write is a value version and
+never reaches the object's storage. `p = Acc(a); p.total = p.total + b; return
+peek(p) * 100 + a` is 12 of 16 wrong at 618cfe89a too, dataclass and authored
+alike, though `peek` only reads. This branch widened it to callees that store,
+which 618cfe89a refused for a dataclass.
+
+STILL REFUSED: a function that returns its own argument (`same(p)`), a factory
+called inside a loop, a read before an `if` whose arm stores into a returned
+object, and a returned object nested in another returned object.
+
+RUN ON THIS CODE: `test_row_dataclass_state.py` 36 passed (733.51 s).
+`test_record_field_rebinding.py` 10 passed (231.60 s; one of them failed on an
+earlier form of `follow_results`, before an argument's link won).
+On that earlier form, not repeated since: `test_class_construction_refusals.py`
+the same 4 failed, 3 passed; `test_python_row_scalar_ports.py` 6 passed;
+`test_native_conditional_call_result.py` 1 passed.
+`test_ssa_optional_values.py` 3 failed, `test_ssa_object_operations.py` 20
+failed, `test_record_return_site_identity.py` 9 failed and 8 errors: the counts
+recorded above for the 618cfe89a files. The first 34 of those 68 tests were run
+on both versions again and agree one by one. No corpus, fuzz or gate table.

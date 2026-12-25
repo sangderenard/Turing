@@ -28821,7 +28821,8 @@ def _inject_field_slot_access(
     field_write_state_cells: tuple[Any, ...] = (),
     lexical_read_scope: Any = None,
     resident_field_locations: Mapping[int, tuple[SSAValue, int, str]] | None = None,
-    read_source_order: Mapping[int, int] | None = None,
+    read_source_order: Mapping[int, tuple] | None = None,
+    call_source_order: Mapping[int, tuple] | None = None,
     read_record_values: Mapping[int, frozenset[int]] | None = None,
 ) -> tuple[Function, dict[int, tuple[int, int, str]]]:
     """Rewrite a method's control function to pass instance state as a slot arena.
@@ -29395,29 +29396,66 @@ def _inject_field_slot_access(
             # makes: a read stays ahead of any LATER call that receives its
             # record -- the slot's arena, or the record value the arena is a
             # field of while that call's frame is not linked yet
-            # (``read_record_values``).  "Later" is source order, the order memory
-            # operations must run (``_field_slot_ops``): the call's
-            # ``plan_callsite_id`` and the read's graph node are ids of that
-            # one order (``read_source_order``).  A call in another block
+            # (``read_record_values``).  "Later" is the ingested activity
+            # graph's order (``ActivitySchedule.position``), given for the
+            # read and for every call (``read_source_order``,
+            # ``call_source_order``).  Graph ids are not that order: ``for i
+            # in range(3): t = t * 10 + p.total; add(p, b)`` then ``p.total``
+            # is unrolled into copies with ids above the last read's, which
+            # was then hoisted over all three stores (a=-3, b=-3 gave -36903,
+            # Python -36912).  A call in another block
             # than the read's first use is refused by name: the read's own
             # block is not recorded here, and placing its Load in either
             # block would guess.
             read_order = (read_source_order or {}).get(int(value_id))
             if read_order is not None:
+                def stores_later(callsite: Any) -> bool:
+                    order = (call_source_order or {}).get(int(callsite))
+                    if order is None:
+                        raise ValueError(
+                            "record field read has no recorded order against "
+                            f"call site {int(callsite)} in "
+                            f"{control_function.name} "
+                            "(field_reload_order_unrecorded)"
+                        )
+                    return tuple(order) > tuple(read_order)
+
                 record_ids = {
                     int(field_locations[int(slot)][0]),
                     *map(int, (read_record_values or {}).get(int(value_id), ())),
                 }
+                # The other half of the same order: a read whose first use
+                # was scheduled ahead of an EARLIER storing call would load
+                # the value from before that store.
+                for call_position in range(min(position, len(flat)), len(flat)):
+                    call_block, call = flat[call_position]
+                    callsite = (call.attributes or {}).get("plan_callsite_id")
+                    if (
+                        call.op == "Call" and callsite is not None
+                        and call_block == flat[position][0]
+                        and any(
+                            int(argument.id) in record_ids
+                            for argument in call.args
+                        )
+                        and not stores_later(callsite)
+                    ):
+                        raise ValueError(
+                            "record field read is scheduled before an earlier "
+                            "call that may store into the same record: read "
+                            f"%{int(value_id)} (slot {int(slot)}) in "
+                            f"{control_function.name}, call site "
+                            f"{int(callsite)} (field_read_before_earlier_store)"
+                        )
                 for call_position in range(min(position, len(flat))):
                     call_block, call = flat[call_position]
                     callsite = (call.attributes or {}).get("plan_callsite_id")
                     if (
                         call.op != "Call" or callsite is None
-                        or int(callsite) <= int(read_order)
                         or not any(
                             int(argument.id) in record_ids
                             for argument in call.args
                         )
+                        or not stores_later(callsite)
                     ):
                         continue
                     if call_block != flat[position][0]:

@@ -26500,11 +26500,9 @@ def _propagate_callsite_tensor_specializations(
             aggregate_descriptors
         )
         if record_descriptors:
-            parameter_records = copy.deepcopy(dict(
-                specialized.G.graph.get("parameter_record_abi") or {}
-            ))
-            parameter_records.update(copy.deepcopy(record_descriptors))
-            specialized.G.graph["parameter_record_abi"] = parameter_records
+            specialized.G.graph["parameter_record_abi"] = (
+                _callsite_parameter_records(specialized, record_descriptors)
+            )
         _apply_callsite_tensor_descriptors(specialized, descriptors)
         _apply_callsite_aggregate_descriptors(
             specialized, aggregate_descriptors,
@@ -39328,6 +39326,54 @@ def _fold_callsite_structural_values(
         _rebuild_graph_edges(graph)
 
 
+def _callsite_parameter_records(
+    specialized: Any, record_descriptors: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The callee's record parameters with this call's actual layouts.
+
+    Program: ``acc = make(a); add(acc, b)``, ``make`` returning ``Acc(v)`` and
+    ``add(acc: Acc, v)`` storing ``acc.total``.  Wrong record: the actual's
+    view, which ``make`` published, replaced ``add``'s whole view of ``acc``,
+    and with it ``mutable: True`` by ``make``'s ``False``.  ``add`` was then
+    lowered with separate read and write columns and no Store.  Rule: the
+    actual states the layout; ``mutable`` states whether THIS callee stores
+    into the field, so it comes from the callee's own view, or, for a field
+    that view does not hold, from the callee's own ``setattr`` on that formal.
+    """
+
+    graph = specialized.G
+    own_records = graph.graph.get("parameter_record_abi") or {}
+    records = copy.deepcopy(dict(own_records))
+    formals = {
+        node_id: str((data.get("attributes") or {}).get("binding_name") or "")
+        for node_id, data in graph.nodes(data=True)
+        if str(data.get("type") or data.get("op") or "").casefold() == "input"
+    }
+    stored = {
+        (formals[parent], str((data.get("attributes") or {}).get("attribute")))
+        for _node_id, data in graph.nodes(data=True)
+        if str(data.get("type") or data.get("op") or "").casefold()
+        == "setattr"
+        for parent, role in data.get("parents") or ()
+        if str(role) == "object" and parent in formals
+    }
+    for name, record in copy.deepcopy(dict(record_descriptors)).items():
+        own_fields = dict(
+            dict(own_records.get(name) or {}).get("fields") or {}
+        )
+        fields = dict(dict(record).get("fields") or {})
+        for field_name, field in fields.items():
+            own = own_fields.get(field_name)
+            if own is not None and "mutable" in own:
+                field["mutable"] = bool(own["mutable"])
+            elif (str(name), str(field_name)) in stored:
+                field["mutable"] = True
+        records[name] = (
+            {**dict(record), "fields": fields} if fields else record
+        )
+    return records
+
+
 def _apply_callsite_tensor_descriptors(
     graph: Any,
     descriptors: Mapping[str, Mapping[str, Any]],
@@ -42621,11 +42667,9 @@ def _callsite_literal_shell_type(
         aggregate_descriptors
     )
     if record_descriptors:
-        parameter_records = copy.deepcopy(dict(
-            specialized.G.graph.get("parameter_record_abi") or {}
-        ))
-        parameter_records.update(copy.deepcopy(record_descriptors))
-        specialized.G.graph["parameter_record_abi"] = parameter_records
+        specialized.G.graph["parameter_record_abi"] = (
+            _callsite_parameter_records(specialized, record_descriptors)
+        )
     _apply_callsite_tensor_descriptors(specialized, tensor_descriptors)
     _apply_callsite_aggregate_descriptors(
         specialized, aggregate_descriptors,

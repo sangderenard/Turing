@@ -3469,8 +3469,14 @@ def _linked_caller_member(
     linked_sequence_members: set[int] | None = None,
     callee_cell: Any = None,
     call_cells: Any = (),
+    follow_results: bool = False,
 ) -> int | None:
     """The caller value a callee record member is, by recorded ids only.
+
+    ``follow_results``: a record the call returns is bound to the caller's
+    result record, as an argument record is to its actual.  An argument's
+    link always wins, a result with several caller views proves nothing,
+    and a caller record that does not hold the field yet is no link.
 
     ``callee_cell``: the callee formal's own ``ssa_value`` cell; the
     decision that the formal is a member of no bound record stands on it
@@ -3506,6 +3512,17 @@ def _linked_caller_member(
         int(callee_value): int(caller_value)
         for caller_value, callee_value in record.argument_bindings
     }
+    result_bound: set[int] = set()
+    if follow_results:
+        result_views: dict[int, set[int]] = {}
+        for callee_result, caller_result in record.result_bindings or ():
+            result_views.setdefault(int(callee_result), set()).add(
+                int(caller_result)
+            )
+        for callee_result, caller_results in result_views.items():
+            if callee_result not in bound and len(caller_results) == 1:
+                bound[callee_result] = next(iter(caller_results))
+                result_bound.add(callee_result)
     book = current_identity_book()
     pair_page = book.page("call_record_pair_concordance")
     resolved: set[int] = set()
@@ -3589,7 +3606,16 @@ def _linked_caller_member(
             and (record_id, field_name) in sequence_fields
         )
     ]
-    for record_id, field_name, member in dict.fromkeys(memberships):
+    # Program: ``def ident(v): return vec2(v.x, v.y)`` then ``q = ident(p)``.
+    # Wrong record: ``ident``'s formal ``v.x`` is a field of its argument AND
+    # of the record it returns, and answered with both callers' values.  Rule:
+    # the argument is what the formal receives; a result link answers only for
+    # a formal no argument record holds.
+    for record_id, field_name, member in sorted(
+        dict.fromkeys(memberships), key=lambda item: item[0] in result_bound,
+    ):
+        if resolved and record_id in result_bound:
+            break
         descriptor = callee_records.records.get(record_id)
         field = None if descriptor is None else next((
             candidate for candidate in descriptor.fields
@@ -3674,6 +3700,8 @@ def _linked_caller_member(
             # memory, the same way an ordinary dataclass's untouched
             # ``default_factory`` field is born in its user's frame.
             return None
+        if caller_field is None and record_id in result_bound:
+            continue
         if caller_field is None:
             raise ValueError(
                 f"{caller_symbol} callsite {record.callsite_id}: callee "
@@ -3697,6 +3725,8 @@ def _linked_caller_member(
                 # A caller-local record: its field's only version is
                 # the slot.
                 caller_inputs = [int(caller_field.value_ids[0])]
+            if len(caller_inputs) != 1 and record_id in result_bound:
+                continue
             if len(caller_inputs) != 1:
                 raise ValueError(
                     f"{caller_symbol} callsite {record.callsite_id}: "
@@ -54692,8 +54722,35 @@ def _class_surface_ssa_program(
                     if instruction.op == "Call"
                     and instruction.attributes.get("plan_callsite_id") is not None
                 }
+                # Program: ``p = make(a); n = p.total; add(p, b); return
+                # p.total * 100 + n``, ``make`` returning ``Acc(v)``.  Wrong
+                # record: only a direct construction (``class_ref``) had its
+                # reads loaded, so both reads WERE the live slot and ``n``
+                # took the later value (a=-3, b=-3 gave -606, Python -603).
+                # Rule: an object a called function builds and returns lives
+                # in the storage this frame gave that call, and a read of it
+                # is a Load in source order like any constructed object's.
+                # The reducer declares the slot (``attribute_slot``).
+                resident_value = resident_values.get(resident_id)
+                returned_object_slot = (
+                    resident_value is not None
+                    and (receiver_data.get("attributes") or {}).get(
+                        "result_class_ref"
+                    ) is not None
+                    and (resident_value.accounting or {}).get(
+                        "linked_call_frame_storage"
+                    ) is not None
+                    and any(
+                        int(argument.id) == resident_id
+                        for argument in function.args
+                    )
+                )
                 if (
-                    (receiver_data.get("attributes") or {}).get("class_ref") is not None
+                    (
+                        (receiver_data.get("attributes") or {}).get("class_ref")
+                        is not None
+                        or returned_object_slot
+                    )
                     and isinstance(receiver_data.get("expr_obj"), ast.Call)
                     and field.storage is SSARecordFieldStorage.SCALAR
                     and declared_slot is not None
@@ -54709,7 +54766,9 @@ def _class_surface_ssa_program(
                     # descriptor slot, not the constructor's historical value.
                     # Reuse method slot injection, retaining the resident arena
                     # identity/type and its already-linked call ordering.
+                    from .control_activity import ActivitySchedule
                     from .precompile_to_ssa import _inject_field_slot_access
+                    read_activity = ActivitySchedule(graph)
                     slot = int(declared_slot[1])
                     rebuilt, _locations = _inject_field_slot_access(
                         function, self_value_id=resident_id,
@@ -54721,13 +54780,18 @@ def _class_surface_ssa_program(
                         resident_field_locations={slot: (
                             resident_values[resident_id], int(field.offset or 0), str(field.dtype),
                         )},
-                        # The read's own graph node: its place in source
-                        # order among the linked calls (their
-                        # ``plan_callsite_id``), so its Load stays ahead of a
-                        # later call that stores into this same arena.  A
+                        # The read's place in the ingested activity graph
+                        # among the linked calls, so its Load stays ahead of
+                        # a later call that stores into this same arena.  A
                         # call whose frame is not linked yet still names the
                         # record value this arena is a field of.
-                        read_source_order={projection_id: int(node_id)},
+                        read_source_order={
+                            projection_id: read_activity.position(int(node_id)),
+                        },
+                        call_source_order={
+                            site: read_activity.position(site)
+                            for site in live_call_sites if site in graph
+                        },
                         read_record_values={projection_id: frozenset((
                             int(receiver_id), int(receiver_origin_id),
                         ))},
@@ -57443,6 +57507,13 @@ def _class_surface_ssa_program(
                         # member the callee formal is (shared by every
                         # formal linked to it), else the lease minted for
                         # exactly this callee formal at this call.
+                        # Program: ``acc = make(a); add(acc, b)``, ``make``
+                        # returning ``Acc(v)``.  Wrong record: the slot of the
+                        # returned object's ``total`` was owned by a private
+                        # lease of ``make``, so ``add``'s linked claim to the
+                        # same slot was split to a fresh one and its store was
+                        # lost (a=-3, b=4 gave -303, Python 97).  Rule: result
+                        # edges prove record membership as argument edges do.
                         linked_owner = _linked_caller_member(
                             str(caller_symbol), record, int(callee_id),
                             callee_record_table,
@@ -57454,6 +57525,7 @@ def _class_surface_ssa_program(
                                 all_functions.get(str(record.callee_symbol)),
                                 int(callee_id),
                             ),
+                            follow_results=True,
                         )
                         owner = (
                             ("linked_member", int(linked_owner))
@@ -63275,7 +63347,8 @@ def _class_surface_ssa_program(
     # with the cycling values named instead of spinning (the managed tire's
     # lowering sat 3.5 h in this loop on 2026-09-03).
     from .ssa_call_input_adapters import (
-        adapt_physical_call_inputs, physical_call_input_conflicts,
+        adapt_physical_call_inputs, contracted_formals_disagree,
+        physical_call_input_conflicts,
         scalar_region_formal,
         call_input_rank_updates,
     )
@@ -63289,7 +63362,7 @@ def _class_surface_ssa_program(
         )
     )
     physical_conflicts = physical_call_input_conflicts(all_functions)
-    if physical_conflicts:
+    if physical_conflicts or contracted_formals_disagree(all_functions):
         # Program: free ``use(s: S, hi)`` writes ``s.check``. Its specialized
         # frame carries ``s.check`` as a field formal and also the unused
         # opaque ``reference`` view of ``s`` itself, which the caller binds
@@ -63298,6 +63371,10 @@ def _class_surface_ssa_program(
         # formal is not a physical input; retire it (formal and actual as
         # one transaction) with the same pruning pass the module runs later,
         # then refuse only what remains in conflict.
+        # Program: ``acc = make(a); add(acc, b)``: the object ``make``
+        # returns is linked storage with no settled type, so no conflict was
+        # reported, and ``add``'s dead handle then gave it ``opaque_ref``
+        # against ``make``'s int64.  Same rule, same retirement.
         _prune_unused_callee_formals(
             all_functions, call_records, all_sequence_tables,
         )
