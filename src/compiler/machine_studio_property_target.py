@@ -2361,7 +2361,11 @@ void main() {""")
         x,y,z = region["center"]
         reach = region["intake_radius"] * .7071
         add("box",floor_pose,1,x,y-.02,z,reach,.02,reach,1,0,0,0,1,0,0,0,1,1,1)
-        add("surface",x-reach,y,z-reach,x+reach,y,z-reach,x-reach,y,z+reach,floor_pose)
+        # The bottom out to the step on the basin's side, on the tile's pose: it goes when the pond is dug.
+        for bottom in walk.get("pond_floor") or [
+                {"polygon_m":[[x+i*reach,y,z+j*reach] for i,j in ((-1,-1),(1,-1),(1,1),(-1,1))]}]:
+            polygon = bottom["polygon_m"]
+            add("surface", *polygon[0], *polygon[1], *polygon[-1], floor_pose)
         for kind, inputs, outputs in (
             ("balance", ("pore_water_l","free_water_l","pore_capacity_l","incoming_l","infiltration_limit_l",
                          "drainage_limit_l","free_capacity_l"),("pore_next_l","free_next_l","spill_l","drained_l")),
