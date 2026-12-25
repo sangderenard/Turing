@@ -13,4 +13,4 @@ def test_the_package_lines():
                            "half": [.2, .1], "pixels": [960, 600]}]}
     _package_photo_desk(data, lambda *v: lines.append(v), lambda s: f'"{s}"')
     assert lines == [("map_photo_desk", '"card"'), ("photo_room", *range(13)), ("photo_lens", 28, 85, 36, 24, .45),
-                     ("panel_screen", '"g"', 1, 2, 3, 1, 0, 0, 0, 1, 0, .2, .1, 960, 600)]
+                     ("panel_screen", '"g"', 1, 2, 3, 1, 0, 0, 0, 1, 0, .2, .1, 960, 600, '""')]

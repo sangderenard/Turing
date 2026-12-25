@@ -1299,7 +1299,7 @@ def _package_photo_desk(data, add, quoted):
         add("studio_lamp", json.dumps(lamp["group"]), json.dumps(lamp["profile"]), lamp["full"], lamp["level"])
     for screen in data.get("panel_screens", ()):
         add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
-            *screen["half"], *screen["pixels"])
+            *screen["half"], *screen["pixels"], quoted(screen.get("shows", "")))
 
 
 def _package_studio_units(units, placements, assets, light_scopes, owners, shifted_controls, next_pose, add, quoted):
