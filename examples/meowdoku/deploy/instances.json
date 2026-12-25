@@ -55,7 +55,7 @@
       "system_events": true,
       "mail_prefix": "mail",
       "firewall": [
-        {"protocol": "TCP", "port": 8766, "program": "C:/dev/Powershell/srv/python/python.exe"}
+        {"protocol": "TCP", "port": 8766, "program": "F:/nogodsnomasters/srv/python/python.exe"}
       ],
       "env": {
         "SPEAKTOME_AGENT_DAYS": "C:/Users/alber/AgentDays",
@@ -366,7 +366,7 @@
       "bind": "0.0.0.0",
       "account": "svc-udp-router",
       "firewall": [
-        {"protocol": "UDP", "port": "47700-47763", "program": "C:/dev/Powershell/nodus/build-router/Release/udp_router.exe"}
+        {"protocol": "UDP", "port": "47700-47763", "program": "F:/nogodsnomasters/nodus/build-router/Release/udp_router.exe"}
       ],
       "leases": [],
       "args": [
@@ -399,7 +399,7 @@
       "federation_from": "nodus-messenger",
       "mail_prefix": "mail",
       "firewall": [
-        {"protocol": "TCP", "port": 47625, "program": "C:/dev/Powershell/srv/python/python.exe"}
+        {"protocol": "TCP", "port": 47625, "program": "F:/nogodsnomasters/srv/python/python.exe"}
       ],
       "leases": [],
       "args": [
