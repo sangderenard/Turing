@@ -6,11 +6,12 @@ temporary folder when unset), never into the repository. One compile at a time.
 
 | File | What it does |
 |---|---|
+| `ROWS.md` | the outcome of each of the 15 rows |
 | `submit_row.py PYABI ...` | submits one row's callable as written and prints LOWERED or the exact stop; stops itself at 118 s |
 | `submit_all.sh [row ...]` | the same for the known rows, one after another |
 | `build_row.py PYABI TARGET` | lowers, links and writes a row library and its buffer record for a target |
 | `call_dll.py FOLDER PYABI` | calls a built library and compares it with the Python callable |
-| `repros.py CASE`, `repro_cases.json`, `REPROS.md` | the small programs behind the stops, with CPython's answers |
+| `repros.py CASE`, `repro_cases.json`, `repro_results.json`, `REPROS.md` | the small programs behind the stops, with CPython's answers |
 | `route2.py ROW`, `route2_files/` | proves by running that a list of files is all a row needs; the proven lists |
 | `ROUTES_2_AND_3.md` | what shipping files, or pulling repositories, would take for each row |
 | `span_order.py`, `pin_handover.py` | show that the plant engine's state pin does not survive a change of process |

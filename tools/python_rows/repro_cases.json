@@ -271,5 +271,24 @@
    "base": "list",
    "stopped": "int64"
   }
+ },
+ "starred_call_of_sequence": {
+  "ports": {
+   "packet": "ndarray"
+  },
+  "source": "def sheet(order, paper):\n    if order <= 0 or paper <= 0:\n        return 0.0, paper\n    return order, paper - 1\n\ndef root(packet):\n    if len(packet) == 2:\n        a, b = sheet(*packet)\n        return a + b\n    return packet[0]\n"
+ },
+ "record_list_field_after_call": {
+  "ports": {
+   "a": "float64"
+  },
+  "source": "from dataclasses import dataclass, field\n\n@dataclass\nclass Job:\n    name: str\n    files: list = field(default_factory=list)\n\ndef take(job, a):\n    job.files.append(a)\n    return a\n\ndef total(files):\n    s = 0.0\n    for f in files:\n        s += f\n    return s\n\ndef root(a):\n    job = Job('x')\n    b = take(job, a)\n    return b + total(job.files)\n"
+ },
+ "return_inside_while_true": {
+  "ports": {
+   "n": "int64",
+   "limit": "int64"
+  },
+  "source": "def root(n, limit):\n    ticks = 0\n    while True:\n        left = n - ticks\n        if left <= 0:\n            return ticks\n        if ticks >= limit:\n            raise RuntimeError('did not drain')\n        ticks += 1\n"
  }
 }

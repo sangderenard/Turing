@@ -1,6 +1,6 @@
 # Small programs that stop the compiler, and the ones that must keep lowering
 
-Turing `python-rows-compiled` `618cfe89a`, 2026-12-25. 40 programs, each lowered once with `lower_ast_source_to_ssa`: 14 lower, 26 stop. 'Lowers' means the final concordance passed; these runs did not emit or execute native code.
+Turing `python-rows-compiled` `618cfe89a`, 2026-12-25. 44 programs, each lowered once with `lower_ast_source_to_ssa`: 15 lower, 29 stop. 'Lowers' means the final concordance passed; these runs did not emit or execute native code.
 
 Run one from a Turing checkout with the system Python 3.11: `python <this folder>/repros.py CASE`. Sources and port kinds are in `repro_cases.json`. Bytes ports are int64 rank-1 spans, one element per byte, declared `builtins.bytes`.
 
@@ -985,3 +985,128 @@ Now:
 ```
 LOWERED in 8 s
 ```
+
+## Added from the row submissions of 2026-12-25
+
+### starred_call_of_sequence
+
+The real construct of `print_packet`: `print_single_sheet(*packet)`, same message.
+
+Ports: `{"packet": "ndarray"}`
+
+```python
+def sheet(order, paper):
+    if order <= 0 or paper <= 0:
+        return 0.0, paper
+    return order, paper - 1
+
+def root(packet):
+    if len(packet) == 2:
+        a, b = sheet(*packet)
+        return a + b
+    return packet[0]
+```
+
+Python: `root(packet=array([4., 9.]))` is `12.0`
+
+Now:
+
+```
+STOP at 14 s, ValueError: region value 0 (input 'order' in function 'sheet') has no settled dtype in the tensor, specialization, node, descriptor, planned scalar types, its operands, its call actuals or domain; no call record reaches formal 'order' of 'sheet': an unannotated formal is typed by the classes its callers pass, and an entry's caller is its host, so lower the entry with the host's calls as root_calls
+  raised at _decide_value_shape:9511 <- _typed_value_shape:9525 <- <genexpr>:9535 <- <genexpr>:9532
+```
+
+### record_list_field_after_call
+
+The construct of `fabricator_pickup_row` (`incoming.files` in `engine_toy/server_os.py`), same message; also case `L`.
+
+Ports: `{"a": "float64"}`
+
+```python
+from dataclasses import dataclass, field
+
+@dataclass
+class Job:
+    name: str
+    files: list = field(default_factory=list)
+
+def take(job, a):
+    job.files.append(a)
+    return a
+
+def total(files):
+    s = 0.0
+    for f in files:
+        s += f
+    return s
+
+def root(a):
+    job = Job('x')
+    b = take(job, a)
+    return b + total(job.files)
+```
+
+Python: `root(a=0.75)` is `1.5`
+
+Now:
+
+```
+STOP at 2 s, ValueError: local record field read after a call that may store into it has no reloaded value: job.files at line 21 (record_stored_by_call)
+  raised at resolve_expression_value:13519 <- resolve_expression:12633 <- resolved_call_argument:14488 <- resolve_expression_value:15225
+```
+
+### divergent_list_returns
+
+The construct of `fab_chips.run_tape`, which stops all three cycle rows. The real rows say "returns different collections in return slot 0"; this reduction stops later with another message, so it does not reproduce theirs.
+
+Ports: `{"base": "list", "stopped": "int64"}`
+
+```python
+def run_tape(base, stopped):
+    base = list(base)
+    if stopped:
+        return base, 0
+    pos = list(base)
+    pos[0] = base[0] + 1.0
+    return pos, 1
+
+def root(base, stopped):
+    pos, moved = run_tape(base, stopped)
+    return pos[0] + moved
+```
+
+Python: `root(base=[1.5, 2.5], stopped=0)` is `3.5`
+
+Now:
+
+```
+STOP at 20 s, ConcordanceRefusal: withdrawn sequence descriptor: (('repro__root', 1), 5)
+  raised at _storage_structure:533 <- derive_current:22535 <- current_ref:22603 <- <genexpr>:22458
+```
+
+### return_inside_while_true
+
+The loop shape of `sampled_visibility`'s tracer drain. It LOWERS, so it does not reproduce that row's stop ("loop exit state has no ingested control ownership"); the row's cause is not reduced.
+
+Ports: `{"n": "int64", "limit": "int64"}`
+
+```python
+def root(n, limit):
+    ticks = 0
+    while True:
+        left = n - ticks
+        if left <= 0:
+            return ticks
+        if ticks >= limit:
+            raise RuntimeError('did not drain')
+        ticks += 1
+```
+
+Python: `root(n=2, limit=10)` is `2`
+
+Now:
+
+```
+LOWERED in 9 s
+```
+

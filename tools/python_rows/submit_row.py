@@ -14,7 +14,7 @@ def _watch(main=threading.main_thread().ident):
         time.sleep(mark)
         frames = traceback.extract_stack(sys._current_frames()[main])
         print(f"WATCH +{time.time()-began:.0f}s: " + " <- ".join(f"{f.name}:{f.lineno}" for f in reversed(frames[-10:])), flush=True)
-    print(f"STOPPED BY LIMIT at {time.time()-began:.0f}s; phases so far: {phases[-6:]}", flush=True); os._exit(3)
+    print(f"STOPPED BY LIMIT ({time.process_time():.0f} processor seconds) at {time.time()-began:.0f}s; phases so far: {phases[-6:]}", flush=True); os._exit(3)
 threading.Thread(target=_watch, daemon=True).start()
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.extraction_contract import ExtractionContract
@@ -44,4 +44,5 @@ except BaseException as error:
     tb = traceback.extract_tb(error.__traceback__)
     print(f"STOP {abi['module']}.{callee} {time.time()-started:.1f}s (imports {started-began:.1f}s) {type(error).__name__}: {str(error)[:2200]}", flush=True)
     print("  at " + " <- ".join(f"{f.name}:{f.lineno}" for f in reversed(tb[-7:])), flush=True)
+    print(f"  processor seconds {time.process_time():.0f}")
     print("  last phases:", phases[-4:], flush=True)
