@@ -45,11 +45,11 @@ def test_a_rack_is_one_elevation_front_and_back_without_its_side_panels():
 def test_a_floor_cord_takes_two_poses():
     from src.compiler.machine_studio_property_target import _package_studio_cords
 
-    cord = {"stand": "key_left", "anchor": [1., 0., 2.], "foot": [3., 0., 2.], "elbow": [2., 0., 3.], "length": 1.5,
+    cord = {"stand": "key_left", "anchor": [1., 0., 2.], "foot": [3., 0., 2.], "elbow": [2., 0., 3.],
             "links": [["a/jacket", "a/end"], ["b/jacket"]]}
     owners, lines = {"door": 4}, []
     assert _package_studio_cords([cord], owners, 7, lambda *words: lines.append(words), lambda text: f'"{text}"') == 9
     assert owners == {"door": 4, "a/jacket": 7, "a/end": 7, "b/jacket": 8}
-    assert lines == [("studio_cord", '"key_left"', 7, 8, 1., 0., 2., 3., 0., 2., 2., 0., 3., 1.5)]
+    assert lines == [("studio_cord", '"key_left"', 7, 8, 1., 0., 2., 3., 0., 2., 2., 0., 3.)]
     with pytest.raises(ValueError):
         _package_studio_cords([cord], owners, 9, lambda *words: None, str)

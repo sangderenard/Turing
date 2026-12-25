@@ -1341,7 +1341,7 @@ def _package_studio_units(units, placements, assets, light_scopes, owners, shift
 
 
 def _package_studio_cords(cords, owners, next_pose, add, quoted):
-    """Two poses a stand's floor cord, one for each of its straight links: the photo desk bends the cord to its stand."""
+    """Two poses a stand's floor cord, one for each of its straight runs: the photo desk lays the cord to where the stand is."""
     for cord in cords:
         first = next_pose
         for link in cord["links"]:
@@ -1351,8 +1351,7 @@ def _package_studio_cords(cords, owners, next_pose, add, quoted):
             next_pose += 1
         if next_pose != first + 2:
             raise ValueError(f"The floor cord of {cord['stand']} needs two links")
-        add("studio_cord", quoted(cord["stand"]), first, first + 1, *cord["anchor"], *cord["foot"], *cord["elbow"],
-            cord["length"])
+        add("studio_cord", quoted(cord["stand"]), first, first + 1, *cord["anchor"], *cord["foot"], *cord["elbow"])
     return next_pose
 
 
