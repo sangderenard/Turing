@@ -8952,6 +8952,14 @@ def emit_module(
                         instruction.attributes["external_domain"]
                     ),
                 })
+    # A CPython call-out can fail at run time and raises the same packet an
+    # authored exception does, so its module carries the packet runtime too.
+    exception_packet_runtime = any(
+        subroutine.exception_receipts for subroutine in subroutines
+    ) or any(
+        thunk["native_abi"] == "cpython-c-api"
+        for thunk in external_reference_thunks
+    )
     api = CompiledProgramAPI(
         module=name,
         language="fortran",
@@ -8959,9 +8967,7 @@ def emit_module(
         entry_points=tuple(entry_points),
             metadata={
                 "dtype": dtype,
-                "exception_packet_runtime": any(
-                    subroutine.exception_receipts for subroutine in subroutines
-                ),
+                "exception_packet_runtime": exception_packet_runtime,
                 "fortran_internal_symbols": dict(native_symbols),
                 "external_reference_thunk_schema": (
                     "turing.external-reference-c-thunk.v1"
@@ -9156,9 +9162,7 @@ def emit_module(
     return FortranModule(
         name, "\n".join(lines) + "\n", subroutines, api=api,
         precision_sections=module_precision_sections,
-        exception_packet_runtime=any(
-            subroutine.exception_receipts for subroutine in subroutines
-        ),
+        exception_packet_runtime=exception_packet_runtime,
     )
 
 

@@ -17,6 +17,8 @@ import sys
 from typing import Iterable, Mapping
 import zipfile
 
+from .native_faults import SOURCE_RAISE
+
 
 @dataclass(frozen=True)
 class CPythonRuntime:
@@ -792,7 +794,8 @@ def emit_private_cpython_adapter(
             *((
                 "    const char *utf8 = NULL; TuringPySsizeT utf8_size = 0, utf8_index = 0;",
             ) if result_dtype == "utf8_sequence" else ()),
-            "    if (!turing_python_start()) goto failed;",
+            "    int python_started = turing_python_start();",
+            "    if (!python_started) goto failed;",
             f"    module = py.PyImport_ImportModule({json.dumps(module_name)});",
             f"    if (module != NULL) callable = turing_python_resolve(module, {json.dumps(qualname)});",
             f"    args = py.PyTuple_New({positional_count});",
@@ -808,6 +811,11 @@ def emit_private_cpython_adapter(
             "    py.Py_DecRef(args); py.Py_DecRef(callable); py.Py_DecRef(module);",
             "    return;",
             "failed:",
+            # A zero result alone is a value the program may publish. The host
+            # learns of the failure as it learns of every other native one.
+            f"    turing_validation_error_named({SOURCE_RAISE}u, \"builtins.RuntimeError\", python_started",
+            f"        ? {json.dumps(f'the Python call-out {identity} failed')}",
+            f"        : {json.dumps(f'Python did not start for the call-out {identity}')});",
             "    if (py.PyErr_Print != NULL) py.PyErr_Print();",
             "    if (returned != NULL) py.Py_DecRef(returned);",
             "    if (args != NULL) py.Py_DecRef(args);",
@@ -838,6 +846,7 @@ def emit_private_cpython_adapter(
         "typedef void *TuringPyLibrary;",
         "#define TURING_PY_SYMBOL(name) dlsym(turing_python_module, name)",
         "#endif",
+        "extern void turing_validation_error_named(uint32_t code, const char *type, const char *message);",
         "typedef intptr_t TuringPySsizeT;",
         "typedef struct _object TuringPyObject;",
         "typedef struct {",
