@@ -30677,8 +30677,19 @@ def _class_surface_ssa_program(
             # the source class at this boundary, not the compiler's
             # AbstractTensor numerical implementation. A generic tensor
             # span inferred by planning cannot admit a second source class.
-            declared_numpy_inputs = {
-                int(data.get("value_id", node_id))
+            # Program: ``def printer_wifi_frame(request): return request``
+            # (engine_toy ``fab_chips``, a Nodus Python row) with ``request``
+            # declared a ``builtins.bytes`` span.  Wrong record: the formal's
+            # ``value_type_abi`` row said ``builtins.bytes |
+            # AbstractTensor``, so it entered as two union arms and a tag and
+            # the final audit found two unaccounted formals.  Rule: the one
+            # the NumPy input below already follows.  A span input the
+            # contract declares as exactly one class is that class; the
+            # tensor span beside it is the numerical lowering's carrier.
+            declared_exact_span_inputs = {
+                int(data.get("value_id", node_id)): str(
+                    declaration.get("python_type")
+                )
                 for node_id, data in planned_graph.nodes(data=True)
                 if data.get("type") == "Input"
                 and (
@@ -30687,7 +30698,9 @@ def _class_surface_ssa_program(
                     ).get(str((data.get("attributes") or {}).get("binding_name")))
                 )
                 and declaration.get("storage") == "span"
-                and declaration.get("python_type") == "numpy.ndarray"
+                and declaration.get("python_type") in {
+                    "numpy.ndarray", "builtins.bytes",
+                }
                 and not declaration.get("type_expectations")
             }
             for node_id, data in planned_graph.nodes(data=True):
@@ -30744,22 +30757,26 @@ def _class_surface_ssa_program(
                         if contract.get("python_type") is not None else ())
                     )
                 )))
+                declared_exact_class = declared_exact_span_inputs.get(
+                    int(value_id)
+                )
                 if (
-                    int(value_id) in declared_numpy_inputs
-                    and alternatives == (
-                        "numpy.ndarray", "src.common.tensors.abstraction.AbstractTensor",
-                    )
+                    declared_exact_class is not None
+                    and alternatives == tuple(sorted((
+                        declared_exact_class,
+                        "src.common.tensors.abstraction.AbstractTensor",
+                    )))
                     and shape_identity_book.latest_ref(
                         _SOURCE_VALUE_CLASS,
                         (_source_numeric_scope(planned_graph), int(value_id)),
                     ) is None
                 ):
-                    # The declared input is the exact NumPy class; the
+                    # The declared input is the exact declared class; the
                     # additional tensor span was the numerical lowering's
                     # carrier, not an authored runtime alternative.
-                    contract["python_type"] = "numpy.ndarray"
+                    contract["python_type"] = declared_exact_class
                     contract.pop("python_types", None)
-                    alternatives = ("numpy.ndarray",)
+                    alternatives = (declared_exact_class,)
                 if len(alternatives) > 1:
                     # Program: ``dt_net_medium_edge`` with ``rollback`` a
                     # runtime field.  The contract binds every ``spans``
@@ -68062,6 +68079,59 @@ def _emit_class_surface_module(
     return emitted, export_symbols
 
 
+def _exact_pursuit_root_address(graph: Any, entrypoint: str) -> "int | str":
+    """The FunctionTable address of the definition ``entrypoint`` demanded.
+
+    A spelling can be bound to several definitions once pursuit has ingested
+    other modules (three ``step``s).  The submitted entry is the one whose
+    ``source_pursuit_activation`` cell has the ``(PURSUIT_ROOT, entrypoint)``
+    demand among its causes.  Returns ``entrypoint`` itself when no entry
+    has such a cell; raises when more than one does.
+    """
+
+    from .concordance_declarations import (
+        CONTRACT_DEMAND_PAGE, DemandKind, SOURCE_PURSUIT_ACTIVATION,
+    )
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    roots: list[int] = []
+    for entry in graph.function_table:
+        source_node = entry.metadata.get("source_node")
+        if source_node is None or int(source_node) not in graph.G:
+            continue
+        definition = graph.G.nodes[int(source_node)].get("expr_obj")
+        source_identity = getattr(definition, "_python_source_identity", None)
+        if not (
+            isinstance(source_identity, tuple) and len(source_identity) == 2
+        ):
+            module_name = getattr(definition, "_turing_source_module", None)
+            qualified_name = getattr(
+                definition, "_turing_source_qualname", None,
+            )
+            if module_name is None or qualified_name is None:
+                continue
+            source_identity = (module_name, qualified_name)
+        activation_cell = book.latest_ref(
+            SOURCE_PURSUIT_ACTIVATION, tuple(map(str, source_identity)),
+        )
+        if activation_cell is None:
+            continue
+        if any(
+            source.page == CONTRACT_DEMAND_PAGE
+            and tuple(source.row) == (DemandKind.PURSUIT_ROOT, entrypoint)
+            for source, _stage in book.edges_into(activation_cell)
+        ):
+            roots.append(int(entry.reference.address))
+    roots = list(dict.fromkeys(roots))
+    if len(roots) > 1:
+        raise ValueError(
+            f"entry {entrypoint!r} has more than one exact pursuit root: "
+            f"FunctionTable addresses {roots!r}"
+        )
+    return roots[0] if roots else entrypoint
+
+
 def _lower_resolved_process_graph_deployment(
     graph: Any,
     entrypoint: str | None,
@@ -68198,9 +68268,23 @@ def _lower_resolved_process_graph_deployment(
         runtime_closure_only = True
         entrypoint = activation_names[0]
     elif runtime_closure_only and not whole_source:
+        # Program: nodus ``freight_lift_control.step`` (a Python row's entry)
+        # with engine_toy's ``actuators`` and ``bench`` admitted as sources.
+        # Pursuit ingests ``LinearActuator.step`` and
+        # ``HydraulicPowerUnit.step``; each rebinds the spelling ``step`` in
+        # the FunctionTable.  Wrong record: the runtime closure was seeded by
+        # ``function_table.entry("step")``, the LAST definition so spelled,
+        # so ``dependency_regions.runtime`` was (HydraulicPowerUnit.step,)
+        # and the submitted entry got no shell ("runtime-only deployment has
+        # no exact source-pursuit activation root").  Rule: the seed is the
+        # exact FunctionTable address of the definition whose
+        # ``source_pursuit_activation`` cell was caused by the entry's own
+        # PURSUIT_ROOT demand -- the join deployment makes for its roots
+        # (``strategize_shell_deployment``).  A program with no such cell
+        # keeps the spelling it submitted.
         dependency_regions = build_map_dependency_regions(
             graph,
-            str(entrypoint),
+            _exact_pursuit_root_address(graph, str(entrypoint)),
             extra_seeds=dependency_seeds,
         )
         map_ir = dict(graph.G.graph.get("map_ir") or {})

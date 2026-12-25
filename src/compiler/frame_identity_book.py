@@ -602,9 +602,21 @@ def _post_reserved_storage_claim(
     row = (subject.row[0], int(value_id))
     if book.latest_ref(VALUE_TYPE_ABI, row) is not None:
         return None
+    # Program: ``def root(data: bytes) -> bytes: return mk(data)`` with ``mk``
+    # building its bytes in a bytearray (tests/test_forwarded_local_bytes.py,
+    # ``test_direct_bytes_forwarding_executes_owned_native_result``).  Wrong
+    # record: the caller's four leased values (the bytes column and its
+    # length, capacity and owner slots) each got a claim DERIVED from the
+    # lease cells alone; those name the callee's value row, not the leased
+    # value, so the final check found four type entries that "do not derive
+    # from [their] value identity".  The callee-side claim passed only
+    # because the lease cells happen to hold the callee value's own row.
+    # Rule: a claim is about one value and cites that value's ``ssa_value``
+    # cell as it stood when the claim was made, beside the lease cells.
     claim_cell = book.post(
         VALUE_TYPE_ABI, row, claim, stage=stage,
-        provenance=Derived(cells), mode=Mode.CONCORD,
+        provenance=Derived(tuple(dict.fromkeys((subject, *cells)))),
+        mode=Mode.CONCORD,
     )
     # The same fact writes no cell; it records the claim as the row's cause.
     book.post(

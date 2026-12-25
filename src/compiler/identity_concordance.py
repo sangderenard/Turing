@@ -1739,6 +1739,7 @@ class CorrelationTable:
         found.extend(self._thread_table_findings(module))
         found.extend(self._synchronization_findings(module))
         found.extend(self._conditional_binding_preservation_findings(module))
+        found.extend(self._conditional_value_reader_preservation_findings(module))
         found.extend(self._source_page_declaration_findings(module))
         found.extend(self._graph_work_publication_findings(module))
         found.extend(self._tile_storage_findings(module))
@@ -11143,6 +11144,58 @@ class CorrelationTable:
                         found.append(Finding('conditional-binding-preservation-disagreement',
                             str(symbol), int(source),
                             f'preserved source {source} has no other binding than merge {merged} in {scope!r}'))
+        return found
+
+    @staticmethod
+    def _conditional_value_reader_preservation_findings(module: Any) -> list[Finding]:
+        """A source preserved for a value reader must have one on the book.
+
+        The receipt (``preserved_value_reader_value_ids`` on a conditional
+        Phi) says an operand reads the source through no name binding: a
+        ``consumer_operand`` row of that scope names the source at a position
+        with no ``lexical_read_binding`` row.
+        """
+        book = dict(getattr(module, "metadata", {}) or {}).get("identity_book")
+        receipts = [
+            (symbol, operation.attributes)
+            for symbol, function in module.functions.items()
+            for block in function.blocks.values() for operation in block.instrs
+            if (operation.attributes or {}).get('preserved_value_reader_value_ids')
+        ]
+        if not receipts:
+            return []
+        readers: dict[Any, set[int]] = {}
+        if (book is not None and "consumer_operand" in book.pages
+                and "lexical_read_binding" in book.pages):
+            scopes = {
+                tuple(attrs['preserved_value_reader_scope'])
+                for _symbol, attrs in receipts
+                if attrs.get('preserved_value_reader_scope') is not None
+            }
+            with book.borrowed("consumer_operand") as operands, \
+                    book.borrowed("lexical_read_binding") as reads:
+                for scope in scopes:
+                    for row in operands.scope_rows(scope):
+                        if len(row) != 3:
+                            continue
+                        positions = operands.latest(row) or ()
+                        if isinstance(positions, Unresolved):
+                            continue
+                        for role, ordinal in positions:
+                            read = reads.latest((row[0], row[1], role, ordinal))
+                            if read is None or isinstance(read, Unresolved):
+                                readers.setdefault(row[0], set()).add(int(row[2]))
+                                break
+        found = []
+        for symbol, attrs in receipts:
+            scope = attrs.get('preserved_value_reader_scope')
+            scope = tuple(scope) if scope is not None else None
+            for source in attrs.get('preserved_value_reader_value_ids', ()):
+                if int(source) in readers.get(scope, set()):
+                    continue
+                found.append(Finding('conditional-value-reader-preservation-disagreement',
+                    str(symbol), int(source),
+                    f'preserved source {source} has no operand reading it through no name binding in {scope!r}'))
         return found
 
     @staticmethod

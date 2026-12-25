@@ -1,0 +1,14 @@
+{
+ "target": "linux-arm64",
+ "library": "fab_chips_printer_wifi_frame.so",
+ "bytes": 1848,
+ "entry": "fab_chips__printer_wifi_frame",
+ "buffers": [
+  "request"
+ ],
+ "buffer_dtypes": [
+  "i64"
+ ],
+ "extents": [],
+ "needs_validation_runtime": false
+}
