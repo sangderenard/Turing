@@ -14,7 +14,10 @@ carries its update's class because the loop provably runs is such a join
 inside the body (the seed on the first trip) and exact at the exit when
 its update is not a join.  So is the promoted read view of a numeric
 union call result (``_promote_union_call_result``: a ``Select`` on the tag
-over each arm's own payload), which is followed like a Phi.  Anything else --
+over each arm's own payload), which is followed like a Phi.  A branch on
+the value (``CondBr``) reads only whether it is zero, which the conversion
+of the narrower arm keeps (False -> 0, a nonzero int -> a nonzero float),
+so it is exact for either arm's class.  Anything else --
 the value leaving the program, a comparison, ``//`` or ``%`` with an int,
 a store, ``type()`` -- can tell the classes apart, so it is refused by
 name.  A join or call result that leaves the program, or a function, as
@@ -35,6 +38,8 @@ _ARITHMETIC_OPS = {"Add", "Sub", "Mul", "Div", "Mod", "FloorDiv", "Pow"}
 _PASS_THROUGH_OPS = {"Phi", "Cast"}
 _NUMERIC_CLASS = {
     "bool": "bool", "int": "int", "int32": "int", "int64": "int",
+    # A ``uint8`` row port is a Python int (``_ControlSSABuilder``'s table).
+    "uint8": "int",
     "float": "float", "float16": "float", "float32": "float",
     "float64": "float", "double": "float",
 }
@@ -167,6 +172,17 @@ def refuse_type_visible_numeric_joins(module: Any) -> int:
                                 f"is an operand of {op} with an operand not "
                                 f"of its class {join_dtype!r}",
                             )
+                    elif op == "CondBr":
+                        # Program: nodus module_library
+                        # ``energy_strategy._step`` -- ``if resupply_answered
+                        # and not answered_seen:``.  The operator's value is
+                        # the int port when it is zero, else the bool; the
+                        # ``if`` reads only its truth.  Rule: a truth test
+                        # gives the same answer for an arm and for its
+                        # conversion to the join's class (zero stays zero,
+                        # nonzero stays nonzero), so the branch is not a
+                        # class-visible use.
+                        continue
                     elif op == "Call" and instruction.attributes.get(
                         "union_arm_dispatch"
                     ):

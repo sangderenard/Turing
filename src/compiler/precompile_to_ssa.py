@@ -10190,6 +10190,43 @@ class _ControlSSABuilder(TiledObject):
             if merged_names and binding_names.get(int(source_id), set()) - merged_names
         )
 
+    def _conditional_value_read_sources(self, source_ids: Any) -> frozenset[int]:
+        """Source identities an operand reads as a value, through no binding.
+
+        Program: nodus module_library ``energy_strategy._step`` --
+        ``if ...: mode = GRID / elif ...: mode = ISLAND / else: mode =
+        PARALLEL`` then ``mode == ISLAND``.  The arm ids (15, 22, 23) are
+        the module constants' own identities.  Wrong record: the merge
+        published itself under them, so the comparison's right operand --
+        ``consumer_operand`` (27, 22) at ``rhs``, a position with no
+        ``lexical_read_binding`` row -- read the merge in place of the
+        constant (``Call [26, 25]`` to a region whose formals are (26, 22)),
+        and the final concordance refused the non-dominating read.  Rule: an
+        operand position no name read attributes reads the value itself, not
+        a version of any binding; a source identity with such a reader is
+        owned by it and a merge of a name's versions does not version it.
+        """
+        value_readers = self.__dict__.get('_conditional_value_readers')
+        if value_readers is None:
+            value_readers = set()
+            operand_page = self._book().pages.get("consumer_operand")
+            if operand_page is not None and self.lexical_read_scope is not None:
+                for row in operand_page.scope_rows(self.lexical_read_scope):
+                    if len(row) != 3:
+                        continue
+                    positions = operand_page.latest(row) or ()
+                    if isinstance(positions, Unresolved):
+                        continue
+                    if None in self._operand_bindings(
+                        (row[1], role, ordinal) for role, ordinal in positions
+                    ):
+                        value_readers.add(int(row[2]))
+            self._conditional_value_readers = value_readers
+        return frozenset(
+            int(source_id) for source_id in source_ids
+            if int(source_id) in value_readers
+        )
+
     def _entry_presence_arm(
         self, value_id: Any, expression: ControlExpression,
     ) -> bool:
@@ -11750,11 +11787,33 @@ class _ControlSSABuilder(TiledObject):
         block.instrs.append(terminator)
         return widened
 
+    # ``uint8``: a Nodus row port declared ``uint8`` (``.pyabi``) reaches the
+    # Python callable as an ``int`` (``python_row_tool.cpp`` passes
+    # ``PyLong_FromUnsignedLong``), so at a join it is an int like any other
+    # (``energy_strategy._step``: ``resupply_answered and not answered_seen``).
     _NUMERIC_CLASS = {
         "bool": "bool", "int": "int", "int32": "int", "int64": "int",
+        "uint8": "int",
         "float": "float", "float16": "float", "float32": "float",
         "float64": "float", "double": "float",
     }
+
+    def _numeric_join_promotes(
+        self, dtype: str | None, arms: Iterable[SSAValue],
+    ) -> bool:
+        """Whether a join of class ``dtype`` changes an arm's Python class.
+
+        Only that is ``numeric_join_promoted``: Python has one ``int``, so an
+        arm widened inside the int class (a ``uint8`` port into an int64
+        join) is the same Python value on every path and no use can tell.
+        """
+
+        merged_class = self._NUMERIC_CLASS.get(str(dtype))
+        return merged_class is not None and any(
+            self._NUMERIC_CLASS.get(str(value.dtype), merged_class)
+            != merged_class
+            for value in arms
+        )
 
     def _numeric_join(self, values: Iterable[SSAValue]) -> str | None:
         """The class a scalar numeric join of ``values`` has, or ``None``.
@@ -11898,11 +11957,49 @@ class _ControlSSABuilder(TiledObject):
                 f"has arms of a wider class {narrowed!r}; no record "
                 "settles the join's class to hold them"
             )
+        from ..transmogrifier.dtype_layout import resolve
+
+        def interval(spelling: Any) -> tuple[int, int] | None:
+            # The builder's own spellings first (its ``int`` is Python's,
+            # int64; the layout table's ``int`` is C's), then the declared
+            # layout of any other integer spelling.
+            known = self._INTEGER_WIDTH_BOUNDS.get(str(spelling))
+            if known is not None:
+                return known
+            layout = resolve(spelling)
+            if layout is None or layout.kind not in {"int", "uint"}:
+                return None
+            bits = 8 * int(layout.byte_size)
+            return (
+                (0, (1 << bits) - 1) if layout.kind == "uint"
+                else (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+            )
+
+        def widened(value: SSAValue) -> bool:
+            # Program: ``energy_strategy._step``, ``if resupply_answered and
+            # not answered_seen:`` with ``uint8`` ports.  Wrong record: the
+            # int arm entered an int64 merge as the i8 it is stored as,
+            # because only a change of CLASS converted (LLVM: "phi physical
+            # element ... disagrees with incoming").  Rule: an int arm of
+            # another width that the join's width holds whole converts on
+            # its own edge; a join that does not hold the arm is left for
+            # the refusal that names it.
+            if (
+                merged_class != "int"
+                or numeric_class.get(str(value.dtype)) != "int"
+            ):
+                return False
+            arm, join = interval(value.dtype), interval(dtype)
+            return (
+                arm is not None and join is not None and arm != join
+                and join[0] <= arm[0] and arm[1] <= join[1]
+            )
+
         current = self.current
         converted = tuple(
             self._cast_on_edge(block, value, str(dtype))
             if numeric_class.get(str(value.dtype), merged_class)
-            != merged_class else value
+            != merged_class or widened(value) else value
             for block, value in arms
         )
         self.current = current
@@ -13134,6 +13231,28 @@ class _ControlSSABuilder(TiledObject):
             transform=CONTROL_EXPRESSION,
             operands=(*operand_values, expression.value_id),
         )
+        if (
+            result_override is not None
+            and result.dtype in {None, "unknown"}
+            and expression.op in {
+                "lt", "le", "gt", "ge", "eq", "ne", "and", "or", "not",
+            }
+        ):
+            # Program: nodus module_library ``energy_strategy._step`` --
+            # ``if resupply_answered and not answered_seen:`` with both
+            # names int ports.  Wrong record: the arm's ``not`` is the
+            # reducer's own identity, handed in as ``result_override`` with
+            # no class (no region declares it), and the operator was emitted
+            # into it without stating one; ``_propagate_scalar_dtypes``
+            # wrote ``bool`` only after the short-circuit merge was built,
+            # so the merge saw one int arm, took int64 and left the bool arm
+            # unconverted (LLVM: "phi 38 physical element i8 disagrees with
+            # incoming ((37, 'i1'),)").  Rule: a comparison or logical
+            # operator's result is a bool whoever names its identity; the
+            # class is stated where the operator is emitted and recorded on
+            # the value's ``ssa_value`` row.
+            result.dtype = "bool"
+            self._revise_value(result, *operand_values)
         self.emit(handler, operand_values, result, attributes={
             "binding": "control_expression",
             "source_value_id": expression.value_id,
@@ -22111,7 +22230,10 @@ class _ControlSSABuilder(TiledObject):
             )
             # An arm converted to the join's class: where Python could tell
             # the classes apart, ``ssa_numeric_joins`` refuses the join.
-            numeric_join_promoted = (true_value, false_value) != join_arms
+            numeric_join_promoted = (
+                (true_value, false_value) != join_arms
+                and self._numeric_join_promotes(merged.dtype, join_arms)
+            )
             if (
                 int(result_id) not in self.region_value_meta
                 and tuple(true_value.shape) == tuple(false_value.shape)
@@ -22242,6 +22364,35 @@ class _ControlSSABuilder(TiledObject):
                     ((true_exit, true_value), (false_exit, false_value)),
                 )
             carried_dtype = initial.dtype if join_dtype is None else join_dtype
+            if join_dtype is None:
+                # Program: nodus module_library ``energy_strategy._step`` --
+                # ``mode`` enters as a float64 and every arm of
+                # ``if ...: mode = GRID / elif ...: mode = ISLAND / else:
+                # mode = PARALLEL`` rebinds it to an int.  Wrong record: the
+                # inner merge's arms agree (int64, int64), so no join class
+                # was computed and the merge took the entered version's class
+                # (float64); the outer merge then read int64 against that
+                # float64, promoted, and ``ssa_numeric_joins`` refused a join
+                # of int and float arms that has no float arm.  Rule: a merge
+                # whose two arms are scalars of one agreed numeric dtype has
+                # that dtype; the entered version's class stands only when it
+                # is an arm's (an arm that did not rebind is the entered
+                # value, so the two then agree with it).
+                numeric_class = self._NUMERIC_CLASS
+                arm_dtypes = {str(value.dtype) for value in join_arms}
+                if (
+                    len(arm_dtypes) == 1
+                    and not any(tuple(value.shape or ()) for value in join_arms)
+                    and not tuple(initial.shape or ())
+                    and str(initial.dtype) in numeric_class
+                ):
+                    arm_dtype, = arm_dtypes
+                    if (
+                        arm_dtype in numeric_class
+                        and numeric_class[arm_dtype]
+                        != numeric_class[str(initial.dtype)]
+                    ):
+                        carried_dtype = arm_dtype
             if int(merged_value_id) in {
                 int(join_arms[0].id), int(join_arms[1].id),
             }:
@@ -22289,6 +22440,9 @@ class _ControlSSABuilder(TiledObject):
             preserved_binding_sources = self._conditional_shared_sources(
                 int(merged_value_id), (initial_value_id, true_value_id, false_value_id),
             )
+            value_read_sources = self._conditional_value_read_sources(
+                (initial_value_id, true_value_id, false_value_id),
+            )
             # Issue fdcf45db: the carried merge row declares the physical
             # dtype its arms agree on (``_carried_merge_physical``).
             self._revise_value(
@@ -22306,7 +22460,9 @@ class _ControlSSABuilder(TiledObject):
                     "incoming_blocks": (true_exit.name, false_exit.name),
                     "binding": "conditional_carried",
                     **({"numeric_join_promoted": True}
-                       if (true_value, false_value) != join_arms else {}),
+                       if (true_value, false_value) != join_arms
+                       and self._numeric_join_promotes(
+                           carried_dtype, join_arms) else {}),
                     "initial_value_id": self._phi_initial_binding(
                         initial_value_id, entered, merged,
                         stage=CONTROL_SSA_CONDITIONAL,
@@ -22338,6 +22494,20 @@ class _ControlSSABuilder(TiledObject):
                     **({"preserved_name_binding_scope": self.lexical_read_scope,
                         "preserved_name_binding_merge_id": int(merged_value_id)}
                     if preserved_binding_sources else {}),
+                    # The sources an operand reads as a value
+                    # (``_conditional_value_read_sources``), by id and by Phi
+                    # operand position, with the scope whose
+                    # ``consumer_operand`` rows say so.
+                    **({"preserved_value_reader_value_ids": tuple(sorted(value_read_sources)),
+                        "preserved_value_reader_arm_positions": tuple(
+                            position
+                            for position, arm_id in enumerate(
+                                (true_value_id, false_value_id)
+                            )
+                            if int(arm_id) in value_read_sources
+                        ),
+                        "preserved_value_reader_scope": self.lexical_read_scope}
+                    if value_read_sources else {}),
                 },
             )
             merged_type_tag = self.merge_native_type_tags(
@@ -22379,6 +22549,7 @@ class _ControlSSABuilder(TiledObject):
             # Use those existing lexical facts to retain other bindings'
             # exact source value; the merge's own identity is still published.
             protected_sources |= preserved_binding_sources
+            protected_sources |= value_read_sources
             published = {int(merged_value_id): merged}
             if int(initial_value_id) not in protected_sources:
                 published[int(initial_value_id)] = merged
@@ -26754,7 +26925,9 @@ class _ControlSSABuilder(TiledObject):
                     promoted = self._numeric_join(incoming_values)
                     if promoted is not None:
                         dtype = promoted
-                        numeric_join_promoted = True
+                        numeric_join_promoted = self._numeric_join_promotes(
+                            promoted, incoming_values,
+                        )
                         incoming_values = list(self._numeric_join_arms(
                             dtype, tuple(
                                 (block, value)
@@ -31026,9 +31199,14 @@ def _materialize_control_constants(
     }
     argument_ids = {int(argument.id) for argument in function.args}
     existing: dict[int, Instr] = {}
-    for block in function.blocks.values():
-        retained = []
-        for instruction in block.instrs:
+    retained_by_block: dict[Any, list[Instr]] = {}
+    # (block, index in that block, instruction) of every resident this pass
+    # lifts out of its block, read before any block is rewritten.
+    lifted: list[tuple[Any, int, Instr]] = []
+    deferred_residents: list[tuple[Instr, Any]] = []
+    for block_label, block in function.blocks.items():
+        retained = retained_by_block.setdefault(block_label, [])
+        for instruction_index, instruction in enumerate(block.instrs):
             value_id = (
                 None if instruction.res is None
                 else int(instruction.res.id)
@@ -31064,28 +31242,13 @@ def _materialize_control_constants(
                         "canonical constant identity has conflicting literals: "
                         f"value={value_id}"
                     )
-                if literal is None and str(instruction.op).casefold() != "nonevalue":
-                    instruction.op = "NoneValue"
-                    instruction.attributes = {}
-                    if instruction.res is not None:
-                        instruction.res.dtype = "none"
-                elif instruction.res is not None:
-                    # Program: an imported module integer such as U64_MAX
-                    # reaches a control Const after scalar_fact_dtype has
-                    # selected uint64, while the resident graph Const still
-                    # carries the provisional int64.  Wrong record: the
-                    # materialization and SSA_VALUE then preserve that stale
-                    # dtype, so the exact integer cannot reach the native
-                    # operator.  Rule: this materialization consumes the
-                    # already-published value_dtypes decision for its exact
-                    # identity before either concordance row is written.
-                    selected_dtype = value_dtypes.get(value_id)
-                    if selected_dtype not in (None, "", "unknown"):
-                        instruction.res.dtype = str(selected_dtype)
+                # The rewrite of this resident (its NoneValue spelling, its
+                # selected dtype) waits until the lift below is on the book.
+                deferred_residents.append((instruction, literal))
                 existing.setdefault(value_id, instruction)
+                lifted.append((block_label, instruction_index, instruction))
                 continue
             retained.append(instruction)
-        block.instrs[:] = retained
     materialized_ids = tuple(sorted({
         int(value_id)
         for value_id in constant_values
@@ -31097,9 +31260,66 @@ def _materialize_control_constants(
             )
         )
     }))
+    entry_label, entry = next(iter(function.blocks.items()))
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    scope = str(
+        function.metadata.get("tensor_shape_concordance_scope")
+        or function.name
+    )
+    # Program: nodus module_library ``energy_strategy.strategy`` -- its callee
+    # ``_step`` assigns a module constant in a branch (``mode = GRID``), so
+    # ``Const 46`` was resident in ``if_true.6`` when the control builder's
+    # finish posted that block's geometry.  Wrong record: this pass lifted the
+    # Const to the entry block and posted only the entry's materialization
+    # row; the value's ``ssa_value`` row was already settled, so nothing on
+    # the book owned ``if_true.6`` losing an instruction and its next
+    # geometry post was refused (REVISE without a changed source).  Rule: a
+    # constant lifted out of a block whose geometry is recorded is a constant
+    # move, posted as one by the mover, from the exact geometry it read,
+    # before it rewrites the block (``record_constant_hoists``, the record the
+    # other two constant movers write).  The entry block's own change stays
+    # with its materialization row.
+    position_of = {value_id: index for index, value_id in enumerate(materialized_ids)}
+    moves = tuple(
+        (block_label, instruction_index, instruction, entry_label,
+         position_of[int(instruction.res.id)])
+        for block_label, instruction_index, instruction in lifted
+        if block_label != entry_label
+        and int(instruction.res.id) in position_of
+        and not instruction.args
+        and book.latest_ref(
+            SSA_BLOCK_GEOMETRY, (scope, str(function.name), str(block_label)),
+        ) is not None
+    )
+    if moves:
+        from .ssa_reachability import record_constant_hoists
+
+        record_constant_hoists(function, moves)
+    for instruction, literal in deferred_residents:
+        if literal is None and str(instruction.op).casefold() != "nonevalue":
+            instruction.op = "NoneValue"
+            instruction.attributes = {}
+            if instruction.res is not None:
+                instruction.res.dtype = "none"
+        elif instruction.res is not None:
+            # Program: an imported module integer such as U64_MAX
+            # reaches a control Const after scalar_fact_dtype has
+            # selected uint64, while the resident graph Const still
+            # carries the provisional int64.  Wrong record: the
+            # materialization and SSA_VALUE then preserve that stale
+            # dtype, so the exact integer cannot reach the native
+            # operator.  Rule: this materialization consumes the
+            # already-published value_dtypes decision for its exact
+            # identity before either concordance row is written.
+            selected_dtype = value_dtypes.get(int(instruction.res.id))
+            if selected_dtype not in (None, "", "unknown"):
+                instruction.res.dtype = str(selected_dtype)
+    for block_label, retained in retained_by_block.items():
+        function.blocks[block_label].instrs[:] = retained
     if not materialized_ids:
         return function
-    entry_label, entry = next(iter(function.blocks.items()))
     materializations = []
     for value_id in materialized_ids:
         resident = existing.get(value_id)

@@ -337,6 +337,81 @@ int main(void) {
     ]
 
 
+_CLOCK_THUNK = ({
+    "symbol": "clock_thunk", "identity": "time.perf_counter",
+    "argument_dtypes": [], "result_dtype": "float64",
+},)
+
+
+def test_call_out_takes_the_lock_of_a_python_that_is_already_running(tmp_path):
+    """A host that runs Python beside native code gives the lock up between its Python calls (``ctypes.CDLL`` does)."""
+    import sys
+
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    compiler = shutil.which("gcc")
+    if compiler is None or os.name != "nt":
+        pytest.skip("needs gcc on Windows to load the active python DLL")
+    source, library = tmp_path / "callout.c", tmp_path / "callout.dll"
+    source.write_text(
+        '#include "turing_validation_runtime.h"\n'
+        + emit_private_cpython_adapter(_CLOCK_THUNK, runtime_dll=discover_cpython_runtime().dll.name).replace(
+            "void clock_thunk(", "TURING_PY_EXPORT void clock_thunk("),
+        encoding="utf-8",
+    )
+    home = Path(__file__).resolve().parents[1] / "src/common/tensors/accelerator_backends/c_backend"
+    subprocess.run([compiler, "-O2", "-shared", "-static", "-I", str(home), "-o", str(library), str(source),
+                    str(home / "turing_validation_runtime.c")], check=True)
+    completed = subprocess.run([sys.executable, "-c", f"""
+import ctypes, threading, time
+thunk = ctypes.CDLL({str(library)!r}).clock_thunk
+thunk.restype, right = None, []
+def work():
+    result, good = ctypes.c_double(), 0
+    for _ in range(3000):
+        before = time.perf_counter(); thunk(ctypes.byref(result)); good += before <= result.value <= time.perf_counter()
+    right.append(good)
+threads = [threading.Thread(target=work) for _ in range(4)]
+[t.start() for t in threads]; [t.join() for t in threads]
+print(right)
+"""], capture_output=True, text=True, timeout=120)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "[3000, 3000, 3000, 3000]"
+
+
+def test_call_outs_of_several_threads_start_one_python(tmp_path):
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    compiler = shutil.which("gcc")
+    if compiler is None or os.name != "nt":
+        pytest.skip("needs gcc on Windows to load the active python DLL")
+    source = tmp_path / "harness.c"
+    source.write_text(
+        emit_private_cpython_adapter(_CLOCK_THUNK, runtime_dll=str(discover_cpython_runtime(environment={"PATH": ""}).dll))
+        + r'''
+uint32_t turing_validation_error_take(void);
+static DWORD WINAPI work(void *good) {
+    double last = 0.0, now;
+    for (int i = 0; i < 3000; ++i) { clock_thunk(&now); if (now >= last && now > 0.0) ++*(int *)good; last = now; }
+    return 0;
+}
+int main(void) {
+    HANDLE threads[4]; int good[4] = {0};
+    for (int i = 0; i < 4; ++i) threads[i] = CreateThread(NULL, 0, work, &good[i], 0, NULL);
+    WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+    printf("%d %d %d %d\n", good[0], good[1], good[2], good[3]);
+    return 0;
+}
+''',
+        encoding="utf-8",
+    )
+    completed = _run_adapter_harness(compiler, source, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "3000 3000 3000 3000"
+
+
 def test_private_cpython_adapter_refuses_a_tensor_region_result_without_a_carrier():
     # Case 9b4f2402: the scalar fall-through would read the returned tensor
     # with PyLong_AsLongLong; a tensor_region result is refused by name.

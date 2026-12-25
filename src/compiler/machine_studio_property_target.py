@@ -529,9 +529,18 @@ def photo_subjects(faceplates, binders, parts):
         if not (drawn := records.get(owner)):
             continue
         title = owner.rpartition("/")[2].replace("_", " ").replace("-", " ")
-        for yaw, (corners, rear) in sorted(sides(regions).items()):
+        level = sides(regions)
+        for yaw, (corners, rear) in sorted(level.items()):
             side = "rear" if all(rear) else "front" if not any(rear) else f"{yaw}"
             subjects.append(subject(owner, title, side, yaw, np.asarray(corners), drawn))
+        # A machine that is worked and wired only from its back still has a front to look at: as large, on its other side.
+        if len(level) == 1 and all(next(iter(level.values()))[1]):
+            (back, (corners, _)), = level.items()
+            yaw = (back+180) % 360
+            normal = np.asarray((math.sin(math.radians(yaw)), 0., math.cos(math.radians(yaw))))
+            corners = np.asarray(corners)
+            foremost = max(float(np.dot(np.where(normal > 0., high, low), normal)) for _, low, high, _ in drawn)
+            subjects.append(subject(owner, title, "front", yaw, corners+normal*(foremost-corners@normal)[:, None], drawn))
     for binder in binders:
         rack = binder["rack"]
         scopes = {"rack", *(machine["identity"] for machine in binder["machines"])}
@@ -1339,6 +1348,10 @@ def _package_photo_desk(data, add, quoted):
                 "shortest_mm", "longest_mm", "gate_width_mm", "gate_height_mm", "nearest_m")))
     for lamp in data.get("studio_lamps", ()):
         add("studio_lamp", json.dumps(lamp["group"]), json.dumps(lamp["profile"]), lamp["full"], lamp["level"])
+    if rack := data.get("photo_rack"):          # its card, then each switch's lamp and the sync output that fires it
+        add("map_photo_rack", quoted(rack["board"]))
+        for lamp in rack["lamps"]:
+            add("photo_rack_lamp", json.dumps(lamp["group"]), lamp["output"])
     for screen in data.get("panel_screens", ()):
         add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
             *screen["half"], *screen["pixels"], quoted(screen.get("shows", "")))
@@ -1789,13 +1802,18 @@ uniform float uLiveShadowTexel;
 uniform float uPanelShadowRadius = 1.0;
 float studioCompareDepth(sampler2DArray atlas, vec2 uv, int layer, float depth, float bias,
                          float texel, vec2 planes) {
+    // The nine comparisons stay on the map's own texels and are weighted by where the point lies among them (a quadratic
+    // B-spline, whose weights sum to one), so an edge is smooth instead of a stair of texels.
+    float size = texel*uPanelShadowRadius;
+    vec2 cell = floor(uv/size), at = uv/size - cell;
+    vec2 weight[3] = vec2[3](.5*(1.0-at)*(1.0-at), .75-(at-.5)*(at-.5), .5*at*at);
     float visible = 0.0;
     for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
-        float sampleDepth = texture(atlas, vec3(uv + vec2(x,y)*texel*uPanelShadowRadius, layer)).r;
+        float sampleDepth = texture(atlas, vec3((cell+vec2(x,y)+.5)*size, layer)).r;
         if (planes.x > 0.0) sampleDepth = planes.x*planes.y/(planes.y-sampleDepth*(planes.y-planes.x));
-        visible += depth-bias <= sampleDepth ? 1.0 : 0.0;
+        visible += weight[x+1].x*weight[y+1].y*(depth-bias <= sampleDepth ? 1.0 : 0.0);
     }
-    return visible/9.0;
+    return visible;
 }
 float studioPointVisibility(sampler2DArray atlas, vec3 N, vec3 L, vec3 light,
                             int layer, vec2 planes, float texel) {
@@ -2763,9 +2781,9 @@ void main() {""")
         for stratum in garden.get("ground_strata", ()):
             # what the lot's ground is made of by depth: depth, material, vein and the vein's share (house_terrain)
             add("ground_stratum", *stratum)
-        for material, soil in enumerate(garden.get("ground_soils", ())):
+        for material, numbers in enumerate(garden.get("ground_soils", ())):
             # the material's numbers for packing (excavation_water.GROUND_SOIL)
-            add("ground_soil", material, *soil)
+            add("ground_soil", material, *numbers)
         if backfill := garden.get("ground_backfill"):
             add("ground_backfill", *backfill)
         if meter := garden.get("water_meter"):

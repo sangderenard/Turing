@@ -1,0 +1,294 @@
+{
+ "A_branch_const_then_int": {
+  "source": "GRID, PARALLEL, ISLAND = 0, 1, 2\ndef root(a, mode):\n    if not (a > 1.):\n        mode = GRID\n    elif a <= .9:\n        mode = ISLAND\n    else:\n        mode = PARALLEL\n    return (int(mode), a*2.)\n",
+  "ports": {
+   "a": "float64",
+   "mode": "float64"
+  }
+ },
+ "B_compare_and_assign": {
+  "source": "GRID, PARALLEL, ISLAND = 0, 1, 2\ndef root(a, mode):\n    cheaper = a < 2.*(1.-.05 if mode == GRID else 1.+.05)\n    if not cheaper:\n        mode = GRID\n    elif a <= .9:\n        mode = ISLAND\n    else:\n        mode = PARALLEL\n    out = a if mode == ISLAND else a*.8 if mode == PARALLEL else 0.\n    return (int(mode), out)\n",
+  "ports": {
+   "a": "float64",
+   "mode": "float64"
+  }
+ },
+ "C_through_helper": {
+  "source": "GRID, PARALLEL, ISLAND = 0, 1, 2\ndef _step(a, mode):\n    cheaper = a < 2.*(1.-.05 if mode == GRID else 1.+.05)\n    if not cheaper:\n        mode = GRID\n    elif a <= .9:\n        mode = ISLAND\n    else:\n        mode = PARALLEL\n    out = a if mode == ISLAND else a*.8 if mode == PARALLEL else 0.\n    return (int(mode), out)\ndef root(a, mode):\n    return _step(a, mode)\n",
+  "ports": {
+   "a": "float64",
+   "mode": "float64"
+  }
+ },
+ "D_uint8_and_not": {
+  "source": "def root(flag, seen, x):\n    if flag and not seen:\n        x += 1.\n    seen = int(bool(flag))\n    return (x, seen)\n",
+  "ports": {
+   "flag": "uint8",
+   "seen": "uint8",
+   "x": "float64"
+  }
+ },
+ "E_int64_and_not": {
+  "source": "def root(flag, seen, x):\n    if flag and not seen:\n        x += 1.\n    seen = int(bool(flag))\n    return (x, seen)\n",
+  "ports": {
+   "flag": "int64",
+   "seen": "int64",
+   "x": "float64"
+  }
+ },
+ "F_range_unpack": {
+  "source": "IDLE, UP, DOWN = range(3)\ndef root(command, x):\n    if command == UP:\n        x += 1.\n    return (x, int(command))\n",
+  "ports": {
+   "command": "float64",
+   "x": "float64"
+  }
+ },
+ "G_literal_unpack": {
+  "source": "IDLE, UP, DOWN = 0, 1, 2\ndef root(command, x):\n    if command == UP:\n        x += 1.\n    return (x, int(command))\n",
+  "ports": {
+   "command": "float64",
+   "x": "float64"
+  }
+ },
+ "H_direct_object_fields": {
+  "source": "from dataclasses import dataclass, field\n@dataclass\nclass Pack:\n    oil_l: float = 0.\n    temp_k: float = 293.15\n    heat_w: float = 0.\n    def step(self, dt, flow):\n        self.temp_k += dt * flow\n        return {\"delivered\": flow * .5, \"t\": self.temp_k}\n@dataclass\nclass Machine:\n    identity: str\n    parts: list = field(default_factory=list)\n    hpu: Pack | None = None\ndef cabinet() -> Machine:\n    m = Machine(identity=\"x\", hpu=Pack(oil_l=360.))\n    pass\n    return m\ndef root(x, dt):\n    pack = Pack(oil_l=360.)\n    pack.temp_k = max(293.15, x)\n    pack.heat_w = dt * 3.\n    return (pack.oil_l * 2., pack.temp_k + pack.heat_w)\n",
+  "ports": {
+   "x": "float64",
+   "dt": "float64"
+  }
+ },
+ "I_factory_optional_field": {
+  "source": "from dataclasses import dataclass, field\n@dataclass\nclass Pack:\n    oil_l: float = 0.\n    temp_k: float = 293.15\n    heat_w: float = 0.\n    def step(self, dt, flow):\n        self.temp_k += dt * flow\n        return {\"delivered\": flow * .5, \"t\": self.temp_k}\n@dataclass\nclass Machine:\n    identity: str\n    parts: list = field(default_factory=list)\n    hpu: Pack | None = None\ndef cabinet() -> Machine:\n    m = Machine(identity=\"x\", hpu=Pack(oil_l=360.))\n    pass\n    return m\ndef root(x, dt):\n    pack = cabinet().hpu\n    pack.temp_k = max(293.15, x)\n    pack.heat_w = dt * 3.\n    return (pack.oil_l * 2., pack.temp_k + pack.heat_w)\n",
+  "ports": {
+   "x": "float64",
+   "dt": "float64"
+  }
+ },
+ "J_factory_plain_field": {
+  "source": "from dataclasses import dataclass, field\n@dataclass\nclass Pack:\n    oil_l: float = 0.\n    temp_k: float = 293.15\n    heat_w: float = 0.\n    def step(self, dt, flow):\n        self.temp_k += dt * flow\n        return {\"delivered\": flow * .5, \"t\": self.temp_k}\n@dataclass\nclass Machine:\n    identity: str\n    parts: list = field(default_factory=list)\n    hpu: Pack = None\ndef cabinet() -> Machine:\n    m = Machine(identity=\"x\", hpu=Pack(oil_l=360.))\n    pass\n    return m\ndef root(x, dt):\n    pack = cabinet().hpu\n    pack.temp_k = max(293.15, x)\n    pack.heat_w = dt * 3.\n    return (pack.oil_l * 2., pack.temp_k + pack.heat_w)\n",
+  "ports": {
+   "x": "float64",
+   "dt": "float64"
+  }
+ },
+ "K_factory_mutated_list": {
+  "source": "from dataclasses import dataclass, field\n@dataclass\nclass Pack:\n    oil_l: float = 0.\n    temp_k: float = 293.15\n    heat_w: float = 0.\n    def step(self, dt, flow):\n        self.temp_k += dt * flow\n        return {\"delivered\": flow * .5, \"t\": self.temp_k}\n@dataclass\nclass Machine:\n    identity: str\n    parts: list = field(default_factory=list)\n    hpu: Pack | None = None\ndef cabinet() -> Machine:\n    m = Machine(identity=\"x\", hpu=Pack(oil_l=360.))\n    m.parts = [1, 2]\n    return m\ndef root(x, dt):\n    pack = cabinet().hpu\n    pack.temp_k = max(293.15, x)\n    pack.heat_w = dt * 3.\n    return (pack.oil_l * 2., pack.temp_k + pack.heat_w)\n",
+  "ports": {
+   "x": "float64",
+   "dt": "float64"
+  }
+ },
+ "L_method_dict_result": {
+  "source": "from dataclasses import dataclass, field\n@dataclass\nclass Pack:\n    oil_l: float = 0.\n    temp_k: float = 293.15\n    heat_w: float = 0.\n    def step(self, dt, flow):\n        self.temp_k += dt * flow\n        return {\"delivered\": flow * .5, \"t\": self.temp_k}\n@dataclass\nclass Machine:\n    identity: str\n    parts: list = field(default_factory=list)\n    hpu: Pack | None = None\ndef cabinet() -> Machine:\n    m = Machine(identity=\"x\", hpu=Pack(oil_l=360.))\n    pass\n    return m\ndef root(x, dt):\n    pack = Pack(oil_l=360.)\n    pack.temp_k = max(293.15, x)\n    s = pack.step(dt, 2.)\n    return (pack.oil_l * s[\"delivered\"], pack.temp_k)\n",
+  "ports": {
+   "x": "float64",
+   "dt": "float64"
+  }
+ },
+ "M_factory_method_dict": {
+  "source": "from dataclasses import dataclass, field\n@dataclass\nclass Pack:\n    oil_l: float = 0.\n    temp_k: float = 293.15\n    heat_w: float = 0.\n    def step(self, dt, flow):\n        self.temp_k += dt * flow\n        return {\"delivered\": flow * .5, \"t\": self.temp_k}\n@dataclass\nclass Machine:\n    identity: str\n    parts: list = field(default_factory=list)\n    hpu: Pack | None = None\ndef cabinet() -> Machine:\n    m = Machine(identity=\"x\", hpu=Pack(oil_l=360.))\n    m.parts = [1, 2]\n    return m\ndef root(x, dt):\n    pack = cabinet().hpu\n    pack.temp_k = max(293.15, x)\n    s = pack.step(dt, 2.)\n    return (pack.oil_l * s[\"delivered\"], pack.temp_k)\n",
+  "ports": {
+   "x": "float64",
+   "dt": "float64"
+  }
+ },
+ "bytes_length": {
+  "source": "def root(request):\n    return len(request)\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_copy": {
+  "source": "def root(request):\n    return bytes(request)\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_first": {
+  "source": "def root(request):\n    return request[0]\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_sum": {
+  "source": "def root(request):\n    total = 0\n    for x in request:\n        total += x\n    return total\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_word": {
+  "source": "def root(request):\n    return request[0] | (request[1] << 8)\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_copyfirst": {
+  "source": "def root(request):\n    data = bytes(request)\n    return data[0]\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_comp": {
+  "source": "def root(request):\n    packet = [request[i] | (request[i + 1] << 8) for i in range(0, len(request), 8)]\n    return packet[0]\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_compcopy": {
+  "source": "def root(request):\n    data = bytes(request)\n    packet = [data[i] | (data[i + 1] << 8) for i in range(0, len(data), 8)]\n    return packet[0]\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_build": {
+  "source": "def root(request):\n    out = bytearray()\n    for x in request:\n        out.append(x)\n    return bytes(out)\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "bytes_buildword": {
+  "source": "def root(a):\n    out = bytearray()\n    for i in range(8):\n        out.append((a >> (8 * i)) & 255)\n    return bytes(out)\n",
+  "ports": {
+   "a": "int64"
+  }
+ },
+ "bytes_join": {
+  "source": "def root(a, b):\n    return b''.join(bytes([v & 255, (v >> 8) & 255]) for v in (a, b))\n",
+  "ports": {
+   "a": "int64",
+   "b": "int64"
+  }
+ },
+ "bytes_byteslist": {
+  "source": "def root(a):\n    return bytes([a & 255, (a >> 8) & 255])\n",
+  "ports": {
+   "a": "int64"
+  }
+ },
+ "len_ndarray": {
+  "source": "def root(request):\n    return len(request)\n",
+  "ports": {
+   "request": "ndarray"
+  }
+ },
+ "len_list": {
+  "source": "def root(request):\n    return len(request)\n",
+  "ports": {
+   "request": "list"
+  }
+ },
+ "struct_iter_unpack_i64": {
+  "source": "def root(request):\n    import struct\n    packet = [v for (v,) in struct.iter_unpack(\"<q\", bytes(request))]\n    return packet[0]\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "struct_iter_unpack_f64": {
+  "source": "def root(request):\n    import struct\n    packet = [v for (v,) in struct.iter_unpack(\"<d\", bytes(request))]\n    return packet[0]\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "struct_pack_join_i64": {
+  "source": "def root(a, b):\n    import struct\n    return b\"\".join(struct.pack(\"<q\", int(v)) for v in (a, b))\n",
+  "ports": {
+   "a": "int64",
+   "b": "int64"
+  }
+ },
+ "struct_pack_join_f64": {
+  "source": "def root(a, b):\n    import struct\n    return b\"\".join(struct.pack(\"<d\", v) for v in (a, b))\n",
+  "ports": {
+   "a": "float64",
+   "b": "float64"
+  }
+ },
+ "pcb_roundtrip_i64": {
+  "source": "PACK = {\"f64\": \"<d\", \"i32\": \"<i\", \"i64\": \"<q\", \"bool\": \"<B\"}\n\ndef pack(values, element):\n    import struct\n    return b\"\".join(struct.pack(PACK[element], v if element == \"f64\" else int(v)) for v in values)\n\ndef unpack(data, element):\n    import struct\n    return [v for (v,) in struct.iter_unpack(PACK[element], bytes(data))]\n\ndef root(request):\n    packet = unpack(request, \"i64\")\n    order, paper = packet\n    return pack((order, paper + 1), \"i64\")\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "frombuffer_f64": {
+  "source": "import numpy as np\n\ndef root(request, lanes):\n    rows = np.frombuffer(request, np.float64, 5 * lanes).reshape(5, lanes)\n    return float(rows[2].max())\n",
+  "ports": {
+   "request": "bytes",
+   "lanes": "int64"
+  }
+ },
+ "frombuffer_tobytes": {
+  "source": "import numpy as np\n\ndef root(request, lanes):\n    rows = np.frombuffer(request, np.float64, 5 * lanes).reshape(5, lanes)\n    out = bytearray(request)\n    out[:rows.nbytes] = np.ascontiguousarray(2.0 * rows, np.float64).tobytes()\n    return bytes(out)\n",
+  "ports": {
+   "request": "bytes",
+   "lanes": "int64"
+  }
+ },
+ "bytearray_store_then_bytes": {
+  "source": "def root(field, a):\n    out = bytearray(field)\n    out[0] = a & 255\n    return bytes(out)\n",
+  "ports": {
+   "field": "bytes",
+   "a": "int64"
+  }
+ },
+ "bytes_of_bytes_two_results": {
+  "source": "def root(state, rk_x):\n    return (bytes(state), bytes(rk_x), 1)\n",
+  "ports": {
+   "state": "bytes",
+   "rk_x": "bytes"
+  }
+ },
+ "slice_comprehension": {
+  "source": "def root(body, a, s):\n    deltas = [body[k * s:(k + 1) * s] for k in range(a)]\n    return float(deltas[a - 1][0])\n",
+  "ports": {
+   "body": "ndarray",
+   "a": "int64",
+   "s": "int64"
+  }
+ },
+ "isinstance_bytes_or_list": {
+  "source": "def _lanes(x):\n    return list(x) if isinstance(x, (bytes, bytearray)) else list(x)\n\ndef root(request):\n    return _lanes(request)[0]\n",
+  "ports": {
+   "request": "bytes"
+  }
+ },
+ "returned_list_copy": {
+  "source": "def home(base, period_s):\n    base = list(base)\n    base[0] += period_s\n    return base, 1\n\ndef root(base, period_s):\n    pos, flag = home(base, period_s)\n    return pos[0] + flag\n",
+  "ports": {
+   "base": "list",
+   "period_s": "float64"
+  }
+ },
+ "module_global_object": {
+  "source": "class Controller:\n    def __init__(self):\n        self.total = 0.0\n    def update(self, x):\n        self.total += x\n        return self.total\n\n_controller = Controller()\n\ndef root(x, reset):\n    global _controller\n    if reset:\n        _controller = Controller()\n    return _controller.update(x)\n",
+  "ports": {
+   "x": "float64",
+   "reset": "int64"
+  }
+ },
+ "divergent_list_returns": {
+  "source": "def run_tape(base, stopped):\n    base = list(base)\n    if stopped:\n        return base, 0\n    pos = list(base)\n    pos[0] = base[0] + 1.0\n    return pos, 1\n\ndef root(base, stopped):\n    pos, moved = run_tape(base, stopped)\n    return pos[0] + moved\n",
+  "ports": {
+   "base": "list",
+   "stopped": "int64"
+  }
+ },
+ "starred_call_of_sequence": {
+  "ports": {
+   "packet": "ndarray"
+  },
+  "source": "def sheet(order, paper):\n    if order <= 0 or paper <= 0:\n        return 0.0, paper\n    return order, paper - 1\n\ndef root(packet):\n    if len(packet) == 2:\n        a, b = sheet(*packet)\n        return a + b\n    return packet[0]\n"
+ },
+ "record_list_field_after_call": {
+  "ports": {
+   "a": "float64"
+  },
+  "source": "from dataclasses import dataclass, field\n\n@dataclass\nclass Job:\n    name: str\n    files: list = field(default_factory=list)\n\ndef take(job, a):\n    job.files.append(a)\n    return a\n\ndef total(files):\n    s = 0.0\n    for f in files:\n        s += f\n    return s\n\ndef root(a):\n    job = Job('x')\n    b = take(job, a)\n    return b + total(job.files)\n"
+ },
+ "return_inside_while_true": {
+  "ports": {
+   "n": "int64",
+   "limit": "int64"
+  },
+  "source": "def root(n, limit):\n    ticks = 0\n    while True:\n        left = n - ticks\n        if left <= 0:\n            return ticks\n        if ticks >= limit:\n            raise RuntimeError('did not drain')\n        ticks += 1\n"
+ }
+}
