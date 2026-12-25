@@ -1295,6 +1295,8 @@ def _package_photo_desk(data, add, quoted):
         if lens := desk.get("lens"):
             add("photo_lens", *(lens[key] for key in (
                 "shortest_mm", "longest_mm", "gate_width_mm", "gate_height_mm", "nearest_m")))
+    for lamp in data.get("studio_lamps", ()):
+        add("studio_lamp", json.dumps(lamp["group"]), json.dumps(lamp["profile"]), lamp["full"], lamp["level"])
     for screen in data.get("panel_screens", ()):
         add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
             *screen["half"], *screen["pixels"])
