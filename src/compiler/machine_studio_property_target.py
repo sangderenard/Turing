@@ -2781,6 +2781,11 @@ void main() {""")
         for stratum in garden.get("ground_strata", ()):
             # what the lot's ground is made of by depth: depth, material, vein and the vein's share (house_terrain)
             add("ground_stratum", *stratum)
+        for material, soil in enumerate(garden.get("ground_soils", ())):
+            # the material's numbers for packing (excavation_water.GROUND_SOIL)
+            add("ground_soil", material, *soil)
+        if backfill := garden.get("ground_backfill"):
+            add("ground_backfill", *backfill)
         if meter := garden.get("water_meter"):
             add("irrigation_controls", *garden["programmer"], *meter["position"], *soil["position"],
                 meter["regulated_kpa"], meter["min_kpa"], meter["rated_l_s"], meter["flow_coefficient"],
@@ -3033,6 +3038,17 @@ void main() {""")
             shutil.copyfile(manifest.parent/"native"/library,out/library)
             add("pond_terrain_law",kind,quoted(library),quoted(law["entry"]),
                 *(law["inputs"].index(name) for name in inputs),*(law["outputs"].index(name) for name in outputs))
+        if press := region["laws"].get("press"):
+            # packs `lanes` cells of soil a call (excavation_water.soil_press); the values in the ground machine's order
+            library = Path(press["library"]).name
+            shutil.copyfile(manifest.parent/"native"/library,out/library)
+            add("ground_press_law",quoted(library),quoted(press["entry"]),press["lanes"],
+                *(press["inputs"].index(name) for name in (
+                    "solid","packing","room","settle","resting_pa","past_pa","void_ratio","compression_index",
+                    "densest_void_ratio","loose_packing","water_l","cell_l","friction_rad","cohesion_pa","distance_m","rise_m","cell_m",
+                    "contact_pa","contact_radius_m","depth_m")),
+                *(press["outputs"].index(name) for name in (
+                    "solid_next","packing_next","pushed_on","water_next_l","water_on_l","height","reach")))
         tile = data["wall_press"]["excavation_tile"]
         for i in range(math.prod(dimensions)):
             for layer, material in (("soil",tile[2]),("water","marble_clear_glass")):
