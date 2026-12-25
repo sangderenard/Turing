@@ -203,9 +203,9 @@ async function streamedAsset(request,path,signal,report) {
 // Nearly all of the house stands still, so its depth is drawn once and kept.
 // A geometry packet copies that and draws only what has ever moved over it.
 const SUN_SHADOW_SIZE=2048;
-function liveSceneLights(source,limit) {
+export function liveSceneLights(source,limit) {
   let sun=null,low=null,high=null;
-  const lamps=[],grouped=[],numbers=(line,first,count)=>line.trim().split(/\s+/).slice(first,first+count).map(Number);
+  const lamps=[],grouped=[],stands=new Map(),numbers=(line,first,count)=>line.trim().split(/\s+/).slice(first,first+count).map(Number);
   for(const line of source.split(/\r?\n/)) {
     const key=line.slice(0,line.indexOf(' '));
     if(key==='sun') {
@@ -214,14 +214,29 @@ function liveSceneLights(source,limit) {
       sun={direction,lamp:{pos:[0,0,0],toward:direction.map(v=>-v),color:f.slice(3,6),area:1,strength:1,mat:-1,shape:'bare'}};
     } else if(key==='emissive_light'||key==='grouped_emissive_light') {
       const f=numbers(line,1,7);if(f.length!==7||!f.every(Number.isFinite))throw Error('Invalid authored emissive light');
-      (key==='emissive_light'?lamps:grouped).push({pos:f.slice(0,3),color:f.slice(3,6),area:1,strength:f[6],mat:-1,shape:'bare'});
+      (key==='emissive_light'?lamps:grouped).push({pos:f.slice(0,3),color:f.slice(3,6),area:1,strength:f[6],mat:-1,shape:'bare',group:line.match(/"([^"]*)"\s*$/)?.[1]??''});
+    } else if(key==='light_pose') {
+      const [,group,pose]=line.match(/^light_pose "([^"]*)" (\d+)\s*$/)??[];if(group===undefined)throw Error('Invalid authored light pose');
+      stands.set(group,Number(pose));
     } else if(key==='minimum')low=numbers(line,1,3);
     else if(key==='maximum')high=numbers(line,1,3);
   }
   if(!sun||!low||!high)throw Error('The Studio property has no sun or walking bounds');
   const chosen=lamps.length+1>limit&&grouped.length?grouped:lamps;
+  for(const lamp of chosen){lamp.pose=stands.get(lamp.group)??0;lamp.built=lamp.pos;}
   if(chosen.length+1>limit)throw Error(`The house declares ${chosen.length+1} lights, more than the Studio shader's ${limit}`);
   return {sun,lights:[sun.lamp,...chosen],low,high};
+}
+// Carries each lamp on a stand with it: its place is its stand's pose of where it was built. True when one moved.
+export function moveLiveLamps(lights,poses) {
+  let moved=false;
+  for(const lamp of lights) {
+    if(!lamp.pose||(lamp.pose+1)*16>poses.length)continue;
+    const at=lamp.pose*16,pos=[0,1,2].map(i=>poses[at+i]*lamp.built[0]+poses[at+4+i]*lamp.built[1]+poses[at+8+i]*lamp.built[2]+poses[at+12+i]);
+    if(pos.every((v,i)=>v===lamp.pos[i]))continue;
+    lamp.pos=pos;moved=true;
+  }
+  return moved;
 }
 // `compare`: the card compares and filters (the live shaders' sampler); without it the shader reads the depths.
 function createSunShadow(gl,studio,vertexSource,sunMatrix,{matrixName='uMVP',unit=9,poseUnit=11,compare=false,texels=SUN_SHADOW_SIZE,layers=1,beside=null}={}) {
@@ -279,7 +294,7 @@ function createLiveLighting(gl,pass,vertexSource,source,{setStudioPhongLights,ST
   gl.uniform1i(uniform('uLinearOutput'),0);gl.uniform1f(uniform('uExposure'),1);
   gl.uniformMatrix3fv(uniform('uCatCcmMatrix'),false,new Float32Array([1,0,0,0,1,0,0,0,1]));
   const emission=uniform('uEnableEmissionDirect');
-  return {label:'Studio Phong',lights:scene.lights.length,invalidate:sun.invalidate,shadow:sun.shadow,
+  return {label:'Studio Phong',lights:scene.lights.length,moveLamps(poses){moveLiveLamps(scene.lights,poses);},invalidate:sun.invalidate,shadow:sun.shadow,
     frame(modelView){setStudioPhongLights(gl,program,scene.lights,modelView);},
     emission(on){gl.uniform1i(emission,on?1:0);},
     dispose:sun.dispose};
@@ -368,7 +383,7 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
       const [{createLiveShaderPass,liveShaderFiles},{studioSunShadowMatrix}]=await Promise.all([import('./studio_live_shaders.js'),import('./marble_studio_shadow.js')]);
       const [pbr,...texts]=await Promise.all([table('pbr'),...liveShaderFiles(name).map(shaderText)]);
       return ()=>createLiveShaderPass(gl,{name,texts,studio:studioKit,scene:liveSceneLights(source,Infinity),source,pbr:new Float32Array(pbr),
-        createSunShadow,sunMatrix:studioSunShadowMatrix,eyeCamera,
+        createSunShadow,sunMatrix:studioSunShadowMatrix,eyeCamera,moveLamps:moveLiveLamps,
         picture:file=>request(asset(file),opts).then(r=>r.ok===false?null:r.blob()).then(blob=>blob&&createImageBitmap(blob)).catch(()=>null),redraw:()=>schedule()});
     }
     {
@@ -391,7 +406,7 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
         const data=new Float32Array(rows[unit]);if(!data.length||data.length%materialStride[unit])throw Error('Invalid native material table');
         materials.push(studioKit.floatTexture({data,floats_per_record:materialStride[unit]},unit));
       }
-      return {label:lighting?.label??'Albedo (restart the gateway for Studio Phong)',lights:lighting?.lights??0,
+      return {label:lighting?.label??'Albedo (restart the gateway for Studio Phong)',lights:lighting?.lights??0,moveLamps(poses){lighting?.moveLamps(poses);},
         invalidate:still=>lighting?.invalidate(still),prepare(drawing){lighting?.shadow(drawing.casters.drawStill,drawing.casters.drawMoving);return false;},
         draw(poses,camera,solids,clear){drawAlbedoPass(gl,canvas,pass.program,poses,camera,()=>{lighting?.frame(camera.modelView);lighting?.emission(true);solids();},
           ()=>{lighting?.emission(false);clear();});},
@@ -408,7 +423,7 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
     if(look)look.units=units.save();
     if(looks.has(name)){look=looks.get(name);units.restore(look.units);}
     else {look=make();looks.set(name,look);if(sky)look.setSky?.(sky);if(panel)look.setPanel?.(panel);}
-    lookName=name;schedule();
+    lookName=name;if(poseData)look.moveLamps?.(poseData);schedule();
   };
   const changeLook=()=>{if(look)void switchLook().catch(error=>{if(!closed){close();report(error.message);onError(error);}});};
   try {
@@ -463,7 +478,7 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
       if(changed){known[id]=1;poseData.set(matrix,at);poseScale[id]=sphereRadiusScale(matrix);gpu.write(id,matrix);casterMoved=true;casters?.pose(id);}
     }};
     sequence=applyNativeGeometry(first.packet,resources,poseRows);
-    casters=createCasterSplit(resources,first.count);
+    casters=createCasterSplit(resources,first.count);look.moveLamps?.(poseData);
   } catch(error){close();throw error;}
 
   const render=()=>{
@@ -534,7 +549,7 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
         if(next.sequence<=sequence&&next.key)throw Error('Native geometry source restarted; reconnect the live renderer');
         if(!next.key&&next.base!==sequence){after=0n;await delay(75);continue;}
         casterMoved=false;
-        sequence=applyNativeGeometry(next.packet,resources,poseRows);after=sequence;if(casterMoved)for(const made of looks.values())made.invalidate(false);schedule();
+        sequence=applyNativeGeometry(next.packet,resources,poseRows);after=sequence;if(casterMoved)for(const made of looks.values()){made.invalidate(false);made.moveLamps?.(poseData);}schedule();
       }
     } catch(error){if(!closed){close();report(error.message);onError(error);}}
   };

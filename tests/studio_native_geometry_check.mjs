@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createStudioPhongGl,applyNativeGeometry,nativeStudioPlacements,packNativeStudioInstances} from '../examples/meowdoku/web/studio_phong_gl.js';
 
-import {createStudioPhongLiveRenderer,createCasterSplit} from '../examples/meowdoku/web/studio_phong_preview_worker.js';
+import {createStudioPhongLiveRenderer,createCasterSplit,liveSceneLights,moveLiveLamps} from '../examples/meowdoku/web/studio_phong_preview_worker.js';
 
 const uploads=[],draws=[];
 let boundBuffer;
@@ -118,4 +118,15 @@ console.log('Direct Studio browser: native assets, SGD1, local canvas draw passe
   // A mover that moves again changes no list: the standing depth is kept.
   split.pose(1);clock=900;assert.equal(split.waiting,false);assert.equal(split.settle(),false);
   console.log('Sun shadow casters: standing depth kept, movers drawn over it');
+}
+
+{
+  const scene=liveSceneLights('sun 0 -1 0 1 1 1\nemissive_light 1 2 3 1 1 1 5 "key" "photo_studio/key"\nemissive_light 4 5 6 1 1 1 5 "lamp" "hall"\nlight_pose "photo_studio/key" 1\nminimum 0 0 0\nmaximum 9 9 9\n',100);
+  const [,key,hall]=scene.lights,poses=new Float32Array(32);
+  poses.set([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);poses.set([0,0,-1,0,0,1,0,0,1,0,0,0,10,0,0,1],16);
+  assert.equal(moveLiveLamps(scene.lights,poses),true);assert.deepEqual(key.pos,[13,2,-1]);assert.deepEqual(hall.pos,[4,5,6]);
+  // The same pose again moves nothing: it is always taken from where the lamp was built.
+  assert.equal(moveLiveLamps(scene.lights,poses),false);assert.deepEqual(key.pos,[13,2,-1]);
+  poses.set([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],16);assert.equal(moveLiveLamps(scene.lights,poses),true);assert.deepEqual(key.pos,[1,2,3]);
+  console.log('Lamps on stands follow their stands');
 }

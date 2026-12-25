@@ -180,7 +180,7 @@ export function liveLampRows(lamps,shadowed=0) {
     [...pos,Math.max(strength,0)*.0795774715,...color.map(value=>value*strength),i<shadowed?6*i:-1]));
 }
 
-export function createLiveShaderPass(gl,{name,texts,studio,scene,source,pbr,createSunShadow,sunMatrix:sunMatrixOf,eyeCamera,picture,redraw}) {
+export function createLiveShaderPass(gl,{name,texts,studio,scene,source,pbr,createSunShadow,sunMatrix:sunMatrixOf,eyeCamera,moveLamps:carry,picture,redraw}) {
   const [vertex,fragment,fullscreen,lampText,screenVertex,screenLinear,screenLayers,inkText]=texts,cartoon=name==='cartoon';
   const textures=[],framebuffers=[],programs=[];
   const program=(v,f)=>{const made=studio.program(v,f);programs.push(made);return made;};
@@ -214,7 +214,7 @@ export function createLiveShaderPass(gl,{name,texts,studio,scene,source,pbr,crea
   table(UNIT.surfaces,liveSurfaces(pbr));
 
   // The lamp box: every lamp of the house summed into 128 x 40 x 128 cells, and the open sky over each. It is filled
-  // again only when the standing house changes or the lamps' shadow pictures are whole; the page's lamps do not change.
+  // again only when the standing house changes or the lamps' shadow pictures are whole, or a lamp's stand is moved.
   const {order:lamps,shadowed}=liveLampOrder(scene.lights.slice(1),gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS)),boxes=[];
   for(const unit of [UNIT.light,UNIT.aim]) {
     boxes.push(texture(unit,gl.TEXTURE_3D,gl.LINEAR));gl.texParameteri(gl.TEXTURE_3D,gl.TEXTURE_WRAP_R,gl.CLAMP_TO_EDGE);
@@ -415,6 +415,8 @@ export function createLiveShaderPass(gl,{name,texts,studio,scene,source,pbr,crea
     }
   };
   return {label:cartoon?'Cartoon shader':'Base shader',lights:scene.lights.length,
+    // A lamp whose stand is moved lights and casts from its new place: the box is filled and its pictures made again.
+    moveLamps(poses){if(carry?.(lamps,poses)){boxStale=true;shadowWhole=false;if(wantShadows&&shadowed)shadowFace=0;}},
     invalidate(still){sun.invalidate(still);wallShadow?.invalidate(still);if(still){open.invalidate(true);boxStale=true;shadowWhole=false;if(wantShadows&&shadowed)shadowFace=0;}},
     setSky(next){sky=next;skyDue=switched=true;},
     setPanel(next) {
