@@ -255,18 +255,38 @@ console.log(JSON.stringify({full:register(faces,pbr), grouped:register(faces,pbr
                 json.dumps(light["profile"]), json.dumps(light["triangleGroup"]))
 
 
-def _package_camera_optics(optics, out):
+def _package_camera_optics(optics, out, spectral_root=None):
     from examples.meowdoku.marble_camera_back import BACK_PRESETS, BACK_SCHEMA, apply_camera_back
-    from examples.meowdoku.marble_lens_contract import SELECTION_SCHEMA, SENSOR_HEIGHT_M, apply_lens_selection
+    from examples.meowdoku.marble_lens_contract import (
+        PUPIL_RADIUS_MAX_M, SELECTION_SCHEMA, SENSOR_HEIGHT_M, SPECTRAL_ROOT, apply_lens_selection, lens_catalog)
 
     columns = ("focal_mm","focus_m","f_numbers","backs")
+    # A named lens is a product of the lens collection. As on the lens itself, its iris stops at its widest opening
+    # and its focus ring at its nearest distance, whatever the dial asks for beyond them.
+    names = optics.get("lenses") or [None]*len(optics["focal_mm"])
+    root = spectral_root or SPECTRAL_ROOT
+    products = {row["key"]:row for row in lens_catalog(root)["profiles"]} if any(names) else {}
+    lenses = {}
+    for focal, name in zip(optics["focal_mm"],names,strict=True):
+        product = products[name]["controls"] if name else {}
+        opening = product.get("aperture",{})
+        if name and abs(product["focal_length"]["default"]*1000-focal) > 1e-9:
+            raise ValueError(f"the {name} lens is not a {focal} mm lens")
+        lenses[focal] = (name,product.get("focus_distance",{}).get("minimum") or 0.,
+                         [stop for stop in sorted(optics["f_numbers"])
+                          if (opening.get("minimum") or 0) <= stop <= (opening.get("maximum") or math.inf)
+                          and focal/2000/stop <= PUPIL_RADIUS_MAX_M])
     with (out / "camera-optics.txt").open("w", encoding="utf-8") as target:
         target.write("studio-camera-optics-v1\n")
         target.write(" ".join(str(len(optics[column])) for column in columns) + "\n")
         for focal, focus, iris, back_key in itertools.product(*(optics[column] for column in columns)):
-            lens = {"schema":SELECTION_SCHEMA,"key":None,"source_sha256":None,
+            name, nearest, stops = lenses[focal]
+            iris = next((stop for stop in stops if stop >= iris),stops[-1])
+            focus = max(focus,nearest)
+            lens = {"schema":SELECTION_SCHEMA,"key":name,
+                    "source_sha256":products[name]["source_sha256"] if name else None,
                     "focal_length_m":focal/1000,"f_number":iris,"sensor_height_m":SENSOR_HEIGHT_M}
-            camera = apply_lens_selection({"focus_distance_m":focus},lens)
+            camera = apply_lens_selection({"focus_distance_m":focus},lens,root)
             width, height = BACK_PRESETS[back_key]
             back = {"schema":BACK_SCHEMA,"key":back_key,"width_m":width,"height_m":height,"fit":"center_crop"}
             camera = apply_camera_back(camera,back,aspect=width/height)

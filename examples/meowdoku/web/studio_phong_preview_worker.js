@@ -330,6 +330,22 @@ function textureUnits(gl) {
     restore(units){units.forEach((held,unit)=>{gl.activeTexture(gl.TEXTURE0+unit);kinds.forEach(([target],i)=>gl.bindTexture(target,held[i]));});}};
 }
 
+// The Player Camera's lens table as the package carries it (camera-optics.txt): one row for each stop of the lens, focus,
+// iris and back dials, in that order. `at` reads the row the dials stand on, `field` the view's height in degrees.
+export function studioLensTable(text) {
+  const [header,shape,...lines]=text.trim().split(/\r?\n/),counts=shape?.trim().split(/\s+/).map(Number)??[];
+  if(header!=='studio-camera-optics-v1'||counts.length!==4||!counts.every(n=>Number.isSafeInteger(n)&&n>0)||
+     lines.length!==counts.reduce((all,n)=>all*n,1))throw Error('Invalid Studio camera optics package');
+  const names=['focal_mm','focus_m','f_number','gate_width','gate_height','image_distance','pupil_radius'];
+  const rows=lines.map(line=>{
+    const values=line.trim().split(/\s+/).map(Number);
+    if(values.length!==8||!values.every(v=>v>0&&Number.isFinite(v)))throw Error('Invalid Studio lens and back profile');
+    return Object.fromEntries(names.map((name,i)=>[name,values[i]]));
+  });
+  return {counts,at:dials=>rows[dials.reduce((row,dial,axis)=>row*counts[axis]+dial,0)]};
+}
+const lensField=(lens,aspect)=>2*Math.atan(Math.min(lens.gate_height,lens.gate_width/aspect)/(2*lens.image_distance))*180/Math.PI;
+
 // The SHADER switch's positions as the house sends them (phong_board.h PhongShader; AUTO never comes, only its choice).
 const HOUSE_SHADERS=['studio','base','cartoon'];
 
@@ -344,12 +360,13 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
   if(!gl)throw Error('This browser has no WebGL2 context');
   const studioKit=createStudioPhongGl(gl),units=textureUnits(gl),looks=new Map();
   let look=null,lookName='',choice=shader,panel=null,sky=null,poseRows=null,poseData=null,poseScale=null,vertexCount=0n,sequence=0n,closed=false,view=null,scheduled=0,frames=0;
-  let casters=null,casterMoved=false,settling=0;
+  let casters=null,casterMoved=false,settling=0,finder=null,lensPass=null;
   const resources=[],avatars=new Map();
   const close=()=>{
     if(closed)return;closed=true;abort.abort();if(scheduled)cancelAnimationFrame(scheduled);clearTimeout(settling);
     for(const range of resources)studioKit.dispose(range);
     for(const made of looks.values())made.close();looks.clear();
+    lensPass?.dispose();
     poseRows?.dispose();resources.length=0;signal?.removeEventListener('abort',close);
   };
   signal?.addEventListener('abort',close,{once:true});
@@ -471,7 +488,8 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
     try {
       const {width:cssWidth,height:cssHeight}=canvas.getBoundingClientRect(),scale=window.devicePixelRatio||1,limit=gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
       const width=Math.min(limit,Math.max(1,Math.round(cssWidth*scale)||canvas.width||640)),height=Math.min(limit,Math.max(1,Math.round(cssHeight*scale)||canvas.height||360));
-      const camera=liveCamera(view,width,height),own=avatars.get(view.actor_slot),glass=[];
+      const lens=lensPass&&finder;
+      const camera=liveCamera(lens?{...view,fov:lensField(lens,width/height)}:view,width,height),own=avatars.get(view.actor_slot),glass=[];
       const visible=item=>{
         if(item.pose===own)return null;
         const at=item.pose*16;
@@ -511,7 +529,16 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
           }
         }
       },clear=()=>{glass.sort((a,b)=>b.depth-a.depth);for(const item of glass){item.range.draw(item.index,1);drawn++;}};
+      if(lens) {
+        // Marble Studio's own lens pass. The finder's meter gives back the light the iris takes, as in the house.
+        lensPass.begin(width,height,{singleSample:!!look.ownSamples});camera.output=gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
+      }
       look.draw(poseRows,camera,solids,clear);
+      if(lens) {
+        lensPass.finish({focus_distance_m:lens.focus_m,aperture_radius_m:lens.pupil_radius,fov_degrees:lensField(lens,width/height)},
+          {unitM:1,near:camera.near,far:camera.far});
+        look.finish?.();
+      }
       if(gl.getError()!==gl.NO_ERROR)throw Error('Local Studio draw failed on this GPU');
       frames++;report(`Live frames ${frames} · ${look.label}${choice||!panel?'':' (the house’s choice)'}${look.lights?` · ${look.lights} lights · sun shadow`:''} · ${drawn.toLocaleString()} visible instances`);onFrame({frames,look:look.label,more});
       if(more)schedule();
@@ -556,6 +583,15 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
   };
   void geometry();void heavens().catch(error=>console.error('The sky from the house could not be read',error));report('Native geometry resident; waiting for the accepted player camera');
   return {setView,close,
+    // The camera's finder: a row of the lens table to look through, or null for the view one walks with.
+    async setFinder(lens) {
+      finder=lens;
+      if(lens&&!lensPass) {
+        const {createStudioDof}=await import('./marble_studio_dof.js');
+        if(!closed)lensPass??=createStudioDof(gl);
+      }
+      schedule();
+    },
     // The visitor's own shader, or '' for the house's.
     setShader(name){choice=name;changeLook();},
     // The house's Phong machine: the switches its player's picture is drawn with.
