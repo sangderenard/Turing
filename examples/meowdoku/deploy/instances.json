@@ -167,11 +167,19 @@
         "--nodus-root",
         "C:/dev/Powershell/nodus",
         "--cron",
-        "mail:7204:C:/dev/Powershell/srv/state/jobs/mail"
+        "mail:7204:C:/dev/Powershell/srv/state/jobs/mail",
+        "--keep-link",
+        "house:ws:127.0.0.1:47640:peers:C:/dev/Powershell/srv/state/secrets/nodus-links/graph.key",
+        "--share-graph",
+        "house",
+        "--view-graph",
+        "house:2000:House",
+        "--serve-graph",
+        "47620"
       ],
       "leases": [],
       "nodus": {
-        "tool": "C:/dev/Powershell/srv/state/products/nodus-native/66dcbb5a/frontend_shell.exe",
+        "tool": "C:/dev/Powershell/srv/state/products/nodus-native/4fd8c84/frontend_shell.exe",
         "native": true,
         "canvas": "build/meowdoku/canvas/messenger.canvas",
         "acquire": [
