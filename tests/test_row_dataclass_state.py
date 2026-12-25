@@ -1,0 +1,234 @@
+"""A ``@dataclass`` instance as a mutable object in a compiled program.
+
+Every engine_toy object a Nodus Python row reaches is a dataclass whose
+methods store into ``self``.  Each program here constructs one, lets a call
+store into it, and reads it afterwards.  Each must lower, emit complete LLVM,
+and answer exactly as Python does, in value and in class.
+"""
+
+import itertools
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from src.compiler.extraction_contract import ExtractionContract
+from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+from src.compiler.ssa_llvm_backend import (
+    compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CONTRACT = ROOT / "extraction_contracts" / "program_extraction.yaml"
+
+INTS = (-3, 0, 4, 11)
+FLOATS = (-1., .5, 2.5, 300.)
+
+
+def _answers_as_python(source, kinds, name, directory):
+    """Compile ``root`` and compare it with Python over a grid of ports."""
+
+    module, outputs, exports = lower_ast_source_to_ssa(
+        source, "root", name=name, source_module=name,
+        extraction_contract=ExtractionContract(CONTRACT).with_program_abi({
+            "records": {}, "bindings": [], "values": [
+                {
+                    "function": "root", "parameter": parameter,
+                    "storage": "scalar", "dtype": dtype, "rank": 0,
+                    "python_type": (
+                        "builtins.float" if dtype == "float64"
+                        else "builtins.int"
+                    ),
+                }
+                for parameter, dtype in kinds.items()
+            ],
+        }),
+        progress=lambda _message: None, progress_bars=False,
+    )
+    artifact = emit_ssa_function_to_llvm(module, exports[0])
+    assert artifact.complete, artifact.shortfalls
+    built = compile_artifact(artifact, directory=directory)
+    parameters = dict(module.functions[exports[0]].metadata["parameter_names"])
+    output_ids = [int(value.id) for value in outputs[exports[0]]]
+    namespace = {"__name__": name}
+    exec(compile(source, name, "exec"), namespace)
+    for combination in itertools.product(*(
+        FLOATS if dtype == "float64" else INTS for dtype in kinds.values()
+    )):
+        arguments = dict(zip(kinds, combination))
+        expected = namespace["root"](**arguments)
+        if not isinstance(expected, tuple):
+            expected = (expected,)
+        run = prepare_artifact_execution(built, {
+            parameters[key]: np.array([value])
+            for key, value in arguments.items() if key in parameters
+        }).run()
+        actual = tuple(
+            np.asarray(run.buffers[value_id]).reshape(-1)[0].item()
+            for value_id in output_ids
+        )
+        assert actual == expected, arguments
+        assert list(map(type, actual)) == list(map(type, expected)), arguments
+
+
+ACCOUNT = '''
+from dataclasses import dataclass
+@dataclass
+class Acc:
+    total: int
+def add(acc: Acc, v: int) -> int:
+    acc.total = acc.total + v
+    return acc.total
+'''
+
+ACCOUNT_WITH_INIT = '''
+class Acc:
+    def __init__(self, start: int):
+        self.total = start
+def add(acc: Acc, v: int) -> int:
+    acc.total = acc.total + v
+    return acc.total
+'''
+
+READ_BETWEEN_CALLS = '''
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    add(acc, b)
+    first = acc.total
+    add(acc, b)
+    return first * 1000 + acc.total
+'''
+
+READ_IN_LOOP = '''
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    t = 0
+    for _ in range(3):
+        t = t * 10 + acc.total
+        add(acc, b)
+    return t
+'''
+
+
+def test_method_store_then_field_read(tmp_path):
+    # Refused (record_stored_by_call), then, with the fields on slots,
+    # refused again: the method's receiver formal is also the storage of its
+    # one used field, and the caller's record handle was given that field's
+    # dtype and rank.  ``oil_l`` is supplied and ``temp_k`` is a default.
+    _answers_as_python('''
+from dataclasses import dataclass
+@dataclass
+class Pack:
+    oil_l: float = 0.
+    temp_k: float = 293.15
+    def step(self, dt, flow):
+        self.temp_k += dt * flow
+        return 1.
+def root(dt):
+    pack = Pack(oil_l=360.)
+    pack.step(dt, 2.)
+    return (pack.oil_l * 2., pack.temp_k)
+''', {"dt": "float64"}, "row_method_store", tmp_path)
+
+
+@pytest.mark.parametrize("body", [
+    '''
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    add(acc, b)
+    return acc.total * 100 + a
+''',
+    '''
+def root(a: int, b: int) -> int:
+    p = Acc(a)
+    q = Acc(a)
+    add(p, b)
+    return p.total * 100 + q.total
+''',
+], ids=["argument_kept", "two_from_one_value"])
+def test_construction_has_its_own_storage(body, tmp_path):
+    # The record literal's field was the caller's own ``a``: the store
+    # through the record changed ``a`` (a=-3, b=4 gave 101, Python 97), and
+    # the second record with it.
+    _answers_as_python(
+        ACCOUNT + body, {"a": "int64", "b": "int64"}, "row_own_storage",
+        tmp_path,
+    )
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "authored_init"])
+@pytest.mark.parametrize("body", [READ_BETWEEN_CALLS, READ_IN_LOOP],
+                         ids=["sequence", "loop"])
+def test_field_read_stands_before_the_next_storing_call(prelude, body, tmp_path):
+    # The reload was placed at the value's first use, after the second
+    # storing call, so the earlier read answered the later state.  This was
+    # wrong for an authored ``__init__`` before dataclasses were carried.
+    _answers_as_python(
+        prelude + body, {"a": "int64", "b": "int64"}, "row_read_order",
+        tmp_path,
+    )
+
+
+@pytest.mark.parametrize("body", [
+    '''
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    old = acc
+    add(acc, b)
+    acc = Acc(b * 3)
+    return old.total * 100 + acc.total
+''',
+    '''
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    old = acc
+    t = 0
+    for _ in range(3):
+        t = t * 10 + old.total
+        add(acc, b)
+    return t
+''',
+], ids=["then_rebound", "in_loop"])
+def test_alias_reads_the_stored_record(body, tmp_path):
+    _answers_as_python(
+        ACCOUNT + body, {"a": "int64", "b": "int64"}, "row_alias", tmp_path,
+    )
+
+
+def test_store_through_an_unannotated_parameter_stays_refused():
+    # ``put`` has no class for ``record`` and its store is dropped; with
+    # slots the read answered the construction's value (12 of 16 wrong).
+    with pytest.raises(ValueError, match="record_stored_by_call"):
+        lower_ast_source_to_ssa(ACCOUNT + '''
+def put(record, v):
+    record.total = record.total + v
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    put(acc, b)
+    return acc.total * 100 + a
+''', "root", name="row_unannotated", extraction_contract=str(CONTRACT),
+            progress=lambda _message: None)
+
+
+def test_dataclass_without_a_written_constructor_stays_refused():
+    # ``__post_init__`` is not carried: the class keeps no slots, so the read
+    # after the storing call is refused by name, never answered.
+    with pytest.raises(ValueError, match="record_stored_by_call"):
+        lower_ast_source_to_ssa('''
+from dataclasses import dataclass
+@dataclass
+class Acc:
+    total: int
+    def __post_init__(self):
+        self.total = self.total * 2
+def add(acc: Acc, v: int) -> int:
+    acc.total = acc.total + v
+    return acc.total
+def root(a: int, b: int) -> int:
+    acc = Acc(a)
+    add(acc, b)
+    return acc.total
+''', "root", name="row_post_init", extraction_contract=str(CONTRACT),
+            progress=lambda _message: None)

@@ -95,6 +95,7 @@ from .ast_control_normalization import (
     _normalize_builtin_divmod as _normalize_builtin_divmod,
     _normalize_mapping_get as _normalize_mapping_get,
     _normalize_field_mapping_setdefault as _normalize_field_mapping_setdefault,
+    _normalize_dataclass_constructor as _normalize_dataclass_constructor,
     _normalize_stored_callable_defaults as _normalize_stored_callable_defaults,
     _normalize_set_constructor as _normalize_set_constructor,
     _normalize_direct_tail_recursion as _normalize_direct_tail_recursion,
@@ -37542,8 +37543,23 @@ def _class_surface_ssa_program(
                 or identity.endswith("." + str(candidate))
                 for candidate in candidates
             ):
+                from .identity_concordance import current_identity_book
+
+                numeral_record = any(
+                    row[0] == identity
+                    for row in current_identity_book().page(
+                        "source_numeric_record_abi_concordance"
+                    ).rows()
+                )
                 if (
-                    record.get("constructor_complete") is False
+                    (
+                        record.get("constructor_complete") is False
+                        # A dataclass whose source has its ``__init__`` (see
+                        # ``_normalize_dataclass_constructor``): a literal
+                        # would bind its fields to the caller's own values.
+                        # A composite numeral stays a literal.
+                        or (record.get("source_derived") and not numeral_record)
+                    )
                     and authored_constructor_method(candidates) is not None
                 ):
                     # An ordinary class's projection view (fields its
@@ -53314,8 +53330,42 @@ def _class_surface_ssa_program(
                         all_functions[caller_symbol]
                     )
                     if caller_value_id not in caller_values:
+                        # Program: ``pack = Pack(oil_l=360.); pack.step(dt,
+                        # 2.); return pack.temp_k``, ``step`` storing into
+                        # ``self.temp_k`` only.  Wrong record: the callee's
+                        # receiver formal is ALSO the column of its one used
+                        # field, and cloning it whole marked the caller's
+                        # ``pack`` handle as ``temp_k``'s scalar storage.  The
+                        # caller's record table names another value for that
+                        # field, so the unused handle outlived the call as a
+                        # public float64 formal the book has no such row for.
+                        # Rule: the caller's own descriptor says which value
+                        # a field lives in.  When that is not this value,
+                        # this value is the record handle: it takes the
+                        # receiver role and none of the column's facts.
+                        column_field = (value.accounting or {}).get(
+                            "program_abi_field"
+                        )
+                        caller_descriptor = (
+                            None
+                            if all_record_tables.get(caller_symbol) is None
+                            else all_record_tables[caller_symbol].records.get(
+                                caller_value_id
+                            )
+                        )
+                        field_lives_elsewhere = any(
+                            str(field.name) == str(column_field)
+                            and field.value_ids
+                            and caller_value_id not in field.value_ids
+                            for field in (
+                                () if caller_descriptor is None
+                                or column_field is None
+                                else caller_descriptor.fields
+                            )
+                        )
                         receiver_value = clone_value(
-                            value,
+                            SSAValue(caller_value_id)
+                            if field_lives_elsewhere else value,
                             caller_value_id,
                             accounting={
                                 "linked_method_receiver_storage": str(
@@ -54584,6 +54634,16 @@ def _class_surface_ssa_program(
                         resident_field_locations={slot: (
                             resident_values[resident_id], int(field.offset or 0), str(field.dtype),
                         )},
+                        # The read's own graph node: its place in source
+                        # order among the linked calls (their
+                        # ``plan_callsite_id``), so its Load stays ahead of a
+                        # later call that stores into this same arena.  A
+                        # call whose frame is not linked yet still names the
+                        # record value this arena is a field of.
+                        read_source_order={projection_id: int(node_id)},
+                        read_record_values={projection_id: frozenset((
+                            int(receiver_id), int(receiver_origin_id),
+                        ))},
                     )
                     function.args = rebuilt.args
                     function.blocks = rebuilt.blocks
@@ -70092,6 +70152,7 @@ def _lower_ast_source_to_ssa_impl(
     chained_comparison_receipts.extend(_normalize_builtin_divmod(tree))
     chained_comparison_receipts.extend(_normalize_field_mapping_setdefault(tree))
     chained_comparison_receipts.extend(_normalize_stored_callable_defaults(tree))
+    chained_comparison_receipts.extend(_normalize_dataclass_constructor(tree))
     chained_comparison_receipts.extend(_normalize_mapping_get(tree))
     chained_comparison_receipts.extend(_normalize_set_constructor(tree))
     # Exception conversion runs after source pursuit has resolved native call
@@ -70571,6 +70632,9 @@ def _lower_ast_source_to_ssa_impl(
         )
         chained_comparison_receipts.extend(
             _normalize_stored_callable_defaults(discovered_tree)
+        )
+        chained_comparison_receipts.extend(
+            _normalize_dataclass_constructor(discovered_tree)
         )
         chained_comparison_receipts.extend(
             _normalize_mapping_get(discovered_tree)

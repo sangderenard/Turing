@@ -2079,10 +2079,41 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
         if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
             methods_by_name[member.name] = member
     methods = list(methods_by_name.values())
+    # Program: ``@dataclass class Acc: total: int`` then ``add(acc, b);
+    # return acc.total``, ``add`` storing into ``acc.total``.  Wrong record:
+    # the annotated name was posted with class storage, so it had no
+    # ``instance_attribute_slot`` and the read after the call was refused
+    # (record_stored_by_call), while a class whose ``__init__`` alone names
+    # the attribute reloaded through its slot.  Rule: a name the class's own
+    # ``__init__`` assigns on its receiver IS instance storage, whether or
+    # not the class body also annotates it.  A dataclass has that
+    # ``__init__`` once ``_normalize_dataclass_constructor`` wrote it out.
+    initializer = methods_by_name.get("__init__")
+    initializer_receiver = (
+        None if initializer is None else method_receiver_formal(initializer)
+    )
+    initialized_names = {
+        target.attr
+        for statement in (
+            () if initializer is None else ast.walk(initializer)
+        )
+        if isinstance(statement, (ast.Assign, ast.AnnAssign))
+        for target in (
+            statement.targets if isinstance(statement, ast.Assign)
+            else (statement.target,)
+        )
+        if isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == initializer_receiver
+    }
+
     for member in definition.body:
         if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
             add_attribute(
-                member.target.id, member.annotation, "class", member, definition,
+                member.target.id, member.annotation,
+                "instance" if member.target.id in initialized_names
+                else "class",
+                member, definition,
             )
         elif isinstance(member, ast.Assign):
             for target in member.targets:

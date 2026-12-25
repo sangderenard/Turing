@@ -28821,6 +28821,8 @@ def _inject_field_slot_access(
     field_write_state_cells: tuple[Any, ...] = (),
     lexical_read_scope: Any = None,
     resident_field_locations: Mapping[int, tuple[SSAValue, int, str]] | None = None,
+    read_source_order: Mapping[int, int] | None = None,
+    read_record_values: Mapping[int, frozenset[int]] | None = None,
 ) -> tuple[Function, dict[int, tuple[int, int, str]]]:
     """Rewrite a method's control function to pass instance state as a slot arena.
 
@@ -29382,6 +29384,59 @@ def _inject_field_slot_access(
                     and flat[store_position][0] == flat[position][0]
                 ):
                     position = store_position
+            # Program: ``add(acc, b); x = acc.total; add(acc, b); return
+            # x * 100 + acc.total`` (and ``for ...: t = t * 10 + acc.total;
+            # add(acc, b)``), ``add`` storing into ``acc.total``.  Wrong
+            # value: ``x``'s only consumer is the final expression, so its
+            # Load was placed right before it -- after the second call's
+            # Store into the same caller-owned slot -- and ``x`` read the
+            # later value (a=-3, b=4 gave 505, Python 105).  Rule: the same
+            # one as for a later write above, for a write another frame
+            # makes: a read stays ahead of any LATER call that receives its
+            # record -- the slot's arena, or the record value the arena is a
+            # field of while that call's frame is not linked yet
+            # (``read_record_values``).  "Later" is source order, the order memory
+            # operations must run (``_field_slot_ops``): the call's
+            # ``plan_callsite_id`` and the read's graph node are ids of that
+            # one order (``read_source_order``).  A call in another block
+            # than the read's first use is refused by name: the read's own
+            # block is not recorded here, and placing its Load in either
+            # block would guess.
+            read_order = (read_source_order or {}).get(int(value_id))
+            if read_order is not None:
+                record_ids = {
+                    int(field_locations[int(slot)][0]),
+                    *map(int, (read_record_values or {}).get(int(value_id), ())),
+                }
+                for call_position in range(min(position, len(flat))):
+                    call_block, call = flat[call_position]
+                    callsite = (call.attributes or {}).get("plan_callsite_id")
+                    if (
+                        call.op != "Call" or callsite is None
+                        or int(callsite) <= int(read_order)
+                        or not any(
+                            int(argument.id) in record_ids
+                            for argument in call.args
+                        )
+                    ):
+                        continue
+                    if call_block != flat[position][0]:
+                        raise ValueError(
+                            "record field read is followed by a call that "
+                            "may store into the same record before the "
+                            "read's first use in another block: read "
+                            f"%{int(value_id)} (slot {int(slot)}) in "
+                            f"{control_function.name}, call site "
+                            f"{int(callsite)} (field_reload_across_blocks)"
+                        )
+                    control_function.metadata.setdefault(
+                        "field_reload_placement_receipts", [],
+                    ).append((
+                        int(value_id), int(slot), int(callsite),
+                        "read_ahead_of_later_storing_call",
+                    ))
+                    position = call_position
+                    break
             _post_slot_read(int(value_id), int(slot), address)
         else:
             group = []
