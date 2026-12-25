@@ -529,9 +529,18 @@ def photo_subjects(faceplates, binders, parts):
         if not (drawn := records.get(owner)):
             continue
         title = owner.rpartition("/")[2].replace("_", " ").replace("-", " ")
-        for yaw, (corners, rear) in sorted(sides(regions).items()):
+        level = sides(regions)
+        for yaw, (corners, rear) in sorted(level.items()):
             side = "rear" if all(rear) else "front" if not any(rear) else f"{yaw}"
             subjects.append(subject(owner, title, side, yaw, np.asarray(corners), drawn))
+        # A machine that is worked and wired only from its back still has a front to look at: as large, on its other side.
+        if len(level) == 1 and all(next(iter(level.values()))[1]):
+            (back, (corners, _)), = level.items()
+            yaw = (back+180) % 360
+            normal = np.asarray((math.sin(math.radians(yaw)), 0., math.cos(math.radians(yaw))))
+            corners = np.asarray(corners)
+            foremost = max(float(np.dot(np.where(normal > 0., high, low), normal)) for _, low, high, _ in drawn)
+            subjects.append(subject(owner, title, "front", yaw, corners+normal*(foremost-corners@normal)[:, None], drawn))
     for binder in binders:
         rack = binder["rack"]
         scopes = {"rack", *(machine["identity"] for machine in binder["machines"])}

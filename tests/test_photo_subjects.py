@@ -35,6 +35,12 @@ def test_a_machine_is_shot_from_each_side_it_is_worked_from():
     assert np.allclose(front["low"], (4.76, .95, 1.5)) and np.allclose(front["high"], (5.24, 1.05, 2.02))
 
 
+def test_a_machine_worked_only_from_its_back_has_a_front_to_look_at():
+    rear, front = photo_subjects({"lab/rack_a/amp": FACES["lab/rack_a/amp"][1:]}, [], PARTS)
+    assert (rear["side"], rear["yaw"], front["side"], front["yaw"]) == ("rear", 180, "front", 0)
+    assert np.allclose(front["middle"], (5., 1., 2.02)) and np.allclose(front["half"], rear["half"])
+
+
 def test_a_rack_is_one_elevation_front_and_back_without_its_side_panels():
     front, rear = photo_subjects(FACES, BINDERS, PARTS)[2:]
     assert (front["name"], front["title"], front["yaw"], rear["yaw"]) == ("lab/rack_a", "Rack A", 0, 180)
