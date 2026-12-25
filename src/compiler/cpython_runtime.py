@@ -481,12 +481,14 @@ def stage_cpython_runtime(
         stdlib_archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6,
     ) as archive:
         for source in sorted(runtime.stdlib.rglob("*")):
-            if not source.is_file():
-                continue
             relative = source.relative_to(runtime.stdlib)
             if excluded_parts.intersection(relative.parts):
                 continue
             if source.suffix.casefold() in {".pyc", ".pyd", ".dll", ".so"}:
+                continue
+            # Asked last: it reads the disk once per entry, and an installed
+            # site-packages is most of the entries and never staged.
+            if not source.is_file():
                 continue
             archive.write(source, relative.as_posix())
     files.append(stdlib_archive)
