@@ -196,7 +196,7 @@ async function streamedAsset(request,path,signal,report) {
 // (studioSunShadowMatrix). The live view lights the native house the same
 // way, from the house's authored render scene (phong_raster.cpp parse_scene):
 // the sun first, then the emissive lamps, the grouped list when the lamps do
-// not fit the shader's 100 lights. Without the lighting board's record each
+// not fit `limit` lights. The caller compiles its shader for as many as come back. Without the lighting board's record each
 // lamp takes the native default mix. The sun's depth is drawn with the house
 // vertex program and an empty fragment program, as the native raster does,
 // because the page's own depth pass has no instance or pose inputs.
@@ -224,7 +224,6 @@ export function liveSceneLights(source,limit) {
   if(!sun||!low||!high)throw Error('The Studio property has no sun or walking bounds');
   const chosen=lamps.length+1>limit&&grouped.length?grouped:lamps;
   for(const lamp of chosen){lamp.pose=stands.get(lamp.group)??0;lamp.built=lamp.pos;}
-  if(chosen.length+1>limit)throw Error(`The house declares ${chosen.length+1} lights, more than the Studio shader's ${limit}`);
   return {sun,lights:[sun.lamp,...chosen],low,high};
 }
 // Carries each lamp on a stand with it: its place is its stand's pose of where it was built. True when one moved.
@@ -282,8 +281,8 @@ function createSunShadow(gl,studio,vertexSource,sunMatrix,{matrixName='uMVP',uni
     },
     dispose(){gl.deleteFramebuffer(fbo);gl.deleteFramebuffer(stillFbo);gl.deleteRenderbuffer(stillDepth);gl.deleteTexture(texture);gl.deleteProgram(depthProgram);}};
 }
-function createLiveLighting(gl,pass,vertexSource,source,{setStudioPhongLights,STUDIO_PHONG_MAX_LIGHTS,studioSunShadowMatrix}) {
-  const scene=liveSceneLights(source,STUDIO_PHONG_MAX_LIGHTS),{program}=pass,uniform=name=>gl.getUniformLocation(program,name);
+function createLiveLighting(gl,pass,vertexSource,scene,{setStudioPhongLights,studioSunShadowMatrix}) {
+  const {program}=pass,uniform=name=>gl.getUniformLocation(program,name);
   const sunMatrix=studioSunShadowMatrix(scene.sun.direction,scene.low,scene.high);
   const sun=createSunShadow(gl,pass.studio,vertexSource,sunMatrix);
   gl.useProgram(program);
@@ -399,8 +398,10 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
       return ()=>{
       let pass=null,lighting=null;const materials=[];
       if(page) {
-        const phong=page.studioPhongDirectionalSource(page.phong).replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
-        pass=createAlbedoPass(gl,vertex,phong,{lit:true});lighting=createLiveLighting(gl,pass,vertex,source,page);
+        const scene=liveSceneLights(source,page.STUDIO_PHONG_MAX_LIGHTS);
+        const sized=page.studioPhongShaderForLightLimit(page.phong,Math.max(page.STUDIO_PHONG_MAX_LIGHTS,scene.lights.length),gl);
+        const phong=page.studioPhongDirectionalSource(sized).replace(/^(#version[^\n]*\n)/,"$1#define PLUCK_TRANSMISSION 1\n#define PLUCK_PREMULTIPLIED_GLASS 1\n");
+        pass=createAlbedoPass(gl,vertex,phong,{lit:true});lighting=createLiveLighting(gl,pass,vertex,scene,page);
       } else pass=createAlbedoPass(gl,vertex,fragment);
       for(let unit=0;unit<rows.length;unit++) {
         const data=new Float32Array(rows[unit]);if(!data.length||data.length%materialStride[unit])throw Error('Invalid native material table');
