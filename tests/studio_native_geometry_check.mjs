@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createStudioPhongGl,applyNativeGeometry,nativeStudioPlacements,packNativeStudioInstances} from '../examples/meowdoku/web/studio_phong_gl.js';
 
-import {createStudioPhongLiveRenderer} from '../examples/meowdoku/web/studio_phong_preview_worker.js';
+import {createStudioPhongLiveRenderer,createCasterSplit} from '../examples/meowdoku/web/studio_phong_preview_worker.js';
 
 const uploads=[],draws=[];
 let boundBuffer;
@@ -61,10 +61,12 @@ Object.assign(gl,{ACTIVE_UNIFORMS:100,MAX_RENDERBUFFER_SIZE:101,NO_ERROR:0,
   texImage2D(){},texImage3D(){},texStorage3D(){},enable(){},disable(){},viewport(){},clearColor(){},clear(){},
   blendFunc(){},depthMask(){},getError:()=>0,deleteProgram(){},FRAMEBUFFER_COMPLETE:102,
   createFramebuffer:()=>({}),bindFramebuffer(){},framebufferTextureLayer(){},drawBuffers(){},readBuffer(){},
-  checkFramebufferStatus:()=>102,uniform1f(){},uniform2f(){},uniform3fv(){},uniform2fv(){},uniformMatrix3fv(){},polygonOffset(){},deleteFramebuffer(){}});
+  checkFramebufferStatus:()=>102,uniform1f(){},uniform2f(){},uniform3fv(){},uniform2fv(){},uniformMatrix3fv(){},polygonOffset(){},deleteFramebuffer(){},
+  createRenderbuffer:()=>({}),bindRenderbuffer(){},renderbufferStorage(){},framebufferRenderbuffer(){},deleteRenderbuffer(){},blitFramebuffer(){}});
 // The Marble Studio page's own Phong fragment, served beside the page.
 const pageFetches=[];
-globalThis.fetch=async path=>{pageFetches.push(path);if(path!=='/shaders/base_material.webgl.shadow.frag.glsl')throw Error(`Unexpected page fetch ${path}`);
+// It sits beside the module that asks for it, so the house's own address and the public one both have it.
+globalThis.fetch=async url=>{const path=String(url).split('/web/')[1];pageFetches.push(path);if(path!=='shaders/base_material.webgl.shadow.frag.glsl')throw Error(`Unexpected page fetch ${url}`);
   return new Response('#version 300 es\nvoid main() {\n        // Spot cone: a light with a direction\n}\n');};
 globalThis.window={devicePixelRatio:1};
 globalThis.requestAnimationFrame=callback=>setTimeout(callback,0);
@@ -82,6 +84,7 @@ const direct=await createStudioPhongLiveRenderer({canvas,status:()=>{},onFrame:f
   if(path.endsWith('.f32'))return new Response(new Float32Array(path.endsWith('enamel.f32')?8:16).buffer);
   if(path.endsWith('/geometry/0'))return new Response(packet);
   if(path.endsWith('/geometry/1'))return new Response(null,{status:204});
+  if(path==='/api/render/panel'||path==='/api/render/sky/0')throw Error('An older house has neither');
   throw Error(`Unexpected renderer request ${path}`);
 }});
 const drawnBefore=draws.length;
@@ -89,7 +92,30 @@ direct.setView({eye:[9,11,8],direction:[0,0,1],actor_slot:2});
 assert.equal((await rendered).frames,1);
 // The sun's shadow casters, then the lit colour draw, of the same resident range.
 assert.deepEqual(draws.slice(drawnBefore),[[gl.TRIANGLES,0,3,1],[gl.TRIANGLES,0,3,1]]);
-assert.deepEqual(pageFetches,['/shaders/base_material.webgl.shadow.frag.glsl']);
-assert(paths.every(path=>path.startsWith('/api/render/assets/')||path.startsWith('/api/render/shaders/')||path.startsWith('/api/render/geometry/')));
+assert.deepEqual(pageFetches,['shaders/base_material.webgl.shadow.frag.glsl']);
+assert.deepEqual(paths.filter(path=>path==='/api/render/panel'||path.startsWith('/api/render/sky/')),['/api/render/panel','/api/render/sky/0']);
+assert(paths.every(path=>path==='/api/render/panel'||path==='/api/render/sky/0'||path.startsWith('/api/render/assets/')||path.startsWith('/api/render/shaders/')||path.startsWith('/api/render/geometry/')));
 direct.close();delete globalThis.fetch;delete globalThis.window;delete globalThis.requestAnimationFrame;delete globalThis.cancelAnimationFrame;
 console.log('Direct Studio browser: native assets, SGD1, local canvas draw passed without a render loan');
+
+// The sun shadow's casters: what stands still is drawn once; a pose that moves becomes a mover, and movers join together
+// once none has joined for the settle time.
+{
+  const log=[],range=(name,poses,opaque=poses.length)=>({name,opaque,dynamic:false,placements:poses.map(pose=>({pose})),
+    draw(at,count){log.push([name,at,count]);}});
+  const drawn=call=>{log.length=0;call();return log.map(entry=>entry.join(' '));};
+  let clock=0;
+  const walls=range('walls',[0,0,1,0,2],4),body=range('body',[3]),split=createCasterSplit([walls,body],4,{settle:150,now:()=>clock});
+  assert.equal(split.settle(),true);
+  assert.deepEqual(drawn(split.drawStill),['walls 0 4','body 0 1']);
+  assert.deepEqual(drawn(split.drawMoving),[]);
+  assert.equal(split.settle(),false);
+  split.pose(1);clock=100;assert.equal(split.settle(),false);assert.equal(split.waiting,true);
+  body.dynamic=true;split.mesh();clock=200;assert.equal(split.settle(),false);
+  clock=260;assert.equal(split.settle(),true);assert.equal(split.waiting,false);
+  assert.deepEqual(drawn(split.drawStill),['walls 0 2','walls 3 1']);
+  assert.deepEqual(drawn(split.drawMoving),['walls 2 1','body 0 1']);
+  // A mover that moves again changes no list: the standing depth is kept.
+  split.pose(1);clock=900;assert.equal(split.waiting,false);assert.equal(split.settle(),false);
+  console.log('Sun shadow casters: standing depth kept, movers drawn over it');
+}
