@@ -8,6 +8,7 @@ from typing import Any, Tuple, Optional, List, Union, Callable, Dict, Deque, Nam
 import math
 import inspect
 import itertools
+import sys
 from functools import wraps
 import time
 from collections import deque
@@ -26,11 +27,8 @@ except ImportError:
 
 DEFAULT_DEVICE = "cpu"
 
-# Optional dependencies
-try:
-    import torch
-except ImportError:
-    torch = None  # TYPE: ignore
+# Optional dependencies. torch is not imported here: it cost over two seconds
+# in every process that imports this module, for one isinstance check.
 try:
     import numpy as np
 except ImportError:
@@ -2420,6 +2418,8 @@ class AbstractTensor:
             result = backend_cls(track_time=self.track_time, tape=getattr(self, "_tape", None))
             result.data = tensor
             return result
+        # A torch tensor exists only where torch is already loaded.
+        torch = sys.modules.get("torch")
         if torch is not None and isinstance(tensor, torch.Tensor):
             try:
                 from .torch_backend import PyTorchTensorOperations
