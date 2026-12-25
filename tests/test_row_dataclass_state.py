@@ -333,6 +333,10 @@ def test_reads_and_stores_around_a_loop_keep_their_order(body, made, tmp_path):
 MAKE = '''
 def make(v: int) -> Acc:
     return Acc(v)
+def outer(v: int) -> Acc:
+    acc = make(v)
+    add(acc, 7)
+    return acc
 '''
 
 
@@ -350,11 +354,69 @@ def make(v: int) -> Acc:
     # Two objects of one factory are two objects.
     "    p = make(a)\n    q = make(a)\n    add(q, b)\n"
     "    return p.total * 100 + q.total\n",
-], ids=["stored", "kept_value", "written", "two_objects"])
+    # An unrolled call reaches the function its authored call reaches.
+    "    t = 0\n    for i in range(3):\n        p = make(i + a)\n"
+    "        add(p, b)\n        t = t * 10 + p.total\n    return t\n",
+    # The object itself is returned, not the value of its one field.
+    "    p = outer(a)\n    add(p, b)\n    return p.total * 100 + a\n",
+], ids=["stored", "kept_value", "written", "two_objects", "in_a_loop",
+        "through_two_functions"])
 def test_object_a_function_returns(prelude, body, tmp_path):
     _answers_as_python(
         prelude + MAKE + "def root(a: int, b: int) -> int:\n" + body,
         {"a": "int64", "b": "int64"}, "row_returned_object", tmp_path)
+
+
+PEEK = '''
+def peek(acc: Acc) -> int:
+    return acc.total
+def rep(acc: Acc, by: int) -> int:
+    for i in range(3):
+        acc.total = acc.total * 2 + by
+    return acc.total
+'''
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+@pytest.mark.parametrize("body", [
+    # The write was a value version only; no call saw it (12 of 16 wrong,
+    # even for a callee that only reads).
+    "    p.total = p.total + b\n    return peek(p) * 100 + a\n",
+    "    p.total = p.total + b\n    add(p, 5)\n    return p.total\n",
+    "    if b > 0:\n        p.total = p.total + b\n    else:\n"
+    "        p.total = p.total - 7\n    return peek(p) * 100 + p.total\n",
+    # An unrolled copy of the write has no consumer and was deleted.
+    "    for i in range(3):\n        p.total = p.total + b\n"
+    "        add(p, 1)\n    return p.total\n",
+    "    for i in range(3):\n        if i > 0:\n"
+    "            p.total = p.total + b\n        add(p, 1)\n"
+    "    return p.total\n",
+    "    n = rep(p, b)\n    return n * 100 + p.total\n",
+], ids=["read", "stored", "arms", "loop", "loop_arm", "parameter_loop"])
+def test_direct_write_reaches_the_next_call(prelude, body, tmp_path):
+    _answers_as_python(
+        prelude + PEEK + "def root(a: int, b: int) -> int:\n    p = Acc(a)\n"
+        + body, {"a": "int64", "b": "int64"}, "row_direct_write", tmp_path)
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+@pytest.mark.parametrize("body", [
+    # ``n`` was the live slot and read what the later call stored.
+    "    n = add(p, b)\n    add(p, 5)\n    return p.total * 100 + n\n",
+    "    n = peek(p)\n    p.total = p.total + b\n"
+    "    return peek(p) * 100 + n\n",
+    # Every iteration's first call ran before any iteration's second.
+    "    s = 0\n    for i in range(3):\n        n = add(p, b)\n"
+    "        add(p, 1)\n        s = s * 10 + n\n"
+    "    return s * 100 + p.total\n",
+], ids=["later_call", "later_write", "loop"])
+def test_returned_field_keeps_the_value_it_was_returned_with(
+        prelude, body, tmp_path):
+    _answers_as_python(
+        prelude + PEEK + "def root(a: int, b: int) -> int:\n    p = Acc(a)\n"
+        + body, {"a": "int64", "b": "int64"}, "row_kept_result", tmp_path)
 
 
 def test_store_through_an_unannotated_parameter_stays_refused():

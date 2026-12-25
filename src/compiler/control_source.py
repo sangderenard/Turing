@@ -671,6 +671,9 @@ class ScalarFieldWriteBlock(TiledObject):
     # authored Store marks the site, and the injection replaces it with the
     # real slot store, exactly as it replaces a read-placeholder Store.
     slot_placeholder: bool = False
+    # True when the placeholder's receiver is an object this function built
+    # or was returned: frame linking owns its storage and claims the Store.
+    local_object: bool = False
 
 
 @dataclass(frozen=True)

@@ -19182,6 +19182,11 @@ def _normalize_lexical_values(
                 # known; the write remains correctly wired via
                 # ``object``/``value`` either way.
                 class_identity = parameter_class_names.get(target.value.id)
+                if class_identity is None and isinstance(
+                    graph.G.nodes[int(receiver)].get("expr_obj"), ast.Call,
+                ):
+                    # An object this function built or was returned.
+                    class_identity = receiver_class_identity(int(receiver))
                 if class_identity is not None:
                     slot = _resolve_instance_attribute_slot(
                         class_identity, target.attr

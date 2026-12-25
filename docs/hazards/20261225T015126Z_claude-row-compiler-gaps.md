@@ -163,3 +163,51 @@ the same 4 failed, 3 passed; `test_python_row_scalar_ports.py` 6 passed;
 failed, `test_record_return_site_identity.py` 9 failed and 8 errors: the counts
 recorded above for the 618cfe89a files. The first 34 of those 68 tests were run
 on both versions again and agree one by one. No corpus, fuzz or gate table.
+
+THIRD STEP, 2026-12-25: the direct write that was still open above, and three
+older object faults met while closing it. 16 port combinations each, wrong
+answers out of 16, `p = Acc(a)` first; the last column is a class with an
+authored `__init__` at 618cfe89a, which was silent on all of these.
+
+| program | 54268cc06, dataclass | now | 618cfe89a, authored |
+|---|---|---|---|
+| `p.total = p.total + b; add(p, 5)` | 12 | 0 | 16 |
+| `for i in range(3): p.total = p.total + b; add(p, 1)` | 12 | 0 | 16 |
+| `rep(p, b)`, whose `range(3)` loop writes `acc.total` | not run | 0 | 15 |
+| `n = add(p, b); add(p, 5); return p.total * 100 + n` | 16 | 0 | 16 |
+| `for i in range(3): n = add(p, b); add(p, 1); s = s * 10 + n` | 16 | 0 | 16 |
+
+- A write to a local object that a call receives is stored at its authored site
+  (`ScalarFieldWriteBlock.local_object`; frame linking owns the storage and
+  claims the placeholder; an unclaimed one is refused,
+  `local_object_write_unstored`). It was a value version only, so even a callee
+  that only reads missed it.
+- A loop holding a field write into a shared object is not unrolled
+  (`_stores_into_shared_object`), the rule an indexed store already had. The
+  unrolled copies had no consumer and were deleted.
+- A scalar field a callee returns is its value at the return. The link handed
+  the caller the live storage, so a kept result changed with the next store.
+- `_call_completion_position` and the order in `_sequence_effect_read_edges`
+  put an unrolled copy at its iteration's slot (`_unrolled_line`). They used
+  the authored end line, so every iteration's first call ran before any
+  iteration's second. This concerned any two calls in an unrolled loop, not
+  only calls on objects.
+
+- A factory called inside an unrolled loop is no longer refused
+  (`_call_reachability_cell`): a copy of a call reaches what its authored call
+  reaches.
+
+RUN ON THIS CODE: `test_row_dataclass_state.py` 58 passed (787.74 s);
+`test_record_field_rebinding.py` 10, `test_python_row_scalar_ports
+.py` 6, `test_native_conditional_call_result.py` 1 and
+`test_frame_aliased_result_concordance.py` 4 passed.
+`test_class_construction_refusals.py`: the same 4 failed, 3 passed.
+RUN JUST BEFORE THE LAST TWO SMALL CHANGES (`_call_reachability_cell`, and an
+object returned whole keeps its storage), failures the same by name on the
+618cfe89a files: `test_loop_composer.py` 20,
+`test_native_authored_snapshot.py` 6, `test_precompile_to_ssa.py` 9,
+`test_ssa_optional_values.py` 3, `test_record_return_site_identity.py` 9 and 8
+errors, `test_ssa_object_operations.py` 20. NOT RUN:
+`test_loop_composer.py::test_declared_tuple_parameter_resolves_isinstance_
+schema_guard`, stopped after ten minutes here and unfinished after 150 s on the
+618cfe89a files.

@@ -14279,6 +14279,8 @@ class _ControlSSABuilder(TiledObject):
                     "field_state_cell": block.field_state_cell,
                     "binding": "scalar_record_field_assignment",
                     "slot_placeholder": bool(block.slot_placeholder),
+                    **({"local_object_write": int(block.effect_node_id)}
+                       if block.local_object else {}),
                 })
             # The write IS one ``reducer_field_state`` cell (its WRITTEN
             # revision).  The emitted value is that cell's SSA version: post
@@ -29163,6 +29165,10 @@ def _inject_field_slot_access(
             instruction.op in {"Store", "store"}
             and (instruction.attributes or {}).get("slot_placeholder")
             and position not in placeholder_positions
+            # Frame linking claims these, and refuses one left unclaimed
+            # (``local_object_write_unstored``).
+            and (instruction.attributes or {}).get("local_object_write")
+            is None
         ):
             raise ValueError(
                 "receiver field slot placeholder Store "
@@ -29314,8 +29320,17 @@ def _inject_field_slot_access(
             group += [*prelude, Instr(
                 "Store", [source, address], None,
                 attributes={
-                    "opaque_reference_storage": True, "field_slot": int(slot),
-                } if slot_dtype == "opaque_ref" else {},
+                    **({
+                        "opaque_reference_storage": True,
+                        "field_slot": int(slot),
+                    } if slot_dtype == "opaque_ref" else {}),
+                    **({
+                        "local_object_store": int(
+                            authored.attributes["local_object_write"]
+                        ),
+                    } if (authored.attributes or {}).get("local_object_write")
+                       is not None else {}),
+                },
             )]
             # A placeholder that named the field by a read is replaced; one
             # that names the field's incoming formal stays (it writes that
@@ -29424,19 +29439,37 @@ def _inject_field_slot_access(
                     int(field_locations[int(slot)][0]),
                     *map(int, (read_record_values or {}).get(int(value_id), ())),
                 }
+                # A direct write to the same local object is a store like a
+                # call's; its own graph node (``local_object_store``) has a
+                # place in the same order.
+                address_arena = {
+                    int(item.res.id): int(item.args[0].id)
+                    for _block, item in flat
+                    if item.op == "GetElementPtr" and item.res is not None
+                }
+
+                def storing_site(item: Any) -> int | None:
+                    attributes = item.attributes or {}
+                    if item.op == "Call":
+                        site = attributes.get("plan_callsite_id")
+                        return None if site is None or not any(
+                            int(argument.id) in record_ids
+                            for argument in item.args
+                        ) else int(site)
+                    site = attributes.get("local_object_store")
+                    return None if site is None or address_arena.get(
+                        int(item.args[1].id)
+                    ) not in record_ids else int(site)
+
                 # The other half of the same order: a read whose first use
                 # was scheduled ahead of an EARLIER storing call would load
                 # the value from before that store.
                 for call_position in range(min(position, len(flat)), len(flat)):
                     call_block, call = flat[call_position]
-                    callsite = (call.attributes or {}).get("plan_callsite_id")
+                    callsite = storing_site(call)
                     if (
-                        call.op == "Call" and callsite is not None
+                        callsite is not None
                         and call_block == flat[position][0]
-                        and any(
-                            int(argument.id) in record_ids
-                            for argument in call.args
-                        )
                         and not stores_later(callsite)
                     ):
                         raise ValueError(
@@ -29448,14 +29481,9 @@ def _inject_field_slot_access(
                         )
                 for call_position in range(min(position, len(flat))):
                     call_block, call = flat[call_position]
-                    callsite = (call.attributes or {}).get("plan_callsite_id")
+                    callsite = storing_site(call)
                     if (
-                        call.op != "Call" or callsite is None
-                        or not any(
-                            int(argument.id) in record_ids
-                            for argument in call.args
-                        )
-                        or not stores_later(callsite)
+                        callsite is None or not stores_later(callsite)
                     ):
                         continue
                     if call_block != flat[position][0]:

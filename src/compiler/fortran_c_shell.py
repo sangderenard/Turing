@@ -16246,8 +16246,16 @@ def _call_completion_position(
     ) if int(call_id) in graph_obj else None
     if getattr(call, "end_lineno", None) is None:
         return position
+    # Program: ``for i in range(3): n = add(p, b); add(p, 1); s = s * 10 + n``,
+    # unrolled.  Wrong record: the start is in the copy's iteration slot, but
+    # the authored end line is later than every slot and won, so all copies
+    # of one call ran before all copies of the next (a=b=-3 gave -70009 for
+    # -69009).  Rule: a copy's end is in its iteration's slot too.
     return max(position, (
-        int(call.end_lineno),
+        _unrolled_line(
+            graph_obj.nodes[int(call_id)].get("attributes") or {},
+            int(call.end_lineno),
+        ),
         int(getattr(call, "end_col_offset", 0) or 0),
         int(call_id),
     ))
@@ -34292,9 +34300,27 @@ def _class_surface_ssa_program(
             if value is None:
                 continue
             scalar_write_effect_ids.add(int(node_id))
+            # Program: ``p = Acc(a); p.total = p.total + b; return peek(p)``.
+            # Wrong record: the write was a value version only, and the call
+            # received the object's storage without it (a=-3, b=-3 gave -303,
+            # Python -603).  Rule: a write to an object that a call receives
+            # is stored at its authored site; the placeholder marks the site
+            # and frame linking, which owns the storage, claims it.
+            from .loop_composer import local_object_a_call_receives
+            object_id = roles.get("object")
+            passed_to_call = (
+                object_id is not None
+                and field_state_cell is not None
+                and (data.get("attributes") or {}).get("attribute_slot")
+                is not None
+                and local_object_a_call_receives(graph_obj, object_id)
+            )
             scalar_writes.append(ScalarFieldWriteBlock(
-                None, value, str(source_dtype), int(node_id),
+                int(node_id) if passed_to_call else None,
+                value, str(source_dtype), int(node_id),
                 field_state_cell=field_state_cell,
+                slot_placeholder=passed_to_call,
+                local_object=passed_to_call,
             ))
         if scalar_writes:
             control, scalar_write_shortfalls = _install_lexical_sequence_mutations(
@@ -54609,6 +54635,67 @@ def _class_surface_ssa_program(
                 descriptors_by_owner.update(
                     (value_id, descriptor) for value_id in history_ids
                 )
+            read_activity = None
+            for node_id, data in graph.nodes(data=True):
+                if str(
+                    data.get("op") or data.get("type") or ""
+                ).casefold() != "setattr":
+                    continue
+                write_attributes = data.get("attributes") or {}
+                if not any(
+                    (instruction.attributes or {}).get("local_object_write")
+                    == int(node_id)
+                    for block in function.blocks.values()
+                    for instruction in block.instrs
+                ):
+                    continue
+                written_object = next((
+                    _exact_structural_value_origin(
+                        graph, int(graph.nodes[parent].get("value_id", parent)),
+                    )
+                    for parent, role in data.get("parents") or ()
+                    if str(role) == "object" and parent in graph
+                ), None)
+                descriptor = (
+                    None if written_object is None
+                    else descriptors_by_owner.get(int(written_object))
+                )
+                field = None if descriptor is None else next((
+                    item for item in descriptor.fields
+                    if str(item.name) == str(write_attributes.get("attribute"))
+                    and len(item.value_ids) == 1
+                    and item.storage is SSARecordFieldStorage.SCALAR
+                ), None)
+                if field is None or not any(
+                    int(argument.id) == int(field.value_ids[0])
+                    for argument in function.args
+                ):
+                    continue
+                from .precompile_to_ssa import _inject_field_slot_access
+                slot = int(write_attributes["attribute_slot"][1])
+                rebuilt, _locations = _inject_field_slot_access(
+                    function, self_value_id=int(field.value_ids[0]),
+                    non_self_param_ids=(),
+                    field_ops=(("write", int(node_id), slot),),
+                    field_count=slot + 1, separate_field_storage=True,
+                    field_dtypes={slot: str(field.dtype)},
+                    output_value_ids=tuple(
+                        function.metadata.get("source_output_value_ids", ())
+                    ),
+                    resident_field_locations={slot: (
+                        resident_values[int(field.value_ids[0])],
+                        int(field.offset or 0), str(field.dtype),
+                    )},
+                    field_write_state_cells=(
+                        write_attributes["field_state_cell"],
+                    ),
+                    lexical_read_scope=graph.graph.get("lexical_read_scope"),
+                )
+                function.args = rebuilt.args
+                function.blocks = rebuilt.blocks
+                function.metadata = rebuilt.metadata
+                resident_values = function_values(function)
+                changed = True
             for node_id, data in graph.nodes(data=True):
                 if str(
                     data.get("op") or data.get("type") or ""
@@ -54768,7 +54855,8 @@ def _class_surface_ssa_program(
                     # identity/type and its already-linked call ordering.
                     from .control_activity import ActivitySchedule
                     from .precompile_to_ssa import _inject_field_slot_access
-                    read_activity = ActivitySchedule(graph)
+                    if read_activity is None:
+                        read_activity = ActivitySchedule(graph)
                     slot = int(declared_slot[1])
                     rebuilt, _locations = _inject_field_slot_access(
                         function, self_value_id=resident_id,
@@ -54789,8 +54877,18 @@ def _class_surface_ssa_program(
                             projection_id: read_activity.position(int(node_id)),
                         },
                         call_source_order={
-                            site: read_activity.position(site)
-                            for site in live_call_sites if site in graph
+                            int(site): read_activity.position(int(site))
+                            for site in (
+                                *live_call_sites,
+                                *(
+                                    instruction.attributes["local_object_store"]
+                                    for block in function.blocks.values()
+                                    for instruction in block.instrs
+                                    if (instruction.attributes or {}).get(
+                                        "local_object_store"
+                                    ) is not None
+                                ),
+                            ) if site in graph
                         },
                         read_record_values={projection_id: frozenset((
                             int(receiver_id), int(receiver_origin_id),
@@ -59285,7 +59383,37 @@ def _class_surface_ssa_program(
                         # caller result id for scheduling, but make the Call
                         # result alias the exact frame argument that owns the
                         # returned storage.
-                        aliased_return_argument_index = next((
+                        #
+                        # Program: ``n = add(p, b); add(p, 5); return n``
+                        # with ``add`` ending ``return acc.total``.  Wrong
+                        # record: ``n`` was the storage of ``p.total`` and
+                        # read what the later call stored (a=b=-3 gave 5 for
+                        # n, Python -6).  Rule: a scalar field a callee
+                        # returns is its value at the return, a direct scalar
+                        # return; a handle, an arena or the object itself
+                        # (``return acc``, flattened to its one field) is
+                        # returned as the storage.
+                        callee_record_view = all_record_tables.get(
+                            str(record.callee_symbol)
+                        )
+                        returns_scalar_field = (
+                            callee_record_view is not None
+                            and not returns_structural_record
+                            and str(callee_output.dtype or "")
+                            not in {"", "unknown", "opaque_ref", "ptr"}
+                            and any(
+                                item.storage is SSARecordFieldStorage.SCALAR
+                                # A stored field lists its cell and its
+                                # current version.
+                                and int(callee_output.id)
+                                in tuple(map(int, item.value_ids))
+                                for view in callee_record_view.records.values()
+                                for item in view.fields
+                            )
+                        )
+                        aliased_return_argument_index = None if (
+                            returns_scalar_field
+                        ) else next((
                             index
                             for index, argument in enumerate(callee.args)
                             # The live Ret value is the storage authority.
@@ -61195,6 +61323,18 @@ def _class_surface_ssa_program(
     module_metadata["frame_link_rounds"] = frame_round
     report(f"ssa-frame converged after {frame_round} rounds")
     compile_substage("post-frame cleanup")
+    for function_name, function in all_functions.items():
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                if (instruction.attributes or {}).get(
+                    "local_object_write"
+                ) is not None:
+                    raise ValueError(
+                        "field write on a local object that a call receives "
+                        "has no linked storage: write "
+                        f"{int(instruction.attributes['local_object_write'])} "
+                        f"in {function_name} (local_object_write_unstored)"
+                    )
     report("post-frame call and record cleanup start")
     # A resolved source call and its planning marker are mutually exclusive:
     # the former is the executable occurrence, while the latter was only its

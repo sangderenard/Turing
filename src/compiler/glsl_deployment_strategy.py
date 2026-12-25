@@ -17114,10 +17114,19 @@ def _sequence_effect_read_edges(graph: Any) -> frozenset[tuple[int, int]]:
             return int(loop_node), loop
         return int(effect_id), expression
 
+    # Program: ``for i in range(3): n = add(p, b); add(p, 1); s = s * 10 +
+    # n``, unrolled.  Wrong record: an iteration's copies kept their authored
+    # lines here, so every copy of the first call preceded every copy of the
+    # second.  Rule: a copy sits in its iteration's slot (``_unrolled_line``).
+    from .fortran_c_shell import _unrolled_line
+
     ordered_effects = sorted({
         (
             (
-                int(expression.end_lineno),
+                _unrolled_line(
+                    graph.G.nodes[int(effect_id)].get("attributes") or {},
+                    int(expression.end_lineno),
+                ),
                 int(getattr(expression, "end_col_offset", 0) or 0),
             ),
             int(effect_id),
@@ -40976,6 +40985,34 @@ def _post_callsite_loop_element_classes(
         )
 
 
+def _call_reachability_cell(caller, call_id, caller_scope, callee_scope):
+    """The row saying this call reaches ``callee_scope``, or None.
+
+    Program: ``for b in bits: helper(x, b)`` with ``bits`` a bound tuple; also
+    ``for i in range(3): p = make(i)`` with ``make`` returning a record.
+    Wrong record: unrolling copies the call per iteration, and the copy's own
+    id has no reachability row, so its exact return was refused.  Rule: an
+    unrolled call (``unrolled_from``) is its authored call, whose row is the
+    reachability authority.
+    """
+
+    from .concordance_declarations import SOURCE_FUNCTION_REACHABILITY
+    from .identity_concordance import current_identity_book
+
+    book, seen, authored = current_identity_book(), set(), int(call_id)
+    while authored not in seen:
+        seen.add(authored)
+        data = caller.G.nodes.get(authored, {})
+        binding = book.latest_ref(SOURCE_FUNCTION_REACHABILITY, (
+            caller_scope, int(data.get("value_id", authored)), callee_scope,
+        ))
+        origin = (data.get("attributes") or {}).get("unrolled_from")
+        if binding is not None or origin is None:
+            return binding
+        authored = int(origin)
+    return None
+
+
 def _callsite_return_shape_sources(caller, original, specialized, call_id, return_id, descriptor):
     """Read the selected return's shape through its existing exact call edge."""
     from ..common.tensors.topological_reducer import node_identity_cell, _source_numeric_scope
@@ -40990,30 +41027,7 @@ def _callsite_return_shape_sources(caller, original, specialized, call_id, retur
     selected_scope = specialized.G.graph.get("authored_function_identity") or _source_numeric_scope(specialized.G)
     if selected_scope != callee_scope:
         raise ValueError("selected return belongs to a different source callee")
-    call_value = int(caller.G.nodes[int(call_id)].get("value_id", call_id))
-    binding = book.latest_ref(SOURCE_FUNCTION_REACHABILITY, (caller_scope, call_value, callee_scope))
-    # Program: ``for b in bits: helper(x, b)`` with ``bits`` a bound tuple.
-    # Wrong record: unrolling copies the call per iteration, and the copy's
-    # own id has no reachability row, so its exact return was refused.  Rule:
-    # an unrolled call (``unrolled_from``) is its authored call, whose row is
-    # the reachability authority.
-    authored = int(call_id)
-    seen_unrolled = {authored}
-    while binding is None:
-        origin = (caller.G.nodes.get(authored, {}).get("attributes") or {}).get(
-            "unrolled_from"
-        )
-        if origin is None or int(origin) in seen_unrolled:
-            break
-        authored = int(origin)
-        seen_unrolled.add(authored)
-        authored_value = int(
-            caller.G.nodes.get(authored, {}).get("value_id", authored)
-        )
-        binding = book.latest_ref(
-            SOURCE_FUNCTION_REACHABILITY,
-            (caller_scope, authored_value, callee_scope),
-        )
+    binding = _call_reachability_cell(caller, call_id, caller_scope, callee_scope)
     if binding is None or book.page(SOURCE_FUNCTION_REACHABILITY).cell(binding.row, binding.column) is not True:
         raise ValueError("selected return has no exact source call reachability authority")
     outputs = tuple(specialized.G.graph.get("function_outputs") or ())
@@ -41408,10 +41422,7 @@ def _callsite_return_record_sources(
     selected_scope = specialized.G.graph.get("authored_function_identity") or _source_numeric_scope(specialized.G)
     if selected_scope != callee_scope:
         raise ValueError("selected record return belongs to a different source callee")
-    call_value = int(caller.G.nodes[int(call_id)].get("value_id", call_id))
-    binding = book.latest_ref(
-        SOURCE_FUNCTION_REACHABILITY, (caller_scope, call_value, callee_scope),
-    )
+    binding = _call_reachability_cell(caller, call_id, caller_scope, callee_scope)
     if binding is None or book.page(SOURCE_FUNCTION_REACHABILITY).cell(
         binding.row, binding.column,
     ) is not True:
