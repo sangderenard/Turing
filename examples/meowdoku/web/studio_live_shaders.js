@@ -388,6 +388,10 @@ export function createLiveShaderPass(gl,{name,texts,studio,scene,source,pbr,crea
 
   // The cartoon's target: paint, cells and depth, drawn with samples and resolved for the ink pass to read.
   const ink=cartoon?setter(program(fullscreen,inkText)):null,read=cartoon?framebuffer():null;
+  // A package made before the ink could be drawn apart puts its lines on with the paint, and the lens blurs both.
+  const partedInk=cartoon&&/\buPart\b/.test(inkText);
+  const inkOver=()=>{gl.disable(gl.DEPTH_TEST);gl.depthMask(false);gl.bindVertexArray(empty);gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.depthMask(true);gl.enable(gl.DEPTH_TEST);};
   let width=0,height=0,drawn=read;const owned={textures:[],renderbuffers:[]};
   const release=()=>{for(const made of owned.textures)gl.deleteTexture(made);for(const made of owned.renderbuffers)gl.deleteRenderbuffer(made);
     owned.textures.length=owned.renderbuffers.length=0;};
@@ -438,7 +442,8 @@ export function createLiveShaderPass(gl,{name,texts,studio,scene,source,pbr,crea
       const {width:w,height:h}=camera;
       if(gl.canvas.width!==w)gl.canvas.width=w;if(gl.canvas.height!==h)gl.canvas.height=h;
       if(cartoon)resize(w,h);
-      gl.bindFramebuffer(gl.FRAMEBUFFER,drawn);gl.viewport(0,0,w,h);
+      const output=camera.output??null;
+      gl.bindFramebuffer(gl.FRAMEBUFFER,cartoon?drawn:output);gl.viewport(0,0,w,h);
       gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);gl.depthMask(true);gl.disable(gl.BLEND);
       // The cartoon's paint starts empty: the ink pass paints its sky where nothing was drawn.
       if(cartoon)gl.clearColor(0,0,0,0);else gl.clearColor(.035,.075,.12,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
@@ -464,13 +469,26 @@ export function createLiveShaderPass(gl,{name,texts,studio,scene,source,pbr,crea
         }
         gl.readBuffer(gl.COLOR_ATTACHMENT0);both();
       }
-      gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.disable(gl.DEPTH_TEST);gl.depthMask(false);
-      ink.use();ink.int('uPaint',UNIT.paint);ink.int('uCells',UNIT.cells);ink.int('uDepth',UNIT.depth);
+      const lines=output&&partedInk;
+      if(output) {
+        // Under a lens the paint goes to its target with its depth, and the lines come over what the lens gives back.
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER,read);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,output);
+        gl.blitFramebuffer(0,0,w,h,0,0,w,h,gl.DEPTH_BUFFER_BIT,gl.NEAREST);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER,output);
+      ink.use();ink.int('uPart',lines?1:0);ink.int('uPaint',UNIT.paint);ink.int('uCells',UNIT.cells);ink.int('uDepth',UNIT.depth);
       ink.two('uPixel',[1/w,1/h]);ink.two('uPlanes',[camera.near,camera.far]);ink.num('uLine',Math.min(4,Math.max(.5,detail)));
-      ink.num('uWobble',.8*detail);ink.num('uBoil',0);ink.num('uInkReach',16);ink.num('uCellInk',.5);ink.int('uPart',0);
+      ink.num('uWobble',.8*detail);ink.num('uBoil',0);ink.num('uInkReach',16);ink.num('uCellInk',.5);
       ink.three('uInk',[.06,.05,.10]);ink.three('uSkyLow',[.74,.88,.98]);ink.three('uSkyHigh',[.22,.52,.95]);
-      gl.bindVertexArray(empty);gl.drawArrays(gl.TRIANGLES,0,3);gl.depthMask(true);gl.enable(gl.DEPTH_TEST);
+      inkOver();
     },
+    // After the lens: the cartoon's lines, sharp over the blurred paint.
+    finish() {
+      if(!partedInk)return;
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,width,height);
+      ink.use();ink.int('uPart',2);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);inkOver();gl.disable(gl.BLEND);
+    },
+    ownSamples:cartoon,
     close(){closed=true;for(const screen of shown)screen.image?.close?.();release();wallSlide?.close?.();wallShadow?.dispose();sun.dispose();open.dispose();for(const made of textures)gl.deleteTexture(made);for(const made of framebuffers)gl.deleteFramebuffer(made);
       gl.deleteVertexArray(empty);for(const made of programs)gl.deleteProgram(made);}};
 }
