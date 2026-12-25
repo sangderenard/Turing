@@ -449,6 +449,97 @@ def _package_face_controls(faceplates, shifted_controls, retrofit_controls, add,
                 retrofit_controls.get(control["id"],-1))
 
 
+def photo_subjects(faceplates, binders, parts):
+    """What the photo desk can order a square-on photograph of: each side of a machine that carries controls or
+    connectors, and each rack's front and back as one elevation.  `parts` is every drawn instance: its part's
+    identity, its instance record, and its box in the house.
+
+    A subject is its name, its title, which side, the side's bearing (yaw 0 looks along +z), the middle and half size
+    of the face, the box of the whole, and the instance records that draw it as (first, count) runs."""
+    import numpy as np
+
+    records = {}
+    for identity, record, low, high in parts:
+        # a part belongs to every owner its path passes through; a machine's serial (name@maker:model:...) is not its name
+        identity = re.sub(r"(?<=[^/])@[^/]*", "", identity)
+        end = identity.rfind("/")
+        while end > 0:
+            records.setdefault(identity[:end], []).append((record, low, high, identity))
+            end = identity.rfind("/", 0, end)
+
+    def subject(name, title, side, yaw, corners, drawn):
+        low, high = np.min([d[1] for d in drawn], axis=0), np.max([d[2] for d in drawn], axis=0)
+        right = np.asarray((math.cos(math.radians(yaw)), 0., -math.sin(math.radians(yaw))))
+        normal = np.asarray((math.sin(math.radians(yaw)), 0., math.cos(math.radians(yaw))))
+        across, up, out = corners @ right, corners[:, 1], corners @ normal
+        middle = right*(across.min()+across.max())/2 + normal*out.max()
+        middle[1] = (up.min()+up.max())/2
+        runs = []
+        for record in sorted({d[0] for d in drawn}):
+            if runs and sum(runs[-1]) == record:
+                runs[-1][1] += 1
+            else:
+                runs.append([record, 1])
+        return {"name": name, "title": title, "side": side, "yaw": yaw, "middle": middle.tolist(),
+                "half": [float(np.ptp(across))/2, float(np.ptp(up))/2], "low": low.tolist(), "high": high.tolist(),
+                "runs": runs}
+
+    def sides(regions):
+        """The level sides of a machine: bearing -> the corners of every face on it, and whether it is its back."""
+        faces = {}
+        for region in regions:
+            normal = region["normal"]
+            if abs(normal[1]) > .02:
+                continue
+            yaw = round(math.degrees(math.atan2(normal[0], normal[2]))) % 360
+            center, right, up = (np.asarray(region[key]) for key in ("center", "right", "up"))
+            face_right = np.asarray((math.cos(math.radians(yaw)), 0., -math.sin(math.radians(yaw))))
+            corners, _ = faces.setdefault(yaw, ([], []))
+            corners += [center+right*region["half"][0]*a+up*region["half"][1]*b for a in (-1, 1) for b in (-1, 1)]
+            # the panel the control is on, at the control's own depth
+            panel = np.asarray(region["face_center"], dtype=float)
+            panel += np.asarray(normal)*np.dot(center-panel, normal)
+            corners += [panel+face_right*region["face_half"][0]*a+np.asarray((0., region["face_half"][1]*b, 0.))
+                        for a in (-1, 1) for b in (-1, 1)]
+            faces[yaw][1].append(bool(region.get("rear")))
+        return faces
+
+    subjects = []
+    for owner, regions in faceplates.items():
+        if not (drawn := records.get(owner)):
+            continue
+        title = owner.rpartition("/")[2].replace("_", " ").replace("-", " ")
+        for yaw, (corners, rear) in sorted(sides(regions).items()):
+            side = "rear" if all(rear) else "front" if not any(rear) else f"{yaw}"
+            subjects.append(subject(owner, title, side, yaw, np.asarray(corners), drawn))
+    for binder in binders:
+        rack = binder["rack"]
+        scopes = {"rack", *(machine["identity"] for machine in binder["machines"])}
+        # the elevation of the old rack photographs: the rack and what is mounted in it, without its side panels
+        drawn = [d for d in records.get(rack, ()) if d[3][len(rack)+1:].partition("/")[0] in scopes and ".side_binder" not in d[3]]
+        if not drawn:
+            continue
+        fronts = {}
+        for machine in binder["machines"]:
+            for yaw, (_, rear) in sides(faceplates.get(f"{rack}/{machine['identity']}", ())).items():
+                fronts[yaw] = fronts.get(yaw, 0) + sum(not r for r in rear)
+        if not fronts:
+            continue
+        yaw = max(fronts, key=fronts.get)
+        low, high = np.min([d[1] for d in drawn], axis=0), np.max([d[2] for d in drawn], axis=0)
+        box = np.asarray([[(low, high)[i][0], (low, high)[j][1], (low, high)[k][2]]
+                          for i in (0, 1) for j in (0, 1) for k in (0, 1)])
+        subjects.append(subject(rack, binder["title"], "front", yaw, box, drawn))
+        subjects.append(subject(rack, binder["title"], "rear", (yaw+180) % 360, box, drawn))
+    return subjects
+
+
+def _package_photo_subjects(subjects, add, quoted):
+    for s in subjects:
+        add("photo_subject", quoted(s["name"]), quoted(s["title"]), quoted(s["side"]), s["yaw"], *s["middle"], *s["half"],
+            *s["low"], *s["high"], len(s["runs"]), *(value for run in s["runs"] for value in run))
+
+
 def _package_dt_law(circuit, out, *, driver, law, lanes, scalar_outputs, state_width, control_width, program):
     """Lower the installed board's pin traces to a Nodus table and bind records."""
     chips = {chip["name"]: chip for board in circuit["boards"] for chip in board["chips"]}
@@ -3100,6 +3191,7 @@ void main() {""")
     resident_slot=next((index for index,person in enumerate(data.get("map_occupants",()))
                         if person["identity"]=="Resident"),None)
     library_assignments, shape_measures = [], {}
+    photo_parts = []
     with (out / "geometry.f32").open("wb") as geometry_out:
         def mesh_range(offset, count, *, reservation=0, owner=None):
             nonlocal vertex_count
@@ -3163,6 +3255,10 @@ void main() {""")
             register.place(identity, instance_records)
             avatar_slot=(int(part.rsplit("/",1)[-1]) if part and part.startswith("@avatar-slot/")
                          else resident_slot if resident and part==resident else None)
+            if avatar_slot is None:    # a person is not part of the machine that casts their body
+                box = np.asarray(axes)
+                box_middle, box_half = mid @ box + translation, half @ np.abs(box)
+                photo_parts.append((identity, instance_records, box_middle-box_half, box_middle+box_half))
             if avatar_slot is not None and avatar_hit_groups:
                 region=identity.rsplit("/",1)[-1]
                 group=avatar_hit_groups.get(region)
@@ -3342,6 +3438,7 @@ void main() {""")
                         bounds.append([*mid,float(np.linalg.norm(world-mid,axis=1).max()),1.])
                         visibility_layout.append([first,count,0,0,0,material,*at,
                                                   *(lane for axis in axes for lane in axis)])
+    _package_photo_subjects(photo_subjects(data.get("faceplates", {}), data.get("rack_binders", ()), photo_parts), add, quoted)
     register.write(out, add, quoted, data.get("units", ()))
     # The records cabinet and the stock it holds (engine_toy/house_stock.py): the database the house builder lays
     # (nodus/tools/house_build/build_records.cpp) and the mill that certifies each heat of stock.
