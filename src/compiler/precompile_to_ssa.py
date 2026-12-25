@@ -28826,6 +28826,8 @@ def _inject_field_slot_access(
     read_source_order: Mapping[int, tuple] | None = None,
     call_source_order: Mapping[int, tuple] | None = None,
     read_record_values: Mapping[int, frozenset[int]] | None = None,
+    read_storing_calls: Mapping[int, frozenset[int]] | None = None,
+    write_sites: Mapping[Any, int] | None = None,
 ) -> tuple[Function, dict[int, tuple[int, int, str]]]:
     """Rewrite a method's control function to pass instance state as a slot arena.
 
@@ -29450,8 +29452,23 @@ def _inject_field_slot_access(
 
                 def storing_site(item: Any) -> int | None:
                     attributes = item.attributes or {}
+                    if write_sites and item.op in {"Store", "store"}:
+                        # A direct write to the parameter's field, already
+                        # at its authored site.
+                        site = write_sites.get(
+                            attributes.get("field_state_cell")
+                        )
+                        if site is not None:
+                            return int(site)
                     if item.op == "Call":
                         site = attributes.get("plan_callsite_id")
+                        if read_storing_calls is not None:
+                            # The graph says which calls store this field.
+                            return (
+                                int(site) if site is not None and int(site)
+                                in read_storing_calls.get(int(value_id), ())
+                                else None
+                            )
                         return None if site is None or not any(
                             int(argument.id) in record_ids
                             for argument in item.args
@@ -32325,6 +32342,9 @@ def lower_control_sections_to_ssa(
     receiver_parameter: str | None = None,
     field_ops: tuple[tuple[str, int, int], ...] = (),
     field_write_state_cells: tuple[Any, ...] = (),
+    field_read_order: Mapping[int, tuple] | None = None,
+    field_call_order: Mapping[int, tuple] | None = None,
+    field_read_storing_calls: Mapping[int, frozenset[int]] | None = None,
     field_const_sources: Mapping[int, Any] | None = None,
     field_count: int = 0,
     field_names: tuple[str, ...] = (),
@@ -36084,6 +36104,14 @@ def lower_control_sections_to_ssa(
             separate_field_storage=bool(declared_contracts),
             field_accounting=scalar_field_accounting,
             field_physical=scalar_field_physical,
+            # Program: ``was = self.n; self.bump(v); return self.n * 100 +
+            # was``.  Wrong record: the read's Load was placed before its
+            # first use, after the call that stores ``n`` (a=-3, b=-3 gave
+            # -606, Python -603).  Rule: as for a local object, a read stays
+            # ahead of a later call that stores its field.
+            read_source_order=field_read_order,
+            call_source_order=field_call_order,
+            read_storing_calls=field_read_storing_calls,
             receiver_accounting=(
                 {
                     "program_abi_record": str(record_identity),

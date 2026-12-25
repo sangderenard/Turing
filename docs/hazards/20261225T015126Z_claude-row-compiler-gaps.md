@@ -257,3 +257,46 @@ same by name as recorded for the 618cfe89a files: `test_precompile_to_ssa.py` 9,
 `test_loop_composer.py` 20 (one test left out, as above),
 `test_record_return_site_identity.py` 9 and 8 errors,
 `test_ssa_object_operations.py` 20.
+
+FIFTH STEP, 2026-12-25: EVERY COMMIT FROM fc4352d62 TO 76b49f39d HAS A SILENT
+FAULT 618cfe89a DID NOT HAVE. `def wr(q: Acc, v): n = q.total; add(q, v);
+return n` was right at 618cfe89a and 12 of 16 wrong at all five commits: a
+parameter's field was read where it was used, after the store. No test read a
+field before a storing call inside a callee.
+
+| program | 618cfe89a | 76b49f39d | now |
+|---|---|---|---|
+| `n = q.total; add(q, v); return n` | 0 | 12 | 0 |
+| `was = self.n; self.bump(v)`, then both used | refused | wrong | 0 |
+| `n = q.total; q.total = v * 3`, then both used | wrong | wrong | 0 |
+| `n = q.total; if v > 0: add(q, v)`, then both used | refused | 8 | refused |
+| `two(q, q, b)`, one object as two parameters, one stored into | 12 | 12 | refused |
+
+- A field read is a version. It gets its own Load when a call or write storing
+  THAT field follows it and its value is used after, returned, or carried round
+  a loop (`_field_read_versions`; `call_stored_fields` names the fields).
+- The Load reads the parameter field's incoming slot, one row by function,
+  parameter and field path (`record_field_incoming_slot`); writes store there.
+- An object a parameter holds is a member of that parameter's record under its
+  field path (`record_parameter_row_handle`), so `add(box.acc, v)` reaches it.
+- A returned object crosses with the objects it holds, and a return already
+  spelled as its posted layout is not expanded again.
+- Refused by name: `object_given_twice`, `field_reload_across_blocks`.
+- A held object that leaves the callee's sight may be stored into: passed on
+  (`add(box.acc, v)`), named (`q = box.acc; q.total = v`), passed by keyword or
+  returned (`held_object_may_store`). It was a plain field read, so
+  `box = Box(Acc(a)); wr(box, b); return box.acc.total` answered `a`, 12 of 16
+  wrong. Found by this step's own tests before it was committed.
+
+RUN ON THIS CODE, one after another: 167 small programs, 16 cases each: 129
+right, 38 refused by name, none wrong. `test_row_dataclass_state.py` 115 passed
+(1627.01 s); `test_record_field_rebinding.py` 10,
+`test_python_row_scalar_ports.py` 6, `test_native_conditional_call_result.py` 1,
+`test_frame_aliased_result_concordance.py` 4 passed;
+`test_class_construction_refusals.py` the same 4 failed, 3 passed. Failures the
+same by name as for the 618cfe89a files: `test_precompile_to_ssa.py` 9,
+`test_native_authored_snapshot.py` 6, `test_ssa_optional_values.py` 3,
+`test_loop_composer.py` 20 (one test left out, as above),
+`test_record_return_site_identity.py` 9 and 8 errors,
+`test_ssa_object_operations.py` 20, `test_precompile_contract_rows.py` 1,
+`test_ir_sequence_tables.py` 11.

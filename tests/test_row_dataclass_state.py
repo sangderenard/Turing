@@ -496,6 +496,172 @@ def test_selected_object_is_refused_not_misread(prelude, body, reason):
             progress=lambda _message: None)
 
 
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+@pytest.mark.parametrize("body", [
+    # Right at 618cfe89a, wrong from fc4352d62 to 76b49f39d: the read was the
+    # caller's storage and was made after the store.
+    "    n = q.total\n    add(q, v)\n    return n\n",
+    "    n = q.total\n    add(q, v)\n    return q.total * 100 + n\n",
+    "    n = q.total\n    q.total = v * 3\n    return q.total * 100 + n\n",
+    "    t = 0\n    for i in range(3):\n        t = t * 10 + q.total\n"
+    "        add(q, v)\n    return t * 100 + q.total\n",
+], ids=["returned", "store", "write", "loop"])
+def test_parameter_field_read_before_a_store(prelude, body, tmp_path):
+    _answers_as_python(
+        prelude + "def wr(q: Acc, v: int) -> int:\n" + body
+        + "def root(a: int, b: int) -> int:\n    q = Acc(a)\n"
+        "    return wr(q, b) * 100 + q.total\n",
+        {"a": "int64", "b": "int64"}, "row_parameter_read", tmp_path)
+
+
+COUNTER = '''
+from dataclasses import dataclass
+@dataclass
+class Counter:
+    n: int
+    k: int
+    def bump(self, v: int) -> None:
+        self.n = self.n + v
+    def other(self, v: int) -> None:
+        self.k = self.k * 2 + v
+    def go(self, v: int) -> int:
+'''
+
+
+@pytest.mark.parametrize("body", [
+    "        was = self.n\n        self.bump(v)\n        mid = self.n\n"
+    "        self.bump(1)\n        return (self.n * 10 + mid) * 10 + was\n",
+    "        t = 0\n        for i in range(v):\n            was = self.n\n"
+    "            self.bump(1)\n            t = t + was\n"
+    "        return t * 100 + self.n\n",
+    # ``other`` stores another field: nothing to stay ahead of.
+    "        was = self.n\n        self.other(v)\n"
+    "        return self.n * 100 + was + self.k\n",
+], ids=["two_calls", "loop", "other_field"])
+def test_method_field_read_before_a_storing_method(body, tmp_path):
+    _answers_as_python(
+        COUNTER + body + "def root(a: int, b: int) -> int:\n"
+        "    c = Counter(a, b)\n    return c.go(b) * 100 + c.n\n",
+        {"a": "int64", "b": "int64"}, "row_method_read", tmp_path)
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+@pytest.mark.parametrize("body", [
+    "    box.acc.total = box.acc.total + v\n    return box.acc.total * 2\n",
+    "    n = box.acc.total\n    add(box.acc, v)\n"
+    "    return box.acc.total * 2 + n\n",
+    "    q = box.acc\n    n = q.total\n    q.total = n + v\n"
+    "    return box.acc.total * 100 + n\n",
+    "    return add(box.acc, v)\n",
+    "    box.acc.total = v\n    return v\n",
+], ids=["write_read", "store_read", "named", "passed_on", "only_written"])
+def test_parameter_that_holds_an_object(prelude, body, tmp_path):
+    _answers_as_python(
+        prelude + BOX + "def wr(box: Box, v: int) -> int:\n" + body
+        + "def root(a: int, b: int) -> int:\n    box = Box(Acc(a))\n"
+        "    n = wr(box, b)\n    return box.acc.total * 100 + n\n",
+        {"a": "int64", "b": "int64"}, "row_parameter_holds", tmp_path)
+
+
+@pytest.mark.parametrize("callee", [
+    # A held object that left the callee's sight was taken as a plain read,
+    # so ``wr`` stored nothing and the caller kept its first value.
+    "def wr(box: Box, v: int) -> int:\n    q = box.acc\n    q.total = v\n"
+    "    return v\n",
+    "def wr(box: Box, v: int) -> int:\n    q = box.acc\n    add(q, v)\n"
+    "    return v\n",
+    "def wr(box: Box, v: int) -> int:\n    add(acc=box.acc, v=v)\n"
+    "    return v\n",
+    "def mid(box: Box, v: int) -> int:\n    return add(box.acc, v)\n"
+    "def wr(box: Box, v: int) -> int:\n    return mid(box, v)\n",
+    # Nothing is stored here: the read must stay as cheap and as right.
+    "def seen(acc: Acc) -> int:\n    return acc.total\n"
+    "def wr(box: Box, v: int) -> int:\n    return seen(box.acc) + v\n",
+], ids=["named_write", "named_call", "keyword", "two_calls", "read_only"])
+def test_held_object_that_leaves_its_field(callee, tmp_path):
+    _answers_as_python(
+        ACCOUNT + BOX + callee + "def root(a: int, b: int) -> int:\n"
+        "    box = Box(Acc(a))\n    n = wr(box, b)\n"
+        "    return box.acc.total * 100 + n\n",
+        {"a": "int64", "b": "int64"}, "row_held_escape", tmp_path)
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+@pytest.mark.parametrize("body", [
+    "    p = made(a)\n    add(p.acc, b)\n    return p.acc.total * 100 + a\n",
+    "    q = made(a).acc\n    t = 0\n    for i in range(3):\n"
+    "        t = t * 10 + q.total\n        add(q, b)\n"
+    "    return t * 100 + q.total\n",
+    "    p = made(a)\n    p.acc.total = p.acc.total + b\n"
+    "    add(p.acc, 1)\n    return p.acc.total * 100 + a\n",
+    "    p = made(a)\n    q = made(b)\n    add(p.acc, 5)\n"
+    "    return p.acc.total * 100 + q.acc.total\n",
+], ids=["stored", "loop", "written", "two"])
+def test_field_of_factory_result(prelude, body, tmp_path):
+    _answers_as_python(
+        prelude + BOX + "def made(v: int) -> Box:\n    return Box(Acc(v))\n"
+        "def root(a: int, b: int) -> int:\n" + body,
+        {"a": "int64", "b": "int64"}, "row_factory_field", tmp_path)
+
+
+RIG = '''
+from dataclasses import dataclass
+@dataclass
+class Pack:
+    oil: int
+    temp: int
+    def step(self, v: int) -> int:
+        was = self.temp
+        self.temp = self.temp + v
+        self.oil = self.oil - 1
+        return was
+@dataclass
+class Rig:
+    pack: Pack
+    def run(self, v: int) -> int:
+        s = self.pack.step(v)
+        return s * 10 + self.pack.temp
+def cabinet(v: int, w: int) -> Rig:
+    return Rig(Pack(v, w))
+def root(a: int, b: int) -> int:
+'''
+
+
+@pytest.mark.parametrize("body", [
+    "    rig = Rig(Pack(a, b))\n    s = rig.run(a)\n"
+    "    return rig.pack.temp * 100 + s\n",
+    # ``freight_lift_control.step``: ``pack = freight_lift_cabinet().hpu``.
+    "    pack = cabinet(a, b).pack\n    n = pack.oil\n    s = pack.step(a)\n"
+    "    return (pack.temp * 100 + s) * 100 + n * 10 + pack.oil\n",
+], ids=["held", "factory"])
+def test_method_of_a_held_object(body, tmp_path):
+    _answers_as_python(RIG + body, {"a": "int64", "b": "int64"},
+                       "row_held_method", tmp_path)
+
+
+@pytest.mark.parametrize("source, reason", [
+    # Wrong 12 of 16 since 618cfe89a: two parameters, one object.
+    ("def two(q: Acc, r: Acc, v: int) -> int:\n    n = q.total\n"
+     "    add(r, v)\n    return q.total * 10 + n\n"
+     "def root(a: int, b: int) -> int:\n    q = Acc(a)\n"
+     "    return two(q, q, b)\n", "object_given_twice"),
+    # Wrong 8 of 16 at 76b49f39d: the read's place is in another block.
+    ("def wr(q: Acc, v: int) -> int:\n    n = q.total\n    if v > 0:\n"
+     "        add(q, v)\n    return q.total * 10 + n\n"
+     "def root(a: int, b: int) -> int:\n    q = Acc(a)\n"
+     "    return wr(q, b)\n", "field_reload_across_blocks"),
+], ids=["one_object_twice", "store_in_one_arm"])
+def test_unordered_read_is_refused_not_misread(source, reason):
+    with pytest.raises(ValueError, match=reason):
+        lower_ast_source_to_ssa(
+            ACCOUNT + source, "root", name="row_unordered",
+            extraction_contract=str(CONTRACT),
+            progress=lambda _message: None)
+
+
 def test_store_through_an_unannotated_parameter_stays_refused():
     # ``put`` has no class for ``record`` and its store is dropped; with
     # slots the read answered the construction's value (12 of 16 wrong).

@@ -1822,10 +1822,22 @@ def _loop_occurrence(graph: Any, loop_id: int) -> Any:
 
 def local_object_a_call_receives(graph_obj: Any, object_id: int) -> bool:
     """Whether ``object_id`` was built or returned by a call in this function
-    and another call takes it: its fields then live in shared storage."""
+    (or is held by such an object) and another call takes it: its fields then
+    live in shared storage.
 
-    if int(object_id) not in graph_obj or not isinstance(
-        graph_obj.nodes[int(object_id)].get("expr_obj"), ast.Call,
+    Program: ``p = make(a); p.acc.total = p.acc.total + b; add(p.acc, 1);
+    return p.acc.total``.  Wrong record: ``p.acc`` is a field read, not a
+    call, so its write got no Store and ``add`` saw the factory's value (a=-3,
+    b=-3 gave -203, Python -503).
+    """
+
+    if int(object_id) not in graph_obj or not (
+        isinstance(
+            graph_obj.nodes[int(object_id)].get("expr_obj"), ast.Call,
+        )
+        or (graph_obj.nodes[int(object_id)].get("attributes") or {}).get(
+            "held_object_class"
+        ) is not None
     ):
         return False
     return any(
