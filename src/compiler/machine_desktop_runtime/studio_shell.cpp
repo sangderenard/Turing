@@ -364,6 +364,9 @@ int main(int argc, char** argv) {
     Pads pads;
     double mouse_dx = 0.0, mouse_dy = 0.0, wheel_y=0.0;
     std::uint64_t mouse_presses[5]{};
+    std::uint64_t key_downs[8]{};                     // keys pressed since the last sample, held or not
+    const auto input_period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / hz));
+    auto next_input = std::chrono::steady_clock::now();
     bool captured = false, quit = false;
     std::int32_t connected = link.canvas ? 0 : 1;   // a house in this program is always there
     bool was_connected = false;                     // it has been, so it is expected back
@@ -373,6 +376,7 @@ int main(int argc, char** argv) {
     while (!quit) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_KEY_DOWN && int(e.key.scancode) < 512) key_downs[e.key.scancode >> 6] |= std::uint64_t(1) << (e.key.scancode & 63);
             if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = true;
             else if (e.type == SDL_EVENT_MOUSE_MOTION && captured) { mouse_dx += e.motion.xrel; mouse_dy += e.motion.yrel; }
             else if (e.type == SDL_EVENT_MOUSE_WHEEL && captured)
@@ -401,19 +405,24 @@ int main(int argc, char** argv) {
             if (!connected) {   // what the hands do meanwhile is for nobody: it must not arrive all at once later
                 mouse_dx = mouse_dy = wheel_y = 0.;
                 std::fill(std::begin(mouse_presses), std::end(mouse_presses), 0);
+                std::fill(std::begin(key_downs), std::end(key_downs), 0);
             }
         }
         if(wheel.canvas && wheel_y!=0. && nodus_headless_canvas_port_publish(wheel.canvas,wheel.name,&wheel_y,sizeof(wheel_y)))
             wheel_y=0.;
         if (!pads.open[0] && !pads.open[1]) pads.refresh();
 
-        // shell.input: what the devices are now; motion counts go with the record the port accepts.
-        if (connected && (input.canvas || input_v2.canvas)) {
+        // shell.input: what the devices are now, once a tick however fast the screen refreshes: motion, presses and keys
+        // since the last sample go with the record the port accepts.
+        const auto input_now = std::chrono::steady_clock::now();
+        if (connected && (input.canvas || input_v2.canvas) && input_now >= next_input) {
+            next_input = std::max(next_input + input_period, input_now - input_period);
             NodusShellInput record{};
             int key_count = 0;
             const bool* held = SDL_GetKeyboardState(&key_count);
             for (int scancode = 0; held && scancode < std::min(key_count, 512); ++scancode)
                 if (held[scancode]) record.keys[scancode >> 6] |= std::uint64_t(1) << (scancode & 63);
+            for (int word = 0; word < 8; ++word) record.keys[word] |= key_downs[word];
             record.mouse_dx = mouse_dx;
             record.mouse_dy = mouse_dy;
             record.mouse_captured = captured ? 1.0 : 0.0;
@@ -442,6 +451,7 @@ int main(int argc, char** argv) {
             if(accepted) {
                 mouse_dx=mouse_dy=0.;
                 std::fill(std::begin(mouse_presses),std::end(mouse_presses),0);
+                std::fill(std::begin(key_downs),std::end(key_downs),0);
             }
         }
 
