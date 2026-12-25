@@ -1802,13 +1802,18 @@ uniform float uLiveShadowTexel;
 uniform float uPanelShadowRadius = 1.0;
 float studioCompareDepth(sampler2DArray atlas, vec2 uv, int layer, float depth, float bias,
                          float texel, vec2 planes) {
+    // The nine comparisons stay on the map's own texels and are weighted by where the point lies among them (a quadratic
+    // B-spline, whose weights sum to one), so an edge is smooth instead of a stair of texels.
+    float size = texel*uPanelShadowRadius;
+    vec2 cell = floor(uv/size), at = uv/size - cell;
+    vec2 weight[3] = vec2[3](.5*(1.0-at)*(1.0-at), .75-(at-.5)*(at-.5), .5*at*at);
     float visible = 0.0;
     for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
-        float sampleDepth = texture(atlas, vec3(uv + vec2(x,y)*texel*uPanelShadowRadius, layer)).r;
+        float sampleDepth = texture(atlas, vec3((cell+vec2(x,y)+.5)*size, layer)).r;
         if (planes.x > 0.0) sampleDepth = planes.x*planes.y/(planes.y-sampleDepth*(planes.y-planes.x));
-        visible += depth-bias <= sampleDepth ? 1.0 : 0.0;
+        visible += weight[x+1].x*weight[y+1].y*(depth-bias <= sampleDepth ? 1.0 : 0.0);
     }
-    return visible/9.0;
+    return visible;
 }
 float studioPointVisibility(sampler2DArray atlas, vec3 N, vec3 L, vec3 light,
                             int layer, vec2 planes, float texel) {
