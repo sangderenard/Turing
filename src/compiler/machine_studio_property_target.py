@@ -257,13 +257,15 @@ console.log(JSON.stringify({full:register(faces,pbr), grouped:register(faces,pbr
 
 def _package_camera_optics(optics, out):
     from examples.meowdoku.marble_camera_back import BACK_PRESETS, BACK_SCHEMA, apply_camera_back
-    from examples.meowdoku.marble_lens_contract import SELECTION_SCHEMA, SENSOR_HEIGHT_M, apply_lens_selection
+    from examples.meowdoku.marble_lens_contract import PUPIL_RADIUS_MAX_M, SELECTION_SCHEMA, SENSOR_HEIGHT_M, apply_lens_selection
 
     columns = ("focal_mm","focus_m","f_numbers","backs")
     with (out / "camera-optics.txt").open("w", encoding="utf-8") as target:
         target.write("studio-camera-optics-v1\n")
         target.write(" ".join(str(len(optics[column])) for column in columns) + "\n")
         for focal, focus, iris, back_key in itertools.product(*(optics[column] for column in columns)):
+            # A long lens opens only as far as its glass is wide: past that, the ring stays at its widest stop.
+            iris = max(iris, focal/1000/(2*PUPIL_RADIUS_MAX_M))
             lens = {"schema":SELECTION_SCHEMA,"key":None,"source_sha256":None,
                     "focal_length_m":focal/1000,"f_number":iris,"sensor_height_m":SENSOR_HEIGHT_M}
             camera = apply_lens_selection({"focus_distance_m":focus},lens)
@@ -1282,6 +1284,22 @@ def _package_avatar_reward(out, manifest, add, quoted):
         len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs))
 
 
+def _package_photo_desk(data, add, quoted):
+    """The Bright Studio's photo desk (engine_toy/photo_desk.py): its card, its studio's free floor and set, the lens
+    that stands there, and every monitor glass a row can draw on, all in the house's metres."""
+    if desk := data.get("photo_desk"):
+        add("map_photo_desk", quoted(desk["board"]))
+        add("photo_room", *(desk["room"][key] for key in (
+            "floor", "ceiling", "left", "right", "back", "front", "stage_x", "stage_z", "table_height",
+            "table_width", "table_depth", "aside_x", "aside_z")))
+        if lens := desk.get("lens"):
+            add("photo_lens", *(lens[key] for key in (
+                "shortest_mm", "longest_mm", "gate_width_mm", "gate_height_mm", "nearest_m")))
+    for screen in data.get("panel_screens", ()):
+        add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
+            *screen["half"], *screen["pixels"])
+
+
 def _package_studio_units(units, placements, assets, light_scopes, owners, shifted_controls, next_pose, add, quoted):
     """One pose a movable studio unit, and the light groups that move with it.  A pose is relative: identity is as built."""
     unit_poses = set()
@@ -1986,6 +2004,7 @@ void main() {""")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(manifest.parent / path, target)
             add("map_dyno_cell", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
+        _package_photo_desk(data, add, quoted)
         if plant := data.get("cat_plant"):
             # the estate plant's control panel card, and the pad-mount that steps it up onto the backbone
             card = plant["card"]

@@ -422,7 +422,8 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         } else if (key == "minimum") row >> state.minimum;
         else if (key == "maximum") row >> state.maximum;
         else if (key == "camera") row >> eye >> target >> fov >> authored_eye;
-        else if (key == "revision" || key == "trigger" || key == "studio_set" || key == "light_pose" || key == "photo_subject") continue;
+        else if (key == "revision" || key == "trigger" || key == "studio_set" || key == "light_pose" || key == "photo_subject" ||
+                 key == "photo_room" || key == "photo_lens" || key == "panel_screen") continue;
         else if (key == "resident") row >> avatar_pose;
         else if (key == "monitor_knob_pose") row >> monitor_knob_pose;
         else if (key == "light_panel_pose") {
