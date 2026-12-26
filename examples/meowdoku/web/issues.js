@@ -306,11 +306,12 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       older.hidden = true;
       historyFeedback.textContent = "History may be incomplete. Use Open latest ticket to reload it in a new tab.";
     }
-    history.append(el("h3", "History"), older, historyFeedback, entries);
+    const historyHeading = el("h3", "History");
+    history.append(historyHeading, older, historyFeedback, entries);
     for (const event of events) entries.append(historyEntry(event));
     older.onclick = async () => {
-      if (older.hidden || older.disabled) return;
-      older.disabled = true; historyFeedback.textContent = "";
+      if (older.hidden || older.getAttribute("aria-disabled") === "true") return;
+      older.setAttribute("aria-disabled", "true"); historyFeedback.textContent = "";
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`))?.ticket;
         const next = previous?.next_before_version;
@@ -319,10 +320,16 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           throw new Error("Incomplete history page");
         }
         // Render the whole page before changing the history or its retry cursor.
-        entries.prepend(...previous.events.map(historyEntry));
+        const page = previous.events.map(historyEntry);
+        entries.prepend(...page);
+        if (next === null && document.activeElement === older) {
+          const target = page[0] ?? historyHeading;
+          target.tabIndex = -1;
+          target.focus();
+        }
         before = next; older.hidden = before === null;
       } catch (error) { historyFeedback.textContent = `${error.message}. Try Load older history again.`; }
-      finally { older.disabled = false; }
+      finally { older.removeAttribute("aria-disabled"); }
     };
     if (superseded()) return;
     // Read the other form after both requests so typing during the refresh survives.
