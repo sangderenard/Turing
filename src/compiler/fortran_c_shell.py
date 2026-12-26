@@ -12647,6 +12647,9 @@ def _field_slot_ops(
     # field, passed fields-only) became a receiver slot read of record None
     # ("record scalar slot ABI lacks dtype").  Rule: only a method graph has
     # a receiver arena; the one-class fallback names a method's owner.
+    # Exception: a free graph that reads a field of an instance it builds
+    # itself (``k = K(a)``; ``k.scale``, corpus c552) uses that class's
+    # layout, or the object handle gets no storage row (ticket ee322625).
     record = (
         class_table.get(owner)
         if owner in class_table
