@@ -18,8 +18,8 @@ const fixture=()=>{
   const pbr=Array(48).fill(0);pbr[24]=station.parts[1].level;
   return {vertices:[0,0,0,1,0,0,0,1,0],material_ids:[0],pbr,
     material_engines:{version:1,groups:[
-      {name:'stage',engine:'legacy',ranges:[{start:0,count:1}]},
-      {name:'room',engine:'legacy',ranges:[]}],volumes:[],optical_media:{version:1,materials:[]}},
+      {name:'stage',engine:'auto',ranges:[{start:0,count:1}]},
+      {name:'room',engine:'auto',ranges:[]}],volumes:[],optical_media:{version:1,materials:[]}},
     emitter_profiles:{records:[{material:1,gain:station.parts[1].level}]},
     optics_receiver_candidates:[{receiver:'laser:laser',material:1}],
     cable_material_indices:{metal_copper:2},

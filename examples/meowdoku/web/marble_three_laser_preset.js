@@ -357,8 +357,8 @@ export const THREE_LASER_LIGHT_TABLE = {
   },
   "sceneEngines": {
     "version": 1,
-    "stage": "legacy",
-    "room": "legacy"
+    "stage": "auto",
+    "room": "auto"
   },
   "materialEdits": {
     "version": 1,

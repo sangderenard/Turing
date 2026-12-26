@@ -6,13 +6,16 @@ import {authoredOpticalMedia} from './marble_optical_authoring.js';
 // full metals take the conductor path, and each glass part becomes a dielectric volume only
 // when it qualifies; a glass part that does not stays Legacy and is reported by
 // sceneMaterialEngineWarnings instead of failing. 'dielectric' keeps the strict rule.
-// Historical profiles without engines stay Legacy.
-export const SCENE_ENGINES=['auto','legacy','dielectric'];
+// The Legacy engine is retired (owner, 2026-12-08): every surface, subject included,
+// takes one surface law. Profiles saved without engines, or with 'legacy', read as Auto.
+export const SCENE_ENGINES=['auto','dielectric'];
+const RETIRED_ENGINE='legacy';
 export function validateSceneEngines(value) {
-  if(value===undefined)return {version:1,stage:'legacy',room:'legacy'};
-  if(value?.version!==1||!SCENE_ENGINES.includes(value.stage)||!SCENE_ENGINES.includes(value.room))
-    throw new Error('Select Dielectric where relevant, Legacy or Dielectric for each scene material group.');
-  return {version:1,stage:value.stage,room:value.room};
+  if(value===undefined)return {version:1,stage:'auto',room:'auto'};
+  const read=engine=>engine===RETIRED_ENGINE?'auto':engine;
+  if(value?.version!==1||!SCENE_ENGINES.includes(read(value.stage))||!SCENE_ENGINES.includes(read(value.room)))
+    throw new Error('Select Dielectric where relevant or Dielectric for each scene material group.');
+  return {version:1,stage:read(value.stage),room:read(value.room)};
 }
 
 export function validateSceneMaterialEdits(value,names) {
@@ -63,10 +66,7 @@ function sceneMaterialEngines({engines,parts,materialIndex,pbr,getOpticalRecord}
     // The conductor path takes opaque, fully metallic, non-emitting surfaces only.
     for(const id of materials){const r=row(id),emits=r[8]>0||r[9]>0||r[10]>0;
       if(r[4]>0&&r[4]<1&&!emits)warnings.push({part:label(part),material:id,reason:'partly metallic: only metallic 1 uses the conductor path'});
-      else if(r[4]===1&&(r[5]>0||r[7]<.999)&&!emits)warnings.push({part:label(part),material:id,reason:'metal that is not opaque stays on the Legacy surface law'});
-      else if(r[4]===1&&!emits&&engine==='legacy')warnings.push({part:label(part),material:id,reason:'metal on the Legacy engine: no conductor reflection'});}
-    if(transmissive.length&&engine==='legacy')
-      for(const id of transmissive)warnings.push({part:label(part),material:id,reason:'glass on the Legacy engine: no dielectric volume'});
+      else if(r[4]===1&&(r[5]>0||r[7]<.999)&&!emits)warnings.push({part:label(part),material:id,reason:'metal that is not opaque has no conductor path'});}
     if(engine==='auto'&&transmissive.length) {
       const id=materials[0],r=getOpticalRecord?.(id);
       const why=!part.closed?'open glass sheet with no thickness':materials.length!==1?'mixed-material glass':!r?'no internal transmittance entered':null;
@@ -74,7 +74,7 @@ function sceneMaterialEngines({engines,parts,materialIndex,pbr,getOpticalRecord}
       if(!failed){const {ior,...record}=r;
         try{authoredOpticalMedia([{...record,material:materialIndex.get(id)}],{regions:[{material:materialIndex.get(id)}]});}
         catch(error){failed='incomplete internal transmittance or reference thickness';}}
-      if(failed){warnings.push({part:label(part),material:id,reason:`${failed}: stays Legacy`});start+=count;continue;}
+      if(failed){warnings.push({part:label(part),material:id,reason:`${failed}: surface only, no dielectric volume`});start+=count;continue;}
     }
     if((group.engine==='dielectric'||group.engine==='auto')&&transmissive.length) {
       if(!part.closed||materials.length!==1)

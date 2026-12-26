@@ -68,7 +68,7 @@ const pane = [[[0, 0, 0], [1, 0, 0], [1, 1, 0], glass, null], [[0, 0, 0], [1, 1,
 const record = {material: glass, wavelengths_nm: [450, 550, 650], transmittance: [.96, .95, .94], reference_thickness_mm: 8, concentration: 1, ior: 1.52};
 const opts = sheet => ({parts: [{id: 'pane', group: 'room', ...sheet}], materialIndex, pbr, getOpticalRecord: id => id === glass ? record : undefined});
 const auto = {version: 1, stage: 'auto', room: 'auto'}, strict = {version: 1, stage: 'dielectric', room: 'dielectric'};
-assert.ok(sceneMaterialEngineWarnings({...opts({closed: false, faces: pane}), engines: auto}).some(w => /^open glass sheet with no thickness: stays Legacy/.test(w.reason)));
+assert.ok(sceneMaterialEngineWarnings({...opts({closed: false, faces: pane}), engines: auto}).some(w => /^open glass sheet with no thickness: surface only, no dielectric volume/.test(w.reason)));
 assert.throws(() => sceneMaterialEngineContract({...opts({closed: false, faces: pane}), engines: strict}), /two sides and a thickness/);
 const solidPane = solidifySheet(pane, {thickness: .006, inside: [.5, .5, 1]});
 const contract = sceneMaterialEngineContract({...opts({closed: true, faces: solidPane}), engines: strict});

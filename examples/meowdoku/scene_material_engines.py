@@ -52,7 +52,7 @@ def validate_scene_engines(value, vertices, material_ids, pbr):
         raise ValueError('stage and room engine groups are required')
     names=set()
     for gi,g in enumerate(groups):
-        if not isinstance(g,dict) or set(g)!={'name','engine','ranges'} or g['name'] not in ('stage','room') or g['name'] in names or g['engine'] not in ('legacy','dielectric','auto'):
+        if not isinstance(g,dict) or set(g)!={'name','engine','ranges'} or g['name'] not in ('stage','room') or g['name'] in names or g['engine'] not in ('dielectric','auto'):
             raise ValueError('invalid scene engine group')
         names.add(g['name'])
         if not isinstance(g['ranges'],list) or len(g['ranges'])>5000:raise ValueError('invalid scene group ranges')
