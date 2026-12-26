@@ -28,6 +28,8 @@
 //   the canvas defaults to <folder of the executable>/game/studio-house.canvas; the rate to 60.
 #include "nodus_headless_abi.h"
 #include "nodus_shell_contract.h"
+#include "nodus_video_frame_key.h"
+#include "house/video_profile.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "house/hdr_board.h"
 #include "stb_easy_font.h"
@@ -105,8 +107,8 @@ void upload(Screen& screen, const std::vector<std::uint8_t>& rgba, int width, in
 }
 
 // Takes every frame waiting on the display port; the newest is uploaded, each handle taken is destroyed.
-void take_frames(const Port& display, Screen& screen) {
-    if (!display.canvas) return;
+std::uint64_t take_frames(const Port& display, Screen& screen) {
+    if (!display.canvas) return 0;
     std::uint64_t newest = 0, handle = 0;
     std::size_t written = 0;
     while (nodus_headless_canvas_port_consume(display.canvas, display.name, &handle, sizeof(handle), &written)) {
@@ -115,15 +117,22 @@ void take_frames(const Port& display, Screen& screen) {
         newest = handle;
         handle = 0;
     }
-    if (!newest) return;
+    if (!newest) return 0;
+    std::uint64_t timing_key = 0;
     NodusTensorDesc desc{};
     if (nodus_tensor_describe(newest, &desc) == NODUS_OK && desc.dtype == NODUS_DTYPE_U8 && desc.rank == 3 &&
         desc.shape[0] && desc.shape[1] && desc.shape[2] == 4) {
         std::vector<std::uint8_t> rgba(std::size_t(desc.total_bytes));
-        if (nodus_tensor_read(newest, 0, rgba.data(), rgba.size()) == std::int64_t(rgba.size()))
+        if (nodus_tensor_read(newest, 0, rgba.data(), rgba.size()) == std::int64_t(rgba.size())) {
+            if (nodus::video_profile::enabled()) {
+                timing_key = nodus::video_profile::frame_key(rgba,int(desc.shape[1]),int(desc.shape[0]));
+                nodus::video_profile::mark("head_take",timing_key,newest);
+            }
             upload(screen, rgba, int(desc.shape[1]), int(desc.shape[0]));
+        }
     }
     nodus_tensor_destroy(newest);
+    return timing_key;
 }
 
 // The sound card: one playback stream in the contract's format.
@@ -485,7 +494,7 @@ int main(int argc, char** argv) {
         play_blocks(audio, sound);
 
         // shell.display: the newest frame, or the last one again
-        take_frames(display, screen);
+        const auto timing_key = take_frames(display, screen);
         present(screen, width, height);
         if (pointer.canvas) {
             NodusShellPointer latest{};
@@ -495,7 +504,8 @@ int main(int argc, char** argv) {
             if (captured && screen.texture && connected) present_pointer(pointer_color);
         }
         if (!connected) present_waiting(was_connected ? "The house is restarting" : "Waiting for the house", width, height);
-        SDL_GL_SwapWindow(window);
+        if (SDL_GL_SwapWindow(window) && timing_key)
+            nodus::video_profile::mark("head_present",timing_key);
     }
 
     // ---- leaving: the graph stops, the house is saved with its state, and everything is let go -------------------
