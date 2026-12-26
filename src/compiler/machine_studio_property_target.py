@@ -1487,6 +1487,46 @@ def _package_avatar_circulation(data, add, quoted):
     return regions
 
 
+def _package_chicken_flock(flock, placements, owners, next_pose, out, learning_table, add, quoted):
+    turing = Path(__file__).resolve().parents[2]
+    engine = Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "engine_toy"))
+    nodus = Path(os.environ.get("NODUS_ROOT", turing.parent / "nodus"))
+    sys.path.insert(0, str(engine))
+    try:
+        from chicken_ecology import layout, law_piece
+        from chicken_flock import STEP_S, reference_product, write_controller
+
+        hens = len(flock["hens"])
+        agents, world = layout(hens)
+        members = []
+        for hen in flock["hens"]:
+            parts = [row[14] for row in placements if len(row)>14 and isinstance(row[14], str)
+                     and row[14].startswith(hen["owner"] + "/")]
+            if not parts or any(p in owners for p in parts):
+                raise ValueError(f"No free mesh group for {hen['owner']}")
+            members.append(parts)
+        if learning_table is None:
+            product = reference_product(out / "chicken-carrier-build", nodus, turing, birds=agents)
+            learning_table = Path(product["machine_table"])
+        law_piece(world[0])
+        descriptor, schema = write_controller(out, hens)
+    finally:
+        sys.path.pop(0)
+    package = out / "chicken-flock" / "carrier"
+    shutil.copytree(learning_table.parent, package, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("module_library", "*.pdb", "*.lib"))
+    add("map_chicken_flock", quoted(flock["carrier"]), quoted((package / learning_table.name).relative_to(out).as_posix()),
+        quoted(descriptor.relative_to(out).as_posix()), quoted(schema.relative_to(out).as_posix()),
+        STEP_S, int(flock["free_roam"]), agents, *flock["origin_m"])
+    for hen, parts in zip(flock["hens"], members, strict=True):
+        owners.update(dict.fromkeys(parts, next_pose))
+        add("map_chicken_pose", next_pose, *hen["spawn_xz_m"])
+        next_pose += 1
+    for tool, source in (("nodus", "chicken_flock_in"), ("nodus", "chicken_flock_out"), ("python", "chicken_flock:controller")):
+        add("map_chip", quoted(tool), quoted(source))
+    return next_pose
+
+
 def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    map_origin: Path | None = None, map_product: Path | None = None,
                    compute_programs: tuple[Path, Path] | None = None,
@@ -1494,9 +1534,11 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    rest_route: tuple[Path, Path] | None = None,
                    tone_table: Path | None = None, learning_table: Path | None = None,
                    avatar_learning_table: Path | None = None,
+                   chicken_learning_table: Path | None = None,
                    avatar_reward_product: Path | None = None,
                    projectile_products: Path | None = None,
-                   standalone_walk: bool = False) -> Path:
+                   standalone_walk: bool = False,
+                   pose_owners: dict[str, int] | None = None) -> Path:
     import numpy as np
 
     manifest, assets_dir, out = (path.resolve() for path in (manifest, assets_dir, out))
@@ -2419,9 +2461,14 @@ void main() {""")
             surfaces.extend(link["treads"])
             surface_parts.update(s["part"] for s in link["treads"])
             surface_parts.update(link["risers"])
-    owners = {}
+    owners = dict(pose_owners or {})
+    if any(not part or type(pose) is not int or pose < 1 for part, pose in owners.items()):
+        raise ValueError("Placed pose owners must name a part and a positive pose index")
     service_pointer_poses = {}
-    next_pose = 1  # pose 0 is the identity for every static object
+    next_pose = max(owners.values(), default=0) + 1  # pose 0 is the identity for every static object
+    if (flock := data.get("chicken_flock")) and not standalone_walk:
+        next_pose = _package_chicken_flock(flock, data["placements"], owners, next_pose, out,
+                                          chicken_learning_table, add, quoted)
     if shop:
         recipes = shop.get("recipes")
         for recipe in recipes or [shop]:
@@ -3656,6 +3703,7 @@ def main() -> None:
     parser.add_argument("--rest-route", type=Path, nargs=2, metavar=("CANVAS", "NATIVE_LIBRARY"))
     parser.add_argument("--learning-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--avatar-learning-table",type=Path,metavar="MACHINE_TABLE")
+    parser.add_argument("--chicken-learning-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--avatar-reward-product",type=Path,metavar="PRODUCT_MANIFEST")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--standalone-walk", action="store_true")
@@ -3666,6 +3714,7 @@ def main() -> None:
                                   projectile_products=args.projectile_products,
                                   rest_route=args.rest_route, tone_table=args.tone_table, learning_table=args.learning_table,
                                   avatar_learning_table=args.avatar_learning_table,
+                                  chicken_learning_table=args.chicken_learning_table,
                                   avatar_reward_product=args.avatar_reward_product,
                                   standalone_walk=args.standalone_walk)))
 
