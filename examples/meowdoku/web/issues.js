@@ -7,6 +7,9 @@ const source = params.get("source");
 const sourcePath = source && source.startsWith("/") && !/[?#\r\n]/.test(source) ? source.slice(0, 2000) : location.pathname;
 const attachPath = byId("attach-path");
 if (attachPath) attachPath.textContent = sourcePath;
+const userAgent = navigator.userAgent;
+const attachUA = byId("attach-ua");
+if (attachUA) attachUA.textContent = userAgent;
 
 async function request(path, body) {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store",
@@ -404,7 +407,7 @@ function submissionKey() {
 byId("create-form").onsubmit = async event => {
   event.preventDefault(); if (sending) return;
   const content = { title: byId("title").value, description: byId("description").value,
-    diagnostics: byId("attach-details").checked ? { url: sourcePath, ua: navigator.userAgent } : {} };
+    diagnostics: byId("attach-details").checked ? { url: sourcePath, ua: userAgent } : {} };
   // Native required fields accept whitespace. Keep valid text intact for retries.
   const missingTitle = !content.title.trim();
   if (missingTitle || !content.description.trim()) {
