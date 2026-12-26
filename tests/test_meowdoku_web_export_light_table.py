@@ -53,7 +53,7 @@ def test_a_catalogue_without_instruments_is_returned_whole():
 
 def test_export_assets_uses_the_browser_catalogue():
     source = (ROOT / "examples" / "meowdoku" / "web_export.py").read_text(encoding="utf-8")
-    assert 'assets["lightTableParts"] = browser_light_table_parts(studio_part_catalog())' in source
+    assert 'assets["lightTableParts"] = browser_light_table_parts(studio_part_catalog(include_instruments=False))' in source
     assert 'assets["lightTableParts"] = studio_part_catalog()' not in source
 
 
