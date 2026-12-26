@@ -44,24 +44,28 @@ function mockup(view, className = "mock") {
   return node;
 }
 
-// Scatter the round over the field so each square hangs in space with ample margin between its neighbours and the
-// edges, never overlapping. A jittered grid guarantees placement on any viewport size.
+// The grid that shows `count` cards of 156 by 116 CSS pixels the largest without one covering another, in a field of
+// width by height. On a phone they are drawn smaller; every one of them stays whole and reachable.
+export function cardGrid(count, width, height) {
+  const cardW = 156, cardH = 116, gap = 10;
+  let best = null;
+  for (let cols = 1; cols <= Math.min(5, count); ++cols) {
+    const rows = Math.ceil(count / cols), cellW = width / cols, cellH = height / rows;
+    const scale = Math.min(1, (cellW - gap) / cardW, (cellH - gap) / cardH);
+    if (!best || scale > best.scale || (scale === best.scale && cols > best.cols)) best = {cols, rows, cellW, cellH, scale};
+  }
+  best.scale = Math.max(.2, best.scale);
+  return {...best, looseX: Math.max(0, best.cellW - gap - cardW * best.scale), looseY: Math.max(0, best.cellH - gap - cardH * best.scale)};
+}
+
+// Scatter the round over the field, below the instructions: a jittered grid, so no card covers another on any viewport.
 function scatterChips(designs) {
   const field = $("field");
   field.replaceChildren();
   const rect = field.getBoundingClientRect();
-  const chip = 160; // a small page: 156 by 116 CSS pixels
-  const marginX = Math.max(24, rect.width * 0.07);
-  const marginY = Math.max(24, rect.height * 0.12);
-  const availW = Math.max(chip, rect.width - 2 * marginX);
-  const availH = Math.max(chip, rect.height - 2 * marginY);
-  let cols = 1;
-  for (const attempt of [5, 4, 3, 2, 1]) {
-    const rows = Math.ceil(designs.length / attempt);
-    if (availW / attempt >= chip * 1.35 && availH / rows >= chip * 1.15) { cols = attempt; break; }
-  }
-  const rows = Math.ceil(designs.length / cols);
-  const cellW = availW / cols, cellH = availH / rows;
+  const marginX = Math.max(8, rect.width * 0.03), marginY = 8;
+  const {cols, rows, cellW, cellH, scale, looseX, looseY} =
+    cardGrid(designs.length, rect.width - 2 * marginX, rect.height - 2 * marginY);
   const cells = [];
   for (let row = 0; row < rows; ++row) {
     const inRow = Math.min(cols, designs.length - row * cols);
@@ -72,7 +76,6 @@ function scatterChips(designs) {
     const j = Math.floor(Math.random() * (i + 1));
     [cells[i], cells[j]] = [cells[j], cells[i]];
   }
-  const looseX = Math.max(0, cellW - chip), looseY = Math.max(0, cellH - chip);
   designs.forEach((design, index) => {
     const cell = cells[index];
     const node = document.createElement("button");
@@ -80,6 +83,7 @@ function scatterChips(designs) {
     node.className = "chip";
     node.style.left = `${marginX + cell.rowOffset + cell.col * cellW + cellW / 2 + (Math.random() - 0.5) * looseX}px`;
     node.style.top = `${marginY + cell.row * cellH + cellH / 2 + (Math.random() - 0.5) * looseY}px`;
+    node.style.setProperty("--card-scale", scale.toFixed(3));
     node.append(mockup(design));
     node.setAttribute("aria-label", `Choose the design of ${design.names.join(", ")}`);
     node.addEventListener("click", () => choose(design.id, node));
@@ -90,7 +94,13 @@ function scatterChips(designs) {
 function choose(id, node) {
   node.remove();
   picked.push(id);
+  countLeft();
   if (picked.length === state.round.designs.length) submitOrder();
+}
+
+function countLeft() {
+  const left = state.round.designs.length - picked.length;
+  $("left").textContent = `${left} left`;
 }
 
 function closeField() {
@@ -102,6 +112,7 @@ function openField() {
   picked = [];
   $("overlay").hidden = false;
   $("page").inert = true;
+  countLeft();
   scatterChips(state.round.designs);
 }
 
@@ -216,6 +227,7 @@ function step(by) {
 $("rating").addEventListener("input", () => { $("rating-value").value = Number($("rating").value).toFixed(2); });
 $("score").addEventListener("click", () => act("/api/palette/feedback",
   {nonce: state.candidate.nonce, rating: Number($("rating").value)}, "Scored. The next design reflects what the network learned."));
+$("leave").addEventListener("click", () => { closeField(); $("notice").textContent = "Nothing was ranked; your colors stay as they are."; });
 $("again").addEventListener("click", async () => { if (await act("/api/palette/round", {}, "")) openField(); });
 $("clear").addEventListener("click", async () => {
   if (!window.confirm("Forget your rankings, scores, palettes and personal layer? The shared network keeps what it learned.")) return;

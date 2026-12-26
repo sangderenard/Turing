@@ -61,19 +61,23 @@
   .saved button[aria-pressed="true"] { border-color: var(--palette-accent); outline: 2px solid var(--palette-accent); outline-offset: 2px; }
   .saved span { display: block; width: 1.6rem; height: 1.6rem; }
   /* The choice field: a mid-alpha black layer that covers and disables the site beneath. */
-  #overlay { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, 0.55); }
+  /* It also covers the site menu (site-nav.js, z-index 2147483000), which would hide cards that must be chosen. */
+  #overlay { position: fixed; inset: 0; z-index: 2147483001; background: rgba(0, 0, 0, 0.55); display: flex; flex-direction: column;
+             padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   #overlay[hidden] { display: none; }
-  #field { position: relative; width: 100%; height: 100%; }
+  #field { position: relative; flex: 1; min-height: 0; }
   .chip { position: absolute; width: 156px; height: 116px; border: none; border-radius: 6px; padding: 0;
-          background: none; box-shadow: none; cursor: pointer; transform: translate(-50%, -50%); }
+          background: none; box-shadow: none; cursor: pointer; transform: translate(-50%, -50%) scale(var(--card-scale, 1)); }
   .chip:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
-  .hint { position: absolute; top: 1rem; left: 0; right: 0; text-align: center; color: #e6e6e6;
-          font: .95rem/1.4 system-ui, sans-serif; pointer-events: none; }
+  .hint { margin: 0; padding: .7rem 1rem .4rem; text-align: center; color: #e6e6e6; font: .95rem/1.4 system-ui, sans-serif; }
+  .hint b { white-space: nowrap; }
+  .hint button { margin-left: .5rem; }
 </style>
 </head>
 <body>
 <div id="overlay" hidden>
-  <p class="hint">Choose the design that appeals to you most right now. It disappears; keep choosing until none are left.</p>
+  <p class="hint">Choose the design that appeals to you most right now. It disappears; keep choosing until none are left, and your
+    colors change. <b id="left"></b> <button id="leave" type="button">Leave it</button></p>
   <div id="field"></div>
 </div>
 <main id="page">
