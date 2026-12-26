@@ -47,6 +47,7 @@ const validPeople = people => Array.isArray(people) &&
   new Set(people.map(person => person.id)).size === people.length;
 
 const statuses = ["open", "investigating", "resolved"];
+const displayStatus = value => statuses.includes(value) ? value : "status unavailable";
 const listedRows = new Map();
 
 async function load(append = false) {
@@ -67,7 +68,7 @@ async function load(append = false) {
     const rows = new Map();
     for (const ticket of result.tickets) {
       const title = typeof ticket.title === "string" && ticket.title.trim() ? ticket.title : `Ticket ${ticket.id}`;
-      const state = statuses.includes(ticket.status) ? ticket.status : "status unavailable";
+      const state = displayStatus(ticket.status);
       const updated = Number.isFinite(ticket.updated_at) ? new Date(ticket.updated_at * 1000) : null;
       const when = Number.isFinite(updated?.getTime()) ? updated.toLocaleString() : "update time unavailable";
       const row = el("button", title); row.type = "button"; row.className = "row";
@@ -288,7 +289,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       Number.isFinite(new Date(event.created_at * 1000).getTime()) &&
       typeof event.status === "string" && event.status.trim() !== "" && typeof event.note === "string" &&
       actorName(event) !== null;
-    const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${event.status} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
+    const historyEntry = event => { const entry = el("div", `${new Date(event.created_at * 1000).toLocaleString()} · ${displayStatus(event.status)} · ${actorName(event)}\n${event.note}`); entry.className = "history"; return entry; };
     // Older-history errors belong beside their button, not in the status form's feedback (case d601f835).
     const historyFeedback = el("p", ""); historyFeedback.setAttribute("role", "status");
     const events = Array.isArray(ticket.events) ? ticket.events.filter(validHistoryEvent) : [];
