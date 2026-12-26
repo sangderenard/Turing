@@ -122,6 +122,7 @@ class MemoryRegulator:
     live_registrar_token: Any = None
     live_roots: dict[int, weakref.ReferenceType] = field(default_factory=dict)
     live_settings: tuple[int, int, int, int] | None = None
+    live_compression_workers: int = 1
     live_policy_values: dict[str, str] = field(default_factory=dict)
     _report: bool = field(
         default_factory=lambda: bool(os.environ.get("TURING_COMPILE_RSS")),
@@ -255,7 +256,8 @@ class MemoryRegulator:
 
         rows, hot, buckets, decoded = self.live_settings
         arena = LiveTileArena(tile_rows=rows, hot_tiles=hot, bucket_rows=buckets,
-                              decoded_budget_bytes=decoded)
+                              decoded_budget_bytes=decoded,
+                              compression_workers=self.live_compression_workers)
         self.live_arena = arena
         self.live_token = _ACTIVE_ARENA.set(arena)
         label = self.label if label is None else str(label)
@@ -661,6 +663,7 @@ def _initialize_regulation(regulator, contract):
             contract.live_tile_rows, contract.live_resident_tiles,
             contract.live_bucket_rows, contract.live_decoded_budget_bytes,
         )
+        regulator.live_compression_workers = contract.live_compression_workers
         regulator.live_registrar_token = _ACTIVE_REGISTRAR.set(regulator.register_live_root)
 
         inherited = arena_for_book(book)
@@ -681,6 +684,7 @@ def _initialize_regulation(regulator, contract):
             "live_resident_tiles": str(contract.live_resident_tiles),
             "live_bucket_rows": str(contract.live_bucket_rows),
             "live_decoded_budget_bytes": str(contract.live_decoded_budget_bytes),
+            "live_compression_workers": str(contract.live_compression_workers),
             "memory_elastic_available_percent": str(
                 contract.memory_elastic_available_percent
             ),

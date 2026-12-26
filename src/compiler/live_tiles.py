@@ -8,9 +8,9 @@ An escaping container view is a stable handle, never a stale decoded payload.
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from array import array
 from collections.abc import MutableMapping, MutableSequence, MutableSet, Set
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import is_dataclass
@@ -160,9 +160,9 @@ class LiveTileArena:
             raise ValueError("decoded tile budget must be positive")
         self.base_decoded_budget_bytes = decoded_budget_bytes
         self.decoded_budget_bytes = decoded_budget_bytes
+        # One worker unless declared (WorkContract.live_compression_workers).
         self.compression_workers = max(
-            1, int(compression_workers if compression_workers is not None
-                   else min(4, os.cpu_count() or 1)))
+            1, int(compression_workers if compression_workers is not None else 1))
         self._decoded_sizes = {}
         self._decoded_bytes = self._decoded_peak = 0
         self._retained_decoded_bytes = self._payload_decoded_bytes = 0
@@ -170,6 +170,13 @@ class LiveTileArena:
         self._payload_hot_peak = 0
         self._tiles = []
         self._hot = OrderedDict()
+        # The payload (kind 0) members of ``_hot``, in the same LRU order.
+        # Retained identity-header pages are never eviction victims, but the
+        # trim scan walked past every one of them on each allocation. The
+        # Studio response shader (custom_version_depth=2) adopted 2.9M
+        # concordance_edge row entries at ~80/s, 98% of samples in that scan.
+        # Eviction now walks only candidates: the victim set is unchanged.
+        self._payload_lru = OrderedDict()
         self._dirty = set()
         self._count = 0
         self._refs = weakref.WeakValueDictionary()
@@ -289,28 +296,39 @@ class LiveTileArena:
             )
             return index, record
 
+        def publish(index, record):
+            previous = self._replace_record(index, record)
+            if isinstance(record, DiskTile):
+                self._live_disk_bytes += record.stored_bytes - (
+                    previous.stored_bytes if isinstance(previous, DiskTile) else 0
+                )
+            self._dirty.discard(index)
+            self.compressions += 1
+
         started = time.perf_counter()
         workers = min(self.compression_workers, len(candidates))
-        with ThreadPoolExecutor(
-            max_workers=workers,
-            thread_name_prefix="compiler-compress",
-        ) as pool:
-            for start in range(0, len(candidates), workers):
-                # Serialization discovers semantic leaf identities and remains
-                # ordered under the arena lock. Retain at most one raw tile per
-                # worker, then compress that whole eviction batch together.
-                jobs = []
-                for index in candidates[start:start + workers]:
-                    records = self._hot[index]
-                    jobs.append((index, self._dump(records), len(records)))
-                for index, record in pool.map(encode, jobs):
-                    previous = self._replace_record(index, record)
-                    if isinstance(record, DiskTile):
-                        self._live_disk_bytes += record.stored_bytes - (
-                            previous.stored_bytes if isinstance(previous, DiskTile) else 0
-                        )
-                    self._dirty.discard(index)
-                    self.compressions += 1
+        if workers == 1:
+            # One worker: the same jobs, in the same order, on the caller.
+            # Building a pool per eviction only to wait on its one future cost
+            # the forced-disk sort 67 of 241 s blocked on futures.
+            for index in candidates:
+                records = self._hot[index]
+                publish(*encode((index, self._dump(records), len(records))))
+        else:
+            with ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix="compiler-compress",
+            ) as pool:
+                for start in range(0, len(candidates), workers):
+                    # Serialization discovers semantic leaf identities and remains
+                    # ordered under the arena lock. Retain at most one raw tile per
+                    # worker, then compress that whole eviction batch together.
+                    jobs = []
+                    for index in candidates[start:start + workers]:
+                        records = self._hot[index]
+                        jobs.append((index, self._dump(records), len(records)))
+                    for index, record in pool.map(encode, jobs):
+                        publish(index, record)
         self.parallel_compression_jobs += len(candidates)
         self.compression_seconds += time.perf_counter() - started
 
@@ -414,8 +432,8 @@ class LiveTileArena:
         hot_count = self._payload_hot_count
         decoded_bytes = self._payload_decoded_bytes
         victims = []
-        for index in self._hot:
-            if index == except_index or self._page_kinds[index]:
+        for index in self._payload_lru:
+            if index == except_index:
                 continue
             if (
                 hot_count <= self.payload_limit
@@ -431,11 +449,18 @@ class LiveTileArena:
         for index in victims:
             self._drop_hot(index)
 
+    def _hot_set(self, index, rows):
+        # ``_payload_lru`` mirrors ``_hot`` restricted to payload pages:
+        # assigning an existing key keeps its place in both maps.
+        self._hot[index] = rows
+        if not self._page_kinds[index] and index not in self._payload_lru:
+            self._payload_lru[index] = None
+
     def _page(self, index):
         if index not in self._hot:
             record = self._tiles[index]
-            self._hot[index] = ([None] * self._row_lengths[index] if record is None
-                                else self._load(record.decode()))
+            self._hot_set(index, [None] * self._row_lengths[index] if record is None
+                          else self._load(record.decode()))
             self._measure_page(index)
             self.reloads += 1
             if self._page_kinds[index]:
@@ -445,6 +470,8 @@ class LiveTileArena:
         elif not self._page_kinds[index]:
             self.payload_cache_hits += 1
         self._hot.move_to_end(index)
+        if not self._page_kinds[index]:
+            self._payload_lru.move_to_end(index)
         self._trim(except_index=index)
         self.hot_peak = max(self.hot_peak, len(self._hot))
         return self._hot[index]
@@ -479,6 +506,7 @@ class LiveTileArena:
 
     def _drop_hot(self, index):
         del self._hot[index]
+        self._payload_lru.pop(index, None)
         size = self._decoded_sizes.pop(index).total
         self._decoded_bytes -= size
         if self._page_kinds[index]:
@@ -523,7 +551,7 @@ class LiveTileArena:
                     self._tiles.append(None)
                     self._page_kinds.append(int(header))
                     self._row_lengths.append(0)
-                self._hot[index] = []
+                self._hot_set(index, [])
                 self._measure_page(index)
             else:
                 index, position = cursor
@@ -700,9 +728,7 @@ class LiveTileArena:
             hot_count = self._payload_hot_count
             decoded_bytes = self._payload_decoded_bytes
             victims = []
-            for index in self._hot:
-                if self._page_kinds[index]:
-                    continue
+            for index in self._payload_lru:
                 if hot_count <= 1:
                     break
                 if (
@@ -785,7 +811,8 @@ class LiveTileArena:
         Every non-disk or dirty tile is written once.  Serialization remains
         ordered under the arena lock because it discovers exact semantic leaf
         identities.  Independent bounded-memory codec jobs run in the pool in
-        batches of at most ``compression_workers``.  With each codec dictionary
+        batches of at most ``compression_workers`` (on the caller when that is
+        one).  With each codec dictionary
         capped at 1 MiB this is O(B + T) work.  Serialization is necessarily
         ordered and remains O(B + T); after each bounded batch is serialized,
         its codec portion has O(B/W + S + T) span for B payload bytes, T
@@ -805,40 +832,52 @@ class LiveTileArena:
                 if index in self._dirty or not isinstance(record, DiskTile)
             )
             job_count = 0
-            with ThreadPoolExecutor(
-                max_workers=self.compression_workers,
-                thread_name_prefix="compiler-compress",
-            ) as pool:
-                started = time.perf_counter()
-                while True:
-                    batch = []
-                    for index in candidates:
-                        previous = self._tiles[index]
-                        dirty = index in self._dirty or previous is None
-                        source = self._dump(self._hot[index]) if dirty else previous
-                        batch.append((index, source, self._row_lengths[index], previous, dirty))
-                        if len(batch) == self.compression_workers:
+
+            def write(job):
+                index, source, rows, previous, dirty = job
+                data = source if isinstance(source, bytes) else source.decode()
+                return index, store.write(data, rows), previous, dirty
+
+            def publish(index, record, previous, dirty):
+                self._replace_record(index, record)
+                self._live_disk_bytes += record.stored_bytes - (
+                    previous.stored_bytes if isinstance(previous, DiskTile) else 0)
+                if dirty:
+                    self._dirty.discard(index)
+                    self.compressions += 1
+                if index in self._hot and not self._page_kinds[index]:
+                    self._drop_hot(index)
+
+            def job(index):
+                previous = self._tiles[index]
+                dirty = index in self._dirty or previous is None
+                source = self._dump(self._hot[index]) if dirty else previous
+                return (index, source, self._row_lengths[index], previous, dirty)
+
+            started = time.perf_counter()
+            if self.compression_workers == 1:
+                # One worker: the same jobs, in tile order, on the caller.
+                for index in candidates:
+                    publish(*write(job(index)))
+                    job_count += 1
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=self.compression_workers,
+                    thread_name_prefix="compiler-compress",
+                ) as pool:
+                    while True:
+                        batch = []
+                        for index in candidates:
+                            batch.append(job(index))
+                            if len(batch) == self.compression_workers:
+                                break
+                        if not batch:
                             break
-                    if not batch:
-                        break
-
-                    def write(job):
-                        index, source, rows, previous, dirty = job
-                        data = source if isinstance(source, bytes) else source.decode()
-                        return index, store.write(data, rows), previous, dirty
-
-                    # pool.map has only this bounded batch to submit; neither
-                    # futures nor raw payload arguments can grow with the arena.
-                    for index, record, previous, dirty in pool.map(write, batch):
-                        self._replace_record(index, record)
-                        self._live_disk_bytes += record.stored_bytes - (
-                            previous.stored_bytes if isinstance(previous, DiskTile) else 0)
-                        if dirty:
-                            self._dirty.discard(index)
-                            self.compressions += 1
-                        if index in self._hot and not self._page_kinds[index]:
-                            self._drop_hot(index)
-                        job_count += 1
+                        # pool.map has only this bounded batch to submit; neither
+                        # futures nor raw payload arguments can grow with the arena.
+                        for result in pool.map(write, batch):
+                            publish(*result)
+                            job_count += 1
             if job_count:
                 self.parallel_compression_jobs += job_count
                 self.compression_seconds += time.perf_counter() - started
@@ -988,8 +1027,8 @@ class LiveTileArena:
                             continue
                         # Decode actual references only in a partially live
                         # tile, then release unmarked rows before re-encoding.
-                        self._hot[index] = [self._restore_raw(v) if live else None
-                                            for v, live in zip(rows, keep)]
+                        self._hot_set(index, [self._restore_raw(v) if live else None
+                                              for v, live in zip(rows, keep)])
                         self._measure_page(index)
                         self._dirty.add(index)
                         self._encode(index)
@@ -1074,7 +1113,7 @@ class LiveTileArena:
                              self.compressions, self.reloads, len(self._refs), headers,
                              self._reference_count, self._decoded_bytes, self._decoded_peak,
                              self.pressure_level, self.routing_reloads, self.payload_reloads,
-                             sum(bool(self._page_kinds[index]) for index in self._hot),
+                             len(self._hot) - len(self._payload_lru),
                              self._payload_hot_count, self.route_hits, self.route_misses,
                              self._retained_decoded_bytes + route_bytes,
                              self._payload_decoded_bytes,

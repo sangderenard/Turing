@@ -27,6 +27,8 @@ not end exactly on the valid bit count refuse as corrupt.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from ..abstraction import AbstractTensor
 from .bitstream import compact_codewords, tensor_octets_to_bytes
 from .huffman import CanonicalHuffmanTable, length_limited_huffman_code_lengths
@@ -38,6 +40,8 @@ SHARED_VERSION = 2
 MAX_BITS = 12
 ALPHABET = 256
 _TABLE = ALPHABET // 2
+#: Distinct tables whose decode lookup stays built (each ~70 KiB).
+_WINDOW_CACHE = 64
 
 
 def _octets(data: bytes) -> AbstractTensor:
@@ -150,36 +154,11 @@ def decode_octets(packet: bytes, lengths: tuple[int, ...] | None = None) -> byte
         or bit_count > 8 * len(payload) or len(payload) != (bit_count + 7) // 8
     ):
         raise ValueError("octet Huffman stream length disagrees with its header")
-    if lengths is None:
-        nibbles = _octets(packet[at:table_end])
-        lengths = AbstractTensor.stack(
-            (nibbles // 16, nibbles % 16), dim=1,
-        ).reshape(-1)
-    else:
-        lengths = _octets(bytes(lengths))
-    table = CanonicalHuffmanTable.from_code_lengths(lengths, max_bits=MAX_BITS)
-
-    # Each code owns the left-aligned window range
-    # [code << (MAX_BITS - length), (code + 1) << (MAX_BITS - length)).
-    present = (lengths > 0).to_dtype("int64")
-    span = (2 ** (MAX_BITS - lengths.maximum(1))) * present
-    start = table.codes * span
-    # The ranges are disjoint, so a summing scatter of +owner at each start
-    # and -owner at each end, then a prefix sum, labels every window with its
-    # owner + 1 (0 where no code covers it).
-    alphabet = AbstractTensor.arange(ALPHABET, cls=type(lengths)).to_dtype("int64")
-    edges = AbstractTensor.cat((start, start + span), dim=0).to_dtype("int64")
-
-    def label(values):
-        weight = (values * present).to_dtype("int64")
-        marks = AbstractTensor.scatter(
-            AbstractTensor.zeros((2 ** MAX_BITS + 1,), cls=type(lengths)),
-            edges, AbstractTensor.cat((weight, weight * -1), dim=0), dim=0,
-        )
-        return marks.cumsum(dim=0)[: 2 ** MAX_BITS].to_dtype("int64")
-
-    window_symbol = label(alphabet + 1) - 1
-    window_length = label(lengths)
+    key = (
+        (VERSION, packet[at:table_end]) if lengths is None
+        else (SHARED_VERSION, bytes(lengths))
+    )
+    lengths, window_symbol, window_length = _decode_windows(key)
 
     # Every bit position's window, the stream padded with MAX_BITS zeros.
     divisors = 2 ** (7 - AbstractTensor.arange(8, cls=type(lengths)))
@@ -219,6 +198,52 @@ def decode_octets(packet: bytes, lengths: tuple[int, ...] | None = None) -> byte
     if _int(end[0]) != bit_count or _int((starts - bit_count).max()) >= 0:
         raise ValueError("octet Huffman stream is corrupt")
     return tensor_octets_to_bytes(symbol_at[starts].to_dtype("int64"))
+
+
+@lru_cache(maxsize=_WINDOW_CACHE)
+def _decode_windows(key: tuple[int, bytes]):
+    """The validated table's window lookup, a function of its code lengths.
+
+    A tile store under memory pressure decodes the SAME tile, with the same
+    128-octet table, again on each reload: a 200-element forced-disk sort
+    decoded 6932 packets at 21 ms each, a quarter of it rebuilding this
+    lookup.  The lookup depends only on ``key`` (the packet's table octets,
+    or a shared table's lengths), so one validated build serves every packet
+    that carries it; the returned tensors are only read.
+    """
+
+    version, octets = key
+    if version == VERSION:
+        nibbles = _octets(octets)
+        lengths = AbstractTensor.stack(
+            (nibbles // 16, nibbles % 16), dim=1,
+        ).reshape(-1)
+    else:
+        lengths = _octets(octets)
+    table = CanonicalHuffmanTable.from_code_lengths(lengths, max_bits=MAX_BITS)
+
+    # Each code owns the left-aligned window range
+    # [code << (MAX_BITS - length), (code + 1) << (MAX_BITS - length)).
+    present = (lengths > 0).to_dtype("int64")
+    span = (2 ** (MAX_BITS - lengths.maximum(1))) * present
+    start = table.codes * span
+    # The ranges are disjoint, so a summing scatter of +owner at each start
+    # and -owner at each end, then a prefix sum, labels every window with its
+    # owner + 1 (0 where no code covers it).
+    alphabet = AbstractTensor.arange(ALPHABET, cls=type(lengths)).to_dtype("int64")
+    edges = AbstractTensor.cat((start, start + span), dim=0).to_dtype("int64")
+
+    def label(values):
+        weight = (values * present).to_dtype("int64")
+        marks = AbstractTensor.scatter(
+            AbstractTensor.zeros((2 ** MAX_BITS + 1,), cls=type(lengths)),
+            edges, AbstractTensor.cat((weight, weight * -1), dim=0), dim=0,
+        )
+        return marks.cumsum(dim=0)[: 2 ** MAX_BITS].to_dtype("int64")
+
+    window_symbol = label(alphabet + 1) - 1
+    window_length = label(lengths)
+    return lengths, window_symbol, window_length
 
 
 __all__ = [
