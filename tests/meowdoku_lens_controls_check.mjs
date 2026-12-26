@@ -62,10 +62,12 @@ class Element{
  append(child){this.children.push(child);}
 }
 function harness(fetcher){
- const values={'photo-lens':'unchanged','photo-focus-mm':'110','photo-focal-mm':'75.76501818','photo-f-number':'18.94125455'};
+ const values={'photo-lens':'unchanged','photo-focus-mm':'110','photo-focal-mm':'75.76501818','photo-f-number':'18.94125455',
+  'photo-camera-estimator':'native-t5'};
  const elements=new Map(),events=[];
  for(const name of ['photo-lens-controls','photo-lens','photo-optical-mode','photo-compound-glass','photo-lens-status','photo-focus-mm','photo-focal-mm','photo-f-number',
-  'photo-focus-slider','photo-focal-slider','photo-aperture-slider','photo-lens-inventory','photo-focus-diagnostic'])elements.set(name,new Element(values[name]));
+  'photo-focus-slider','photo-focal-slider','photo-aperture-slider','photo-lens-inventory','photo-focus-diagnostic',
+  'photo-camera-estimator'])elements.set(name,new Element(values[name]));
  const doc={getElementById:id=>elements.get(id),createElement:()=>new Element(),defaultView:{Event},dispatchEvent:e=>events.push(e.type)};
  const controls=createStudioLensControls(doc,{fetcher});
  return {controls,$:id=>elements.get(id),events};
@@ -134,6 +136,8 @@ console.log('PASS mirror nominal specs, fixed f/8, 500mm bounds and mode recover
 // The 500 mm mirror left the focus beyond 500 mm; the compound mode keeps at least its 230 mm minimum.
 const priorFocusM=+h.$('photo-focus-mm').value/1000;
 h.$('photo-optical-mode').value='compound-four-group';h.$('photo-optical-mode').fire('change');
+assert.equal(h.$('photo-camera-estimator').value,'gpu-caustic');
+assert(h.$('photo-camera-estimator').disabled);
 const compound=h.controls.applyCamera({...base,lens_selection:mirrorCam.lens_selection,camera_back:{key:'reference'}});
 assert.equal(compound.optical_mode,'compound-four-group');
 assert.equal(compound.lens_selection,null);
@@ -160,6 +164,10 @@ assert.equal(original.compound_zoom,1);
 assert.equal(original.compound_glass,'SiO2');
 assert.equal(original.compound_focal_length_m,.11);
 assert.equal(original.aperture_radius_m,.11/(2*4.94));
+assert.throws(()=>packMarblePhoto({interior:[],glass:[]},'a'.repeat(64),{
+ camera:original,transport:'fixed:3',cameraEstimator:'native-t5'}),/compound camera uses the Studio GPU photo path/i);
+h.$('photo-optical-mode').value='analytical';h.$('photo-optical-mode').fire('change');
+assert(!h.$('photo-camera-estimator').disabled);
 console.log('PASS original Spectral four-group zoom and glass reach the camera contract');
 
 // Advanced lens configuration: one nested section holds the thin/thick lens choice, shift, tilt and extension.

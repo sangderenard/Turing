@@ -164,6 +164,12 @@ export function createStudioLensControls(doc, {fetcher = (...args) => fetch(...a
       "Analytical profiles change the ray-camera approximation; their source prescriptions are not traversed.";
     const focusTarget=$("photo-focus-target");if(focusTarget)focusTarget.textContent=thick?"Focus camera target with physical lens":"Focus camera target (Custom analytical)";
     const transport=$("photo-transport");if(transport){if(thick)transport.value="fixed:3";transport.disabled=thick;}
+    const estimator = $("photo-camera-estimator");
+    if (estimator) {
+      if (thick) estimator.value = "gpu-caustic";
+      estimator.disabled = thick;
+      estimator.title = thick ? "The compound lens uses the Studio GPU photo path." : "";
+    }
     if(backSelect)backSelect.disabled=thick;
     for(const id of ['photo-tilt-x','photo-tilt-y']){const control=$(id);if(control)control.disabled=thick||projected();}
     const projectionControl=$("photo-lens-projection");if(projectionControl)projectionControl.disabled=thick;

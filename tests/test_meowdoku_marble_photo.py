@@ -113,6 +113,14 @@ def test_native_t5_photo_choice_survives_studio_admission(photo_payload):
     admitted = photos.decode_upload(
         _wire(digest, vertices, normals, ids, **options), store)[3]
     assert admitted['camera_estimator'] == 'native-t5'
+    thick = {'optical_mode': 'compound-manifest-four-group',
+             'focus_distance_m': 1., 'aperture_radius_m': .01}
+    with pytest.raises(photos.PhotoError, match='compound camera'):
+        photos.decode_upload(_wire(digest, vertices, normals, ids, camera=thick, **options), store)
+    compound_options = {key: value for key, value in options.items() if key != 'camera_estimator'}
+    admitted_compound = photos.decode_upload(
+        _wire(digest, vertices, normals, ids, camera=thick, **compound_options), store)[3]
+    assert admitted_compound['camera']['optical_mode'] == thick['optical_mode']
     source_pose = {'schema': 'studio-source-pose-v1',
                    'lighting_poses': {'version': 1, 'poses': [
                        {'id': 'table-left'}, {'id': 'table-right'}]},

@@ -395,6 +395,8 @@ export function packMarblePhoto(geometry, objectDigest, options = {}) {
   if (options.cameraTriggerGenerators !== undefined) config.camera_trigger_generators = structuredClone(options.cameraTriggerGenerators);
   if (options.cameraTriggerTiming !== undefined) config.camera_trigger_timing = structuredClone(options.cameraTriggerTiming);
   if (options.cameraEstimator !== undefined) {
+    if ((config.camera?.optical_mode ?? 'analytical') !== 'analytical')
+      throw new RangeError('The compound camera uses the Studio GPU photo path.');
     if (options.cameraEstimator !== 'native-t5' || config.transport !== 'fixed:3' ||
         !config.surface_transport || !config.fixtures || tiled || config.orbit_frames !== 1 ||
         options.cameraPoses || options.sensorLanes || options.live || options.clientIntersections ||
