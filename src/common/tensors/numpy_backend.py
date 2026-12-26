@@ -33,6 +33,7 @@ from typing import Any, Tuple, List, Optional
 
 
 from .abstraction import AbstractTensor, register_backend
+from . import contract_transcendentals as _contract
 
 
 
@@ -151,7 +152,7 @@ class NumPyTensorOperations(AbstractTensor):
     def atan2_(self, other):
         import numpy as np
         other = other.data if isinstance(other, AbstractTensor) else other
-        return np.arctan2(self.data, other)
+        return _contract.route("atan2", np.arctan2, self.data, other)
 
     def copysign_(self, other):
         import numpy as np
@@ -248,11 +249,11 @@ class NumPyTensorOperations(AbstractTensor):
 
     def exp_(self):
         import numpy as np
-        return np.exp(self.data)
+        return _contract.route("exp", np.exp, self.data)
 
     def log_(self):
         import numpy as np
-        return np.log(self.data)
+        return _contract.route("log", np.log, self.data)
 
     def real_(self):
         import numpy as np
@@ -303,16 +304,16 @@ class NumPyTensorOperations(AbstractTensor):
         import numpy as np
         x = self.data
         x_max = np.max(x, axis=dim, keepdims=True)
-        e_x = np.exp(x - x_max)
+        e_x = _contract.route("exp", np.exp, x - x_max)
         return e_x / np.sum(e_x, axis=dim, keepdims=True)
 
     def log_softmax_(self, dim):
         import numpy as np
         x = self.data
         x_max = np.max(x, axis=dim, keepdims=True)
-        e_x = np.exp(x - x_max)
+        e_x = _contract.route("exp", np.exp, x - x_max)
         softmax = e_x / np.sum(e_x, axis=dim, keepdims=True)
-        return np.log(softmax)
+        return _contract.route("log", np.log, softmax)
 
     def permute_(self, dims):
         import numpy as np
@@ -373,9 +374,9 @@ class NumPyTensorOperations(AbstractTensor):
         if op == "sqrt":
             return np.sqrt(a)
         if op == "exp":
-            return np.exp(a)
+            return _contract.route("exp", np.exp, a)
         if op == "log":
-            return np.log(a)
+            return _contract.route("log", np.log, a)
         if op == "round":
             return np.round(a)
         if op == "trunc":
@@ -395,29 +396,29 @@ class NumPyTensorOperations(AbstractTensor):
         if op == "invert":
             return np.invert(a)
         if op == "sin":
-            return np.sin(a)
+            return _contract.route("sin", np.sin, a)
         if op == "cos":
-            return np.cos(a)
+            return _contract.route("cos", np.cos, a)
         if op == "tan":
-            return np.tan(a)
+            return _contract.route("tan", np.tan, a)
         if op == "asin":
-            return np.arcsin(a)
+            return _contract.route("asin", np.arcsin, a)
         if op == "acos":
-            return np.arccos(a)
+            return _contract.route("acos", np.arccos, a)
         if op == "atan":
-            return np.arctan(a)
+            return _contract.route("atan", np.arctan, a)
         if op == "sinh":
-            return np.sinh(a)
+            return _contract.route("sinh", np.sinh, a)
         if op == "cosh":
-            return np.cosh(a)
+            return _contract.route("cosh", np.cosh, a)
         if op == "tanh":
-            return np.tanh(a)
+            return _contract.route("tanh", np.tanh, a)
         if op == "asinh":
-            return np.arcsinh(a)
+            return _contract.route("asinh", np.arcsinh, a)
         if op == "acosh":
-            return np.arccosh(a)
+            return _contract.route("acosh", np.arccosh, a)
         if op == "atanh":
-            return np.arctanh(a)
+            return _contract.route("atanh", np.arctanh, a)
         if op in ("add", "iadd"):
             return a + b
         if op == "radd":
@@ -441,9 +442,9 @@ class NumPyTensorOperations(AbstractTensor):
         if op == "rmod":
             return np.mod(a, b)
         if op in ("pow", "ipow"):
-            return np.power(a, b)
+            return _contract.route("pow", np.power, a, b)
         if op == "rpow":
-            return np.power(a, b)
+            return _contract.route("pow", np.power, a, b)
         if op == "less":
             return np.less(a, b)
         if op == "less_equal":
@@ -569,9 +570,11 @@ class NumPyTensorOperations(AbstractTensor):
 
     def log_softmax_tensor_(self, tensor, dim):
         tensor = self._AbstractTensor__unwrap(tensor)
-        e_x = np.exp(tensor - np.max(tensor, axis=dim, keepdims=True))
+        e_x = _contract.route(
+            "exp", np.exp, tensor - np.max(tensor, axis=dim, keepdims=True)
+        )
         softmax = e_x / np.sum(e_x, axis=dim, keepdims=True)
-        return np.log(softmax)
+        return _contract.route("log", np.log, softmax)
 
     def topk_(self, k, dim):
         tensor = self.data
@@ -837,7 +840,7 @@ class NumPyTensorOperations(AbstractTensor):
         return np.asarray(np.min(self.data, axis=dim, keepdims=keepdim))
 
     def pow_(self, exponent: float):
-        return np.power(self.data, exponent)
+        return _contract.route("pow", np.power, self.data, exponent)
 
     def sqrt_(self):
         return np.sqrt(self.data)

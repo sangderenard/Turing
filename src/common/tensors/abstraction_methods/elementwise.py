@@ -79,6 +79,19 @@ def _v1_valuewise(self, op: str, *, annotate: Dict[str, Any] | None = None):
             tape.annotate(out, **({"eval_mode": "backend", "v": "v1"} | annotate))
         return out
     flat = self.reshape(-1).tolist()
+    # Under the numeric contract's signal_cores (scientific, stochastic) a
+    # transcendental is the compiled kernel, never the host math below.
+    from .. import contract_transcendentals as _contract
+
+    if flat and op in _contract.ROUTED and _contract.active_mode() is not None:
+        out = self.ensure_tensor(
+            _contract.route(op, None, flat).tolist()
+        ).reshape(*self.get_shape())
+        out = finalize(out)
+        tape = getattr(out, "_tape", None)
+        if tape and annotate:
+            tape.annotate(out, **({"eval_mode": "contract", "v": "v1"} | annotate))
+        return out
     K = self._scalar_kernel(op)
     # tolist() already guarantees plain Python scalars (that is its whole
     # contract, on every backend) -- routing each one through _as_scalar's

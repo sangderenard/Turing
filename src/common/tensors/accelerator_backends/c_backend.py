@@ -234,6 +234,8 @@ ffi.cdef("""
     void cast_double_to_bool_values(const double* a, double* out, int n);
     void stack_double(const double** tensors, int num_tensors, const int* shape, int ndim, int dim, double* out);
     void cat_double(const double** tensors, const int* dim_sizes, int num_tensors, const int* shape, int ndim, int dim, double* out);
+    int ctensor_contract_unary(int mode, int op, const double* a, double* y, int64_t n);
+    int ctensor_contract_binary(int mode, int op, const double* a, const double* b, double* y, int64_t n);
 """)
 
 # Attempt to load the C implementation from a standalone source file. The
@@ -270,14 +272,21 @@ def native_library_path() -> Path | None:
     toolchain = preferred_toolchain()
     if toolchain is None or toolchain.kind != "gnu":
         return None
-    flags = ["-I", str(C_BACKEND_DIRECTORY)]
+    from .. import contract_transcendentals as contract
+
+    # The numeric contract's compiled cells (``contract_transcendentals``): every mode built so far, each cell
+    # its own translation unit, plus the opcode dispatch ``ctensor_contract_unary``/``_binary``. Contraction
+    # is off for the whole library because GCC does not implement the cells' ``#pragma STDC FP_CONTRACT OFF``;
+    # the baseline x86-64 target this builds for has no fused multiply-add, so the ops below are unchanged.
+    units = contract.native_sources()
+    flags = ["-I", str(C_BACKEND_DIRECTORY), "-ffp-contract=off", *(str(unit) for unit in units)]
     # Windows: export every symbol (see above), and link the compiler's runtimes (libgcc, winpthread for
     # _Thread_local) in statically, so the library loads with only the system C runtime.
     flags += ["-Wl,--export-all-symbols", "-static"] if sys.platform == "win32" else ["-lm"]
     sources = tuple(sorted((*C_BACKEND_DIRECTORY.glob("*.c"), *C_BACKEND_DIRECTORY.glob("*.h"))))
     identity = artifact_identity({
-        "artifact": "ctensor_ops", "sources": implementation_digest(sources),
-        "toolchain": toolchain.executable, "flags": flags,
+        "artifact": "ctensor_ops", "sources": implementation_digest((*sources, *units)),
+        "toolchain": toolchain.executable, "flags": [each for each in flags if each not in map(str, units)],
     })
     suffix = ".dll" if sys.platform == "win32" else (".dylib" if sys.platform == "darwin" else ".so")
     library = repository_cache_root() / "c" / "ctensor" / identity[:16] / f"ctensor_ops{suffix}"
@@ -313,12 +322,54 @@ if _prebuilt and os.path.exists(_prebuilt):
 else:
     C_LIBRARY = native_library_path()
     C_LOADING = "cffi" if C_LIBRARY is None else "native"
+#: An extension module has no contract cells; its dispatch answers 0 ("no cell") for every mode.
+_CONTRACT_STUB = """
+int ctensor_contract_unary(int mode, int op, const double* a, double* y, long long n) { return 0; }
+int ctensor_contract_binary(int mode, int op, const double* a, const double* b, double* y, long long n) { return 0; }
+"""
 if C_LIBRARY is not None:
     C = ffi.dlopen(str(C_LIBRARY))
 else:
     C = ffi.verify(
-        C_SOURCE, include_dirs=[str(C_BACKEND_DIRECTORY)],
+        C_SOURCE + _CONTRACT_STUB, include_dirs=[str(C_BACKEND_DIRECTORY)],
     )
+
+
+def contract_call(name: str, mode: str, out, *operands) -> None:
+    """Run the numeric contract's compiled cell for ``name`` under ``mode`` into ``out``.
+
+    The cell is called through this library's own dispatch, by the ctensor opcode the header names. The first
+    call for a mode builds that mode's cells (``contract_transcendentals.native_units``: the compiler lowers each
+    kernel, the bank admits its C translation unit), rebuilds this library with them linked in, and reloads it;
+    later calls, and later processes, find the cells already in the library.
+    """
+
+    global C, C_LIBRARY
+    from .. import contract_transcendentals as contract
+
+    if C_LOADING != "native":
+        raise RuntimeError(
+            f"{name} under the {mode!r} numeric contract needs the contract cells linked into the ctensor "
+            f"library; this process loaded it as {C_LOADING!r}, which has none"
+        )
+    if mode not in contract.built_modes():
+        contract.native_units(mode)
+    library = native_library_path()
+    if library != C_LIBRARY:
+        C, C_LIBRARY = ffi.dlopen(str(library)), library
+    opcode = getattr(C, contract._OPCODES[name])
+    pointer = lambda array: ffi.from_buffer("double[]", array)
+    count = int(out.size)
+    if len(operands) == 2:
+        status = C.ctensor_contract_binary(
+            contract.MODES.index(mode), opcode, pointer(operands[0]), pointer(operands[1]), pointer(out), count,
+        )
+    else:
+        status = C.ctensor_contract_unary(
+            contract.MODES.index(mode), opcode, pointer(operands[0]), pointer(out), count,
+        )
+    if status != 1:
+        raise RuntimeError(f"the ctensor library has no {mode!r} contract cell for {name}")
 
 # ########## STUB: build_ctensor_with_zig ##########
 # PURPOSE: Compile ``ctensor_ops.c`` into a shared library using the Zig
@@ -522,6 +573,76 @@ def _normalize_ctensor_index(index):
     return index
 
 
+def _ctensor_array(tensor: "CTensor"):
+    """A float64 NumPy view of a CTensor's buffer (no copy)."""
+
+    import numpy as np
+
+    flat = np.frombuffer(
+        ffi.buffer(tensor.buffer, tensor.size * ffi.sizeof("double")),
+        dtype=np.float64,
+    )
+    return flat.reshape(tensor.shape)
+
+
+def _ctensor_of(values) -> "CTensor":
+    """A new CTensor holding ``values`` (any float64 array)."""
+
+    import numpy as np
+
+    values = np.asarray(values, dtype=np.float64)
+    out = CTensor(tuple(values.shape))
+    if out.size:
+        _ctensor_array(out)[...] = values
+    return out
+
+
+def _contract_operator(op: str, left, right):
+    """The numeric contract's transcendental for ``op``, or ``None``.
+
+    Under ``signal_cores`` (``scientific``/``stochastic``) the answer is the
+    compiled kernel ``contract_transcendentals`` admits, not libm; under
+    ``compute`` this returns ``None`` and the C kernels below run. Operands
+    follow this method's own conventions: a scalar on the left is the base,
+    and an ``r``-prefixed op with a scalar on the right reverses.
+    """
+
+    from .. import contract_transcendentals as contract
+
+    if right is None:
+        if op not in contract.ROUTED or not isinstance(left, CTensor):
+            return None
+        if contract.active_mode() is None:
+            return None
+        return _ctensor_of(contract.route(op, None, _ctensor_array(left)))
+    canonical = op[1:] if op.startswith(("i", "r")) else op
+    if canonical not in contract.ROUTED or canonical not in contract.BINARY:
+        return None
+    if contract.active_mode() is None:
+        return None
+    if isinstance(left, CTensor) and isinstance(right, CTensor):
+        operands = (_ctensor_array(left), _ctensor_array(right))
+    elif isinstance(left, (int, float)) and isinstance(right, CTensor):
+        operands = (float(left), _ctensor_array(right))
+    elif isinstance(left, CTensor) and isinstance(right, (int, float)):
+        operands = (_ctensor_array(left), float(right))
+        if op.startswith("r"):
+            operands = operands[::-1]
+    else:
+        return None
+    return _ctensor_of(contract.route(canonical, None, *operands))
+
+
+def _contract_log_softmax(tensor, dim: int):
+    """``log_softmax`` from the contract's exp and log, or ``None``."""
+
+    from .. import contract_transcendentals as contract
+
+    if contract.active_mode() is None:
+        return None
+    return _ctensor_of(contract.log_softmax(_ctensor_array(tensor), dim))
+
+
 class CTensorOperations(AbstractTensor):
     """C backend using cffi for all arithmetic ops."""
 
@@ -529,6 +650,9 @@ class CTensorOperations(AbstractTensor):
 
     def _apply_operator__(self, op: str, left: CTensor, right: Any):
         """Lower the canonical AbstractTensor operation vocabulary to C."""
+        routed = _contract_operator(op, left, right)
+        if routed is not None:
+            return routed
         binary_codes = {
             "add": C.CT_OP_ADD,
             "sub": C.CT_OP_SUB,
@@ -1326,6 +1450,9 @@ class CTensorOperations(AbstractTensor):
     def log_softmax_(self, dim: int) -> Any:
         """Compute log softmax along ``dim`` using C routines."""
         tensor = self.data
+        routed = _contract_log_softmax(tensor, dim)
+        if routed is not None:
+            return routed
         ndim = len(tensor.shape)
         if dim < 0:
             dim += ndim

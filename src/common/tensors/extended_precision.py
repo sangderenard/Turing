@@ -313,6 +313,51 @@ def renormalise(terms: Sequence, limbs: int) -> list:
     return kept
 
 
+def _pick(mask, when_true, when_false):
+    """A real select per limb, at the wider operand's width.
+
+    The masked-arithmetic ``_select`` multiplies the dropped side by zero,
+    and inf * 0 is nan. Module level, not nested in ``Precision.atan``: a
+    nested helper is a closure over ``self``, and the compiler ingesting
+    ``Precision.atan`` refused it (transported free name 'self' had no
+    capture row, asin w2, 2026-11-28).
+    """
+
+    from .abstraction import AbstractTensor
+
+    width = max(int(when_true.limbs), int(when_false.limbs))
+    return Precision([
+        AbstractTensor.where(mask, left, right)
+        for left, right in zip(when_true.terms(width), when_false.terms(width))
+    ], width)
+
+
+def rounded_sum(terms: Sequence, naive: Any) -> Any:
+    """The correctly rounded double of an expansion of 3+ terms.
+
+    ``naive`` is the left-to-right sum, which rounds twice: ``l0 + l1`` can
+    be an exact tie that rounds to even before ``l2`` could break it
+    (cosh(2**-26) = 1 + 2**-53 + 2**-108.6 collapsed to 1.0; 2026-11-28).
+    Distilled to ``(d0, d1, d2)`` and ``(s, e) = two_sum(d0, d1)``, ``s`` is
+    the nearest double unless ``s + e`` is exactly a midpoint (``e != 0``
+    and ``fl(s + 2e)`` lies exactly ``2e`` away) and ``d2`` points the same
+    way as ``e``; then that neighbour is. Non-finite sums stay ``naive``.
+    The compiled twin is ``WideExpansionEmitter.rounded_sum_parts``.
+    """
+
+    from .abstraction import AbstractTensor
+
+    d0, d1, d2 = renormalise(list(terms), 3)
+    s, e = two_sum(d0, d1)
+    twice = plain(e, "add", e)
+    neighbour = plain(s, "add", twice)
+    midpoint = plain(neighbour, "sub", s) == twice
+    same_sign = ((e > 0.0) & (d2 > 0.0)) | ((e < 0.0) & (d2 < 0.0))
+    finite = plain(naive, "sub", naive) == 0.0
+    push = finite & midpoint & same_sign
+    return AbstractTensor.where(push, neighbour, AbstractTensor.where(finite, s, naive))
+
+
 def add_expansions(left: Sequence, right: Sequence, limbs: int) -> list:
     """Exact sum of two expansions, renormalised to ``limbs``."""
 
@@ -656,7 +701,9 @@ class Precision:
         total = self.term(0)
         for index in range(1, self.limbs):
             total = plain(total, "add", self.term(index))
-        return total
+        if self.limbs < 3:
+            return total
+        return rounded_sum([self.term(i) for i in range(self.limbs)], total)
 
     @property
     def value(self) -> Any:

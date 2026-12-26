@@ -2438,7 +2438,14 @@ def reduce_precision_operations(functions) -> dict:
 
     def fresh(function, like) -> SSAValue:
         # Minted through the book from the cell of the value it is made
-        # like (the subtrahend the identity negates).
+        # like (the subtrahend the identity negates). It inherits only the
+        # subtrahend's PRECISION accounting (its limbs, element, logical
+        # shape). Every other key is a claim about the subtrahend itself:
+        # copying a formal's frame-link facts (``ssa_call_result_from``,
+        # ``physical_dtype``, storage, rank) onto the new negation made it a
+        # resident claiming physical facts nothing posted for it, and the
+        # final concordance refused ``1.0 - w`` (asin, acos, atanh at two
+        # limbs, ``ssa-physical-unposted``; 2026-11-28).
         value = SSAValue(
             mint_ssa_value(
                 function, PRECISION_IDENTITY_VALUE, (like,),
@@ -2447,7 +2454,11 @@ def reduce_precision_operations(functions) -> dict:
             ),
             dtype=like.dtype,
             shape=tuple(like.shape or ()),
-            device=like.device, accounting=dict(like.accounting or {}),
+            device=like.device, accounting={
+                key: item
+                for key, item in dict(like.accounting or {}).items()
+                if str(key).startswith("precision_")
+            },
         )
         return value
 
@@ -3657,6 +3668,58 @@ class WideExpansionEmitter:
             )
         return self.renormalise(quotient, width)
 
+    def rounded_sum_parts(self, source):
+        """The correctly rounded double of an expansion of 3+ limbs.
+
+        Adding the limbs left to right rounds twice: ``l0 + l1`` can be an
+        exact tie that rounds to even before ``l2`` could break it
+        (cosh(2**-26) = 1 + 2**-53 + 2**-108.6 collapsed to 1.0 at widths
+        3 and 4, want 1 + 2**-52; 2026-11-28). Distilled to ``(d0, d1, d2)``
+        and ``(s, e) = two_sum(d0, d1)``, ``s`` is the nearest double unless
+        ``s + e`` is exactly a midpoint -- ``e != 0`` and the neighbour
+        ``fl(s + 2e)`` lies exactly ``2e`` away -- and ``d2`` (the sign of
+        everything below) points the same way as ``e``; then the neighbour
+        is. Non-finite limbs keep the plain sum (two_sum of an inf is nan).
+
+        Returns ``(push, neighbour, base)``: the value is
+        ``Select(push, neighbour, base)``, left for the caller to define.
+        """
+
+        put = self.put
+        constant = self.scalar_constant
+        like = source[0]
+        naive = self.sum_expansion(source)
+        zero = constant(0.0, like)
+        finite = self.compare(
+            "Eq", put("Sub", (naive, naive), naive), zero,
+        )
+        d0, d1, d2 = self.renormalise(source, 3)
+        s, e = self.two_sum(d0, d1)
+        twice = put("Add", (e, e), e)
+        neighbour = put("Add", (s, twice), s)
+        midpoint = self.compare(
+            "Eq", put("Sub", (neighbour, s), s), twice,
+        )
+        one = constant(1.0, like)
+        same_sign = self.select(
+            self.compare("Gt", e, zero),
+            self.select(self.compare("Gt", d2, zero), one, zero),
+            self.select(
+                self.compare("Lt", e, zero),
+                self.select(self.compare("Lt", d2, zero), one, zero),
+                zero,
+            ),
+        )
+        push = self.compare(
+            "Eq",
+            self.select(
+                finite, self.select(midpoint, same_sign, zero), zero,
+            ),
+            one,
+        )
+        base = self.select(finite, s, naive)
+        return push, neighbour, base
+
     def sum_expansion(self, source):
         """The ordinary value used only for a range/seed decision."""
 
@@ -4005,7 +4068,17 @@ class WideExpansionEmitter:
             width,
         )
         core = self.proof_core("exp", remainder, width)
-        head, tail = self.two_sum(core[0], self.sum_expansion(core[1:]))
+        # Past two limbs the core's own limbs are kept: canonicalising it to
+        # ``(s, t)`` and padding zeros made every width above 2 a two-limb
+        # exp (cosh(2**-26) = 1 + 2**-53 + 2**-108.6 needs the third limb to
+        # break the tie; widths 3 and 4 gave 1.0 exactly as width 2 did,
+        # 2026-11-28). Width 2 keeps its measured spelling.
+        if int(width) > 2:
+            distilled = self.renormalise(core, width)
+            head, tail, extra = distilled[0], distilled[1], distilled[2:]
+        else:
+            head, tail = self.two_sum(core[0], self.sum_expansion(core[1:]))
+            extra = []
         # exp(r) lies in [0.70, 1.42]: the result is below 2**-1022 exactly
         # when k < -1022, or k == -1022 with s < 1.
         floor_binade = constant(-1022.0, like)
@@ -4069,7 +4142,19 @@ class WideExpansionEmitter:
                 subnormal, zero, self.select(low, zero, scaled_tail),
             ),
         ]
-        result.extend(zero for _ in range(int(width) - 2))
+        # Each further limb lies about 53 binades below the one before it;
+        # it is kept only while it is still a normal double after the exact
+        # rescale (the head at least 2**(-968 + 53*j) for the j-th extra
+        # limb), so a limb is never itself rounded to the subnormal grid.
+        for index, limb in enumerate(extra, start=1):
+            kept = self.compare(
+                "Ge", scaled_head, constant(2.0 ** (-968 + 53 * index), like),
+            )
+            result.append(self.select(
+                subnormal, zero,
+                self.select(kept, self.scale_by_factors(limb, factors), zero),
+            ))
+        result.extend(zero for _ in range(int(width) - 2 - len(extra)))
         infinity = constant(float("inf"), like)
         return [
             self.select(
@@ -5270,6 +5355,57 @@ class WideExpansionEmitter:
         )
         return result
 
+    def atan_wide(self, source, width: int = 2):
+        """``atan`` of an EXPANSION ``source``, as limbs: the wide twin of
+        ``atan_expansion``, whose argument is one double.
+
+        A precision section computes the argument itself wide (``asin``'s
+        ``x / sqrt((1 - x) * (1 + x))``), so rounding it to a double before
+        the core would spend the width it bought. The same identities read
+        the expansion instead: the sign of the leading limb is the sign of
+        the whole (a distilled expansion), the magnitude negates every limb,
+        ``|v| > 1`` reflects through ``pi/2 - atan(1/v)`` with ``1/v`` an
+        expansion quotient, and ``_atan_unit`` folds and evaluates the proof
+        core. nan and +-0 answer themselves; +-inf answers +-pi/2.
+        """
+
+        lead = source[0]
+        like = lead
+        zero = self.scalar_constant(0.0, like)
+        negative = self._predicate("Lt", (lead, zero))
+        magnitude = self._select_expansion(
+            negative, self._negated(source), list(source),
+        )
+        finite = self._is_finite(lead)
+        one = self._one(like, width)
+        safe = self._select_expansion(finite, magnitude, one)
+        large = self._predicate(
+            "Gt", (safe[0], self.scalar_constant(1.0, like)),
+        )
+        inverse = self.divide_expansions(
+            one, self._select_expansion(large, safe, one), width,
+        )
+        core = self._atan_unit(
+            self._select_expansion(large, inverse, safe), width,
+        )
+        half_pi = self._pi_multiple("1/2", like, width)
+        result = self._select_expansion(
+            large,
+            self.add_expansions(half_pi, self._negated(core), width),
+            core,
+        )
+        result = self._select_expansion(
+            negative, self._negated(result), result,
+        )
+        signed_half_pi = self._select_expansion(
+            negative, self._negated(half_pi), half_pi,
+        )
+        return self._select_expansion(
+            self._any(self._is_nan(lead), self._predicate("Eq", (lead, zero))),
+            self._special(lead, width),
+            self._select_expansion(finite, result, signed_half_pi),
+        )
+
     def atan2_expansion(self, y, x, width: int = 2):
         """Correctly rounded ``math.atan2(y, x)``, as limbs.
 
@@ -5806,6 +5942,7 @@ def lower_precision_operations(
     sqrt_name = PRECISION_SINGULAR_NAMES["Sqrt"]
     exp_name = PRECISION_SINGULAR_NAMES["Exp"]
     log_name = PRECISION_SINGULAR_NAMES["Log"]
+    atan_name = PRECISION_SINGULAR_NAMES["Atan"]
     neg_name = PRECISION_SINGULAR_NAMES["neg"]
     # Every other Precision method: one wide argument, one wide result,
     # lowered by ``WideExpansionEmitter.wide_function``.
@@ -6311,6 +6448,7 @@ def lower_precision_operations(
             sqrt_expansion = emitter.sqrt_expansion
             exp_expansion = emitter.exp_expansion
             log_expansion = emitter.log_expansion
+            atan_wide = emitter.atan_wide
 
             def collapse(parts_of, original):
                 """Define the ORIGINAL value as the sum of its limbs.
@@ -6327,16 +6465,32 @@ def lower_precision_operations(
                 what all of it is.
                 """
 
-                total = parts_of[0]
-                for each in parts_of[1:-1]:
-                    total = put("Add", (total, each), total)
-                emitted.append(Instr(
-                    "Add", [total, parts_of[-1]], original,
-                    attributes={
-                        PRECISION_SECTION_ATTRIBUTE: True,
-                        "lowered_from": "precision.collapse",
-                    },
-                ))
+                if len(parts_of) >= 3:
+                    # Rounded once, ties broken by the limbs below
+                    # (``rounded_sum_parts``); one or two limbs are a single
+                    # IEEE add, which already rounds once.
+                    push, neighbour, base = emitter.rounded_sum_parts(
+                        list(parts_of)
+                    )
+                    defining = Instr(
+                        "Select", [push, neighbour, base], original,
+                        attributes={
+                            PRECISION_SECTION_ATTRIBUTE: True,
+                            "lowered_from": "precision.collapse",
+                        },
+                    )
+                else:
+                    total = parts_of[0]
+                    for each in parts_of[1:-1]:
+                        total = put("Add", (total, each), total)
+                    defining = Instr(
+                        "Add", [total, parts_of[-1]], original,
+                        attributes={
+                            PRECISION_SECTION_ATTRIBUTE: True,
+                            "lowered_from": "precision.collapse",
+                        },
+                    )
+                emitted.append(defining)
                 original.accounting[
                     "precision_extent_source_id"
                 ] = int(parts_of[0].id)
@@ -6834,6 +6988,8 @@ def lower_precision_operations(
                         exp_expansion(source, width)
                         if operation == exp_name
                         else log_expansion(source, width)
+                        if operation == log_name
+                        else atan_wide(source, width)
                     )
                     limbs[int(instruction.res.id)] = result_limbs
                     lowered_limb_records[int(instruction.res.id)] = tuple(
