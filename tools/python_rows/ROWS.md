@@ -26,6 +26,7 @@ module; "direct" keeps every call the row's own function makes.
 | `speaktome_bridge.exchange` | Python | stops, 185 s: `_dispatch` returns different collections in return slot 0 | the same / `ssa_block_geometry` revised without a changed source | not timed |
 | `_nodus_dt_policy.steer` | Python | not finished in 240 s; still extracting dispatch subgraphs | an indexed call-out result has no settled dtype (value 26) / the same | 973 us |
 | `generator_engine_chip.three_phase_plant` | Python | not finished in 240 s; still collecting definitions, nothing lowered | not finished in 240 s / an indexed call-out result has no settled dtype (value 24) | 16.4 ms |
+| `chicken_flock.controller` (the coop, 2026-12-26) | Python | stops, 27 s: input `shape` has no settled dtype | the same, 26 s / the same, 24 s | see below |
 
 **Compared with the Python, 2026-12-25.** In Nodus, by `nodus_row_build <row>.pyabi` (branch `claude/python-row-order`), the
 built row beside the Python row, each value by its bits: 4,000 turns on a stack and 4,000 on a table's fields with their state
@@ -44,6 +45,21 @@ Reading the numbers:
 - The two limits are not shown to be loops and not shown to end.
 - An earlier version of this table counted the paper radio as compiled. That library came from `build_row.py --def`, a
   cut-out of the one function, which does not count as compiling the row.
+
+## The coop's controller
+
+One row, `engine_toy/chicken_flock.py`: `controller` unpacks its byte ports, `flock_window` does the work on arrays, and the ecology behind
+it is `chicken_ecology.py` (360 lines). What each spelling of the ports stopped on, all three tries alike:
+
+- a helper `pack(value)` called for each output: no call record reaches the unannotated formal `value`;
+- `np.frombuffer(world, dtype="<f8").reshape(habitat.shape)` under `if started:`: the reshape's result has no settled dtype
+  (`region_2`, captures of a forked lexical read);
+- the shapes held in a dict and zipped with the ports (as it is now): `shape` has no settled dtype.
+
+So the first gap to close is one for every row with array ports: **the dtype of `np.frombuffer` on a `bytes` parameter has to settle, and pass
+through `reshape`.** Nothing behind it has been reached yet. The ecology then needs, among others: boolean-mask selections whose length depends on the
+data (`group[~live[group]]`), `np.bincount` with weights, lists grown in a loop, seeded generators (`SeedSequence`, `rng.choice`), and one call of
+`dt_system` a window with its Python lane (`numpy_compiled=False`).
 
 ## What a call-out library costs, and what stands in its way
 
