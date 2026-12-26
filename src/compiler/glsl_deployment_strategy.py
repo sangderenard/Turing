@@ -29230,6 +29230,41 @@ def _tensor_descriptor_rule(
         # (notably the two-argument min in _propose_dt_pen) retain the scalar
         # result across a call edge instead of manufacturing a formal later.
         return {"shape": (), "dtype": scalar_cast_dtype, "rank": 0}
+    if (
+        str(data.get("op") or data.get("type") or "").casefold() == "call"
+        and str((attributes.get("extraction_contract") or {}).get("identity") or "")
+        == "builtins.bytes"
+    ):
+        # Program: ``lz_encode``'s ``data, dictionary = bytes(data),
+        # bytes(dictionary)`` then ``_tensor(dictionary + data)``.  Wrong
+        # record: the bytes copy had no descriptor here -- only the planner's
+        # ``planned_descriptor`` read its VALUE_TYPE_ABI view -- so the
+        # concatenation, ``octets`` and every formal derived from it
+        # (``_longest_matches``' ``sorted_gram``) had no dtype.  Rule: the
+        # copy's descriptor is its concorded physical view when one is
+        # posted; otherwise ``bytes`` of a rank-1 integer span is the same
+        # octets, the operand's descriptor.
+        concorded = _concorded_value_type_descriptor(
+            graph, int(data.get("value_id", node_id)),
+        )
+        if concorded is not None:
+            return concorded
+        operands = tuple(
+            int(parent) for parent, role in data.get("parents") or ()
+            if str(role) not in {"callee", "func", "definition"}
+            and int(parent) in graph.G
+        )
+        if len(operands) == 1:
+            copied = _tensor_descriptor(graph, operands[0], seen)
+            if (
+                copied is not None
+                and int(copied.get("rank", 0) or 0) == 1
+                and str(copied.get("dtype") or "") in {
+                    "int8", "int16", "int32", "int64",
+                    "uint8", "uint16", "uint32", "uint64",
+                }
+            ):
+                return dict(copied)
     if (str(data.get("op") or data.get("type") or "").casefold() == "call"
             and attributes.get("static_python_reference") == "id"):
         # Identity is an integer handle even when its reference operand has
