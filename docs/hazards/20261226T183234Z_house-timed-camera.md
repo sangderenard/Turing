@@ -1,0 +1,7 @@
+# 2026-12-26 House timed spectral exposure and camera media
+
+The isolated assembler clone reconnects the existing three-channel Fresnel chip pack to the firing camera. The camera records its 0.16-second machine shutter on graph ticks and passes ten lamp-state intervals to the spectral renderer. Those intervals cover a 2-second optical exposure with their relative durations intact. The renderer completed the timed pass in 50 seconds. The dimmed Fresnel cooled from 2702.4 K to 2530.7 K. The other two stayed at approximately 2702.5 K. The 128 × 47 output with the recorded as-shot profile and both Marble Studio retouch settings was committed to the firing camera folder under a 256 MiB quota.
+
+The storage fixture verified that a full card returns the shutter's failure packet, preserves the earlier capture and leaves no partial files. The saved-HDR retouch fixture checked the stored PNG against the RGB returned from the retouch row. The camera card is a backend used by the clone's retouch row. It has no fabricated carrier or camera panel controls yet. The current scene packet supplies geometry and camera pose at shutter time, so moving-scene long exposures and consecutive-still video still require timed geometry and pose from the House archive path.
+
+A subsequent graph test with a 0.04-second machine shutter rendered three intervals over 1 second of optical exposure. The camera's input port received the retouched image on the shutter ticket. The album PNG matched the PNG saved on the card pixel for pixel. Both graph runs used NODUS_STEP_GUARD=2.

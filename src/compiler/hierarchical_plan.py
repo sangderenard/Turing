@@ -1285,6 +1285,14 @@ def plan_region_to_ssa_instrs(
                 )
             )
             opcode = "Cast"
+        elif (
+            attributes.get("python_replacement_kind") == "operator"
+            and (attributes.get("python_identity_program") or {}).get("steps", ({},))[0].get("operator") == "to_dtype"
+            and attributes.get("target_dtype")
+        ):
+            # A named, typed value conversion uses the same SSA cast as
+            # builtin scalar conversions, with its declared destination width.
+            opcode = "Cast"
         elif opcode.casefold() == "bitcast":
             # Same-width reinterpretation: the repository ``BitCast``, which
             # each backend emits natively (LLVM ``bitcast``, C ``memcpy``,

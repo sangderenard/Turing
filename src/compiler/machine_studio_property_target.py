@@ -1388,9 +1388,39 @@ def _package_photo_desk(data, add, quoted):
         add("map_photo_rack", quoted(rack["board"]))
         for lamp in rack["lamps"]:
             add("photo_rack_lamp", json.dumps(lamp["group"]), lamp["output"])
+        for group, channel in rack.get("fresnel_channels", {}).items():
+            add("photo_rack_fresnel", quoted(group), channel)
     for screen in data.get("panel_screens", ()):
         add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
             *screen["half"], *screen["pixels"], quoted(screen.get("shows", "")))
+
+
+def _package_spectral_camera(out, add, quoted):
+    source_dir = Path(__file__).resolve().parents[2] / "examples" / "meowdoku"
+    folder = out / "spectral-camera"
+    folder.mkdir(exist_ok=True)
+    cards = (
+        ("house_camera_exposure", "camera.spectral", "Studio spectral exposure",
+         "live_studio_hdr", "shutter", "completed HDR"),
+        ("house_hdr_retouch", "hdr.retouch", "Marble Studio HDR retouch",
+         "retouch_photo", "completed HDR", "image"),
+        ("house_fresnel_chips", "fresnel.chips", "Studio Fresnel chips",
+         "drive_fresnels", "drives", "filament state"),
+    )
+    descriptors = []
+    for module, identity, label, call, input_pin, output_pin in cards:
+        source = source_dir / f"{module}.py"
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        descriptor = folder / f"{module}.pyrow"
+        descriptor.write_text("\n".join((
+            "NODUSPYROW 2", "MODE INTERPRETED", f'TOOL_ID "nodus.studio.{identity}"',
+            f"TOOL_NAME {quoted(label)}", f"SOURCE {quoted(source.as_posix())}",
+            f'MODULE "_nodus_{module}"', f"CALLABLE {quoted(call)}",
+            f"INPUT {quoted(input_pin)} bytes", f"OUTPUT {quoted(output_pin)} bytes",
+        )) + "\n", encoding="utf-8")
+        descriptors.append(quoted(descriptor.relative_to(out).as_posix()))
+    add("map_studio_spectral_photo", *descriptors)
 
 
 def _package_studio_units(units, placements, assets, light_scopes, owners, shifted_controls, next_pose, add, quoted):
@@ -1575,6 +1605,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    plant_law: Path | None = None,
                    projectile_products: Path | None = None,
                    standalone_walk: bool = False,
+                   spectral_camera: bool = False,
                    pose_owners: dict[str, int] | None = None) -> Path:
     import numpy as np
 
@@ -2161,6 +2192,10 @@ void main() {""")
                 shutil.copyfile(manifest.parent / path, target)
             add("map_dyno_cell", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
         _package_photo_desk(data, add, quoted)
+        if spectral_camera:
+            if not data.get("photo_desk") or not data.get("camera_heads"):
+                raise ValueError("Spectral camera packaging requires the Photo Desk and placed camera heads")
+            _package_spectral_camera(out, add, quoted)
         if plant := data.get("cat_plant"):
             # the estate plant's control panel card, and the pad-mount that steps it up onto the backbone
             card = plant["card"]
@@ -2190,13 +2225,17 @@ void main() {""")
                 float(controller["plant_kw"]), float(controller["day_tank_l"]))
         if order := data.get("fabricator_panel_order"):
             paths = [Path(order[key]) for key in ("class", "descriptor", "manifest")]
-            for path in paths:
+            assembler = order.get("assembler")
+            assembler_paths = [Path(path) for path in assembler["files"]] if assembler else []
+            for path in paths + assembler_paths:
                 if path.is_absolute() or ".." in path.parts:
                     raise ValueError(f"Invalid Fabricator Server package path {path}")
                 target = out / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(manifest.parent / path, target)
             add("map_panel_order", quoted(order["board"]), *(quoted(path.as_posix()) for path in paths))
+            if assembler:
+                add("map_assembler_job", quoted(assembler["board"]), *(quoted(path.as_posix()) for path in assembler_paths))
         for motion in data.get("sheet_motion", ()):
             jobs = motion.get("jobs", ())
             phases = [phase for job in jobs for phase in job["phases"]] if jobs else motion["phases"]
@@ -3747,6 +3786,7 @@ def main() -> None:
     parser.add_argument("--plant-law", type=Path, metavar="LAW_FOLDER", help="plant_law.py's compiled law; compiled here without it")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--standalone-walk", action="store_true")
+    parser.add_argument("--spectral-camera", action="store_true", help="Fit Spectral shutter, HDR retouch and Fresnel rows")
     args = parser.parse_args()
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
                                   map_origin=args.map_origin, map_product=args.map_product,
@@ -3756,7 +3796,7 @@ def main() -> None:
                                   avatar_learning_table=args.avatar_learning_table,
                                   chicken_learning_table=args.chicken_learning_table,
                                   avatar_reward_product=args.avatar_reward_product, plant_law=args.plant_law,
-                                  standalone_walk=args.standalone_walk)))
+                                  standalone_walk=args.standalone_walk, spectral_camera=args.spectral_camera)))
 
 
 if __name__ == "__main__":

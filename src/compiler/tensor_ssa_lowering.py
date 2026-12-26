@@ -16382,6 +16382,21 @@ def lower_tensor_calls_to_repository_ssa(
                     # result from bool to float64 before call-edge settlement.
                     _settle_unary_result_metadata(source, result)
                 if operation == "where" and len(data_args) == 3:
+                    mask, yes, no = data_args
+                    if (str(mask.dtype) == "bool" and yes.dtype == no.dtype == result.dtype
+                            and all(not value.shape and not shape_unknown(value)
+                                    and booked_element_count(value) == 1 for value in data_args)):
+                        # A selection of three proven rank-zero operands has
+                        # no dynamic output extent. Preserve the arm type on
+                        # the scalar Select before tensor registration.
+                        _concord_scalar_kernel_operand(
+                            module, function, (str(function.name), int(result.id)),
+                            ("scalar_select", str(result.dtype)), (*data_args, result),
+                        )
+                        rewritten.extend(prefix)
+                        rewritten.append(Instr("Select", data_args, result,
+                                               attributes={"source_operator": "where"}))
+                        continue
                     # Settle the broadcast contract before registering the
                     # result descriptor.  Registration owns allocation size;
                     # changing only SSAValue.shape later would leave a

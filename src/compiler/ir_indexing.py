@@ -462,6 +462,7 @@ def _propagate_scalar_dtypes(functions) -> None:
     }
 
     from .concordance_declarations import (
+        BindingKind, CONTROL_VALUE_BINDING, REGION_VALUE_DTYPE,
         INFERRED_INTEGER_WIDEN,
         IntegerWidthDecision, IntegerWidthFact, SCALAR_DTYPE_SETTLEMENT,
         SCALAR_INTEGER_WIDTH, SSA_VALUE, SSAValueFact,
@@ -710,6 +711,34 @@ def _propagate_scalar_dtypes(functions) -> None:
         selected_metadata_loads = _selected_metadata_load_widths(
             book, scope, function.name, instructions,
         )
+
+        def declared_region_load(value_id: int):
+            row = (scope, value_id)
+            binding = book.latest_ref(CONTROL_VALUE_BINDING, row)
+            width = book.latest_ref(SCALAR_INTEGER_WIDTH, row)
+            region_dtype = book.latest_ref(REGION_VALUE_DTYPE, row)
+            if binding is None or width is None or region_dtype is None:
+                return ()
+            bound = book.page(CONTROL_VALUE_BINDING).cell(binding.row, binding.column)
+            kept = book.page(SCALAR_INTEGER_WIDTH).cell(width.row, width.column)
+            region = book.page(REGION_VALUE_DTYPE).cell(region_dtype.row, region_dtype.column)
+            value_ref, _fact = value_cell(value_id)
+            if (bound.kind is BindingKind.REGION_RESULT and bound.ssa_value == value_ref
+                    and kept == IntegerWidthFact(IntegerWidthDecision.KEPT_DECLARED, region, region)
+                    and region == dtype_of.get(value_id)):
+                return binding, region_dtype
+            return ()
+
+        # An aggregate projection of a region's explicit cast reads the
+        # same typed value as its producer. Its proven width survived the
+        # cast and must survive the generated Call -> GEP -> Load too.
+        region_loads = {}
+        for instruction in instructions:
+            if (instruction.op == "Load" and instruction.res is not None and instruction.args
+                    and address_base.get(int(instruction.args[0].id)) in aggregate_result_ids):
+                result_id = int(instruction.res.id)
+                if proof := declared_region_load(result_id):
+                    region_loads[result_id] = proof
         declared_load_ids = {
             int(instruction.res.id) for instruction in instructions
             if instruction.op == "Load" and instruction.res is not None
@@ -730,7 +759,7 @@ def _propagate_scalar_dtypes(functions) -> None:
             and dtype_of.get(int(instruction.res.id), "") in _DECLARED_LITERAL_DTYPES
             and (not instruction.args or address_base.get(int(instruction.args[0].id))
                  not in heap_element_of)
-        } | selected_metadata_loads.keys()
+        } | selected_metadata_loads.keys() | region_loads.keys()
 
         def declared_float(instruction) -> str | None:
             """The widest float width the non-literal operands declare.
@@ -1012,7 +1041,8 @@ def _propagate_scalar_dtypes(functions) -> None:
                     "ssa_value cell on the book"
                 )
             if decision is IntegerWidthDecision.KEPT_DECLARED:
-                provenance = Derived((source_cell, *selected_metadata_loads.get(result_id, ())))
+                provenance = Derived((source_cell, *selected_metadata_loads.get(result_id, ()),
+                                      *region_loads.get(result_id, ())))
             else:
                 provenance = Novel(INFERRED_INTEGER_WIDEN, (source_cell,))
             book.post(
