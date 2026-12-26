@@ -1342,6 +1342,8 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                             "regions": regions})
         config["calibration_regions"] = checked
     if "camera_estimator" in value:
+        if config["camera"]["optical_mode"] != "analytical":
+            raise PhotoError("The compound camera uses the Studio GPU photo path")
         if (value["camera_estimator"] != "native-t5" or transport != "fixed:3"
                 or "surface_transport" not in config or fixtures is None or tiled
                 or orbit_frames != 1 or poses_in is not None or lanes_in is not None

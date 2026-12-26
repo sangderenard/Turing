@@ -52,7 +52,9 @@ const listedRows = new Map();
 
 async function load(append = false) {
   const generation = ++listGeneration;
-  byId("more").disabled = true;
+  const more = byId("more");
+  // Native disabled can drop keyboard focus while the page loads.
+  more.setAttribute("aria-disabled", "true");
   try {
     const offset = append ? nextOffset ?? 0 : 0;
     const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(offset) });
@@ -75,6 +77,7 @@ async function load(append = false) {
       const team = validPeople(ticket.assignees)
         ? ticket.assignees.map(person => person.username).join(", ") || "unassigned"
         : "team unavailable";
+      if (!title.includes(ticket.id)) row.append(el("small", `Ticket ${ticket.id}`));
       row.append(el("small", `${state} · ${team} · ${when}`));
       row.onclick = () => {
         if (activeEditor?.saving()) {
@@ -99,20 +102,26 @@ async function load(append = false) {
       byId("list").replaceChildren();
     }
     // Inserts ahead of an offset can repeat a ticket on the next page.
+    let firstAdded;
     for (const [id, row] of rows) {
       const previous = listedRows.get(id);
       if (previous) previous.replaceWith(row);
-      else byId("list").append(row);
+      else {
+        byId("list").append(row);
+        firstAdded ??= row;
+      }
       listedRows.set(id, row);
     }
-    nextOffset = result.next_offset; byId("more").hidden = nextOffset === null;
+    nextOffset = result.next_offset;
+    if (append && document.activeElement === more) firstAdded?.focus();
+    more.hidden = nextOffset === null;
     if (!listedRows.size && nextOffset === null) byId("list").append(el("p", "No matching tickets."));
     status(!listedRows.size && nextOffset !== null
       ? "No tickets on this page. Select Load more to keep looking."
       : "Tickets are up to date.");
     return generation;
   } catch (error) { if (generation === listGeneration) status(error.message); }
-  finally { if (generation === listGeneration) byId("more").disabled = false; }
+  finally { if (generation === listGeneration) more.removeAttribute("aria-disabled"); }
 }
 
 function latestTicketLink(id) {
@@ -297,23 +306,30 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       older.hidden = true;
       historyFeedback.textContent = "History may be incomplete. Use Open latest ticket to reload it in a new tab.";
     }
-    history.append(el("h3", "History"), older, historyFeedback, entries);
+    const historyHeading = el("h3", "History");
+    history.append(historyHeading, older, historyFeedback, entries);
     for (const event of events) entries.append(historyEntry(event));
     older.onclick = async () => {
-      if (older.hidden || older.disabled) return;
-      older.disabled = true; historyFeedback.textContent = "";
+      if (older.hidden || older.getAttribute("aria-disabled") === "true") return;
+      older.setAttribute("aria-disabled", "true"); historyFeedback.textContent = "";
       try {
-        const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
+        const previous = (await request(`/api/issues/${id}?before_version=${before}`))?.ticket;
         const next = previous?.next_before_version;
         if (previous?.id !== id || !Array.isArray(previous.events) || !previous.events.every(validHistoryEvent) ||
             (next !== null && (!validCursor(next) || next >= before))) {
           throw new Error("Incomplete history page");
         }
         // Render the whole page before changing the history or its retry cursor.
-        entries.prepend(...previous.events.map(historyEntry));
+        const page = previous.events.map(historyEntry);
+        entries.prepend(...page);
+        if (next === null && document.activeElement === older) {
+          const target = page[0] ?? historyHeading;
+          target.tabIndex = -1;
+          target.focus();
+        }
         before = next; older.hidden = before === null;
       } catch (error) { historyFeedback.textContent = `${error.message}. Try Load older history again.`; }
-      finally { older.disabled = false; }
+      finally { older.removeAttribute("aria-disabled"); }
     };
     if (superseded()) return;
     // Read the other form after both requests so typing during the refresh survives.
@@ -494,7 +510,9 @@ byId("scope").onchange = byId("filter").onchange = () => {
   status("Loading tickets…");
   return load();
 };
-byId("more").onclick = () => load(true);
+byId("more").onclick = event => {
+  if (!event.currentTarget.hasAttribute("aria-disabled")) return load(true);
+};
 try {
   const who = await request("/api/whoami");
   if (typeof who?.signed_in !== "boolean") {
