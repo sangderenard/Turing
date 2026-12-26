@@ -433,6 +433,7 @@ class Sessions:
         # [SITE] a map as pages: rendered on first look and kept under products/site; the maps this host declares
         self.site = shared_rest_loader.site.Site(self.state.products_dir / "site", GraphView)
         self.site_maps = {"system": {"source": self.system_map, "capability": "dev_ui", "ttl": 5.0}}
+        self.nodus_graph_page_port = nodus_mod.GRAPH_PAGE_PORT  # what /api/nodus/edge-samples asks
         self.nodus_ui_ports = {}  # managed instance name -> loopback Nodus UI server port
         if shared_rest_loader.manual is not None:
             self.site_maps["manual"] = {"source": shared_rest_loader.manual.as_map, "capability": "view_site", "ttl": 3600.0}
@@ -3077,6 +3078,24 @@ def make_handler(sessions: Sessions):
             if any(len(values) != 1 for values in parsed_query.values()):
                 return self._json({"error": "repeated query parameter"}, HTTPStatus.BAD_REQUEST)
             query = {k: v[0] for k, v in parsed_query.items()}
+            if name == "edge-samples":      # the graph page's "Real data": for signed-in people with Nodus access only
+                try:
+                    status, data, version = nodus_mod.edge_samples(
+                        sessions.nodus_graph_page_port, query.get("columns", "256"), query.get("have", ""))
+                except nodus_mod.NodusError as error:
+                    return self._json({"error": error.message}, error.status)
+                self.send_response(status)
+                self.send_header("Cache-Control", "no-store")
+                if status != HTTPStatus.NO_CONTENT:
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    if version:
+                        self.send_header("X-Graph-Version", version)
+                self.end_headers()
+                if status != HTTPStatus.NO_CONTENT:
+                    self.wfile.write(data)
+                return
             if name not in ("instances", "digest", "graph", "tools", "activity", "meta", "abstract", "map", "picture", "frame"):
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             try:

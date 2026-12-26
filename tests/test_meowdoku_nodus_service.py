@@ -395,3 +395,48 @@ def test_share_sends_exactly_one_message(server, fake):
 
 def test_client_repr_hides_token():
     assert TOKEN not in repr(ns.ConsoleClient("127.0.0.1", 1, TOKEN))
+
+
+def test_edge_samples_only_for_nodus_access(server, fake):
+    """The graph page's "Real data": the packets of the local graph page's row, for people with Nodus access and for nobody else."""
+    class Page(BaseHTTPRequestHandler):
+        requests, forwarded = [], []
+
+        def do_GET(self):
+            self.__class__.requests.append(self.path)
+            self.__class__.forwarded.extend(k for k in self.headers if k.lower().startswith("x-forwarded"))
+            newest = "have=7" in self.path
+            body = b"" if newest else b'{"feeds":[]}'
+            self.send_response(204 if newest else 200)
+            self.send_header("X-Graph-Version", "7")
+            if not newest:
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    page = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=page.serve_forever, daemon=True).start()
+    try:
+        server.sessions.nodus_graph_page_port = page.server_address[1]
+        where = "/api/nodus/edge-samples?columns=256&have="
+        assert _call(server.port, where, headers=OUTSIDE)[0] in (401, 403)
+        assert _call(server.port, where, headers={**_cookie(server, "plain", "member"), **OUTSIDE})[0] in (401, 403)
+        assert Page.requests == []
+        h = _cookie(server, "looks", "operator")
+        conn = http.client.HTTPConnection("127.0.0.1", server.port)
+        conn.request("GET", where, headers=h)
+        reply = conn.getresponse()
+        assert (reply.status, reply.read(), reply.getheader("X-Graph-Version")) == (200, b'{"feeds":[]}', "7")
+        conn.request("GET", where + "7", headers=h)
+        reply = conn.getresponse()
+        assert (reply.status, reply.read()) == (204, b"")
+        conn.close()
+        assert Page.requests == ["/graph-data?columns=256&have=", "/graph-data?columns=256&have=7"] and Page.forwarded == []
+        assert _call(server.port, "/api/nodus/edge-samples?columns=9999", headers=h)[0] == 400
+    finally:
+        page.shutdown()
+        page.server_close()
+    assert _call(server.port, "/api/nodus/edge-samples", headers=_cookie(server, "late", "operator"))[0] == 503

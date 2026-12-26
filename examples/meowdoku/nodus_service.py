@@ -70,6 +70,32 @@ def ui_frame(port: int, region: dict | None = None) -> bytes:
         conn.close()
 
 
+# The port of the graph page's own row (--serve-graph in deploy/instances.json; Apache sends the page there itself).
+GRAPH_PAGE_PORT = 47650
+
+
+def edge_samples(port: int, columns: str = "256", have: str = "") -> tuple[int, bytes, str]:
+    """What the cables of the graph on the page carry right now: status, JSON, version (204: nothing newer; 202: starting).
+
+    Asking makes the graph copy packets, which slows it, and shows what they say. The row that answers takes no request a
+    front passed on, so this address, behind its sign-in, is the only way to it from outside.
+    """
+    if not (columns.isdecimal() and 16 <= int(columns) <= 512) or not (have.isdecimal() or not have) or len(have) > 20:
+        raise NodusError("16 to 512 columns, and a version", 400)
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
+    try:
+        conn.request("GET", "/graph-data?" + urlencode({"columns": columns, "have": have}))
+        reply = conn.getresponse()
+        body = reply.read(64 * 1024 * 1024 + 1)
+        if reply.status not in (200, 202, 204) or len(body) > 64 * 1024 * 1024:
+            raise NodusError("the graph gives no packets", 503)
+        return reply.status, body, reply.getheader("X-Graph-Version") or ""
+    except (OSError, http.client.HTTPException):
+        raise NodusError("the graph page's instance is not running", 503) from None
+    finally:
+        conn.close()
+
+
 def ui_feeds(instance: str, enabled: bool) -> list[dict]:
     if not enabled:
         return []
