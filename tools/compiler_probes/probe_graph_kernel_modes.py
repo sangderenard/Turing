@@ -87,8 +87,7 @@ def measure(nodes=256, repeats=8, *, artifact=None, parameters=None, workers=1):
     if artifact is not None:
         if not artifact.complete:
             raise ValueError("native artifact is incomplete")
-        if "@turing_validation_error(" in artifact.llvm_ir:
-            raise ValueError("parallel probe refuses shared validation globals")
+        # Validation packets are thread-local per worker (299fcf48).
         if set(parameters or {}) != set(NAMES):
             raise ValueError("native payload is not the authored dependency_levels ABI")
         artifact.entry()  # Load on coordinator; invocations share code only.

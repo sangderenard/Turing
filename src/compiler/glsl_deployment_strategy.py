@@ -33485,10 +33485,32 @@ def _tensor_descriptor_rule(
                     graph.G.nodes[base].get("type") or ""
                 ).casefold() == "call"
 
+                def literal_member_read(node: int) -> bool:
+                    # ``next_history[0]`` where ``next_history`` is
+                    # ``inner_recurrence(...)[1]``: a literal-int read of a
+                    # call result is a member path the projection rules
+                    # below own (test_aggregate_call_identity), never a
+                    # tensor this law may index.
+                    node_data = graph.G.nodes[int(node)]
+                    if str(node_data.get("op") or node_data.get("type") or "").casefold() != "indexed":
+                        return False
+                    literal_parents = tuple(
+                        int(parent)
+                        for parent, role in node_data.get("parents") or ()
+                        if str(role) == "index" and int(parent) in graph.G
+                    )
+                    return len(literal_parents) == 1 and type(
+                        (graph.G.nodes[literal_parents[0]].get("attributes") or {}).get(
+                            "value",
+                            graph.G.nodes[literal_parents[0]].get("constant"),
+                        )
+                    ) is int
+
                 literal_scalar_index = (
                     isinstance(index, int)
                     and not isinstance(index, bool)
                     and not leaves
+                    and not literal_member_read(int(base))
                     and (
                         not base_is_call
                         or _call_returns_one_value(graph, int(base))
