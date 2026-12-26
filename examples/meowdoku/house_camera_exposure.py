@@ -218,8 +218,10 @@ def _camera_tick(command):
     elif _active is None or _active[0] != ticket:
         result.update(state='refused')
     elif action == 'cancel':
-        _active[2].close()
-        _active = None
+        try:
+            _active[2].close()
+        finally:
+            _active = None
         result.update(state='canceled')
     elif action == 'tick':
         _, receipt, exposure, eligible, retain_sensor = _active
@@ -250,11 +252,15 @@ def _camera_tick(command):
 
 def camera_tick(packet):
     """NODUSPYROW 2: U8 command -> length-prefixed JSON receipt and optional PNG."""
-    command = json.loads(packet)
+    ticket = None
     try:
+        command = json.loads(packet)
+        if not isinstance(command, dict):
+            raise ValueError('Expected a camera command object')
+        ticket = command.get('ticket')
         result, png = _camera_tick(command)
     except (KeyError, ValueError, OSError, RuntimeError) as error:
-        result, png = dict(ticket=command.get('ticket'), state='fault', detail=str(error)), b''
+        result, png = dict(ticket=ticket, state='fault', detail=str(error)), b''
     receipt_bytes = json.dumps(result).encode('utf-8')
     return struct.pack('<I', len(receipt_bytes)) + receipt_bytes + png
 
