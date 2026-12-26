@@ -7484,7 +7484,7 @@ def emit_ssa_module_to_c(
                                     projected_address
                                     if tuple(output.shape or ())
                                     else storage_expression(
-                                        output, projected_address
+                                        output, projected_address, callee
                                     )
                                 )
                                 output_argument = None
