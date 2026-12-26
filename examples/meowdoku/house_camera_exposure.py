@@ -560,7 +560,9 @@ def _live_studio_photo(packet, *, return_hdr):
             start, _, sources = optical_frames[-1]
             optical_frames[-1] = (start, seconds, sources)
         held_slice = None
-        if filament_frames and os.environ.get('NODUS_HOUSE_SPECTRAL_PROGRESSIVE_STILL') == '1':
+        steady_player_still = player_preset is not None and len(filament_frames) == 1 and not archive_text and shoe is None
+        progressive_still = os.environ.get('NODUS_HOUSE_SPECTRAL_PROGRESSIVE_STILL') == '1'
+        if filament_frames and (steady_player_still or progressive_still):
             # This is the same held-slice exposure used for consecutive stills.
             # The firing camera supplies both the scene and the filament state.
             start, end, named_sources = filament_frames[0]
