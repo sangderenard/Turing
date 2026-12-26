@@ -31,26 +31,34 @@ def test_c11_latch_phi_rows_carry_int64_physical_dtype():
         progress=lambda message: None, progress_bars=False,
     )
     book = identity_book(module)
-    checked = 0
+    # Every Phi of this fixed fixture is checked; none is skipped.  The
+    # latch Phi (the one a ``continue`` makes, the row issue 4ac175fb was
+    # about) is identified by its control-flow role: the ``while_latch``
+    # block of ``root__root``.
+    roles = []
     for function in module.functions.values():
         scope = function_scope_of(function)
-        for block in function.blocks.values():
+        for block_name, block in function.blocks.items():
             for instruction in block.instrs:
                 if str(instruction.op) != "Phi" or instruction.res is None:
                     continue
-                ref = book.latest_ref(SSA_VALUE, (scope, int(instruction.res.id)))
-                if ref is None:
-                    continue
+                value_id = int(instruction.res.id)
+                where = (function.name, block_name, value_id)
+                ref = book.latest_ref(SSA_VALUE, (scope, value_id))
+                assert ref is not None, where
                 fact = book.pages[SSA_VALUE.name].cells.get((ref.row, ref.column))
-                if not isinstance(fact, SSAValueFact) or fact.storage is None:
-                    continue
-                checked += 1
-                assert fact.physical_dtype == "int64", (
-                    function.name, int(instruction.res.id), fact)
-                layout = require_physical_layout(
-                    scope, int(instruction.res.id), book=book)
-                assert isinstance(layout, PhysicalLayoutEvidence), layout
-    assert checked
+                assert isinstance(fact, SSAValueFact), (where, fact)
+                assert fact.storage == "scalar" and fact.rank == 0, (where, fact)
+                assert fact.physical_dtype == "int64", (where, fact)
+                layout = require_physical_layout(scope, value_id, book=book)
+                assert isinstance(layout, PhysicalLayoutEvidence), (where, layout)
+                roles.append((function.name, block_name))
+    assert sorted(roles) == [
+        ("root__root", "while_exit"),
+        ("root__root", "while_header"),
+        ("root__root", "while_header"),
+        ("root__root", "while_latch"),
+    ], roles
 
 
 class _Book:
