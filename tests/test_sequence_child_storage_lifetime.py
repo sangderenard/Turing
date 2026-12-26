@@ -72,3 +72,30 @@ def test_child_layout_must_be_exact_current_native_layout(lowered,monkeypatch):
                 patch.setitem(page.cells,key,altered)
                 assert check() is None
             assert check()==expected
+
+
+def test_dense_glyph_key_storage_retains_all_existing_proofs(lowered,monkeypatch):
+    # This is a storage-reader check on source-born arenas, not source set
+    # dispatch or a claim that GraphSolver now lowers end to end.
+    module,name,sid=lowered;table=module.sequence_tables[name];book=table.book
+    descriptor=table.sequences[sid];pool=descriptor.child_table_pool
+    assert len(descriptor.column_value_ids)==1 and pool.handle_column==0
+    dc=book.latest_ref(SEQUENCE_DESCRIPTOR,(table.owner,sid))
+    page=book.page(SEQUENCE_DESCRIPTOR);key=(dc.row,dc.column)
+    check=lambda:validated_sequence_child_storage(module,name,sid)
+    incumbent=check();assert incumbent is not None
+    keyed=replace(descriptor,key_columns=(0,))
+    with monkeypatch.context() as patch:
+        patch.setitem(page.cells,key,keyed)
+        assert check()==incumbent
+        # Keyed admission must not bypass the immutable membership ledger.
+        role=book.latest_ref(SEQUENCE_MEMBER,(table.owner,pool.column_value_ids[0]))
+        patch.setitem(book.page(SEQUENCE_MEMBER).cells,(role.row,role.column),())
+        assert check() is None
+    for changed in (replace(keyed,writable=False),
+                    replace(keyed,column_shapes=((2,),)),
+                    replace(keyed,column_dtypes=('float64',))):
+        with monkeypatch.context() as patch:
+            patch.setitem(page.cells,key,changed)
+            assert check() is None
+    assert check()==incumbent

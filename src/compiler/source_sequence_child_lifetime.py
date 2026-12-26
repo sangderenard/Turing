@@ -35,7 +35,24 @@ def _validate_child_storage(module, name, sid):
     if (fact.kind is not SequenceLifetimeKind.LOCAL_NEW or not pools
             or descriptor.capacity_policy is not SSASequenceCapacityPolicy.DYNAMIC
             or fact.owner_cell is None
-            or descriptor.key_columns or descriptor.live_flags_value_id is not None):
+            or descriptor.live_flags_value_id is not None):
+        return None
+    # An owned glyph-key set uses the same dense child arenas as an owned
+    # glyph list. Prove that storage without granting insertion/dedup dispatch:
+    # the caller must still use the existing content-aware glyph-key helper.
+    # Do not extend this admission to dictionaries, composite keys, shaped
+    # rows, or scalar keys over a separate child value column.
+    if descriptor.key_columns and (
+            tuple(descriptor.key_columns) != (0,)
+            or descriptor.positional_child_pools or len(pools) != 1
+            or pools[0].handle_column != 0
+            or not descriptor.writable
+            or len(descriptor.column_value_ids) != 1
+            or tuple(descriptor.column_dtypes) != ('int64',)
+            or any(descriptor.column_shapes)
+            or pools[0].shape_value_id is not None
+            or len(pools[0].column_value_ids) != 1
+            or tuple(pools[0].column_dtypes) != ('int64',)):
         return None
     if any(not pool.writable or pool.key_columns or pool.live_flags_value_id is not None
            or not 0 <= pool.handle_column < len(descriptor.column_value_ids)
