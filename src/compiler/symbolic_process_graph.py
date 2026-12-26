@@ -18,6 +18,7 @@ import sympy
 from sympy.matrices.expressions.matexpr import MatrixElement
 from ..common.tensors.symbolic_linalg import LinearSolve, LinearSolveComponent
 from sympy.core.function import AppliedUndef
+from sympy.printing.str import StrPrinter
 
 from ..common.tensors.topological_reducer import _set_operands
 from .concordance_declarations import INGEST_EDGE, REMOVE_NODE, REPLACE_INPUTS
@@ -556,6 +557,28 @@ def _sympy_process_graph_rule(
         if inherited is not None:
             return inherited
     return None
+
+
+class _SharedText(StrPrinter):
+    """``str(value)`` of every node of one graph, each distinct subexpression spelled once.
+
+    An expression's nodes are its subexpressions, and sympy's printer spells each of them whole:
+    a law whose terms are shared (the CRT texel law, whose erf is a 39-term Horner sum of one
+    square) is printed as the tree it is not, for over 100 s; the graph has a few hundred nodes.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._spelled: dict[sympy.Basic, str] = {}
+
+    def _print(self, expr, **kwargs):
+        if kwargs or not isinstance(expr, sympy.Basic):
+            return super()._print(expr, **kwargs)
+        # Numbers of one value and different class (1, 1.0) are equal keys: their texts are not shared.
+        key = (type(expr), expr)
+        if (text := self._spelled.get(key)) is None:
+            text = self._spelled[key] = super()._print(expr)
+        return text
 
 
 def _exact_respelling(value):
@@ -1400,6 +1423,7 @@ def ingest_sympy_expression(
     graph.domain_shape = (1,)
     graph.roots = []
     memo: dict[sympy.Basic, int] = {}
+    text_of = _SharedText()
     fallbacks: list[str] = []
     from .process_graph_value_ids import next_process_value_id
 
@@ -1425,7 +1449,7 @@ def ingest_sympy_expression(
             node_id,
             type=node_type,
             op=operation,
-            label=str(value),
+            label=text_of.doprint(value),
             expr_obj=value,
             attributes=attributes,
             constant=attributes.get("value"),

@@ -572,6 +572,76 @@ def emit_ssa_scalar_to_glsl_compute(
     return "\n".join(lines)
 
 
+#: A scalar SSA operation's name in the GLSL expression tables (glsl_backend: the one place its spelling is).
+_SCALAR_OPERATIONS = {
+    "Add": "add", "Sub": "sub", "Mul": "mul", "Div": "truediv", "Pow": "pow", "Neg": "neg", "Abs": "abs",
+    "Exp": "exp", "Log": "log", "Sqrt": "sqrt", "Sin": "sin", "Cos": "cos", "Tan": "tan", "Tanh": "tanh",
+    "Lt": "less", "Le": "less_equal", "Gt": "greater", "Ge": "greater_equal", "Eq": "equal", "Ne": "not_equal",
+    "And": "logical_and", "Or": "logical_or", "Not": "logical_not", "Max": "maximum", "Min": "minimum",
+    "maximum": "maximum", "minimum": "minimum",
+}
+
+
+def emit_ssa_scalar_to_glsl_function(
+    function: Function, arguments: tuple[str, ...], results: tuple[str, ...], *, name: str | None = None,
+) -> str:
+    """A straight-line scalar SSA law as a GLSL function a shader calls: ``void name(float a, .., out float r, ..)``.
+
+    Single precision, for a stage that is drawn (a phosphor's texel): the f64 lane is
+    ``emit_ssa_scalar_to_glsl_compute``. ``arguments`` name the function's arguments and ``results`` the
+    values it returns, in order; a caller passes them by these names' positions. An operation outside
+    the expression tables refuses emission.
+    """
+    from src.common.tensors.accelerator_backends.glsl_backend import emit_scalar_expression
+
+    if set(function.blocks) != {"entry"}:
+        raise ValueError("a GLSL function requires one straight-line entry block")
+    instructions = function.blocks["entry"].instrs
+    returned, = (item.args for item in instructions if str(item.op) == "Ret")
+    if len(arguments) != len(function.args) or len(results) != len(returned):
+        raise ValueError(f"{function.name}: {len(function.args)} arguments and {len(returned)} results to name")
+    spelled = {int(value.id): argument for value, argument in zip(function.args, arguments)}
+    lines = []
+    for item in instructions:
+        op = str(item.op)
+        if op == "Ret":
+            continue
+        kind = "bool" if str(item.res.dtype) == "bool" else "float"
+        if op == "Const":
+            held = item.attributes.get("constant", item.attributes.get("value"))
+            spelled[int(item.res.id)] = str(bool(held)).lower() if kind == "bool" else _single_literal(float(held))
+            continue
+        if op == "Pi":
+            spelled[int(item.res.id)] = _single_literal(3.141592653589793)
+            continue
+        values = [spelled[int(value.id)] for value in item.args]
+        if op == "Select":
+            expression = "{} ? {} : {}".format(*values)
+        elif op in _SCALAR_OPERATIONS and 1 <= len(values) <= 2:
+            expression = emit_scalar_expression(_SCALAR_OPERATIONS[op], *values, out_type=kind)
+        else:
+            raise ValueError(f"{function.name}: no GLSL spelling for {op} of {len(values)} operands")
+        # A name of its own: the arguments' names are the caller's.
+        spelled[int(item.res.id)] = f"v_{int(item.res.id)}"
+        lines.append(f"    {kind} v_{int(item.res.id)} = {expression};")
+    lines += [f"    {result} = {spelled[int(value.id)]};" for result, value in zip(results, returned)]
+    formals = ", ".join((*(f"float {a}" for a in arguments), *(f"out float {r}" for r in results)))
+    return "\n".join((f"void {name or function.name}({formals}) {{", *lines, "}", ""))
+
+
+def _single_literal(value: float) -> str:
+    """The nearest single, spelled as GLSL reads one: 0 for what is under the smallest normal one, which a GPU may flush."""
+    import numpy as np
+
+    single = np.float32(value)
+    if not np.isfinite(single):
+        raise ValueError(f"{value!r} has no single-precision literal")
+    if abs(single) < np.finfo(np.float32).tiny:
+        return "0.0"
+    text = np.format_float_scientific(single, unique=True, trim="0")
+    return f"({text})" if value < 0 else text
+
+
 def _region_calls(block) -> list:
     return [
         instruction for instruction in block.instrs
@@ -1143,4 +1213,5 @@ __all__ = [
     "GLSLComputeExecution",
     "emit_ssa_module_to_glsl_compute",
     "emit_ssa_scalar_to_glsl_compute",
+    "emit_ssa_scalar_to_glsl_function",
 ]

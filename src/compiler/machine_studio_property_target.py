@@ -1335,6 +1335,42 @@ def _package_avatar_reward(out, manifest, add, quoted):
         len(inputs),*map(quoted,inputs),len(outputs),*map(quoted,outputs))
 
 
+def _package_plants(plantings, owners, next_pose, out, product, add):
+    """Two poses a plant segment (its stem and its leaf), and the records its table is laid from (engine_toy plant_objects.py)."""
+    turing = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(Path(os.environ.get("ENGINE_TOY_ROOT", turing.parent / "engine_toy"))))
+    try:
+        import plant_law
+        import plant_objects
+
+        package = out / "plant-law"
+        if product is None:
+            plant_law.compile_law(package)
+        else:
+            package.mkdir(parents=True, exist_ok=True)
+            manifest = json.loads((Path(product) / "plant-law-product.json").read_text(encoding="utf-8"))
+            for name in ("plant-law-product.json", manifest["library"]):
+                shutil.copyfile(Path(product) / name, package / name)
+        lines = [plant_objects.law_record(package, base=out)]
+        for planting in plantings:
+            poses = {}
+            for p, plant in enumerate(planting["plants"]):
+                for k, segment in enumerate(plant):
+                    for body in ("stem", "leaf"):
+                        if taken := [part for part in segment[body] if part in owners]:
+                            raise ValueError(f"Plant parts that already move: {taken[:3]}")
+                        poses[p, k, body] = next_pose
+                        owners.update(dict.fromkeys(segment[body], next_pose))
+                        next_pose += 1
+            lines += plant_objects.records(planting["owner"], [(-1, plant) for plant in planting["plants"]],
+                                           lambda *key: poses[key], **planting.get("care", {}))
+        for line in lines:
+            add(*line.split(" ", 1))
+    finally:
+        sys.path.pop(0)
+    return next_pose
+
+
 def _package_photo_desk(data, add, quoted):
     """The Bright Studio's photo desk (engine_toy/photo_desk.py): its card, its studio's free floor and set, the lens
     that stands there, and every monitor glass a row can draw on, all in the house's metres."""
@@ -1536,6 +1572,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    avatar_learning_table: Path | None = None,
                    chicken_learning_table: Path | None = None,
                    avatar_reward_product: Path | None = None,
+                   plant_law: Path | None = None,
                    projectile_products: Path | None = None,
                    standalone_walk: bool = False,
                    pose_owners: dict[str, int] | None = None) -> Path:
@@ -2820,6 +2857,8 @@ void main() {""")
         add("resident", next_pose)
         next_pose += 1
         next_pose = _package_avatar_poses(data, owners, next_pose, add)
+    if (plants := data.get("plants")) and data.get("map_machine") and not standalone_walk:
+        next_pose = _package_plants(plants, owners, next_pose, out, plant_law, add)
     garden = data.get("garden_play") if data.get("map_machine") else None
     terrain = {}
     if garden:
@@ -3705,6 +3744,7 @@ def main() -> None:
     parser.add_argument("--avatar-learning-table",type=Path,metavar="MACHINE_TABLE")
     parser.add_argument("--chicken-learning-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--avatar-reward-product",type=Path,metavar="PRODUCT_MANIFEST")
+    parser.add_argument("--plant-law", type=Path, metavar="LAW_FOLDER", help="plant_law.py's compiled law; compiled here without it")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--standalone-walk", action="store_true")
     args = parser.parse_args()
@@ -3715,7 +3755,7 @@ def main() -> None:
                                   rest_route=args.rest_route, tone_table=args.tone_table, learning_table=args.learning_table,
                                   avatar_learning_table=args.avatar_learning_table,
                                   chicken_learning_table=args.chicken_learning_table,
-                                  avatar_reward_product=args.avatar_reward_product,
+                                  avatar_reward_product=args.avatar_reward_product, plant_law=args.plant_law,
                                   standalone_walk=args.standalone_walk)))
 
 

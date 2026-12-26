@@ -182,6 +182,10 @@
         "signal:signal:47659:C:/dev/Powershell/srv/state/secrets/nodus-links/signal.key",
         "--view-graph",
         "signal:2000:Signal graph",
+        "--open-link",
+        "scope:scope:47669:C:/dev/Powershell/srv/state/secrets/nodus-links/scope.key",
+        "--view-graph",
+        "scope:2000:Oscilloscope",
         "--serve-graph",
         "47650"
       ],
