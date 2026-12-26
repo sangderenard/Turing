@@ -191,7 +191,7 @@
       ],
       "leases": [],
       "nodus": {
-        "tool": "C:/dev/Powershell/srv/state/products/nodus-native/d00167b1-graph-38939e4baead/frontend_shell.exe",
+        "tool": "C:/dev/Powershell/srv/state/products/nodus-native/d486e62b-graph-88d1ad190f71/frontend_shell.exe",
         "native": true,
         "canvas": "build/meowdoku/canvas/messenger.canvas",
         "acquire": [
