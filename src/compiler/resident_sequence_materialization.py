@@ -2098,6 +2098,61 @@ def _returned_formal_sequence_aliases(
     return forwarded
 
 
+def _returned_mapping_ids(
+    graph_obj: Any, function_table: Any,
+) -> frozenset[int]:
+    """Call results that are a keyed table their callee built.
+
+    Program: ``def step(n, m): return {"a": n, "b": m + 1}`` then ``s =
+    step(a, b); return s["a"] * 100 + s["b"]``.  Wrong record: the call
+    result carries only ``result_class_ref='builtins.dict'``, so the caller
+    declared no table for it and ``s["a"]`` was no lookup: the callee filled
+    its table and the read had no producer.  Rule: a call every one of whose
+    return sites is a dict of the callee's own is that keyed table, one key
+    column and one value column.  A returned parameter is the caller's own
+    dict, and a tuple key or a collection value is a wider row; neither is
+    claimed here.
+    """
+    from ..common.tensors.topological_reducer import _indexed_store_source
+
+    if function_table is None:
+        return frozenset()
+    found = set()
+    for call_id, data in graph_obj.nodes(data=True):
+        attributes = data.get("attributes") or {}
+        reference = attributes.get("callee_ref", attributes.get("method_ref"))
+        if reference is None:
+            continue
+        child = getattr(
+            getattr(function_table.entry(reference), "graph", None), "G", None,
+        )
+        if child is None:
+            continue
+        sites = tuple((child.graph.get("return_slot_values") or {}).values())
+        if not sites or any(
+            len(site) != 1 or site[0] is None for site in sites
+        ):
+            continue
+
+        def own_flat_table(slot_id):
+            slot = child.nodes.get(int(slot_id), {})
+            slot_attributes = slot.get("attributes") or {}
+            return (
+                slot_attributes.get("aggregate_kind") == "dict"
+                and slot_attributes.get("binding_kind") != "parameter"
+                and int(slot_attributes.get("mapping_key_column_count") or 1) == 1
+                and int(slot_attributes.get("mapping_value_column_count") or 1) == 1
+                and slot_attributes.get("mapping_value_aggregate_kind") is None
+            )
+
+        if all(
+            own_flat_table(_indexed_store_source(child, int(site[0])))
+            for site in sites
+        ):
+            found.add(int(data.get("value_id", call_id)))
+    return frozenset(found)
+
+
 def _static_mapping_capacity_bounds(
     graph_obj: Any,
     *,

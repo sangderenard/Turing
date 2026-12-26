@@ -4862,9 +4862,20 @@ def lower_table_lookup(
             builder.fresh(value_dtype) for value_dtype in value_dtypes
         )
         default_argument = None
-        for missing_value in missing_values:
+        # Program: ``s = {"delivered": x * .5, "t": dt * x}`` then
+        # ``s["delivered"]``.  Wrong record: the absent branch's zero was the
+        # integer 0 on a float64 value, so the constant's literal and its
+        # declared dtype named two domains and the final audit refused the
+        # lookup.  Rule: the zero of a value column is written in that
+        # column's own domain.
+        for missing_value, value_dtype in zip(missing_values, value_dtypes):
+            missing_zero = (
+                0.0 if str(value_dtype) in ("float32", "float64")
+                else False if str(value_dtype) == "bool" else 0
+            )
             builder.emit(
-                absent, "Const", [], missing_value, attributes={"value": 0},
+                absent, "Const", [], missing_value,
+                attributes={"value": missing_zero},
             )
     builder.emit(absent, "Store", [zero, status_slot])
     if required:

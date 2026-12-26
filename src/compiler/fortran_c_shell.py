@@ -171,6 +171,7 @@ from .resident_sequence_materialization import (
     _dict_literal_mutations as _dict_literal_mutations,
     _identity_return_aliases as _identity_return_aliases,
     _returned_formal_sequence_aliases as _returned_formal_sequence_aliases,
+    _returned_mapping_ids as _returned_mapping_ids,
     _joined_byte_sequence_ids as _joined_byte_sequence_ids,
     _joined_list_literal_mutations as _joined_list_literal_mutations,
     _list_literal_mutations as _list_literal_mutations,
@@ -12621,6 +12622,7 @@ def _field_slot_ops(
     keyed_table_fields: frozenset[str] = frozenset(),
     keyed_writable_fields: frozenset[str] = frozenset(),
     native_object_value_ids: frozenset[int] = frozenset(),
+    returned_mapping_ids: frozenset[int] = frozenset(),
 ):
     """Recover a method's instance-field accesses as slot loads and stores.
 
@@ -13447,6 +13449,15 @@ def _field_slot_ops(
             "list", "set", "dict", "bytearray"
         }:
             nested_sequence_ids.add(sequence_id)
+    # A call result that is its callee's own dict (``_returned_mapping_ids``)
+    # is a keyed table here too: its rows are filled by the call.
+    sequence_declarations.extend(
+        (int(value_id), "unique", 2, True)
+        for value_id in sorted(returned_mapping_ids)
+        if int(value_id) not in {
+            int(declaration[0]) for declaration in sequence_declarations
+        }
+    )
     mapping_storage_aliases = _loop_carried_storage_aliases(graph_obj)
     declared_mapping_ids = {
         int(sequence_id) for sequence_id, policy, columns, _writable in sequence_declarations
@@ -13542,7 +13553,7 @@ def _field_slot_ops(
         # Requiring that weaker AST attribute made memo[key] emit a flat
         # pointer index despite its already committed keyed row contract.
         value_id = int(base_data.get("value_id", base_id))
-        if value_id in parameter_mapping_ids:
+        if value_id in parameter_mapping_ids or value_id in returned_mapping_ids:
             return value_id, f"materialized-mapping:{value_id}"
         if attributes.get("aggregate_kind") != "dict":
             return None, None
@@ -25545,9 +25556,20 @@ def _settle_linked_dynamic_sequences(
             and (data.get("attributes") or {}).get("producer_kind")
             == "sequence_replication"
         }
+        # Program: ``def step(n, m): return {"a": n, "b": m + 1}`` called as
+        # ``s = step(a, b); s["a"]``.  Wrong record: the returned dict was
+        # FIXED in the callee and had no capacity contract in the caller, so
+        # the callee's first insert into the caller's arena reported full
+        # (code 75).  Rule: a dict display returned to a caller is the
+        # caller's storage whose rows the callee decides, as a list is.
+        returned_born_dicts = {
+            int(node_id) for node_id, data in graph_obj.nodes(data=True)
+            if isinstance(data.get("expr_obj"), ast.Dict)
+        }
         seeds.update(
             (id(graph_obj), value_id)
-            for value_id in returned_born_lists & output_ids
+            for value_id in (returned_born_lists | returned_born_dicts)
+            & output_ids
         )
         # Program: ``a = [n, 1]; t = a if n > 2 else [7, n, 2]; return t``
         # (c743).  The returned merge owns the result storage its arms are
@@ -25688,7 +25710,39 @@ def _settle_linked_dynamic_sequences(
             known = {joined} if _native_row_dtype(joined) else known
         if len(known) == 1:
             component_element[root] = next(iter(known))
+    # The key column of a returned dict, read from the display that fills it:
+    # a string key is its int64 StringTable token, any other key its own
+    # planned class.  The element above is the value column's.
+    component_keys: dict[tuple[int, int], set] = {}
     for graph_obj in graphs:
+        planned = planned_by_graph[id(graph_obj)]
+        for node_id, data in graph_obj.nodes(data=True):
+            view = (id(graph_obj), int(data.get("value_id", node_id)))
+            if (
+                not isinstance(data.get("expr_obj"), ast.Dict)
+                or view not in linked or find(view) not in dynamic_roots
+            ):
+                continue
+            for parent_id, role in data.get("parents") or ():
+                if not str(role).startswith("keys"):
+                    continue
+                key = graph_obj.nodes[parent_id]
+                literal = key.get("expr_obj")
+                component_keys.setdefault(find(view), set()).add(
+                    "int64" if isinstance(literal, ast.Constant)
+                    and isinstance(literal.value, str)
+                    else planned.get(int(key.get("value_id", parent_id)))
+                )
+    for graph_obj in graphs:
+        graph_obj.graph["linked_mapping_row_dtypes"] = {
+            int(value_id): (*component_keys[root], component_element[root])
+            for graph_id, value_id in linked
+            if graph_id == id(graph_obj)
+            for root in (find((graph_id, value_id)),)
+            if root in component_element
+            and len(component_keys.get(root, ())) == 1
+            and all(map(_native_row_dtype, component_keys[root]))
+        }
         graph_obj.graph["linked_dynamic_sequence_ids"] = tuple(sorted(
             value_id for graph_id, value_id in linked
             if graph_id == id(graph_obj) and find((graph_id, value_id)) in dynamic_roots
@@ -31417,7 +31471,12 @@ def _class_surface_ssa_program(
         graph_obj = graph.G if graph is not None else None
         if graph_obj is None:
             continue
-        field_contract = _field_slot_ops(graph_obj)
+        field_contract = _field_slot_ops(
+            graph_obj,
+            returned_mapping_ids=_returned_mapping_ids(
+                graph_obj, source_function_table,
+            ),
+        )
         for _effect, _key, sequence_id, storage_identity in field_contract[12]:
             if sequence_id is not None:
                 retained_storage_identities.add(str(storage_identity))
@@ -31464,6 +31523,9 @@ def _class_surface_ssa_program(
             retained_storage_identities=frozenset(retained_storage_identities),
             keyed_table_fields=keyed_table_fields,
             keyed_writable_fields=keyed_writable_fields,
+            returned_mapping_ids=_returned_mapping_ids(
+                graph_obj, source_function_table,
+            ),
         )
         shell_sequence_evidence.append({
             "function_name": str(
@@ -32581,6 +32643,9 @@ def _class_surface_ssa_program(
             graph_obj,
             contract_scope=symbol,
             native_object_value_ids=native_handle_ids,
+            returned_mapping_ids=_returned_mapping_ids(
+                graph_obj, source_function_table,
+            ),
             retained_storage_identities=frozenset(retained_storage_identities),
             # A contract-declared keyed field is a lookup table, but it is a
             # program-ABI record field, NOT a class-field aggregate: seeding
@@ -36495,6 +36560,21 @@ def _class_surface_ssa_program(
                             planned_sequence_elements.get(int(sequence_id)),
                         )
                         if _native_row_dtype(planned)
+                    },
+                    # Program: ``s = step(a, b); s["a"]`` over a returned dict.
+                    # Wrong record: the caller's view was born with both
+                    # columns unknown, so its lookup had no key class.  Rule:
+                    # both views of a returned dict are born with the row its
+                    # display fills (``linked_mapping_row_dtypes``).
+                    **{
+                        int(sequence_id): tuple(map(str, linked_rows[int(sequence_id)]))
+                        for linked_rows in (dict(graph_obj.graph.get(
+                            "linked_mapping_row_dtypes"
+                        ) or {}),)
+                        for sequence_id, _policy, column_count, _writable
+                        in sequence_declarations
+                        if int(sequence_id) in linked_rows
+                        and int(column_count) == len(linked_rows[int(sequence_id)])
                     },
                     **_sequence_column_dtype_contracts(
                         graph_obj, sequence_declarations

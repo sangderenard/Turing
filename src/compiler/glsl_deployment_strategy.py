@@ -3259,8 +3259,14 @@ def _callee_return_scalar_dtype(
         aggregate = isinstance(returned, ast.Tuple) or (
             (node.get("attributes") or {}).get("aggregate_kind") is not None
         )
+        # Program: ``def step(n, m): return {"a": n, "b": m + 1}`` then
+        # ``s = step(a, b); s["a"]``.  Wrong record: a returned dict proved
+        # nothing, so the caller's read of a row had no class and was
+        # refused.  Rule: a dict's rows are its values, and its record holds
+        # their one class exactly as a list's holds its elements'.
         if aggregate and not isinstance(returned, ast.Tuple) and (
-            (node.get("attributes") or {}).get("aggregate_kind") != "list"
+            (node.get("attributes") or {}).get("aggregate_kind")
+            not in {"list", "dict"}
         ):
             return None
         kinds.add("element" if aggregate else "scalar")
