@@ -1829,6 +1829,10 @@ def local_object_a_call_receives(graph_obj: Any, object_id: int) -> bool:
     return p.acc.total``.  Wrong record: ``p.acc`` is a field read, not a
     call, so its write got no Store and ``add`` saw the factory's value (a=-3,
     b=-3 gave -203, Python -503).
+
+    So do the fields of one a call returned and a loop writes (``p = make(a);
+    for i in range(3): p.x = p.x + b; return p.x``): they are read back from
+    its slots (``fields_read_from_slots``), and the write was deleted.
     """
 
     if int(object_id) not in graph_obj or not (
@@ -1840,6 +1844,10 @@ def local_object_a_call_receives(graph_obj: Any, object_id: int) -> bool:
         ) is not None
     ):
         return False
+    if (graph_obj.nodes[int(object_id)].get("attributes") or {}).get(
+        "fields_read_from_slots"
+    ):
+        return True
     return any(
         int(node_id) != int(object_id)
         and str(data.get("type") or data.get("op") or "").casefold() == "call"

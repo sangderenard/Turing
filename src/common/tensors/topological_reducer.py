@@ -9442,6 +9442,105 @@ def _normalize_lexical_values(
             f"{getattr(occurrence, 'lineno', '?')} (merged_object_write)"
         )
 
+    def refuse_uncarried_collection_read(
+        receiver: int, occurrence: ast.Attribute,
+    ) -> None:
+        """Refuse a read of a returned object's ``list``/``dict`` field.
+
+        Program: ``def cnt(v): m = made(v); return len(m.parts)``, ``made``
+        storing ``[v, 2, 7]`` into ``parts: list`` (or ``list[int]``, wrong
+        since 618cfe89a).  Wrong record: the field's rows stay in the
+        callee's frame, and the caller read the length of a list of its own
+        that nothing fills (0, 16 of 16 wrong).  Rule: no rows of a returned
+        object's collection cross the return, so the object may be kept and
+        passed, but its collection may not be read from the caller.
+        """
+
+        origin = int(receiver)
+        while origin in graph.G and str(
+            graph.G.nodes[origin].get("type")
+            or graph.G.nodes[origin].get("op") or ""
+        ).casefold() == "getattr":
+            held_by = next((
+                int(parent) for parent, role
+                in graph.G.nodes[origin].get("parents") or ()
+                if str(role) in {"value", "object", "base", "operand"}
+            ), None)
+            if held_by is None:
+                break
+            origin = held_by
+        data = graph.G.nodes.get(origin) or {}
+        if (
+            not isinstance(data.get("expr_obj"), ast.Call)
+            or (data.get("attributes") or {}).get("class_ref") is not None
+        ):
+            return
+        declaration = field_schema_cell(int(receiver), str(occurrence.attr))
+        if declaration is None:
+            return
+        fact = field_state_book.page(_CLASS_FIELD_DECLARATION).cell(
+            declaration.row, declaration.column,
+        )
+        try:
+            annotation = ast.parse(
+                str(getattr(fact, "annotation", "")), mode="eval",
+            ).body
+        except SyntaxError:
+            return
+        if annotation_aggregate_kind(annotation) not in {
+            "list", "dict", "set", "bytearray",
+        }:
+            return
+        raise ValueError(
+            "a list or dict held by an object a call returned is read, and "
+            f"its rows do not cross the return, in {statement.name}: "
+            f"{ast.unparse(occurrence)} at line "
+            f"{getattr(occurrence, 'lineno', '?')} (returned_collection_read)"
+        )
+
+    def refuse_unstored_result_write(
+        receiver: int, occurrence: ast.Attribute,
+    ) -> None:
+        """Refuse a write to a returned object's field that has no slot.
+
+        Program: ``p = make(a); p.k = p.k + b; return p.k``, ``make``
+        returning ``Box(Acc(v), v + 1)``.  Wrong record: ``Box`` has no
+        instance storage, so the write had no destination and the read
+        answered the factory's value (12 of 16 wrong).  Rule: an object a
+        call returned is no literal of this frame whose field a write could
+        revise; without a slot there is nowhere to store it.
+        """
+
+        data = graph.G.nodes.get(int(receiver)) or {}
+        attributes = data.get("attributes") or {}
+        if (
+            not isinstance(data.get("expr_obj"), ast.Call)
+            or attributes.get("class_ref") is not None
+        ):
+            return
+        class_identity = receiver_class_identity(int(receiver))
+        if class_identity is None:
+            # ``def make(v): p = Pt(v, 5); return p`` names no class for what
+            # it returns, so ``make(a).y = b`` was dropped the same way (16 of
+            # 16 wrong).
+            called = data["expr_obj"].func
+            if not storing_definitions.get(str(
+                getattr(called, "id", getattr(called, "attr", None))
+            )):
+                return
+        elif (
+            field_schema_cell(int(receiver), str(occurrence.attr)) is None
+            or _resolve_instance_attribute_slot(
+                class_identity, occurrence.attr,
+            ) is not None
+        ):
+            return
+        raise ValueError(
+            "a field of an object a call returned is written and has no "
+            f"storage in {statement.name}: {ast.unparse(occurrence)} at line "
+            f"{getattr(occurrence, 'lineno', '?')} (returned_object_write)"
+        )
+
     #: Per loop being reduced, innermost last: ``(receiver, field) ->
     #: (name, pre-loop value id)`` for the fields of locally constructed
     #: records that the loop body writes.  At the loop exit each becomes a
@@ -13961,6 +14060,7 @@ def _normalize_lexical_values(
                         occurrence=expression,
                     )
             elif isinstance(receiver, int):
+                refuse_uncarried_collection_read(int(receiver), expression)
                 expression_id = id(expression)
                 attribute_id = (
                     expression_id
@@ -14070,7 +14170,9 @@ def _normalize_lexical_values(
                         receiver_holders,
                     )
                     and (
-                        any(
+                        (int(receiver), str(expression.attr))
+                        in loop_written_slots
+                        or any(
                             holder in storing_call_values
                             for holder in receiver_holders
                         )
@@ -19778,6 +19880,7 @@ def _normalize_lexical_values(
                         "attribute_slot"
                     ] = (class_identity, slot)
             refuse_merged_object_write(int(receiver), target)
+            refuse_unstored_result_write(int(receiver), target)
             note_object_stores((int(receiver),))
             return
         if isinstance(target, ast.Subscript):
@@ -20501,6 +20604,15 @@ def _normalize_lexical_values(
                 _remove_node(graph, index_id)
         return member_id
 
+    #: ``(object, field)`` a loop writes of an object a call returned.
+    #:
+    #: Program: ``p = make(a); for i in range(3): p.x = p.x + b; return
+    #: p.x``.  Wrong record: the loop carries the fields of an object built
+    #: here as values; ``p`` has none, so nothing needed the write and the
+    #: read answered the factory's value (12 of 16 wrong).  Rule: such a
+    #: field is its slot, read as it is after a call that stores into it.
+    loop_written_slots: set[tuple[int, str]] = set()
+
     def capture_loop_field_entries(body_statement: ast.stmt) -> None:
         """Push the pre-loop value of every constructed-record field the
         loop body writes (``loop_field_entry_values``).  A ``while``
@@ -20529,7 +20641,28 @@ def _normalize_lexical_values(
                     )
                     if value is not None:
                         entry_values[key] = (str(target.value.id), int(value))
+                    elif is_local_object(receiver_id):
+                        loop_written_slots.add(key)
+                        graph.G.nodes[int(receiver_id)].setdefault(
+                            "attributes", {}
+                        )["fields_read_from_slots"] = True
         loop_field_entry_values.append(entry_values)
+
+    def loop_storing_receivers(loop: ast.stmt) -> tuple[Any, Any, int]:
+        """The names and objects the calls in ``loop``'s body may store
+        into, as bound now (``loop_body_storing_receivers``)."""
+
+        return (
+            frozenset(
+                name for nested in loop.body
+                for name in storing_call_names(nested)
+            ),
+            frozenset(
+                value for nested in loop.body
+                for value in stored_object_values(nested)
+            ),
+            id(loop),
+        )
 
     def loop_site_fact(site):
         from ...compiler.concordance_declarations import SOURCE_LOOP_CONTROL_SITE
@@ -22496,7 +22629,19 @@ def _normalize_lexical_values(
                             "attributes", {}
                         )["result_class_ref"] = str(sequence_value_record)
             else:
-                resolve_expression(body_statement.test)
+                # Program: ``p = Acc(a); while p.total < 9: add(p, 2)``.
+                # Wrong record: the body's storing calls were noted after the
+                # test was read, so the test named the construction's ``a``
+                # and the loop never ended.  Rule: as for the fields the body
+                # writes (``capture_loop_field_entries``), the test is read
+                # every iteration, after the body's stores.
+                loop_body_storing_receivers.append(
+                    loop_storing_receivers(body_statement)
+                )
+                try:
+                    resolve_expression(body_statement.test)
+                finally:
+                    loop_body_storing_receivers.pop()
                 # The same ordering is essential for while loops: a parameter
                 # first read by the predicate is the initial version consumed
                 # by the header, not a name that appeared only after entry.
@@ -22525,19 +22670,9 @@ def _normalize_lexical_values(
                 if isinstance(target, ast.Attribute)
                 and isinstance(target.value, ast.Name)
             ))
-            loop_storing_names = frozenset(
-                name
-                for nested in body_statement.body
-                for name in storing_call_names(nested)
+            loop_body_storing_receivers.append(
+                loop_storing_receivers(body_statement)
             )
-            loop_body_storing_receivers.append((
-                loop_storing_names,
-                frozenset(
-                    value for nested in body_statement.body
-                    for value in stored_object_values(nested)
-                ),
-                id(body_statement),
-            ))
             try:
                 for nested in body_statement.body:
                     reduce_statement(nested)

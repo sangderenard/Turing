@@ -642,6 +642,197 @@ def test_method_of_a_held_object(body, tmp_path):
                        "row_held_method", tmp_path)
 
 
+@pytest.mark.parametrize("body", [
+    # The latch tested the first Load again and the loop never ended.
+    "    while q.total < 9:\n        q.total = q.total + 2\n"
+    "    return q.total\n",
+    "    n = 0\n    while q.total < 9:\n        add(q, 2)\n"
+    "        n = n + 1\n    return n\n",
+    # The latch's test spans several blocks.
+    "    i = 0\n    while q.total < 9 and i < 3:\n        add(q, 2)\n"
+    "        i = i + 1\n    return i\n",
+    # ``n`` was read before the loop: its test must not read again.
+    "    n = q.total\n    t = 0\n    while t < n:\n        add(q, 1)\n"
+    "        t = t + 1\n    return t\n",
+], ids=["write", "call", "and", "named_before"])
+def test_loop_test_reads_the_stored_field(body, tmp_path):
+    _answers_as_python(
+        ACCOUNT + "def wr(q: Acc, v: int) -> int:\n" + body
+        + "def root(a: int, b: int) -> int:\n    q = Acc(a)\n"
+        "    return wr(q, b) * 100 + q.total\n",
+        {"a": "int64", "b": "int64"}, "row_loop_test", tmp_path)
+
+
+@pytest.mark.parametrize("prelude", [ACCOUNT, ACCOUNT_WITH_INIT],
+                         ids=["dataclass", "written_init"])
+def test_loop_test_reads_a_constructed_object(prelude, tmp_path):
+    _answers_as_python(
+        prelude + "def root(a: int, b: int) -> int:\n    p = Acc(a)\n"
+        "    while p.total < 9:\n        add(p, 2)\n"
+        "    return p.total * 100 + b\n",
+        {"a": "int64", "b": "int64"}, "row_loop_test_built", tmp_path)
+
+
+POINT = '''
+from dataclasses import dataclass
+@dataclass
+class Point:
+    x: int
+    y: int
+def point(v: int) -> Point:
+    return Point(v, v + 1)
+def see(p: Point) -> int:
+    return p.x * 3 + p.y
+def root(a: int, b: int) -> int:
+    p = point(a)
+'''
+
+
+@pytest.mark.parametrize("body", [
+    # A write to a returned object was dropped (618cfe89a too).
+    "    p.x = p.x + b\n    return see(p) * 10 + p.x\n",
+    "    for i in range(3):\n        p.x = p.x + b\n"
+    "    return p.x * 10 + p.y\n",
+    "    for i in range(b):\n        p.x = p.x + 2\n"
+    "    return p.x * 10 + p.y\n",
+    "    while p.x < 9:\n        p.x = p.x + 2\n    return p.x * 10 + p.y\n",
+], ids=["straight", "loop", "long_loop", "while"])
+def test_write_to_a_returned_object(body, tmp_path):
+    _answers_as_python(POINT + body, {"a": "int64", "b": "int64"},
+                       "row_returned_write", tmp_path)
+
+
+BIG = '''
+from dataclasses import dataclass
+@dataclass
+class Duo:
+    n: int
+    k: int
+@dataclass
+class Big:
+    k: int
+    duo: Duo
+    j: int
+    acc: Acc
+def put(d: Duo, v: int) -> int:
+    d.n = d.n + v
+    d.k = d.k * 2
+    return d.n
+def made(v: int, w: int) -> Big:
+    return Big(v + 1, Duo(v, w), w * 3, Acc(v - w))
+def root(a: int, b: int) -> int:
+    p = made(a, b)
+'''
+
+
+@pytest.mark.parametrize("body", [
+    "    s = put(p.duo, b)\n    add(p.acc, 5)\n"
+    "    return ((p.k * 7 + p.duo.n) * 7 + p.duo.k) * 7 + p.j * 11"
+    " + p.acc.total * 13 + s\n",
+    "    q = made(b, a)\n    put(q.duo, 3)\n"
+    "    return ((p.k * 7 + p.duo.n) * 7 + p.duo.k) * 7 + q.duo.n * 11"
+    " + q.j * 13 + q.duo.k\n",
+], ids=["one", "two"])
+def test_factory_of_numbers_and_held_objects(body, tmp_path):
+    _answers_as_python(ACCOUNT + BIG + body, {"a": "int64", "b": "int64"},
+                       "row_mixed_factory", tmp_path)
+
+
+MACHINE = '''
+from dataclasses import dataclass, field
+@dataclass
+class Pack:
+    oil_l: float = 0.
+    temp_k: float = 293.15
+    heat_w: float = 0.
+    def step(self, dt, flow):
+        self.temp_k += dt * flow
+        return self.temp_k
+@dataclass
+class Machine:
+    identity: str
+    parts: list = field(default_factory=list)
+    names: dict = field(default_factory=dict)
+    hpu: HPU = None
+def cabinet() -> Machine:
+    m = Machine(identity="x", hpu=Pack(oil_l=360.))
+    PARTS
+    return m
+def root(x, dt):
+    pack = cabinet().hpu
+    pack.temp_k = max(293.15, x)
+    pack.heat_w = dt * 3.
+    return (pack.oil_l * 2., pack.temp_k + pack.heat_w)
+'''
+
+
+@pytest.mark.parametrize("held", ["Pack", "Pack | None"],
+                         ids=["plain", "optional"])
+@pytest.mark.parametrize("parts", ["pass", "m.parts = [1, 2]"],
+                         ids=["default", "assigned"])
+def test_factory_with_list_and_optional_fields(held, parts, tmp_path):
+    _answers_as_python(
+        MACHINE.replace("HPU", held).replace("PARTS", parts),
+        {"x": "float64", "dt": "float64"}, "row_machine", tmp_path)
+
+
+LOT = '''
+from dataclasses import dataclass, field
+@dataclass
+class Lot:
+    n: int
+    k: int
+    parts: KIND = field(default_factory=MAKE)
+def made(v: int) -> Lot:
+    m = Lot(v, v + 1)
+    m.parts = ROWS
+    return m
+'''
+
+
+@pytest.mark.parametrize("kind, make, rows", [
+    ("list", "list", "[v, 2, 7]"),
+    ("dict", "dict", "{1: v, 2: 7}"),
+    # Wrong 16 of 16 since 618cfe89a.
+    ("list[int]", "list", "[v, 2, 7]"),
+    ("dict[int, int]", "dict", "{1: v, 2: 7}"),
+    ("list | None", "list", "[v, 2, 7]"),
+], ids=["list", "dict", "list_int", "dict_int", "optional"])
+@pytest.mark.parametrize("reader", [
+    "def cnt(v: int) -> int:\n    m = made(v)\n    return len(m.parts)\n",
+    "def cnt(v: int) -> int:\n    return len(made(v).parts)\n",
+    "def cnt(v: int) -> int:\n    m = made(v)\n    if m.parts:\n"
+    "        return 1\n    return 0\n",
+], ids=["named", "direct", "truth"])
+def test_collection_of_a_returned_object_is_refused(kind, make, rows, reader):
+    """Its rows stay in the callee's frame: the caller read 0 rows."""
+
+    source = LOT.replace("KIND", kind).replace("MAKE", make).replace(
+        "ROWS", rows,
+    ) + reader + (
+        "def root(a: int, b: int) -> int:\n    return cnt(a) * 100 + b\n"
+    )
+    with pytest.raises(ValueError, match="returned_collection_read"):
+        lower_ast_source_to_ssa(
+            source, "root", name="row_returned_rows",
+            extraction_contract=str(CONTRACT),
+            progress=lambda _message: None, progress_bars=False,
+        )
+
+
+@pytest.mark.parametrize("body", [
+    "    m = Lot(a, b)\n    return len(m.parts) * 100 + m.n + m.k\n",
+    # The object may be kept and read beside the collection.
+    "    m = made(a)\n    q = made(b)\n    return (m.n * 10 + q.k) * 10 + q.n\n",
+], ids=["built_here", "numbers_beside"])
+def test_object_with_a_bare_list(body, tmp_path):
+    _answers_as_python(
+        LOT.replace("KIND", "list").replace("MAKE", "list").replace(
+            "ROWS", "[v, 2, 7]",
+        ) + "def root(a: int, b: int) -> int:\n" + body,
+        {"a": "int64", "b": "int64"}, "row_bare_list", tmp_path)
+
+
 @pytest.mark.parametrize("source, reason", [
     # Wrong 12 of 16 since 618cfe89a: two parameters, one object.
     ("def two(q: Acc, r: Acc, v: int) -> int:\n    n = q.total\n"
@@ -653,7 +844,17 @@ def test_method_of_a_held_object(body, tmp_path):
      "        add(q, v)\n    return q.total * 10 + n\n"
      "def root(a: int, b: int) -> int:\n    q = Acc(a)\n"
      "    return wr(q, b)\n", "field_reload_across_blocks"),
-], ids=["one_object_twice", "store_in_one_arm"])
+    # Wrong 12 and 16 of 16: the write had no destination.
+    ("from dataclasses import dataclass\n@dataclass\nclass Mix:\n"
+     "    acc: Acc\n    k: int\ndef mix(v: int) -> Mix:\n"
+     "    return Mix(Acc(v), v + 1)\ndef root(a: int, b: int) -> int:\n"
+     "    p = mix(a)\n    p.k = p.k + b\n    return p.k\n",
+     "returned_object_write"),
+    ("def mine(v: int):\n    p = Acc(v)\n    return p\n"
+     "def root(a: int, b: int) -> int:\n    p = mine(a)\n"
+     "    p.total = b\n    return p.total\n", "returned_object_write"),
+], ids=["one_object_twice", "store_in_one_arm", "write_without_storage",
+        "write_to_unknown_class"])
 def test_unordered_read_is_refused_not_misread(source, reason):
     with pytest.raises(ValueError, match=reason):
         lower_ast_source_to_ssa(

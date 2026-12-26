@@ -300,3 +300,75 @@ same by name as for the 618cfe89a files: `test_precompile_to_ssa.py` 9,
 `test_record_return_site_identity.py` 9 and 8 errors,
 `test_ssa_object_operations.py` 20, `test_precompile_contract_rows.py` 1,
 `test_ir_sequence_tables.py` 11.
+
+
+SIXTH STEP, 2026-12-25. NO COMMIT BEFORE THIS ONE IS SAFE TO MERGE. The step
+above, 56b347ec4, made a loop test that reads a stored field never end:
+
+| program | 618cfe89a | fc4352d62 to 76b49f39d | 56b347ec4 | now |
+|---|---|---|---|---|
+| `def go(p: Acc): while p.total < 9: p.total = p.total + 2` | right | right | never ends | right |
+| `p = Acc(a); while p.total < 9: add(p, 2)` | refused | never ends | never ends | right |
+
+A few `while` forms with a class that writes its own `__init__`, and a call in
+the loop, never ended at 618cfe89a either.
+
+- Cause: the latch evaluates the test again and reused the first Load. Rule,
+  the one a test's sequence lengths already had (`_latch_length_rereads`): the
+  latch's test loads the field again (`_inject_field_slot_access`,
+  `loop_test_reads`). The latch's blocks come from the declared loop scope, so
+  a test of several blocks (`p.total < 9 and i < 3`) is covered.
+- The reducer noted a loop body's storing calls after it had read the test
+  (`loop_storing_receivers` is now in force while the test is read).
+- STILL REFUSED: `while self.n < 9: self.n = self.n + 2` in a method, where the
+  test's read is also used in the body (`loop_test_field_reload`). 618cfe89a
+  refused it in final concordance.
+
+Also in this step:
+- A bare `list` or `dict` dataclass field is an opaque reference, the receipt a
+  bare `tuple` field already had. The object can be built, passed and returned;
+  reading or changing the collection through the field is refused.
+- A factory whose object mixes numbers and held objects returns every leaf once
+  (`_return_is_expanded`). It returned `[n, k, k]` for two fields.
+- A write to a field of a returned object is stored (`stored_through_result`
+  gives its class slots). It was dropped, at 618cfe89a too. Where the class has
+  no slot, or the factory has no return annotation, it is refused
+  (`returned_object_write`).
+- Reading the list or dict of an object a call returned gave an empty one
+  (`len(make(a).items)` was 0, 16 of 16 wrong). `list[int]` and
+  `dict[int, int]` were already wrong at 618cfe89a; a bare `list` became so
+  within this step. A returned object's collection rows do not cross the
+  return, and the reader's formal, which nobody fills, carried the
+  `compiler_frame_orphaned_descriptor` receipt, so the unaccounted-formal
+  audit passed it. The read is now refused where it is made
+  (`returned_collection_read`). To carry it, the return must carry the rows.
+- STILL REFUSED: a returned object with exactly one number beside a list; a
+  number field of a returned object that also holds an object, written to.
+
+Four pinned refusals in `tests/test_class_construction_refusals.py` became
+comparisons with Python, because those programs are now right:
+`test_record_field_read_after_storing_call_uses_declared_slot
+[dataclass_free_function]` and `test_alias_of_record_stored_by_call_is_refused`
+`[alias]`, `[alias_then_rebound]`, `[alias_in_loop]`. The other refusals in the
+file are unchanged.
+
+WRONG ANSWERS KNOWN AND NOT REPAIRED, the same count at 618cfe89a:
+- `a and not b` on uint8 and int64 inputs, 45 of 125. Cause not known; it may
+  be how the probe passes the flag.
+- A written class stored into through a parameter with no annotation, 12 of 16.
+
+Checked on this code: 373 probe programs, 235 right on every input, 134
+refused, 4 wrong (the ones above).
+
+Test files on this code, against the same files at 618cfe89a: no new failure.
+`test_row_dataclass_state.py` 150 passed; `test_class_construction_refusals.py`
+7 passed; `test_record_field_rebinding.py` 10; `test_python_row_scalar_ports.py`
+6; `test_native_conditional_call_result.py` 1;
+`test_frame_aliased_result_concordance.py` 4;
+`test_mapping_get_normalization.py` 3; `test_stored_callable_defaults.py` 7, all
+passed. Failing as at 618cfe89a, name by name: `test_precompile_to_ssa.py` 9,
+`test_loop_composer.py` 20 (one test left out, as above),
+`test_native_authored_snapshot.py` 6, `test_record_return_site_identity.py` 9
+and 8 errors, `test_ssa_object_operations.py` 20,
+`test_ssa_optional_values.py` 3, `test_precompile_contract_rows.py` 1,
+`test_ir_sequence_tables.py` 11.

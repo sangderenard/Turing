@@ -28804,6 +28804,24 @@ def find_ssa_cycles(function: Function) -> tuple[SSACycle, ...]:
     return tuple(sorted(cycles))
 
 
+def while_test_read_ids(graph: Any) -> frozenset[int]:
+    """The field reads that stand inside a ``while`` test: each evaluation of
+    the test reads the field anew."""
+
+    tested = {
+        id(member) for _node, data in graph.nodes(data=True)
+        if isinstance(data.get("expr_obj"), ast.While)
+        for member in ast.walk(data["expr_obj"].test)
+    }
+    return frozenset(
+        int(data.get("value_id", node_id))
+        for node_id, data in graph.nodes(data=True)
+        if tested and id(data.get("expr_obj")) in tested
+        and str(data.get("type") or data.get("op") or "").casefold()
+        == "getattr"
+    )
+
+
 def _inject_field_slot_access(
     control_function: Function,
     *,
@@ -28828,6 +28846,7 @@ def _inject_field_slot_access(
     read_record_values: Mapping[int, frozenset[int]] | None = None,
     read_storing_calls: Mapping[int, frozenset[int]] | None = None,
     write_sites: Mapping[Any, int] | None = None,
+    loop_test_reads: frozenset[int] = frozenset(),
 ) -> tuple[Function, dict[int, tuple[int, int, str]]]:
     """Rewrite a method's control function to pass instance state as a slot arena.
 
@@ -29521,6 +29540,88 @@ def _inject_field_slot_access(
                     position = call_position
                     break
             _post_slot_read(int(value_id), int(slot), address)
+            if int(value_id) in loop_test_reads:
+                # Program: ``while p.total < 9: p.total = p.total + 2`` and
+                # ``while p.total < 9: add(p, 2)``.  Wrong record: the latch
+                # evaluates the test again with the value the first Load
+                # gave, so the loop never ended.  Rule: as for the lengths a
+                # test reads (``_latch_length_rereads``), the latch's test
+                # loads the field again.
+                # The latch's test can span several blocks (``while p.total <
+                # 9 and i < 3``): those from the declared latch to the header.
+                from .identity_concordance import loop_scope_declarations
+
+                def reached(start: str, stop: str) -> set[str]:
+                    found: set[str] = set()
+                    frontier = [str(start)]
+                    while frontier:
+                        name = frontier.pop()
+                        if name in found or name not in control_function.blocks:
+                            continue
+                        found.add(name)
+                        frontier.extend(
+                            str(onward) for onward
+                            in control_function.blocks[name].successors
+                            if str(onward) != stop
+                        )
+                    return found
+
+                latches: set[str] = set()
+                after_header: set[str] = set()
+                for declaration in loop_scope_declarations(
+                    _slot_book(), control_function.name,
+                ):
+                    if declaration["boundary"] is None:
+                        continue
+                    header, latch, _exit = map(str, declaration["boundary"])
+                    if any(
+                        item.op == Handler.Phi.value
+                        and (item.attributes or {}).get("binding")
+                        == "while_condition"
+                        for block, item in flat if block == header
+                    ):
+                        latches |= reached(latch, header)
+                        after_header |= reached(header, "")
+                stored_here = any(
+                    other_kind == "write" and int(other_slot) == int(slot)
+                    for other_kind, _other, other_slot in field_ops
+                ) or bool(read_source_order)
+                reloaded: dict[str, SSAValue] = {}
+                for use_position, (use_block, use) in enumerate(flat):
+                    if use_block == flat[position][0] or not any(
+                        int(argument.id) == int(value_id)
+                        for argument in use.args
+                    ):
+                        continue
+                    if use_block not in latches or use.op == Handler.Phi.value:
+                        if not stored_here or use_block not in after_header:
+                            continue
+                        raise ValueError(
+                            "record field read of a loop test is used outside "
+                            f"the test's own blocks: read %{int(value_id)} "
+                            f"(slot {int(slot)}) in {control_function.name}, "
+                            f"block {use_block} (loop_test_field_reload)"
+                        )
+                    if use_block not in reloaded:
+                        again = SSAValue(
+                            fresh(value_dtype=value_dtype), dtype=value_dtype,
+                        )
+                        publish_row(again)
+                        reprelude, readdress, _dtype = slot_address(slot)
+                        reloaded[use_block] = again
+                        insertions.append((
+                            use_position, schedule_index, use_block, [
+                                *reprelude, Instr(
+                                    "Load", [readdress], again,
+                                    attributes=dict(group[-1].attributes or {}),
+                                ),
+                            ],
+                        ))
+                    use.args = [
+                        reloaded[use_block]
+                        if int(argument.id) == int(value_id) else argument
+                        for argument in use.args
+                    ]
         else:
             group = []
             reference = reference_sources.get(int(value_id))
@@ -32345,6 +32446,7 @@ def lower_control_sections_to_ssa(
     field_read_order: Mapping[int, tuple] | None = None,
     field_call_order: Mapping[int, tuple] | None = None,
     field_read_storing_calls: Mapping[int, frozenset[int]] | None = None,
+    field_loop_test_reads: frozenset[int] = frozenset(),
     field_const_sources: Mapping[int, Any] | None = None,
     field_count: int = 0,
     field_names: tuple[str, ...] = (),
@@ -36112,6 +36214,7 @@ def lower_control_sections_to_ssa(
             read_source_order=field_read_order,
             call_source_order=field_call_order,
             read_storing_calls=field_read_storing_calls,
+            loop_test_reads=field_loop_test_reads,
             receiver_accounting=(
                 {
                     "program_abi_record": str(record_identity),

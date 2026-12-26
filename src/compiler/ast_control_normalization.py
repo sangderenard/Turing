@@ -1818,7 +1818,11 @@ def _normalize_dataclass_constructor(
     construction.  Rule: Python's decorator generates that ``__init__``
     (one parameter per field in order, each assigned on ``self``), so a
     dataclass one of whose fields is stored through a parameter gets it in
-    its source and is constructed as every other class is.
+    its source and is constructed as every other class is.  So does one
+    stored through a name a function returned it to (``p = make(a); p.total =
+    p.total + b``) or through the field that holds it (``box.acc.total =
+    b``): neither is a literal the write could revise, and the write was
+    dropped (12 of 16 wrong).
 
     Left as declared, to be refused by name where it cannot be carried: a
     class with bases, ``__post_init__``, decorator arguments, a field that is
@@ -1855,8 +1859,67 @@ def _normalize_dataclass_constructor(
         if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
 
+    def returns_class(function: ast.AST, name: str) -> bool:
+        return last_name(function.returns) == name or any(
+            isinstance(node, ast.Return) and isinstance(node.value, ast.Call)
+            and last_name(node.value.func) == name
+            for node in ast.walk(function)
+        )
+
+    def stored_through_result(cls: ast.ClassDef, fields: set[str]) -> bool:
+        makers = {
+            function.name for function in ast.walk(tree)
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and returns_class(function, cls.name)
+        }
+        holders = {
+            member.target.id for owner in ast.walk(tree)
+            if isinstance(owner, ast.ClassDef) for member in owner.body
+            if isinstance(member, ast.AnnAssign)
+            and isinstance(member.target, ast.Name)
+            and any(
+                isinstance(part, ast.AST) and last_name(part) == cls.name
+                for part in (
+                    member.annotation, *ast.walk(member.annotation),
+                )
+            )
+        }
+
+        def names_it(value: ast.AST | None) -> bool:
+            return (
+                isinstance(value, ast.Call)
+                and last_name(value.func) in makers
+            ) or (isinstance(value, ast.Attribute) and value.attr in holders)
+
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            names = {
+                target.id for node in ast.walk(function)
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+                and names_it(node.value)
+                for target in (
+                    node.targets if isinstance(node, ast.Assign)
+                    else [node.target]
+                )
+                if isinstance(target, ast.Name)
+            }
+            if any(
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Store) and node.attr in fields
+                and (
+                    names_it(node.value) or (
+                        isinstance(node.value, ast.Name)
+                        and node.value.id in names
+                    )
+                )
+                for node in ast.walk(function)
+            ):
+                return True
+        return False
+
     def stored_through_parameter(cls: ast.ClassDef, fields: set[str]) -> bool:
-        stored = False
+        stored = stored_through_result(cls, fields)
         own_methods = {
             id(member) for member in cls.body
             if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))

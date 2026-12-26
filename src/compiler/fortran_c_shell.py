@@ -7173,7 +7173,14 @@ def _authored_annotation_field_receipt(
                 "storage": "reference", "dtype": "opaque_ref", "rank": 0,
                 "mutable": False,
             }
-        if annotation.id == "tuple":
+        if annotation.id in {"tuple", "list", "dict"}:
+            # Program: ``class Machine: parts: list; hpu: Pack`` and
+            # ``cabinet().hpu.oil_l``.  Wrong record: a bare ``list`` had no
+            # receipt, so the whole class had no layout and its constructor
+            # was refused.  Rule: a bare ``list`` or ``dict`` states as little
+            # as a bare tuple, and as a collection's member it is already the
+            # opaque handle below; it crosses as that handle.
+            #
             # A bare tuple annotation states no element dtype, arity, or
             # resident layout.  It can therefore cross a sectional boundary
             # only as the repository's fixed-width native reference handle.
@@ -9207,6 +9214,29 @@ def _row_column_identity(
 
     owner = dict(dict(declared_records or {}).get(str(parameter_name)) or {})
     return f"{owner.get('identity') or parameter_name}.{leaf_path}"
+
+
+def _return_is_expanded(
+    function: Any, returned: Any, layouts: Mapping[int, Any],
+) -> bool:
+    """Whether a return already is its authored outputs' posted layouts.
+
+    Program: ``def cab(v, w): return Duo(v, w)`` and ``return Rig(Hpu(v,
+    w))``.  Wrong record: an object's first slot is the value that also names
+    the object, so an expanded return was expanded again: ``Ret [n, k]``
+    became ``Ret [n, k, k]``, and for the held object once every round (the
+    frame fixed point did not converge).  Rule: a value stands for its object
+    only where the authored output does.
+    """
+
+    outputs = tuple(map(
+        int, function.metadata.get("source_output_value_ids", ()),
+    ))
+    returned_ids = tuple(int(value.id) for value in returned)
+    return bool(outputs) and returned_ids != outputs and returned_ids == tuple(
+        int(leaf) for output_id in outputs
+        for leaf in layouts.get(output_id, (output_id,))
+    )
 
 
 def _record_field_incoming_slot(
@@ -36137,6 +36167,8 @@ def _class_surface_ssa_program(
             graph_obj, planning_concordance, symbol,
             root_scope=graph_obj.graph.get("tensor_shape_concordance_scope"),
         )
+        from .precompile_to_ssa import while_test_read_ids
+
         receiver_read_order: dict[int, tuple] = {}
         receiver_call_order: dict[int, tuple] = {}
         receiver_storing_calls: dict[int, frozenset[int]] = {}
@@ -36290,6 +36322,10 @@ def _class_surface_ssa_program(
                 field_read_order=receiver_read_order,
                 field_call_order=receiver_call_order,
                 field_read_storing_calls=receiver_storing_calls,
+                field_loop_test_reads=(
+                    frozenset() if self_id is None
+                    else while_test_read_ids(graph_obj)
+                ),
                 field_const_sources=const_sources,
                 field_count=field_count,
                 field_names=field_names,
@@ -43738,7 +43774,9 @@ def _class_surface_ssa_program(
                 slot_loaded(read_id) for read_id in versions.reads
             ):
                 return None
-            from .precompile_to_ssa import _inject_field_slot_access
+            from .precompile_to_ssa import (
+                _inject_field_slot_access, while_test_read_ids,
+            )
 
             slot_id = _record_field_incoming_slot(
                 symbol, str(parameter_name), slot_name, tuple(
@@ -43790,6 +43828,7 @@ def _class_surface_ssa_program(
                     for read_id in versions.order
                 },
                 write_sites=versions.writes,
+                loop_test_reads=while_test_read_ids(graph),
                 lexical_read_scope=graph.graph.get("lexical_read_scope"),
             )
             loaded = set(versions.reads)
@@ -55628,7 +55667,9 @@ def _class_surface_ssa_program(
                     # Reuse method slot injection, retaining the resident arena
                     # identity/type and its already-linked call ordering.
                     from .control_activity import ActivitySchedule
-                    from .precompile_to_ssa import _inject_field_slot_access
+                    from .precompile_to_ssa import (
+                        _inject_field_slot_access, while_test_read_ids,
+                    )
                     if read_activity is None:
                         read_activity = ActivitySchedule(graph)
                     slot = int(declared_slot[1])
@@ -55667,6 +55708,7 @@ def _class_surface_ssa_program(
                         read_record_values={projection_id: frozenset((
                             int(receiver_id), int(receiver_origin_id),
                         ))},
+                        loop_test_reads=while_test_read_ids(graph),
                     )
                     function.args = rebuilt.args
                     function.blocks = rebuilt.blocks
@@ -60819,6 +60861,24 @@ def _class_surface_ssa_program(
                                     if int(argument.id) == caller_id
                                 )
                                 continue
+                            # Program: ``def make(v): return Box(Acc(v), v +
+                            # 1)`` then ``add(make(a).acc, b)``.  Wrong
+                            # record: the ``Acc``'s slot was passed as the
+                            # caller's storage AND loaded back out of the
+                            # aggregate into the same id (refused: "Call reads
+                            # a value defined at").  Rule: as for a returned
+                            # list, a member that is the parameter this value
+                            # was passed as is that argument.
+                            passed_slot = next((
+                                actual for formal, actual in zip(
+                                    callee.args, native_call.args,
+                                )
+                                if int(formal.id) == int(callee_output.id)
+                                and int(actual.id) == caller_id
+                            ), None)
+                            if passed_slot is not None:
+                                values[caller_id] = passed_slot
+                                continue
                             output = values.get(caller_id)
                             if output is None or int(output.id) != caller_id:
                                 # ``values`` also carries proven frame aliases:
@@ -61914,21 +61974,10 @@ def _class_surface_ssa_program(
                         if len(semantic_outputs) == len(original_arguments)
                         else ()
                     )
-                    # Program: ``def cab(v, w): return Rig(Hpu(v, w))``.
-                    # Wrong record: the first leaf of the held ``Hpu`` is the
-                    # value that also names the ``Hpu``, so the expanded
-                    # return was expanded again every round (the frame fixed
-                    # point did not converge).  Rule: a return that already is
-                    # its authored outputs' posted layouts is expanded.
-                    returned_ids = tuple(
-                        int(argument.id) for argument in original_arguments
-                    )
-                    if semantic_outputs and returned_ids != semantic_outputs:
-                        if returned_ids == tuple(
-                            int(leaf) for output_id in semantic_outputs
-                            for leaf in layouts.get(output_id, (output_id,))
-                        ):
-                            continue
+                    if _return_is_expanded(
+                        function, original_arguments, layouts,
+                    ):
+                        continue
                     expanded = []
                     changed_return = False
                     for argument_index, argument in enumerate(
@@ -65253,6 +65302,8 @@ def _class_surface_ssa_program(
         for block in function.blocks.values():
             for instruction in block.instrs:
                 if instruction.op not in {"Ret", "ret", "Return", "return"}:
+                    continue
+                if _return_is_expanded(function, instruction.args, layouts):
                     continue
                 expanded = []
                 changed_return = False
