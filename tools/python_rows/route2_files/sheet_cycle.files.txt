@@ -1,0 +1,3 @@
+C:/dev/Powershell/engine_toy/fab_kpath.py
+C:/dev/Powershell/engine_toy/pcb.py
+C:/dev/Powershell/nodus/module_library/products/house/sheet-motion/2/module_library/source/tools/fab_chips.py

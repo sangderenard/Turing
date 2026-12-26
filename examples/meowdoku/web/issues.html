@@ -13,7 +13,10 @@
 <section id="create-panel" class="panel" hidden><h2>Report an issue</h2>
 <form id="create-form"><label for="title">Title</label><input id="title" maxlength="200" required>
 <label for="description">What happened?</label><textarea id="description" rows="7" maxlength="12000" required></textarea>
-<label><input id="attach-details" type="checkbox" checked> Attach browser details and this path <bdi id="attach-path" dir="ltr"></bdi></label><p class="muted">Do not include passwords, session tokens or other secrets. This form does not capture Studio scene state or server logs.</p>
+<label><input id="attach-details" type="checkbox" checked> Attach my browser user agent and this path <bdi id="attach-path" dir="ltr"></bdi></label>
+<details><summary>Preview browser user agent</summary><pre id="attach-ua" dir="ltr"></pre></details>
+<p class="muted">Uncheck the box to leave both the user agent and path out of the report.</p>
+<p class="muted">Do not include passwords, session tokens or other secrets. This form does not capture Studio scene state or server logs.</p>
 <p class="muted" id="draft-help">Choose Resume draft to reopen a hidden report. Leaving or reloading this page discards hidden drafts without warning.</p>
 <div class="actions"><button id="send" type="submit">Send ticket</button><button id="cancel" type="button" aria-describedby="draft-help">Hide form</button></div><p id="create-status" role="status"></p></form></section>
 <div class="grid"><section class="panel"><h2>Tickets</h2><label for="scope">Show</label><select id="scope"><option value="mine">My tickets</option><option id="assigned-option" value="assigned" hidden>Assigned to me</option><option id="all-option" value="all" hidden>All tickets (administrator)</option></select>

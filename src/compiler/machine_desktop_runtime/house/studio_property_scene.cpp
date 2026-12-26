@@ -422,7 +422,8 @@ Scene::Scene(const std::filesystem::path& path, bool safety_mode,
         } else if (key == "minimum") row >> state.minimum;
         else if (key == "maximum") row >> state.maximum;
         else if (key == "camera") row >> eye >> target >> fov >> authored_eye;
-        else if (key == "revision" || key == "trigger") continue;
+        else if (key == "revision" || key == "trigger" || key == "studio_set" || key == "light_pose" || key == "photo_subject" ||
+                 key == "photo_room" || key == "photo_lens" || key == "panel_screen" || key == "studio_lamp") continue;
         else if (key == "resident") row >> avatar_pose;
         else if (key == "monitor_knob_pose") row >> monitor_knob_pose;
         else if (key == "light_panel_pose") {
@@ -1881,14 +1882,15 @@ const FaceControl* Scene::aimed_face_control() const {
             distance = std::min(distance,*hit);
     for (const auto& control : face_controls) {
         if (!face_control_available(control)) continue;
-        const auto center = point(walking().poses.at(control.pose),control.center);
-        const double toward = dot(forward,control.normal);
+        const auto& pose = walking().poses.at(control.pose);
+        const auto center = point(pose,control.center), normal = direction(pose,control.normal);
+        const double toward = dot(forward,normal);
         if (toward >= -.07) continue;
-        const double hit = dot(center-eye,control.normal)/toward;
+        const double hit = dot(center-eye,normal)/toward;
         if (hit < .02 || hit >= distance) continue;
         const auto offset = eye+forward*hit-center;
-        if (std::abs(dot(offset,control.right)) > control.half[0] ||
-            std::abs(dot(offset,control.up)) > control.half[1]) continue;
+        if (std::abs(dot(offset,direction(pose,control.right))) > control.half[0] ||
+            std::abs(dot(offset,direction(pose,control.up))) > control.half[1]) continue;
         nearest = &control;
         distance = hit;
     }

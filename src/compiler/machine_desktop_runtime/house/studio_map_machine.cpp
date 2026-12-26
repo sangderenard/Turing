@@ -3494,6 +3494,11 @@ void MapMachine::record(const std::string& key, std::istream& row) {
         if (!fiber.receiver.empty()) throw std::runtime_error("Duplicate terrain receiver "+service);
         fiber.receiver=std::move(board);
         fiber.slots=slots;
+    } else if (key=="map_photo_desk") {
+        // the photo desk's card: its row is the house canvas's; the shell has nothing of its own for it
+        std::string board;
+        if (!(row >> std::quoted(board)) || board.empty())
+            throw std::runtime_error("Invalid photo desk");
     } else if (key=="map_game_io") {
         row >> std::quoted(game_io_part);
     } else if (key=="map_edit_clearance") {

@@ -1,6 +1,8 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import zipfile
 
@@ -158,6 +160,60 @@ def test_standalone_fortran_c_shell_calls_private_cpython_runtime(tmp_path):
     assert "private_cpython_runtime:" in published
     assert "Py_Initialize" in artifact.c_source_path.read_text(encoding="utf-8")
 
+    # The same program with its Python taken away: it ran to the end, printed
+    # "status":1 and left with 0.
+    staged = tmp_path / discover_cpython_runtime().dll.name
+    staged.rename(tmp_path / "python-taken-away")
+    system = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {"PATH", "PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH"}
+    }
+    system["PATH"] = (
+        str(Path(os.environ["SystemRoot"]) / "System32") if os.name == "nt"
+        else "/usr/bin:/bin"
+    )
+    stopped = subprocess.run(
+        [str(artifact.executable_path), "1"], cwd=tmp_path, env=system,
+        capture_output=True, text=True, timeout=60,
+    )
+
+    assert stopped.returncode != 0, stopped.stdout
+    assert "Python did not start for the call-out time.perf_counter" in stopped.stderr
+    assert '"status":1' not in stopped.stdout
+
+
+def test_call_out_without_a_python_reports_the_failure(tmp_path):
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    compiler = shutil.which("gcc")
+    if compiler is None:
+        pytest.skip("needs gcc")
+    source = tmp_path / "harness.c"
+    source.write_text(
+        '#include "turing_validation_runtime.h"\n'
+        + emit_private_cpython_adapter(({
+            "symbol": "clock_thunk", "identity": "time.perf_counter",
+            "argument_dtypes": [], "result_dtype": "float64",
+        },), runtime_dll="no-such-python.dll")
+        + r'''
+int main(void) {
+    turing_error_packet packet; double result = -1.0;
+    clock_thunk(&result);
+    if (!turing_validation_error_take_packet(&packet)) return 1;
+    printf("%u|%s|%s|%g\n", (unsigned)packet.code, packet.exception_type, packet.message, result);
+    return 0;
+}
+''',
+        encoding="utf-8",
+    )
+    completed = _run_adapter_harness(compiler, source, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == (
+        "100|builtins.RuntimeError|"
+        "Python did not start for the call-out time.perf_counter|0"
+    )
+
 
 _TEXT_THUNKS = (
     {
@@ -214,10 +270,26 @@ def test_private_cpython_adapter_refuses_a_sequence_encoding_it_cannot_carry():
         },), runtime_dll="python311.dll")
 
 
-def test_compiled_cpython_adapter_reads_codepoint_arguments(tmp_path):
-    import shutil
-    import subprocess
+def _run_adapter_harness(compiler, source, directory):
+    """Build an adapter with the error-packet runtime it raises through."""
 
+    home = (
+        Path(__file__).resolve().parents[1]
+        / "src/common/tensors/accelerator_backends/c_backend"
+    )
+    executable = directory / "harness.exe"
+    subprocess.run([
+        compiler, "-O0", "-I", str(home), "-o", str(executable), str(source),
+        str(home / "turing_validation_runtime.c"),
+        *(() if os.name == "nt" else ("-ldl",)),
+    ], check=True)
+    return subprocess.run(
+        [str(executable)], capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONHOME": "", "PYTHONPATH": ""},
+    )
+
+
+def test_compiled_cpython_adapter_reads_codepoint_arguments(tmp_path):
     from src.compiler.cpython_runtime import emit_private_cpython_adapter
 
     compiler = shutil.which("gcc")
@@ -229,19 +301,23 @@ void len_thunk(const int64_t *a0_data, const int64_t *a0_length, int64_t *result
 void count_thunk(const int64_t *a0_data, const int64_t *a0_length,
                  const int64_t *a1_data, const int64_t *a1_length,
                  int64_t *a2, int64_t *result);
+uint32_t turing_validation_error_take(void);
 int main(void) {
     int64_t text[] = {0x68, 0xE9, 0x6C, 0x6C, 0x6F, 0x2713, 0x1F600}, n = 7, r = -1;
     int64_t hay[] = {0x61, 0x62, 0x61, 0x62}, hn = 4, sub[] = {0x61, 0x62}, sn = 2, start = 1;
     int64_t bad[] = {0x110000}, bn = 1, huge = (int64_t)1 << 62;
     len_thunk(text, &n, &r); printf("len=%lld\n", (long long)r);
     count_thunk(hay, &hn, sub, &sn, &start, &r); printf("count=%lld\n", (long long)r);
+    printf("code=%u\n", (unsigned)turing_validation_error_take());
     r = -1; len_thunk(bad, &bn, &r); printf("bad=%lld\n", (long long)r);
+    printf("code=%u\n", (unsigned)turing_validation_error_take());
     /* A length whose uint32_t allocation overflows size_t is refused before
        any cast, multiplication or read of data: data is a no-access page,
        so reading it at all ends the process. */
     int64_t *guard = (int64_t *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
     if (guard == NULL) return 3;
     r = -1; len_thunk(guard, &huge, &r); printf("huge=%lld\n", (long long)r);
+    printf("code=%u\n", (unsigned)turing_validation_error_take());
     return 0;
 }
 '''
@@ -250,18 +326,90 @@ int main(void) {
         emit_private_cpython_adapter(_TEXT_THUNKS, runtime_dll=str(runtime.dll)) + harness,
         encoding="utf-8",
     )
-    executable = tmp_path / "harness.exe"
-    subprocess.run([compiler, "-O0", "-o", str(executable), str(source)], check=True)
-    completed = subprocess.run(
-        [str(executable)], capture_output=True, text=True, timeout=120,
-        env={**os.environ, "PYTHONHOME": "", "PYTHONPATH": ""},
-    )
+    completed = _run_adapter_harness(compiler, source, tmp_path)
 
     assert completed.returncode == 0, completed.stderr
     # Seven codepoints, one outside the BMP; the int after two texts is not
     # shifted; an out-of-range codepoint and a length that cannot be
-    # allocated take the failed path.
-    assert completed.stdout.split() == ["len=7", "count=1", "bad=0", "huge=0"]
+    # allocated take the failed path, which says so.
+    assert completed.stdout.split() == [
+        "len=7", "count=1", "code=0", "bad=0", "code=100", "huge=0", "code=100",
+    ]
+
+
+_CLOCK_THUNK = ({
+    "symbol": "clock_thunk", "identity": "time.perf_counter",
+    "argument_dtypes": [], "result_dtype": "float64",
+},)
+
+
+def test_call_out_takes_the_lock_of_a_python_that_is_already_running(tmp_path):
+    """A host that runs Python beside native code gives the lock up between its Python calls (``ctypes.CDLL`` does)."""
+    import sys
+
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    compiler = shutil.which("gcc")
+    if compiler is None or os.name != "nt":
+        pytest.skip("needs gcc on Windows to load the active python DLL")
+    source, library = tmp_path / "callout.c", tmp_path / "callout.dll"
+    source.write_text(
+        '#include "turing_validation_runtime.h"\n'
+        + emit_private_cpython_adapter(_CLOCK_THUNK, runtime_dll=discover_cpython_runtime().dll.name).replace(
+            "void clock_thunk(", "TURING_PY_EXPORT void clock_thunk("),
+        encoding="utf-8",
+    )
+    home = Path(__file__).resolve().parents[1] / "src/common/tensors/accelerator_backends/c_backend"
+    subprocess.run([compiler, "-O2", "-shared", "-static", "-I", str(home), "-o", str(library), str(source),
+                    str(home / "turing_validation_runtime.c")], check=True)
+    completed = subprocess.run([sys.executable, "-c", f"""
+import ctypes, threading, time
+thunk = ctypes.CDLL({str(library)!r}).clock_thunk
+thunk.restype, right = None, []
+def work():
+    result, good = ctypes.c_double(), 0
+    for _ in range(3000):
+        before = time.perf_counter(); thunk(ctypes.byref(result)); good += before <= result.value <= time.perf_counter()
+    right.append(good)
+threads = [threading.Thread(target=work) for _ in range(4)]
+[t.start() for t in threads]; [t.join() for t in threads]
+print(right)
+"""], capture_output=True, text=True, timeout=120)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "[3000, 3000, 3000, 3000]"
+
+
+def test_call_outs_of_several_threads_start_one_python(tmp_path):
+    from src.compiler.cpython_runtime import emit_private_cpython_adapter
+
+    compiler = shutil.which("gcc")
+    if compiler is None or os.name != "nt":
+        pytest.skip("needs gcc on Windows to load the active python DLL")
+    source = tmp_path / "harness.c"
+    source.write_text(
+        emit_private_cpython_adapter(_CLOCK_THUNK, runtime_dll=str(discover_cpython_runtime(environment={"PATH": ""}).dll))
+        + r'''
+uint32_t turing_validation_error_take(void);
+static DWORD WINAPI work(void *good) {
+    double last = 0.0, now;
+    for (int i = 0; i < 3000; ++i) { clock_thunk(&now); if (now >= last && now > 0.0) ++*(int *)good; last = now; }
+    return 0;
+}
+int main(void) {
+    HANDLE threads[4]; int good[4] = {0};
+    for (int i = 0; i < 4; ++i) threads[i] = CreateThread(NULL, 0, work, &good[i], 0, NULL);
+    WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+    printf("%d %d %d %d\n", good[0], good[1], good[2], good[3]);
+    return 0;
+}
+''',
+        encoding="utf-8",
+    )
+    completed = _run_adapter_harness(compiler, source, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "3000 3000 3000 3000"
 
 
 def test_private_cpython_adapter_refuses_a_tensor_region_result_without_a_carrier():
@@ -284,9 +432,6 @@ def test_compiled_tensor_region_handle_reads_load_into_handles(tmp_path):
     # Case 9b4f2402 piece 1b-ii: the handle load_into writes
     # (rank, *extents, *c_strides(extents)) becomes (shape, element_count)
     # only when it matches the stated rank, the C order and the capacity.
-    import shutil
-    import subprocess
-
     from src.common.tensors.compression.tensor_payload import c_strides, region_length
     from src.compiler.cpython_runtime import tensor_region_handle_c
 
