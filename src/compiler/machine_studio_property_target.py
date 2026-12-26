@@ -2659,6 +2659,8 @@ void main() {""")
                 *entry["position"], *entry["normal"], entry["radius"],
                 int(entry.get("requires_tool", not item.is_tool)), int(entry.get("lead", False)),
                 quoted(entry.get("power_target", "")))
+            if entry.get("handheld_camera"):
+                add("map_inventory_camera", quoted(item.entity))
             if preview_placements := entry.get("preview_placements"):
                 key = tuple(preview_placements)
                 preview = inventory_images.setdefault(key, f"inventory/{index}.pir")
