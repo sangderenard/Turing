@@ -304,7 +304,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       if (older.hidden || older.disabled) return;
       older.disabled = true; historyFeedback.textContent = "";
       try {
-        const previous = (await request(`/api/issues/${id}?before_version=${before}`)).ticket;
+        const previous = (await request(`/api/issues/${id}?before_version=${before}`))?.ticket;
         const next = previous?.next_before_version;
         if (previous?.id !== id || !Array.isArray(previous.events) || !previous.events.every(validHistoryEvent) ||
             (next !== null && (!validCursor(next) || next >= before))) {
