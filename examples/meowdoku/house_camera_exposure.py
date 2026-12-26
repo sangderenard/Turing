@@ -199,6 +199,22 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
         raise ValueError('No Bright Studio lamp surfaces overlap the bay')
     triangles = np.concatenate(batches)
     ids = np.concatenate(ids)
+    if player_eye is not None:
+        # Reserve part of the worker's one-million-triangle contract for the
+        # optional camera housing and flash. Keep the closest complete faces.
+        player_budget = 800_000
+        if len(triangles) > player_budget:
+            nearest = np.maximum(triangles.min(axis=1) - player_eye, player_eye - triangles.max(axis=1))
+            distance = np.maximum(0., nearest).max(axis=1)
+            keep = np.sort(np.argsort(distance, kind='stable')[:player_budget])
+            triangles, ids = triangles[keep], ids[keep]
+            materials_in_view = set(ids.tolist())
+            material_copies = {key: index for key, index in material_copies.items() if index in materials_in_view}
+            if named_sources is not None:
+                named_sources[:] = [source for source in named_sources if source['material'] in materials_in_view]
+            if source_groups is not None:
+                for material in source_groups.keys() - materials_in_view:
+                    del source_groups[material]
     positions = triangles.reshape(-1, 3)
     bounds = (positions.min(axis=0), positions.max(axis=0))
     if posed_subject:
