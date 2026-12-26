@@ -175,7 +175,7 @@
         "--view-graph",
         "house:2000:House",
         "--open-link",
-        "coop:coop:47653:C:/dev/Powershell/srv/state/secrets/nodus-links/coop.key",
+        "coop:coop:47665:C:/dev/Powershell/srv/state/secrets/nodus-links/coop.key",
         "--view-graph",
         "coop:2000:Chicken coop",
         "--open-link",
@@ -187,7 +187,7 @@
       ],
       "leases": [],
       "nodus": {
-        "tool": "C:/dev/Powershell/srv/state/products/nodus-native/a4db7582-graph-ee0ffe9862f2/frontend_shell.exe",
+        "tool": "C:/dev/Powershell/srv/state/products/nodus-native/b72ec070-graph-2ef1b8009b03/frontend_shell.exe",
         "native": true,
         "canvas": "build/meowdoku/canvas/messenger.canvas",
         "acquire": [
