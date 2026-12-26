@@ -358,7 +358,7 @@ export function setupStudioLighting(doc, initialFixtures, materialNames, {onChan
   const freshShops=shopLights.state();
   for(const fixture of freshShops.fixtures){fixture.sourceLevel=400;fixture.exposureMode='continuous';}
 
-  const capture = () => validate({sceneEngines:{version:1,stage:$("scene-stage-engine")?.value??'legacy',room:$("scene-room-engine")?.value??'legacy'},
+  const capture = () => validate({sceneEngines:{version:1,stage:$("scene-stage-engine")?.value??'auto',room:$("scene-room-engine")?.value??'auto'},
     lightingRacks,materialEdits:captureMaterials(),fixtureSizes:fixtureSizes.getState(),lightTools:fixtureSizes.tools.getState(),lightStands:lightStands.getState(),shopLights:shopLights.state(),version: 1, poses: poses.getState(), backdrops: backdrops.getState(), strengths: strengths.getState(), surfaces: surfaces.getState(), table: table.getState(), scale: scale.getState(), gobos: gobos.getState(), opticsStation: optics.getState(), roomOverrides,
     controls: Object.fromEntries(Object.entries(fields).map(([id, el]) => [id,
       el.type === "checkbox" ? el.checked : el.type === "range" ? Number(el.value) : el.value]))});

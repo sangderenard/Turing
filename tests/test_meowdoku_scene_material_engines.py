@@ -7,7 +7,7 @@ def fixture():
     a=np.array([[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]],float)*.01
     v=a[np.array([[0,2,4],[2,1,4],[1,3,4],[3,0,4],[2,0,5],[1,2,5],[3,1,5],[0,3,5]])]
     p=np.zeros((1,16));p[0,:3]=.9;p[0,5]=.42;p[0,6]=1.48;p[0,7]=.79
-    c={'version':1,'groups':[{'name':'stage','engine':'dielectric','ranges':[{'start':0,'count':8}]},{'name':'room','engine':'legacy','ranges':[]}],'volumes':[{'start':0,'count':8,'material':0}], 'optical_media':{'version':1,'materials':[{'material':0,'wavelengths_nm':[450,650],'transmittance':[.8,.8],'reference_thickness_mm':1,'concentration':1}]}}
+    c={'version':1,'groups':[{'name':'stage','engine':'dielectric','ranges':[{'start':0,'count':8}]},{'name':'room','engine':'auto','ranges':[]}],'volumes':[{'start':0,'count':8,'material':0}], 'optical_media':{'version':1,'materials':[{'material':0,'wavelengths_nm':[450,650],'transmittance':[.8,.8],'reference_thickness_mm':1,'concentration':1}]}}
     return c,v,np.zeros(8,int),p
 
 def test_scene_contract_preserves_authored_material_and_projects_unique_volume():
@@ -37,10 +37,14 @@ def test_auto_keeps_closed_volume_and_open_glass_surface_in_same_group():
     ii,pp,b,o=project_scene_engines(fixtures)
     assert set(ii[:8])=={1} and ii[8]==0
     assert b['ranges'][0]['count']==8 and len(o['materials'])==1
-    assert advanced_surface_triangles(fixtures).tolist()==[True]*9
+    assert advanced_surface_triangles(len(i)).tolist()==[True]*9
 
-def test_legacy_absent_stays_absent():
+def test_absent_contract_stays_absent():
     assert validate_scene_engines(None,[],[],[]) is None
+
+def test_retired_legacy_engine_is_refused():
+    c,v,i,p=fixture();c['groups'][1]['engine']='legacy'
+    with pytest.raises(ValueError,match='invalid scene engine group'):validate_scene_engines(c,v,i,p)
 
 def test_scene_volume_reaches_native_matbuf_and_explicit_boundary_tags():
     c,v,i,p=fixture();validate_scene_engines(c,v,i,p)

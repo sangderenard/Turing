@@ -28,7 +28,7 @@ export function createOpticalMaterialControls({doc=document,getContext,onChange=
     for(const id of ids)if(!records.has(id))records.set(id,seedRecord(id,context));
     const selected=profile?.mode??'legacy';mode.value=selected;
     const material=Number.isInteger(context.selectedMaterial)?context.selectedMaterial:ids[0];
-    const sceneGroup=context.selectedGroup,sceneEngine=context.sceneEngines?.[sceneGroup]??'legacy';
+    const sceneGroup=context.selectedGroup,sceneEngine=context.sceneEngines?.[sceneGroup]??'auto';
     const transmissive=context.pbr.data[material*context.pbr.stride+5]>0||context.pbr.data[material*context.pbr.stride+7]<.999;
     const isVolume=sceneGroup?transmissive:ids.includes(material);
     const optical=(sceneGroup?sceneEngine==='dielectric'||sceneEngine==='auto':selected!=='legacy')&&runtimeEnabled&&isVolume;
