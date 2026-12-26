@@ -125,7 +125,7 @@ def test_a_view_whose_statement_the_class_cited_reads_the_annotation(book):
     assert _annotation(book) == "dict"
 
 
-@UNREPAIRED
+
 def test_the_authored_class_then_a_split_tuple_assignment(book):
     """The dyno cell's own order."""
 
@@ -134,7 +134,7 @@ def test_the_authored_class_then_a_split_tuple_assignment(book):
     assert _annotation(book) == "dict"
 
 
-@UNREPAIRED
+
 @pytest.mark.parametrize("method", ("assess", "reset"))
 def test_the_declaring_view_then_another_methods_view(book, method):
     _unit("__post_init__")
@@ -142,7 +142,7 @@ def test_the_declaring_view_then_another_methods_view(book, method):
     assert _annotation(book) == "dict"
 
 
-@UNREPAIRED
+
 @pytest.mark.parametrize("method", ("assess", "reset"))
 def test_another_methods_view_then_the_declaring_view(book, method):
     _unit(method)
@@ -160,7 +160,7 @@ def test_two_annotations_in_two_cut_down_views_still_disagree(book):
         _unit("reset", source)
 
 
-@UNREPAIRED
+
 def test_one_statement_split_under_two_temporary_names(book):
     """The recorded view cites this very statement, at an earlier revision.
 
@@ -184,3 +184,9 @@ def test_one_statement_split_under_two_temporary_names(book):
     assert _declaring_methods(book) == {"__post_init__", "assess", "reset"}
     _unit("assess", source)
     assert _annotation(book) == "dict"
+
+
+def test_a_class_of_this_name_at_another_place_still_disagrees(book):
+    _authored(SOURCE)
+    with pytest.raises(ValueError, match="class_field_declaration disagreement"):
+        _unit("assess", "\n\n\n" + SOURCE)

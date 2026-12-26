@@ -2050,8 +2050,8 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
 
     from ...compiler.concordance_declarations import (
         CLASS_DECLARATION, CLASS_FIELD_DECLARATION, CLASS_METHOD_DECLARATION,
-        SOURCE_ENUM_GLYPH_TABLE, ClassFact, FieldFact, INGESTION, MethodFact,
-        SourceEnumGlyphTable, SourceEnumMember,
+        SOURCE_ENUM_GLYPH_TABLE, SOURCE_SPAN, ClassFact, FieldFact, INGESTION,
+        MethodFact, SourceEnumGlyphTable, SourceEnumMember,
     )
     from ...compiler.identity_concordance import (
         Derived, Mode, current_identity_book,
@@ -2192,6 +2192,19 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
     module_name = class_span.row[0]
     declaration_row = tuple(class_span.row[:2])
     class_fact = ClassFact(str(definition.name), ())
+    # Where each earlier view of this class was written (its ``class``
+    # statement's position); a cut-down view keeps the authored position.
+    incumbent_class = book.latest_ref(CLASS_DECLARATION, declaration_row)
+
+    def authored_place(span):
+        fact = book.page(SOURCE_SPAN).cell(span.row, span.column)
+        return int(fact.lineno), int(fact.col_offset)
+
+    same_authored_class = incumbent_class is not None and {
+        authored_place(source)
+        for source, _stage in book.edges_into(incumbent_class)
+        if source.page == SOURCE_SPAN
+    } == {authored_place(class_span)}
     book.post(
         CLASS_DECLARATION, declaration_row,
         class_fact,
@@ -2246,10 +2259,20 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
         # declaring statements, this view is the same declaration seen with
         # more of its statements, and only an annotation the incumbent's
         # statements did not carry may be added (a REVISE from the larger
-        # cell set).  Two different annotations, or a view that does not
-        # contain the incumbent's statements, still disagree.
-        # The smaller view posted after the larger one reads the incumbent:
-        # its own statements are a subset of those the annotation came from.
+        # cell set).  The smaller view posted after the larger one reads the
+        # incumbent: its own statements are a subset of those the annotation
+        # came from.
+        # Program: ``EngineCycleSim``, a dataclass whose ``__post_init__``
+        # writes ``self._node_conditions: dict = {}`` while ``_step`` writes
+        # ``self._node_conditions, self._effects = assess(self)``.  Wrong
+        # record: a method's unit is the class cut to that method, so the
+        # units of ``_step`` and ``__post_init__`` share no statement of the
+        # field, and the second was refused as a disagreement.  Rule: an
+        # assignment without an annotation states no type, so between two
+        # views of ONE authored class -- its ``class`` statement at one
+        # place in its module -- the annotation is the field's, whichever
+        # view came first.  Two different annotations still disagree, and so
+        # does a class of this name written at another place.
         if (
             not carried_declarations
             and isinstance(incumbent_fact, FieldFact)
@@ -2264,12 +2287,19 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
             view_sources = {cell.key for cell in cells}
             if (
                 not incumbent_fact.annotation
-                and incumbent_sources and incumbent_sources < view_sources
+                and incumbent_sources
+                and (same_authored_class or incumbent_sources < view_sources)
             ):
                 mode = Mode.REVISE
+                # The row names every statement seen to declare the field.
+                cells = tuple(dict.fromkeys((
+                    *(source for source, _stage
+                      in book.edges_into(incumbent_cell)),
+                    *cells,
+                )))
             elif (
                 not field_fact.annotation
-                and view_sources and view_sources < incumbent_sources
+                and (same_authored_class or view_sources < incumbent_sources)
             ):
                 field_fact = incumbent_fact
         declaration_cells.append(book.post(
