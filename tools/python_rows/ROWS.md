@@ -46,6 +46,24 @@ Reading the numbers:
 - An earlier version of this table counted the paper radio as compiled. That library came from `build_row.py --def`, a
   cut-out of the one function, which does not count as compiling the row.
 
+## December 26 Nodus row rebuilds and retries
+
+Ran the five rows one at a time with `nodus_row_build <row>.pyabi --turing=C:/dev/Powershell/turing` and
+`PYTHONPATH=C:/dev/Powershell/engine_toy`. The local Turing checkout was `3b43c0be8`, with the same compiler
+source as `main` at `e211a08b3`. The two retries used `--limit=240` per attempt. The results were written to the
+main Nodus checkout's Python row cache.
+
+| Row | Kept result | Native attempt | Call-out attempts |
+|---|---|---|---|
+| Energy strategy | Native | 29 s, 8,000 turns and 120,000 values compared, 0 differing turns | Skipped after native passed |
+| Filament printer radio | Native | 17 s, 8,000 turns and 8,000 values compared, 0 differing turns | Skipped after native passed |
+| Printer Wi-Fi radio | Native | 17 s, 8,000 turns and 8,000 values compared, 0 differing turns | Skipped after native passed |
+| `freight_lift_control.step` | Python | 97 s, `GetAttr` consumed as a host scalar with `missing_source_value_class` and no planned scalar dtype. The compiler lane's direct lowering identified `ram.area_extend_m2`, whose receiver call `freight_plunger()` had no resolved class. | 22 s leaving, 21 s direct. Final concordance refused both because the row wrapper's source returns one value and its entry-block `Ret` returns none. |
+| `fab_chips.fabricator_pickup_row` | Python | 66 s, the compiler driver reported `KeyError: 1872348145229` without a traceback | Both stopped at the Fortran product check because runtime-sized columns require the C/LLVM buffer ABI. The Fortran importer does not carry dynamic output shape sources. |
+
+The three native comparisons covered 4,000 stack turns and 4,000 stateful table turns each. In the separate
+1,000-turn edge-input comparison, 24 energy-strategy NaNs had different payload bits. All other values matched.
+
 ## The coop's controller
 
 One row, `engine_toy/chicken_flock.py`: `controller` unpacks its byte ports, `flock_window` does the work on arrays, and the ecology behind
