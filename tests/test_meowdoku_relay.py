@@ -189,16 +189,21 @@ def test_limits_addresses_rate_size_and_a_closed_address(world, monkeypatch):
 def test_the_relay_over_rest_takes_the_caller_from_the_session(world):
     config, db_file = world["config"], world["db_file"]
 
-    def ask(method, path, user=ANN, username="ann", payload=None):
+    def ask(method, path, user=ANN, username="ann", payload=None, role="member"):
         sent = []
         handler = SimpleNamespace(path=path, headers={"Content-Type": "application/json"},
-                                  _principal=lambda: SimpleNamespace(user_id=user, username=username),
+                                  _principal=lambda: SimpleNamespace(user_id=user, username=username, role=role),
                                   _body_json=lambda limit: payload,
                                   _json=lambda document, status=200: sent.append((int(status), json.loads(json.dumps(document)))))
         relay.http_route(handler, path.split("?")[0], method, accounts_db=db_file, config=config)
         return sent[0]
 
     assert ask("GET", "/api/relay/addresses", user=None)[0] == 401
+    assert ask("GET", "/api/relay/addresses", role="trial")[0] == 200
+    for route in ("open", "send", "close"):
+        status, body = ask("POST", f"/api/relay/{route}", role="trial", payload={})
+        assert status == 403 and body["error"] == "preview accounts are read-only"
+    assert ask("GET", "/api/relay/addresses")[1]["addresses"] == []
     a = ask("POST", "/api/relay/open", payload={"user_id": BOB})[1]["address"]
     b = ask("POST", "/api/relay/open", user=BOB, username="bob", payload={})[1]["address"]
     assert [x["address"] for x in ask("GET", "/api/relay/addresses")[1]["addresses"]] == [a]
