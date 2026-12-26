@@ -2469,6 +2469,46 @@ def _authored_output_paths(graph, outputs):
     return paths
 
 
+def _call_returns_one_value(graph, call_id: int) -> bool:
+    """Whether an authored call returns ONE non-aggregate value.
+
+    Program: ``_int(_tensor(data)[0])`` and ``_int(tail(octets)[0])``.
+    Wrong record: every literal ``call(...)[k]`` was read as member ``k`` of
+    a returned tuple -- the hierarchy removed the element read from every
+    region and the descriptor rules gave it the whole tensor or nothing --
+    so nothing computed ``[0]`` and ``_int``'s receiver had no dtype.  Rule:
+    when the callee has one function output and that output is not an
+    aggregate (no ``aggregate_kind``: not a tuple/list display, nor a name
+    bound to one), ``call(...)[k]`` indexes that value; several outputs or
+    an aggregate output keep the member projection.
+    """
+
+    attributes = graph.G.nodes[int(call_id)].get("attributes") or {}
+    reference = attributes.get("callee_ref", attributes.get("method_ref"))
+    try:
+        callee = (
+            None if reference is None
+            else graph.function_table.entry(int(reference)).graph
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    callee_G = getattr(callee, "G", None)
+    if callee_G is None:
+        return False
+    outputs = tuple(callee_G.graph.get("function_outputs") or ())
+    if len(outputs) != 1:
+        return False
+    history = tuple(
+        dict(callee_G.graph.get("identity_table") or {}).get(outputs[0]) or ()
+    )
+    return (
+        bool(history) and history[-1] in callee_G
+        and not (
+            callee_G.nodes[history[-1]].get("attributes") or {}
+        ).get("aggregate_kind")
+    )
+
+
 def _call_projection_scope(graph):
     """The exact read scope owning a call and its result projections.
 
@@ -6477,10 +6517,13 @@ def _build_shell_hierarchy_plan(
             # not tuple unpacking. Its region must still own that Indexed node.
             if len(contract["output_ids"]) > 1 or contract.get("return_container_kind") in {"tuple", "list"}:
                 boundary_calls.add(int(callsite_id))
+    # A call returning one tensor has no members: ``_tensor(data)[0]`` is an
+    # element read its region computes (``_call_returns_one_value``).
     call_result_projection_ids = {
         projection
         for callsite_id in boundary_calls
         if int(callsite_id) in graph.G
+        and not _call_returns_one_value(graph, int(callsite_id))
         for projection in call_result_projections(int(callsite_id))
     }
     region_by_node = {
@@ -32336,16 +32379,67 @@ def _tensor_descriptor_rule(
                 index_dtype = str(
                     (index_descriptor or {}).get("dtype") or ""
                 )
+                # Program: ``_int(octets[1:][0])`` (repository ``lz_encode``
+                # reads ``ends[-1]`` and ``end[0]`` the same way).  Wrong
+                # record: the scalar-index law below accepted only a
+                # COMPUTED int64 scalar index; a literal ``0`` fell through
+                # to the aggregate-member and call-return rules, which do not
+                # apply to a tensor, so the element read had no descriptor
+                # and ``_int``'s formal arrived with dtype ``unknown``.  Rule:
+                # a literal integer index of a tensor (not an aggregate's
+                # member, not a call's return projection) is the same scalar
+                # index: it removes the leading axis and keeps the element
+                # dtype.
+                base_is_call = str(
+                    graph.G.nodes[base].get("type") or ""
+                ).casefold() == "call"
+
+                def literal_member_read(node: int) -> bool:
+                    # ``next_history[0]`` where ``next_history`` is
+                    # ``inner_recurrence(...)[1]``: a literal-int read of a
+                    # call result is a member path the projection rules
+                    # below own (test_aggregate_call_identity), never a
+                    # tensor this law may index.
+                    node_data = graph.G.nodes[int(node)]
+                    if str(node_data.get("op") or node_data.get("type") or "").casefold() != "indexed":
+                        return False
+                    literal_parents = tuple(
+                        int(parent)
+                        for parent, role in node_data.get("parents") or ()
+                        if str(role) == "index" and int(parent) in graph.G
+                    )
+                    return len(literal_parents) == 1 and type(
+                        (graph.G.nodes[literal_parents[0]].get("attributes") or {}).get(
+                            "value",
+                            graph.G.nodes[literal_parents[0]].get("constant"),
+                        )
+                    ) is int
+
+                literal_scalar_index = (
+                    isinstance(index, int)
+                    and not isinstance(index, bool)
+                    and not leaves
+                    and not literal_member_read(int(base))
+                    and (
+                        not base_is_call
+                        or _call_returns_one_value(graph, int(base))
+                    )
+                )
                 if (
-                    index is None
-                    and base_descriptor is not None
-                    and index_descriptor is not None
-                    and index_dtype in {
-                        "int", "int8", "int16", "int32", "int64",
-                        "uint8", "uint16", "uint32", "uint64",
-                    }
-                    and int(index_descriptor.get("rank", 0) or 0) == 0
+                    base_descriptor is not None
                     and int(base_descriptor.get("rank", 0) or 0) > 0
+                    and (
+                        literal_scalar_index
+                        or (
+                            index is None
+                            and index_descriptor is not None
+                            and index_dtype in {
+                                "int", "int8", "int16", "int32", "int64",
+                                "uint8", "uint16", "uint32", "uint64",
+                            }
+                            and int(index_descriptor.get("rank", 0) or 0) == 0
+                        )
+                    )
                 ):
                     # canonical_codes_from_lengths value 123 reads
                     # ``counts.reshape(-1)[width - 2]``.  Both exact edges

@@ -526,8 +526,12 @@ def _native_topological_runner(artifact, parameters):
 
     # Load shared code on the coordinator. All storage below belongs to one
     # invocation; no native validation-error global or cached arena is shared.
-    if "@turing_validation_error(" in artifact.llvm_ir:
-        raise ValueError("topology kernel contains process-global validation state")
+    # Python ``int`` arithmetic this kernel cannot prove inside int64 is
+    # overflow-checked (2dccf83f) and reports through the validation runtime.
+    # That runtime's packets are thread-local (299fcf48), and every invocation
+    # below runs through LLVMExecution.run, which resets and takes the
+    # calling thread's packet around the call and raises the native fault.
+    # The former refusal ("process-global validation state") predates both.
     artifact.entry()
 
     def run(graph, *, key=None):
@@ -705,8 +709,7 @@ def _native_dependency_levels_runner(artifact, parameters):
     import numpy as np
     from .ssa_llvm_backend import prepare_artifact_execution
 
-    if "@turing_validation_error(" in artifact.llvm_ir:
-        raise ValueError("worker kernel must not share process-global validation state")
+    # Validation packets are thread-local; see _native_topological_runner.
     artifact.entry()  # Load once on the coordinator, never race the DLL loader.
 
     def run(graph, *, order, preference):
@@ -764,8 +767,7 @@ def _native_broadcast_shapes_runner(artifact, parameters):
     import numpy as np
     from .ssa_llvm_backend import prepare_artifact_execution
 
-    if "@turing_validation_error(" in artifact.llvm_ir:
-        raise ValueError("worker kernel must not share process-global validation state")
+    # Validation packets are thread-local; see _native_topological_runner.
     artifact.entry()
 
     def run(pairs):
@@ -829,8 +831,7 @@ def compile_and_register_broadcast_shapes_accelerator(
 def _native_dead_metadata_runner(artifact, parameters):
     import numpy as np
     from .ssa_llvm_backend import prepare_artifact_execution
-    if "@turing_validation_error(" in artifact.llvm_ir:
-        raise ValueError("worker kernel must not share process-global validation state")
+    # Validation packets are thread-local; see _native_topological_runner.
     artifact.entry()
 
     def run(graph, *, eligible):
@@ -878,8 +879,7 @@ def compile_and_register_dead_metadata_accelerator(
 def _native_read_only_module_runner(artifact, parameters):
     from .ssa_llvm_backend import prepare_artifact_execution
     from .ssa_call_input_adapters import _read_only_module_inputs
-    if "@turing_validation_error(" in artifact.llvm_ir:
-        raise ValueError("whole-module analysis must not share global validation state")
+    # Validation packets are thread-local; see _native_topological_runner.
     artifact.entry()
 
     def run(functions, *, include_storage_types=False):
