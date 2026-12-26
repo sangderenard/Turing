@@ -179,7 +179,7 @@
         "--view-graph",
         "coop:2000:Chicken coop",
         "--open-link",
-        "signal:signal:47655:C:/dev/Powershell/srv/state/secrets/nodus-links/signal.key",
+        "signal:signal:47659:C:/dev/Powershell/srv/state/secrets/nodus-links/signal.key",
         "--view-graph",
         "signal:2000:Signal graph",
         "--serve-graph",
