@@ -1829,7 +1829,9 @@ def _source_sequence_slices(graph_obj: Any):
     return tuple(mutations)
 
 
-def _source_mapping_mutations(graph_obj: Any):
+def _source_mapping_mutations(
+    graph_obj: Any, *, returned_mapping_ids: frozenset[int] = frozenset(),
+):
     """Retain copies and writes to graph-owned dictionary materializers."""
     from .control_source import ControlSequenceMutation
 
@@ -1875,10 +1877,16 @@ def _source_mapping_mutations(graph_obj: Any):
         roles = {str(role): int(parent) for parent, role in data.get("parents") or ()}
         base = roles.get("base")
         base = aliases.get(base, base)
-        if base not in (materializers.keys() | keyed_inputs) or "index" not in roles or "value" not in roles:
+        if base not in graph_obj or "index" not in roles or "value" not in roles:
+            continue
+        sequence_id = int(graph_obj.nodes[base].get("value_id", base))
+        if sequence_id in returned_mapping_ids:
+            if sum(role == "index" for _, role in data.get("parents") or ()) != 1:
+                raise ValueError("returned mapping store requires one key column")
+        elif base not in (materializers.keys() | keyed_inputs):
             continue
         mutations.append(ControlSequenceMutation(
-            int(graph_obj.nodes[base].get("value_id", base)), "update",
+            sequence_id, "update",
             (roles["index"], roles["value"]), int(data.get("value_id", node_id)),
             policy="unique", argument_kind="mapping_items",
         ))
@@ -4003,7 +4011,9 @@ def project_appended_pair_member_reads(graph, control, dispatch_subgraphs, remov
     return control
 
 
-def _sequence_append_call_mutations(graph_obj: Any):
+def _sequence_append_call_mutations(
+    graph_obj: Any, *, returned_mapping_ids: frozenset[int] = frozenset(),
+):
     """Recover authored resident sequence calls as lexical effects."""
 
     from .control_source import ControlExpression, ControlSequenceMutation
@@ -4098,7 +4108,9 @@ def _sequence_append_call_mutations(graph_obj: Any):
             sort_key_column=key_column,
             sort_reverse=reverse,
         ))
-    mutations.extend(_source_mapping_mutations(graph_obj))
+    mutations.extend(_source_mapping_mutations(
+        graph_obj, returned_mapping_ids=returned_mapping_ids,
+    ))
     mutations.extend(_source_sequence_snapshots(graph_obj))
     mutations.extend(_source_sequence_slices(graph_obj))
     recorded_effect_ids = {
