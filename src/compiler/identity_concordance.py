@@ -5927,6 +5927,8 @@ class CorrelationTable:
             }
             if "decoded_budget_bytes" in live:
                 expected_live[("live_decoded_budget_bytes",)] = str(live["decoded_budget_bytes"])
+            if "compression_workers" in live:
+                expected_live[("live_compression_workers",)] = str(live["compression_workers"])
             matched_live = set()
             for ref in live.get("policy_sources", ()):
                 if (isinstance(ref, Ref) and ref.page is book.registry.pages.get("compile_policy")

@@ -305,6 +305,11 @@ class WorkContract:
     live_resident_tiles: int = 4096
     live_bucket_rows: int = 64
     live_decoded_budget_bytes: int = 128 << 20
+    # Tile-codec workers. The repository codec (octet_codec) runs Python
+    # under the GIL: 16 tiles coded in 0.46 s serially and 0.52 s on four
+    # threads, byte-identical. One worker codes on the caller with no pool;
+    # more than one uses the bounded worker pool.
+    live_compression_workers: int = 1
     # Compile-wide bound on cached dispatch topologies, not a promise about
     # source graphs, SSA, or the process RSS. None preserves eager residency.
     graph_resident_regions: int | None = 8
@@ -331,6 +336,7 @@ class WorkContract:
             ("live_resident_tiles", self.live_resident_tiles, False),
             ("live_bucket_rows", self.live_bucket_rows, False),
             ("live_decoded_budget_bytes", self.live_decoded_budget_bytes, False),
+            ("live_compression_workers", self.live_compression_workers, False),
             ("graph_resident_regions", self.graph_resident_regions, True),
             ("graph_workers", self.graph_workers, False),
             ("graph_region_node_limit", self.graph_region_node_limit, False),
@@ -594,6 +600,7 @@ def active_contract() -> WorkContract:
         ("TURING_LIVE_RESIDENT_TILES", "live_resident_tiles"),
         ("TURING_LIVE_BUCKET_ROWS", "live_bucket_rows"),
         ("TURING_LIVE_DECODED_BUDGET_BYTES", "live_decoded_budget_bytes"),
+        ("TURING_LIVE_COMPRESSION_WORKERS", "live_compression_workers"),
         ("TURING_GRAPH_RESIDENT_REGIONS", "graph_resident_regions"),
         ("TURING_GRAPH_WORKERS", "graph_workers"),
         ("TURING_GRAPH_REGION_NODE_LIMIT", "graph_region_node_limit"),
