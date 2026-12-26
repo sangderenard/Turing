@@ -159,8 +159,12 @@ def compile_native_graph_forward(
     if artifact.library_path is None:
         raise RuntimeError(f"{name} forward compilation produced no native library")
     source_sha = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    # Every module of the product: a divided graph's text is its entry and
+    # its parts (an undivided one is its single module, as before).
     key = hashlib.sha256(
-        (source_sha + "\0" + artifact.llvm_ir).encode("utf-8")
+        (source_sha + "\0" + "\0".join(
+            text for _symbol, text in artifact.module_texts()
+        )).encode("utf-8")
     ).hexdigest()[:16]
     return NativeGraphForward(
         name=str(name),
@@ -202,6 +206,16 @@ def _compile_artifact_to_wasm(artifact: Any, *, directory: Path, what: str) -> P
         raise ValueError(f"cannot compile an incomplete {what} to WASM")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    # A divided product (``linked_llvm``: the bounded parts of a long
+    # straight-line graph) is several modules; each is one more input of the
+    # same compile, named relative to the build directory.
+    linked_sources = []
+    if getattr(artifact, "linked_llvm", ()):
+        directory = directory.resolve()
+        for symbol, part_ir in artifact.linked_llvm:
+            part_source = directory / f"{symbol}.ll"
+            part_source.write_text(part_ir, encoding="utf-8")
+            linked_sources.append(part_source)
     source = directory / f"{artifact.name}.ll"
     wasm = directory / f"{artifact.name}.wasm"
     source.write_text(artifact.llvm_ir, encoding="utf-8")
@@ -217,6 +231,7 @@ def _compile_artifact_to_wasm(artifact: Any, *, directory: Path, what: str) -> P
         "-Wl,--no-entry", f"-Wl,--export={artifact.name}",
         "-Wl,--export=__heap_base", "-Wl,--export-memory",
         "-o", str(wasm), str(source),
+        *(part_source.name for part_source in linked_sources),
     ]
     if configured_clang:
         # Clang consumes LLVM IR; Zig still links its own target compiler-rt.
@@ -230,11 +245,22 @@ def _compile_artifact_to_wasm(artifact: Any, *, directory: Path, what: str) -> P
         ], capture_output=True, text=True, check=False)
         if compiled.returncode != 0 or not object_path.is_file():
             raise RuntimeError(f"{what} WASM object compile failed ({compiled.returncode}):\n" + compiled.stderr[-2000:])
-        command = [sys.executable, "-m", "ziglang", "build-exe", str(object_path),
+        linked_objects = []
+        for part_source in linked_sources:
+            part_object = part_source.with_suffix(".o")
+            compiled = subprocess.run([
+                configured_clang, "--target=wasm32-unknown-unknown", "-O2", "-c",
+                str(part_source), "-o", str(part_object),
+            ], capture_output=True, text=True, check=False)
+            if compiled.returncode != 0 or not part_object.is_file():
+                raise RuntimeError(f"{what} WASM object compile failed ({compiled.returncode}):\n" + compiled.stderr[-2000:])
+            linked_objects.append(part_object.name)
+        command = [sys.executable, "-m", "ziglang", "build-exe", str(object_path), *linked_objects,
                    "-target", "wasm32-freestanding", "-O", "ReleaseFast", "-fno-entry", "-fcompiler-rt",
                    f"--export={artifact.name}", "--export=__heap_base", "--export-memory", f"-femit-bin={wasm}"]
     completed = subprocess.run(
         command, capture_output=True, text=True, check=False,
+        cwd=str(directory) if linked_sources else None,
     )
     if completed.returncode != 0 or not wasm.is_file():
         raise RuntimeError(

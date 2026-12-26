@@ -7935,6 +7935,12 @@ class LLVMFunctionArtifact:
     #: is not inferred from the emitted text when the object compiler runs.
     build_target: _Any = None
     linked_objects: tuple[tuple[str, str], ...] = ()
+    #: ``(symbol, LLVM module text)`` for each module this artifact's own
+    #: module calls and that is compiled as a separate translation unit and
+    #: linked with it: the bounded parts of a long straight-line function
+    #: (``_emit_bounded_llvm_parts``).  ``llvm_ir`` is then only the entry
+    #: that calls them; ``module_texts`` lists the whole product.
+    linked_llvm: tuple[tuple[str, str], ...] = ()
     object_path: _Path | None = None
     needs_validation_runtime: bool = False
     needs_text_sink: bool = False
@@ -7992,6 +7998,12 @@ class LLVMFunctionArtifact:
     @property
     def complete(self) -> bool:
         return not self.shortfalls
+
+    def module_texts(self) -> tuple[tuple[str, str], ...]:
+        """Every LLVM module of this product, the artifact's own first: its
+        whole text, whether or not it was emitted as bounded parts."""
+
+        return ((self.name, self.llvm_ir), *self.linked_llvm)
 
     def entry(self):
         if self.library_path is None:
@@ -8984,8 +8996,15 @@ def emit_ssa_function_to_llvm(
     watch: _Sequence[int] = (),
     history: int = 0,
     c_shell_control=None,
+    _bounded_part: _Any = None,
 ) -> LLVMFunctionArtifact:
     """Render one SSA function of table-covered instructions as LLVM IR.
+
+    A straight-line function longer than the work contract's region bound is
+    emitted as bounded parts (``ssa_bounded_parts``): one LLVM module per
+    part, listed on the artifact's ``linked_llvm``, and an entry that calls
+    them in order over one shared buffer table.  ``_bounded_part`` is that
+    shared table while a part is being emitted; callers do not pass it.
 
     ``c_shell_control=CShellControl(...)`` explicitly selects a mixed AOT
     product and returns a CModuleArtifact: C orchestration with the named
@@ -9094,6 +9113,13 @@ def emit_ssa_function_to_llvm(
         or any(str(i.op) == "Alloca" or i.attributes.get("native_heap_abi")
                for b in module.functions[function_name].blocks.values() for i in b.instrs)
     ):
+        if _bounded_part is not None:
+            # A part is cut from a function this lane accepted; the module
+            # emitter knows nothing of the shared buffer table.
+            raise ValueError(
+                f"bounded part {function_name!r} does not fit the "
+                "single-function lane its program was emitted in"
+            )
         artifact = _emit_repository_call_module(
             module,
             function_name,
@@ -9121,10 +9147,18 @@ def emit_ssa_function_to_llvm(
     )
     lines: list[str] = []
     globals_out: list[str] = []
-    buffer_ids: list[int] = []
-    buffer_index: dict[int, int] = {}
-    extent_order: list[tuple[int, str, int | None]] = []
-    extent_slots: dict[tuple[int, str, int | None], int] = {}
+    # A bounded part shares its program's one buffer table, extent table and
+    # buffer aliases with every other part: a value has one slot whichever
+    # part reads it.  What is per function is only which pointers this
+    # function has loaded (``loaded_buffers``) and its scalar registers.
+    shared_table = _bounded_part or {}
+    buffer_ids: list[int] = shared_table.get("buffer_ids", [])
+    buffer_index: dict[int, int] = shared_table.get("buffer_index", {})
+    extent_order: list[tuple[int, str, int | None]] = shared_table.get(
+        "extent_order", [])
+    extent_slots: dict[tuple[int, str, int | None], int] = shared_table.get(
+        "extent_slots", {})
+    loaded_buffers: set[int] = set()
     scalars: dict[int, tuple[str, str]] = {}   # value id -> (rendering, type)
     kernels_used: set[str] = set()
     bounded_definitions: dict[str, str] = {}
@@ -9150,14 +9184,18 @@ def emit_ssa_function_to_llvm(
                 value_llvm_types[int(instruction.res.id)] = _value_llvm_type(
                     instruction.res
                 )
-    returned_ids = {
+    # A part's own Ret lists its boundary values; what the PROGRAM returns
+    # is its undivided function's Ret, and only those results must own a
+    # buffer of their own (a shape-only result that merely crosses a part
+    # boundary stays the alias it is in the undivided function).
+    returned_ids = shared_table["returned_ids"] if _bounded_part else {
         int(argument.id)
         for block in function.blocks.values()
         for instruction in block.instrs
         if instruction.op in {"Ret", "ret", "Return", "return"}
         for argument in instruction.args
     }
-    buffer_aliases: dict[int, int] = {}
+    buffer_aliases: dict[int, int] = shared_table.get("buffer_aliases", {})
 
     # Plan 100, 4.3: the single-block lane posts each unit beside the lines
     # that hold it, on the module's attached book; the text is untouched.
@@ -9171,6 +9209,22 @@ def emit_ssa_function_to_llvm(
     )
 
     emission = emission_book(module, "emit_ssa_function_to_llvm")
+    if (
+        _bounded_part is None and emission is None
+        and not watch and not history
+    ):
+        # A module with an attached book is not divided here: the division
+        # would have to be posted on that book, and no page records it yet.
+        divided = _emit_bounded_llvm_parts(
+            module, function, name, text_sink=text_sink,
+            pi_solver=pi_solver, pi_epsilon=pi_epsilon,
+            value_shapes=value_shapes, value_llvm_types=value_llvm_types,
+            returned_ids=returned_ids,
+            artifact_build_target=artifact_build_target,
+            shortfalls=shortfalls,
+        )
+        if divided is not None:
+            return divided
     header = f"define void @{name}(ptr %buffers, ptr %extents) {{"
     recorder = emission_recorder(
         emission, function, Backend.LLVM_SCALAR, stage=EMISSION_LLVM,
@@ -9195,9 +9249,11 @@ def emit_ssa_function_to_llvm(
             seen.add(value_id)
             value_id = int(buffer_aliases[value_id])
         if value_id not in buffer_index:
-            index = len(buffer_ids)
-            buffer_index[value_id] = index
+            buffer_index[value_id] = len(buffer_ids)
             buffer_ids.append(value_id)
+        if value_id not in loaded_buffers:
+            loaded_buffers.add(value_id)
+            index = buffer_index[value_id]
             lines.append(
                 f"  %buffer.addr.{value_id} = getelementptr ptr, ptr %buffers, "
                 f"i64 {index}"
@@ -10295,6 +10351,176 @@ def emit_ssa_function_to_llvm(
     )
 
 
+#: Characters of part-object names a link command carries directly; a longer
+#: list goes through a response file.
+_LINKED_PART_COMMAND_CHARACTERS = 16000
+
+
+def _emit_bounded_llvm_parts(
+    module: _IRModule, function: _Any, name: str, *, text_sink: bool,
+    pi_solver: str | None, pi_epsilon: float | None,
+    value_shapes: _Mapping[int, tuple], value_llvm_types: _Mapping[int, str],
+    returned_ids: _Any, artifact_build_target: _Any, shortfalls: list,
+) -> "LLVMFunctionArtifact | None":
+    """Emit a long straight-line function as bounded parts, or ``None``.
+
+    Program: the pose fountain law traced by ``SSATensorProgram`` -- one
+    function, one block, 85,506 kernel calls.  Wrong record: the whole block
+    was written as one LLVM function.  The backend compiler inlines every
+    small kernel into it and its loop passes then pay for the whole function
+    once per loop: 12.3 s for the first 2,000 calls, 29.6 s for 4,000,
+    122.7 s for 8,000, an hour and more for the law.  The planner's region
+    bound never saw this program (a traced function is not planned).  Rule:
+    the single-function lane applies that same bound
+    (``WorkContract.graph_region_node_limit``) itself.  ``bounded_parts``
+    cuts the block; each part is emitted by this same lane as its own module
+    over ONE shared buffer table, so every value has one slot whichever part
+    reads it and a cut carries no register; the entry calls the parts in
+    order.  The parts are separate translation units (``linked_llvm``), so
+    the backend compiler optimizes and vectorizes each at full strength and
+    never sees them as one function.
+    """
+
+    from .ssa_bounded_parts import bounded_parts
+    from .work_contract import active_contract
+
+    parts = bounded_parts(
+        function, active_contract().graph_region_node_limit,
+        part_name=lambda index: f"{name}__part_{index}",
+    )
+    if not parts or any(
+        _value_llvm_type(value) in _NARROW_FLOAT_LLVM_TYPES
+        for part in parts for value in part.function.args
+    ):
+        # A narrow-float boundary value would be a narrow-float formal, which
+        # this lane does not take (the module emitter owns that ABI).
+        return None
+    shared = {
+        "buffer_ids": [], "buffer_index": {},
+        "extent_order": [], "extent_slots": {},
+        "buffer_aliases": {}, "returned_ids": set(map(int, returned_ids)),
+    }
+    # The program's own formals keep the first slots, in their order, as in
+    # the undivided function, whether or not any part reads them.
+    for argument in function.args:
+        shared["buffer_index"][int(argument.id)] = len(shared["buffer_ids"])
+        shared["buffer_ids"].append(int(argument.id))
+    emitted: list[LLVMFunctionArtifact] = []
+    for part in parts:
+        part_name = str(part.function.name)
+        if part_name in module.functions:
+            raise ValueError(f"bounded part name is already a function: {part_name}")
+        module.functions[part_name] = part.function
+        try:
+            emitted.append(emit_ssa_function_to_llvm(
+                module, part_name, text_sink=text_sink, pi_solver=pi_solver,
+                pi_epsilon=pi_epsilon, _bounded_part=shared,
+            ))
+        finally:
+            del module.functions[part_name]
+    buffer_ids = tuple(shared["buffer_ids"])
+    llvm_ir = "\n".join((
+        f'source_filename = "turing.ssa-llvm.{name}"',
+        *_module_target_lines(module),
+        *(f"declare void @{part.name}(ptr, ptr)" for part in emitted),
+        "",
+        f"define void @{name}(ptr %buffers, ptr %extents) {{",
+        "entry:",
+        *(
+            f"  call void @{part.name}(ptr %buffers, ptr %extents)"
+            for part in emitted
+        ),
+        "  ret void",
+        "}",
+        "",
+    ))
+    publications = function_output_publications(function)
+    return LLVMFunctionArtifact(
+        name=name,
+        llvm_ir=llvm_ir,
+        linked_llvm=tuple((part.name, part.llvm_ir) for part in emitted),
+        linked_objects=tuple(dict.fromkeys(
+            linked for part in emitted for linked in part.linked_objects
+        )),
+        buffer_order=buffer_ids,
+        buffer_shapes=tuple(value_shapes.get(value_id, ()) for value_id in buffer_ids),
+        extent_order=tuple(shared["extent_order"]),
+        shortfalls=tuple((
+            *shortfalls, *(item for part in emitted for item in part.shortfalls),
+        )),
+        buffer_dtypes=tuple(
+            value_llvm_types.get(value_id, "double") for value_id in buffer_ids
+        ),
+        build_target=artifact_build_target,
+        needs_text_sink=any(part.needs_text_sink for part in emitted),
+        needs_validation_runtime=any(
+            part.needs_validation_runtime for part in emitted
+        ),
+        output_publications=publications,
+        output_surfaces=publication_surface_plan(publications, target="llvm"),
+    )
+
+
+def _compile_linked_llvm(
+    artifact: "LLVMFunctionArtifact", build_dir: _Path, command: list,
+    source: _Path, library: _Path, object_extension: str,
+) -> tuple[tuple[str, str], ...]:
+    """Compile each of the artifact's linked LLVM modules to its own object.
+
+    Every module is one translation unit, compiled with exactly the flags the
+    artifact's own module is compiled with (the ``command`` built for it),
+    several at a time.  Returns ``(object path, sha256)`` rows, in order.
+    """
+
+    import hashlib
+    import os as _os
+    from concurrent.futures import ThreadPoolExecutor
+
+    link_only = {str(source), str(library)}
+    flags = [
+        "-c" if item == "-shared" else item
+        for item in command
+        if item not in link_only and item != "-o"
+        and not str(item).endswith((".def", ".c", ".o", ".obj"))
+    ]
+    jobs = []
+    for symbol, llvm_ir in artifact.linked_llvm:
+        part_source = build_dir / f"{symbol}.ll"
+        part_source.write_text(llvm_ir, encoding="utf-8")
+        part_object = build_dir / f"{symbol}{object_extension}"
+        jobs.append((part_source, part_object, [
+            *flags, "-o", str(part_object), str(part_source),
+        ]))
+
+    def build(job):
+        _part_source, part_object, part_command = job
+        completed = None
+        for _attempt in range(2):
+            completed = _subprocess.run(
+                part_command, capture_output=True, text=True, check=False,
+            )
+            if completed.returncode == 0 and part_object.is_file():
+                return None
+            if "sub-compilation" not in (completed.stderr or ""):
+                break
+        return (
+            f"LLVM compile of linked module {part_object.stem} failed "
+            f"({completed.returncode}):\n" + (completed.stderr or "")[-2000:]
+        )
+
+    workers = max(1, min(len(jobs), _os.cpu_count() or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        failures = [failure for failure in pool.map(build, jobs) if failure]
+    if failures:
+        raise RuntimeError(failures[0])
+    rows = []
+    for _part_source, part_object, _part_command in jobs:
+        with part_object.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        rows.append((str(part_object), digest))
+    return tuple(rows)
+
+
 def compile_artifact(
     artifact: LLVMFunctionArtifact, *, directory: _Path | None = None,
     optimization: str = "O3",
@@ -10314,6 +10540,9 @@ def compile_artifact(
         _tempfile.mkdtemp(prefix=f"ssa_llvm_{artifact.name}_")
     )
     build_dir.mkdir(parents=True, exist_ok=True)
+    if artifact.linked_llvm:
+        # The link of a divided product runs in its build directory.
+        build_dir = build_dir.resolve()
     source = build_dir / f"{artifact.name}.ll"
     source.write_text(artifact.llvm_ir, encoding="utf-8")
     target = artifact.build_target
@@ -10413,6 +10642,34 @@ def compile_artifact(
                 f"build target {target.identity!r}"
             )
         command.insert(command.index(optimization_flag) + 1, str(extra_flag))
+    link_directory = None
+    if artifact.linked_llvm:
+        # Each linked module is its own translation unit, compiled with this
+        # module's own flags, then linked with it.
+        part_objects = _compile_linked_llvm(
+            artifact, build_dir, command, source, library, object_extension,
+        )
+        if _object_only:
+            # An object-only product does not link: its parts' objects travel
+            # with it, as a tile's objects do.
+            artifact.linked_objects = tuple(dict.fromkeys((
+                *artifact.linked_objects, *part_objects,
+            )))
+        else:
+            # Named relative to the build directory, and through a response
+            # file once the list is long: a Windows command line holds about
+            # 32,000 characters and a large program has thousands of parts.
+            link_directory = build_dir
+            names = [_Path(path).name for path, _digest in part_objects]
+            if sum(len(item) + 1 for item in names) > _LINKED_PART_COMMAND_CHARACTERS:
+                response = build_dir / f"{artifact.name}.parts.rsp"
+                response.write_text(
+                    "\n".join(f'"{item}"' for item in names) + "\n",
+                    encoding="utf-8",
+                )
+                command.append(f"@{response.name}")
+            else:
+                command.extend(names)
     if not _object_only:
         import hashlib
         for object_path, digest in artifact.linked_objects:
@@ -10444,6 +10701,7 @@ def compile_artifact(
     for _attempt in range(2):
         completed = _subprocess.run(
             command, capture_output=True, text=True, check=False,
+            cwd=None if link_directory is None else str(link_directory),
         )
         if completed.returncode == 0 and library.is_file():
             if _object_only:
