@@ -4499,6 +4499,7 @@ def test_c_shell_file_broker_stats_renames_and_removes_a_multibyte_name(tmp_path
     # same UTF-8 path span as open.  Build the broker source alone and call
     # each entry on one multibyte name, so the branches are checked without a
     # source form that lowers to them.
+    import contextlib
     import subprocess
 
     from src.compiler.fortran_c_shell import _C_FILE_BROKER_SOURCE
@@ -4521,9 +4522,14 @@ def test_c_shell_file_broker_stats_renames_and_removes_a_multibyte_name(tmp_path
          str(source_path)],
         check=True, capture_output=True,
     )
+    # Keep the compiler's runtime folder on the DLL search path only while
+    # the library loads, so it does not leak into later tests.
     if os.name == "nt" and hasattr(os, "add_dll_directory"):
-        os.add_dll_directory(str(Path(compiler).resolve().parent))
-    library = ctypes.CDLL(str(library_path))
+        dll_directory = os.add_dll_directory(str(Path(compiler).resolve().parent))
+    else:
+        dll_directory = contextlib.nullcontext()
+    with dll_directory:
+        library = ctypes.CDLL(str(library_path))
     span = (ctypes.c_char_p, ctypes.c_int64)
     stat_size = library.turing_shell_file_stat_size
     stat_size.argtypes, stat_size.restype = span, ctypes.c_int64
