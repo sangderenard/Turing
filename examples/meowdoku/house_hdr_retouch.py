@@ -50,10 +50,11 @@ def retouch_photo(packet):
             receipt['retouch_display_transform'] = _display_metadata(linear, params)
         if card:
             # The receipt identifies the head that actually opened the shutter.
-            head = Path(receipt['camera'])
+            card_address = receipt.get('card', receipt['camera'])
+            head = Path(card_address)
             if head.is_absolute() or '..' in head.parts or head.drive:
                 raise ValueError('Invalid camera card address')
-            mode = save_mode(package, receipt['camera'], default='both')
+            mode = save_mode(package, card_address, default='both')
             png = io.BytesIO()
             if mode != 'raw':
                 Image.fromarray(crop).save(png, format='PNG')

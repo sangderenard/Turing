@@ -41,7 +41,7 @@ def camera_from_package(package, owner, detents):
 
 def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_order=None, lamp_levels=None,
                      named_sources=None, source_groups=None, archived_frame=None, ownership_package=None,
-                     part_offsets=None, player_eye=None):
+                     part_offsets=None, all_house=False):
     if archived_frame is not None:
         if subject is not None or package != archived_frame.package:
             raise ValueError('An archived frame uses the retained package and instance poses')
@@ -99,9 +99,6 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
     if not owned_groups or len(members) != len(placements) or not np.isin(members, np.arange(len(groups))).all():
         raise ValueError('The camera room is missing its packaged geometry ownership')
     room_geometry = np.isin(members, [i for i, group in enumerate(groups) if group in owned_groups])
-    if player_eye is not None:
-        # The handheld camera uses the neighborhood around its shutter pose.
-        low, high = player_eye - 8., player_eye + 8.
     subject_runs = set()
     aim = None
     posed_subject = []
@@ -163,7 +160,7 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
                 posed_subject.append(staged.reshape(-1, 3))
                 batches.append(staged)
                 ids.append(np.full(len(staged), material, np.int32))
-        if player_eye is not None or (not room_geometry[index] and (index not in subject_runs or live_order is not None)):
+        if not all_house and not room_geometry[index] and (index not in subject_runs or live_order is not None):
             # Keep complete faces from other groups only if they overlap the bay.
             intersects = ((triangles.min(axis=1) <= high) & (triangles.max(axis=1) >= low)).all(axis=1)
             triangles = triangles[intersects]
@@ -195,26 +192,10 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
         ids.append(np.full(len(triangles), material, np.int32))
     if not batches:
         raise ValueError('No house geometry overlaps the camera scene')
-    if not material_copies and player_eye is None:
+    if not material_copies and not all_house:
         raise ValueError('No Bright Studio lamp surfaces overlap the bay')
     triangles = np.concatenate(batches)
     ids = np.concatenate(ids)
-    if player_eye is not None:
-        # Reserve part of the worker's one-million-triangle contract for the
-        # optional camera housing and flash. Keep the closest complete faces.
-        player_budget = 800_000
-        if len(triangles) > player_budget:
-            nearest = np.maximum(triangles.min(axis=1) - player_eye, player_eye - triangles.max(axis=1))
-            distance = np.maximum(0., nearest).max(axis=1)
-            keep = np.sort(np.argsort(distance, kind='stable')[:player_budget])
-            triangles, ids = triangles[keep], ids[keep]
-            materials_in_view = set(ids.tolist())
-            material_copies = {key: index for key, index in material_copies.items() if index in materials_in_view}
-            if named_sources is not None:
-                named_sources[:] = [source for source in named_sources if source['material'] in materials_in_view]
-            if source_groups is not None:
-                for material in source_groups.keys() - materials_in_view:
-                    del source_groups[material]
     positions = triangles.reshape(-1, 3)
     bounds = (positions.min(axis=0), positions.max(axis=0))
     if posed_subject:
@@ -375,17 +356,35 @@ def _shoe_flash(camera, triangles, ids, pbr):
             material)
 
 
+def _sky_boundary(elevation, azimuth):
+    """Integrate House Rayleigh, aerosol and ozone terms for outgoing camera rays."""
+    import sympy
+    from atmosphere import INPUTS, equations, radiance
+
+    law = sympy.lambdify(sympy.symbols(INPUTS, real=True), [e.rhs for e in equations()], 'math', cse=True)
+    elevation, azimuth = np.radians([elevation, azimuth])
+    sun_y = math.sin(elevation)
+    azimuth_cosines = np.cos(np.linspace(0., math.pi, 129))
+    altitudes = np.linspace(0., 1., 97) ** 2 * math.pi / 2.
+    sky = np.empty((len(altitudes), len(azimuth_cosines), 3), np.float32)
+    for j, altitude in enumerate(altitudes):
+        view_y = math.sin(altitude)
+        nu = view_y * sun_y + math.cos(altitude) * math.cos(elevation) * azimuth_cosines
+        for i, cosine in enumerate(np.clip(nu, -1., 1.)):
+            sky[j, i] = radiance(law, view_y, sun_y, float(cosine))
+    return np.maximum(sky, 0.), np.array([math.sin(azimuth), 0., math.cos(azimuth)], np.float32)
+
+
 def _studio_gpu_render(camera, triangles, ids, pbr, seconds, output, *, named_sources=(), filament_frames=(),
-                       sweeps_per_second=60, camera_visible=False, flash_material=None, flash_interval=None):
+                       sweeps_per_second=60, camera_visible=False, flash_material=None, flash_interval=None,
+                       sky_boundary=None):
     from camera_designer.marble_preview_worker import run
 
     camera = {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in camera.items()}
-    housing_budget = 65536 if camera_visible else 0
     config = dict(camera=camera, camera_visible=camera_visible, transport='fixed:3',
                   surface_transport='studio-pbr-mixture-v1', camera_estimator='gpu-caustic',
-                  triangle_budget=max(300000, len(triangles) + 1024 + housing_budget), max_bounces=4,
-                  fixtures=dict(vertices=triangles.ravel().tolist(), material_ids=ids.tolist(),
-                                pbr=pbr.ravel().tolist()),
+                  max_bounces=4,
+                  fixtures=dict(pbr=pbr.ravel().tolist()),
                   emitter_sampling=dict(version=1, seed=42, ray_budget=32768, refresh_each_sweep=False))
     if named_sources:
         config['fixtures']['emitter_profiles'] = dict(version=1, records=named_sources)
@@ -408,9 +407,12 @@ def _studio_gpu_render(camera, triangles, ids, pbr, seconds, output, *, named_so
         scratch = Path(path)
         config_path, payload = scratch / 'camera.json', scratch / 'subject.npz'
         config_path.write_text(json.dumps(config), encoding='utf-8')
+        sky = {} if sky_boundary is None else dict(zip(('sky_radiance', 'sky_azimuth'), sky_boundary))
         np.savez(payload, vertices=np.empty((0, 3, 3), np.float32),
-                 material_ids=np.empty(0, np.int32), pbr=np.empty((0, 16), np.float32))
-        status = run(payload, config_path, scratch / 'exposure', seconds=seconds)
+                 material_ids=np.empty(0, np.int32), pbr=np.empty((0, 16), np.float32),
+                 fixture_vertices=np.asarray(triangles, np.float32), fixture_material_ids=np.asarray(ids, np.int32),
+                 **sky)
+        status = run(payload, config_path, scratch / 'exposure', seconds=seconds, packaged_house=True)
         if not status.get('image'):
             raise RuntimeError(f'Studio GPU exposure returned no photo: {status.get("state")}')
         output.write_bytes((scratch / 'exposure' / status['image']).read_bytes())
@@ -487,7 +489,8 @@ def _live_studio_photo(packet, *, return_hdr):
         first_stand = 39 + 2 * parts
         end = first_stand + 17 * stands
         mode = float(words[-1]) if count == end + 1 else 0.
-        floor_shot, player_view = mode == 1., mode == 2.
+        floor_shot, player_view = mode == 1., mode in (2., 3., 4.)
+        player_preset = {3.: (768, 45.), 4.: (1024, 90.)}.get(mode)
         if words[0] != 1346914640. or not (width > 0 and height > 0) or (
                 count != end and not (floor_shot or player_view)):
             raise ValueError('Malformed House shutter order')
@@ -506,15 +509,22 @@ def _live_studio_photo(packet, *, return_hdr):
         named_sources = []
         source_groups = {}
         eye, direction = words[4:7], words[7:10]
+        dusk = os.environ.get('NODUS_HOUSE_PLAYER_DUSK') if player_view else None
         triangles, ids, pbr, _, emitters, focus = capture_geometry(
             package, owner, live_order=order, lamp_levels=levels,
             named_sources=named_sources, source_groups=source_groups,
-            player_eye=eye if player_view else None)
+            all_house=player_view)
+        sky_boundary = None
+        if dusk:
+            elevation, azimuth = map(float, dusk.split(','))
+            if not (-6. <= elevation < 0. and 0. <= azimuth < 360.):
+                raise ValueError('Dusk requires civil twilight elevation and a compass azimuth')
+            sky_boundary = _sky_boundary(elevation, azimuth)
         filament_frames = (
             _filament_schedule(timeline, named_sources, source_groups, visible_subset=player_view)
             if timeline else []
         )
-        resolution = int(os.environ.get('NODUS_HOUSE_SPECTRAL_RESOLUTION', '512'))
+        resolution = player_preset[0] if player_preset else int(os.environ.get('NODUS_HOUSE_SPECTRAL_RESOLUTION', '512'))
         if resolution not in (128, 256, 512, 768, 1024, 2048, 4096):
             raise ValueError('Unsupported Spectral sensor resolution')
         aspect = width / height
@@ -532,6 +542,8 @@ def _live_studio_photo(packet, *, return_hdr):
             seconds = float(os.environ.get('NODUS_HOUSE_SPECTRAL_SECONDS', '30'))
         else:
             seconds = float(optical_seconds) if optical_seconds is not None else machine_seconds
+        if player_preset:
+            seconds = player_preset[1]
         if not 0 < seconds <= 3600:
             raise ValueError('Spectral exposure must be in (0, 3600] seconds')
         optical_frames = filament_frames
@@ -588,7 +600,8 @@ def _live_studio_photo(packet, *, return_hdr):
             status = _studio_gpu_render(camera, triangles, ids, pbr, seconds, output, named_sources=named_sources,
                                         filament_frames=optical_frames,
                                         camera_visible=os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1',
-                                        flash_material=flash_material, flash_interval=flash_interval)
+                                        flash_material=flash_material, flash_interval=flash_interval,
+                                        sky_boundary=sky_boundary)
             if status.get('state') != 'complete' or not status.get('sensor_sites'):
                 raise RuntimeError(f'Spectral exposure did not finish: {status.get("state")}')
             crop_w = min(resolution, max(1, round(resolution * aspect)))
@@ -603,6 +616,12 @@ def _live_studio_photo(packet, *, return_hdr):
             if player_view:
                 metadata['player_shutter_pose'] = dict(eye_m=eye.tolist(), direction=direction.tolist(),
                                                        vertical_fov_degrees=float(words[13]), aspect=aspect)
+            if player_preset:
+                metadata['card'] = 'player-camera'
+                metadata['player_preset'] = 'detail' if mode == 4. else 'standard'
+            if dusk:
+                metadata['sky'] = dict(source='House atmosphere law', transport='spectral ray boundary',
+                                       elevation_deg=elevation, azimuth_deg=azimuth)
             if filament_frames:
                 metadata['fresnel_slices'] = filament_frames
                 metadata['machine_shutter_seconds'] = machine_seconds
