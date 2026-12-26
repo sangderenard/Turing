@@ -1820,6 +1820,64 @@ def _loop_occurrence(graph: Any, loop_id: int) -> Any:
             else current_identity_book().latest_ref(SOURCE_SPAN, row))
 
 
+def local_object_a_call_receives(graph_obj: Any, object_id: int) -> bool:
+    """Whether ``object_id`` was built or returned by a call in this function
+    (or is held by such an object) and another call takes it: its fields then
+    live in shared storage.
+
+    Program: ``p = make(a); p.acc.total = p.acc.total + b; add(p.acc, 1);
+    return p.acc.total``.  Wrong record: ``p.acc`` is a field read, not a
+    call, so its write got no Store and ``add`` saw the factory's value (a=-3,
+    b=-3 gave -203, Python -503).
+
+    So do the fields of one a call returned and a loop writes (``p = make(a);
+    for i in range(3): p.x = p.x + b; return p.x``): they are read back from
+    its slots (``fields_read_from_slots``), and the write was deleted.
+    """
+
+    if int(object_id) not in graph_obj or not (
+        isinstance(
+            graph_obj.nodes[int(object_id)].get("expr_obj"), ast.Call,
+        )
+        or (graph_obj.nodes[int(object_id)].get("attributes") or {}).get(
+            "held_object_class"
+        ) is not None
+    ):
+        return False
+    if (graph_obj.nodes[int(object_id)].get("attributes") or {}).get(
+        "fields_read_from_slots"
+    ):
+        return True
+    return any(
+        int(node_id) != int(object_id)
+        and str(data.get("type") or data.get("op") or "").casefold() == "call"
+        and any(
+            int(parent) == int(object_id)
+            for parent, _role in data.get("parents") or ()
+        )
+        for node_id, data in graph_obj.nodes(data=True)
+    )
+
+
+def _stores_into_shared_object(graph_obj: Any, node_id: int) -> bool:
+    """Whether ``node_id`` is a field write other code can observe: its object
+    is a formal, or a local one a call receives."""
+
+    data = graph_obj.nodes[int(node_id)] if int(node_id) in graph_obj else {}
+    if (
+        data.get("type") != "SetAttr"
+        or (data.get("attributes") or {}).get("attribute_slot") is None
+    ):
+        return False
+    return any(
+        str(role) == "object" and int(parent) in graph_obj and (
+            graph_obj.nodes[int(parent)].get("type") == "Input"
+            or local_object_a_call_receives(graph_obj, int(parent))
+        )
+        for parent, role in data.get("parents") or ()
+    )
+
+
 def evaporate_unrolled_loops(
     graph: Any,
     plans: Iterable[LoopPlan],
@@ -2216,6 +2274,19 @@ def evaporate_unrolled_loops(
                 int(updated)
                 for _name, _initial, updated in member.loop.carried_bindings
             }
+            for member in selected_plans
+            for node_id in member.loop.body_nodes
+        ):
+            continue
+        # Program: ``def rep(acc, by): for i in range(3): acc.total =
+        # acc.total * 2 + by`` (and the same loop on a local ``p = Acc(a)``
+        # followed by ``peek(p)``).  Wrong record: the write has no consumer,
+        # so its copies were never seeded and the object kept its old field
+        # (a=b=-3 gave -303 for -4545).  Rule: as for the indexed store
+        # above, the retained loop runs a store into shared object storage
+        # where the body states it.
+        if not never_iterates and any(
+            _stores_into_shared_object(graph.G, int(node_id))
             for member in selected_plans
             for node_id in member.loop.body_nodes
         ):

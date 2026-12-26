@@ -95,6 +95,7 @@ from .ast_control_normalization import (
     _normalize_builtin_divmod as _normalize_builtin_divmod,
     _normalize_mapping_get as _normalize_mapping_get,
     _normalize_field_mapping_setdefault as _normalize_field_mapping_setdefault,
+    _normalize_dataclass_constructor as _normalize_dataclass_constructor,
     _normalize_stored_callable_defaults as _normalize_stored_callable_defaults,
     _normalize_set_constructor as _normalize_set_constructor,
     _normalize_direct_tail_recursion as _normalize_direct_tail_recursion,
@@ -3468,8 +3469,14 @@ def _linked_caller_member(
     linked_sequence_members: set[int] | None = None,
     callee_cell: Any = None,
     call_cells: Any = (),
+    follow_results: bool = False,
 ) -> int | None:
     """The caller value a callee record member is, by recorded ids only.
+
+    ``follow_results``: a record the call returns is bound to the caller's
+    result record, as an argument record is to its actual.  An argument's
+    link always wins, a result with several caller views proves nothing,
+    and a caller record that does not hold the field yet is no link.
 
     ``callee_cell``: the callee formal's own ``ssa_value`` cell; the
     decision that the formal is a member of no bound record stands on it
@@ -3505,6 +3512,48 @@ def _linked_caller_member(
         int(callee_value): int(caller_value)
         for caller_value, callee_value in record.argument_bindings
     }
+    result_bound: set[int] = set()
+    if follow_results:
+        result_views: dict[int, set[int]] = {}
+        for callee_result, caller_result in record.result_bindings or ():
+            result_views.setdefault(int(callee_result), set()).add(
+                int(caller_result)
+            )
+        for callee_result, caller_results in result_views.items():
+            if callee_result not in bound and len(caller_results) == 1:
+                bound[callee_result] = next(iter(caller_results))
+                result_bound.add(callee_result)
+        # Program: ``p = make(a); add(p.acc, b); return p.acc.total``,
+        # ``make`` returning ``Box(Acc(v))``.  Wrong record: ``make``'s slot
+        # for the ``Acc`` it holds was no member of the returned ``Box``, so
+        # it was a private lease, and ``add``'s linked claim to the same slot
+        # was split to a fresh one (a=-3, b=-3 gave -303, Python -603).
+        # Rule: what a returned object holds is returned with it, under the
+        # same declared field on both sides.
+        pending = list(result_bound)
+        while pending:
+            callee_holder = pending.pop()
+            callee_held = getattr(callee_records, "records", {}).get(
+                callee_holder
+            )
+            caller_held = getattr(caller_records, "records", {}).get(
+                bound[callee_holder]
+            )
+            if callee_held is None or caller_held is None:
+                continue
+            for held in callee_held.fields:
+                if held.record_id is None or int(held.record_id) in bound:
+                    continue
+                caller_children = {
+                    int(field.record_id) for field in caller_held.fields
+                    if field.record_id is not None
+                    and field.storage_identity == held.storage_identity
+                }
+                if len(caller_children) == 1:
+                    child = int(held.record_id)
+                    bound[child] = next(iter(caller_children))
+                    result_bound.add(child)
+                    pending.append(child)
     book = current_identity_book()
     pair_page = book.page("call_record_pair_concordance")
     resolved: set[int] = set()
@@ -3588,7 +3637,16 @@ def _linked_caller_member(
             and (record_id, field_name) in sequence_fields
         )
     ]
-    for record_id, field_name, member in dict.fromkeys(memberships):
+    # Program: ``def ident(v): return vec2(v.x, v.y)`` then ``q = ident(p)``.
+    # Wrong record: ``ident``'s formal ``v.x`` is a field of its argument AND
+    # of the record it returns, and answered with both callers' values.  Rule:
+    # the argument is what the formal receives; a result link answers only for
+    # a formal no argument record holds.
+    for record_id, field_name, member in sorted(
+        dict.fromkeys(memberships), key=lambda item: item[0] in result_bound,
+    ):
+        if resolved and record_id in result_bound:
+            break
         descriptor = callee_records.records.get(record_id)
         field = None if descriptor is None else next((
             candidate for candidate in descriptor.fields
@@ -3673,6 +3731,8 @@ def _linked_caller_member(
             # memory, the same way an ordinary dataclass's untouched
             # ``default_factory`` field is born in its user's frame.
             return None
+        if caller_field is None and record_id in result_bound:
+            continue
         if caller_field is None:
             raise ValueError(
                 f"{caller_symbol} callsite {record.callsite_id}: callee "
@@ -3696,6 +3756,8 @@ def _linked_caller_member(
                 # A caller-local record: its field's only version is
                 # the slot.
                 caller_inputs = [int(caller_field.value_ids[0])]
+            if len(caller_inputs) != 1 and record_id in result_bound:
+                continue
             if len(caller_inputs) != 1:
                 raise ValueError(
                     f"{caller_symbol} callsite {record.callsite_id}: "
@@ -5780,6 +5842,128 @@ def _record_field_read(graph: Any, node_id: Any, data: Mapping[str, Any]):
     )
 
 
+@dataclass(frozen=True)
+class _FieldReadVersions:
+    """The reads of one field that a later store must not reach.
+
+    ``order``: read id -> its place in the ingested activity order, for each
+    such read.  ``calls``: node -> place, for each call and each direct write
+    that stores the field.  ``writes``: a direct write's field-state cell ->
+    its node.  ``reads``: every read of the field, in node order.
+    """
+
+    order: Mapping[int, tuple]
+    calls: Mapping[int, tuple]
+    writes: Mapping[Any, int]
+    reads: tuple[int, ...]
+
+
+def _field_read_versions(
+    graph: Any, owners: set[int], field_name: str, activity: Any,
+) -> _FieldReadVersions | None:
+    """Which reads of ``field_name`` on ``owners`` are values of their own.
+
+    Program: ``def wr(q: Acc, v): n = q.total; add(q, v); return q.total *
+    100 + n``.  Wrong record: every read of ``q.total`` was the caller's
+    storage itself, read where it is used, so ``n`` was the value after the
+    call (a=-3, b=-3 gave -606, Python -603); so was ``n = q.total; q.total =
+    v; return n``.  Rule: a read is the field's value at its own place.  It
+    needs a Load there when a call or a write that stores the field comes
+    after it and something computed from it is used after that store, is
+    returned, or is carried round a loop.  ``activity()`` gives the ingested
+    order.  None when no read needs one: the field's storage then holds the
+    same value wherever it is read.
+    """
+
+    def value_of(node_id: Any) -> int:
+        return int(graph.nodes[node_id].get("value_id", node_id))
+
+    reads: list[tuple[int, int]] = []
+    stores: list[int] = []
+    writes: dict[Any, int] = {}
+    for node_id, data in graph.nodes(data=True):
+        operation = str(data.get("type") or data.get("op") or "").casefold()
+        attributes = data.get("attributes") or {}
+        parents = tuple(data.get("parents") or ())
+        if operation == "getattr":
+            if str(attributes.get("attribute")) == field_name and any(
+                parent in graph and value_of(parent) in owners
+                and str(role) in {"value", "object", "base", "receiver"}
+                for parent, role in parents
+            ):
+                reads.append((int(node_id), value_of(node_id)))
+        elif operation == "setattr":
+            if str(attributes.get("attribute")) == field_name and any(
+                parent in graph and value_of(parent) in owners
+                and str(role) in {"object", "base", "receiver"}
+                for parent, role in parents
+            ):
+                stores.append(int(node_id))
+                if attributes.get("field_state_cell") is not None:
+                    writes[attributes["field_state_cell"]] = int(node_id)
+        elif field_name in (attributes.get("call_stored_fields") or ()):
+            if any(
+                parent in graph and value_of(parent) in owners
+                and str(role) != "after_write"
+                for parent, role in parents
+            ):
+                stores.append(int(node_id))
+    if not reads or not stores:
+        return None
+    schedule = activity()
+    place = {store: schedule.position(store) for store in stores}
+    users: dict[int, set[int]] = {}
+    for node_id, data in graph.nodes(data=True):
+        for parent, role in data.get("parents") or ():
+            if parent in graph and str(role) != "after_write":
+                users.setdefault(value_of(parent), set()).add(int(node_id))
+    returned = {
+        int(value_id)
+        for name in graph.graph.get("function_outputs") or ()
+        for value_id in (graph.graph.get("identity_table") or {}).get(
+            str(name), ()
+        )
+    } | {
+        int(cell) for value in dict(
+            graph.graph.get("return_slot_values") or {}
+        ).values() for cell in (
+            value if isinstance(value, (tuple, list)) else (value,)
+        ) if isinstance(cell, int)
+    }
+    order: dict[int, tuple] = {}
+    for node_id, read_id in reads:
+        here = schedule.position(node_id)
+        later = [store for store, at in place.items() if at > here]
+        found, pending, uses = {read_id}, [read_id], []
+        while pending:
+            for user in users.get(pending.pop(), ()):
+                uses.append(user)
+                result = value_of(user)
+                if result not in found:
+                    found.add(result)
+                    pending.append(result)
+        for user in uses:
+            try:
+                at = schedule.position(user)
+            except ValueError:
+                at = None  # a use with no recorded place may be anywhere
+            if at is None or at <= here or any(
+                at > place[store] for store in later
+            ):
+                break
+        else:
+            if not (later and found & returned):
+                continue
+        if later or any(at <= here for at in place.values()):
+            order[read_id] = here
+    if not order:
+        return None
+    return _FieldReadVersions(
+        order, place, writes,
+        tuple(dict.fromkeys(read_id for _node_id, read_id in reads)),
+    )
+
+
 def _exact_structural_value_origin(graph_obj: Any, value_id: int) -> int:
     """Follow only proved identity-return forwarding to its source value.
 
@@ -6989,7 +7173,14 @@ def _authored_annotation_field_receipt(
                 "storage": "reference", "dtype": "opaque_ref", "rank": 0,
                 "mutable": False,
             }
-        if annotation.id == "tuple":
+        if annotation.id in {"tuple", "list", "dict"}:
+            # Program: ``class Machine: parts: list; hpu: Pack`` and
+            # ``cabinet().hpu.oil_l``.  Wrong record: a bare ``list`` had no
+            # receipt, so the whole class had no layout and its constructor
+            # was refused.  Rule: a bare ``list`` or ``dict`` states as little
+            # as a bare tuple, and as a collection's member it is already the
+            # opaque handle below; it crosses as that handle.
+            #
             # A bare tuple annotation states no element dtype, arity, or
             # resident layout.  It can therefore cross a sectional boundary
             # only as the repository's fixed-width native reference handle.
@@ -9023,6 +9214,29 @@ def _row_column_identity(
 
     owner = dict(dict(declared_records or {}).get(str(parameter_name)) or {})
     return f"{owner.get('identity') or parameter_name}.{leaf_path}"
+
+
+def _return_is_expanded(
+    function: Any, returned: Any, layouts: Mapping[int, Any],
+) -> bool:
+    """Whether a return already is its authored outputs' posted layouts.
+
+    Program: ``def cab(v, w): return Duo(v, w)`` and ``return Rig(Hpu(v,
+    w))``.  Wrong record: an object's first slot is the value that also names
+    the object, so an expanded return was expanded again: ``Ret [n, k]``
+    became ``Ret [n, k, k]``, and for the held object once every round (the
+    frame fixed point did not converge).  Rule: a value stands for its object
+    only where the authored output does.
+    """
+
+    outputs = tuple(map(
+        int, function.metadata.get("source_output_value_ids", ()),
+    ))
+    returned_ids = tuple(int(value.id) for value in returned)
+    return bool(outputs) and returned_ids != outputs and returned_ids == tuple(
+        int(leaf) for output_id in outputs
+        for leaf in layouts.get(output_id, (output_id,))
+    )
 
 
 def _record_field_incoming_slot(
@@ -16235,8 +16449,16 @@ def _call_completion_position(
     ) if int(call_id) in graph_obj else None
     if getattr(call, "end_lineno", None) is None:
         return position
+    # Program: ``for i in range(3): n = add(p, b); add(p, 1); s = s * 10 + n``,
+    # unrolled.  Wrong record: the start is in the copy's iteration slot, but
+    # the authored end line is later than every slot and won, so all copies
+    # of one call ran before all copies of the next (a=b=-3 gave -70009 for
+    # -69009).  Rule: a copy's end is in its iteration's slot too.
     return max(position, (
-        int(call.end_lineno),
+        _unrolled_line(
+            graph_obj.nodes[int(call_id)].get("attributes") or {},
+            int(call.end_lineno),
+        ),
         int(getattr(call, "end_col_offset", 0) or 0),
         int(call_id),
     ))
@@ -34055,10 +34277,57 @@ def _class_surface_ssa_program(
         scalar_write_sources = set()
         scalar_write_effect_ids = set()
         returned_parameter_aliases = _identity_return_aliases(graph_obj, source_function_table, callsite_callee_graphs)
+        # Program: ``def touch(box: Box, v: int): box.acc.total = box.acc.total
+        # + v``.  Wrong record: only the parameter's own fields were written
+        # through, so this store had no destination and the callee was empty
+        # (a=-3, b=-3 gave -303, Python -603).  Rule: an object a parameter
+        # holds is written through its own field slot, the one its read is.
+        program_records = dict(
+            (graph_obj.graph.get("program_abi") or {}).get("records") or {}
+        )
+        parameter_schedules: list[Any] = []
+
+        def parameter_activity() -> Any:
+            from .control_activity import ActivitySchedule
+
+            if not parameter_schedules:
+                parameter_schedules.append(ActivitySchedule(graph_obj))
+            return parameter_schedules[0]
+
+        parameter_receivers = []
         for parameter, record in declared_parameter_records.items():
             receivers = set(map(int, identities.get(str(parameter), ())))
             receivers.update(alias for alias, original in returned_parameter_aliases.items()
                              if original in receivers)
+            parameter_receivers.append((parameter, record, receivers, False, ()))
+            held = [(record, receivers, (id(record),), ())]
+            while held:
+                holder, holders, path, names = held.pop()
+                for held_name, held_field in dict(holder.get("fields") or {}).items():
+                    held_record = program_records.get(str(held_field.get("record") or ""))
+                    if (
+                        held_field.get("storage") != "record"
+                        or held_record is None or id(held_record) in path
+                    ):
+                        continue
+                    held_values = {
+                        int(node_id) for node_id, data in graph_obj.nodes(data=True)
+                        if str(data.get("type") or data.get("op")).casefold() == "getattr"
+                        and (data.get("attributes") or {}).get("attribute") == held_name
+                        and any(int(parent) in holders and str(role) == "value"
+                                for parent, role in data.get("parents") or ())
+                    }
+                    if held_values:
+                        parameter_receivers.append(
+                            (parameter, held_record, held_values, True,
+                             (*names, str(held_name)))
+                        )
+                        held.append((held_record, held_values,
+                                     (*path, id(held_record)),
+                                     (*names, str(held_name))))
+        for (
+            parameter, record, receivers, nested_object, holder_names,
+        ) in parameter_receivers:
             for field_name, field in dict(record.get("fields") or {}).items():
                 # Program: ``self.n = 0; if c > 0: self.n = 1; return self.n``
                 # (c422, issue a4597efc, case 2d9cac9e).  Wrong record: the
@@ -34074,11 +34343,14 @@ def _class_surface_ssa_program(
                 # the slot injection then claims that Store (``arm_owned``)
                 # instead of hoisting it.  Fields the method never assigns
                 # have no SetAttr below and are skipped.
-                receiver_write = (
+                receiver_write = not nested_object and (
                     str(parameter) == str(_graph_receiver_formal(graph_obj))
                 )
+                # ``_retain_authored_field_writes`` widens the parameter's own
+                # schema only; a held object's written field is the one a
+                # SetAttr below names.
                 if field.get("storage") not in {"scalar", "reference"} or not (
-                    field.get("mutable") or receiver_write
+                    field.get("mutable") or receiver_write or nested_object
                 ):
                     continue
                 # A declared mutable reference field is written at its
@@ -34124,7 +34396,24 @@ def _class_surface_ssa_program(
                 )
                 if not scalar_write_sources_for_field:
                     continue
-                if getters:
+                versioned_slot = (
+                    None if receiver_write
+                    or field.get("storage") != "scalar"
+                    or _field_read_versions(
+                        graph_obj, receivers, str(field_name),
+                        parameter_activity,
+                    ) is None
+                    else _record_field_incoming_slot(
+                        symbol, str(parameter),
+                        ".".join((*holder_names, str(field_name))),
+                        written_cells,
+                    )
+                )
+                if versioned_slot is not None:
+                    # A read of this field is a Load of its own
+                    # (``_field_read_versions``), so it names no storage.
+                    field_id = versioned_slot
+                elif getters:
                     field_id = min(getters)
                 elif receiver_write and not field.get("mutable"):
                     if graph_obj.graph.get("function_name") == "__init__":
@@ -34145,6 +34434,25 @@ def _class_surface_ssa_program(
                     # slot as a formal and refused it); the injection
                     # claims and replaces it.
                     field_id = None
+                elif nested_object and written_cells and (
+                    field.get("storage") == "scalar"
+                ):
+                    # ``box.acc.total = v`` in a callee that never reads it:
+                    # as below, under the held object's field path.
+                    field_id = _record_field_incoming_slot(
+                        symbol, str(parameter),
+                        ".".join((*holder_names, str(field_name))),
+                        written_cells,
+                    )
+                    if field_id is None:
+                        continue
+                elif nested_object:
+                    raise ValueError(
+                        "field of an object a parameter holds is written and "
+                        f"never read, so it has no incoming slot: {parameter}"
+                        f"...{field_name} in {symbol} "
+                        "(nested_field_write_unstored)"
+                    )
                 elif written_cells:
                     # Written, never read (``item.momentum = v`` in a callee
                     # that returns nothing): the Store's destination is the
@@ -34281,9 +34589,27 @@ def _class_surface_ssa_program(
             if value is None:
                 continue
             scalar_write_effect_ids.add(int(node_id))
+            # Program: ``p = Acc(a); p.total = p.total + b; return peek(p)``.
+            # Wrong record: the write was a value version only, and the call
+            # received the object's storage without it (a=-3, b=-3 gave -303,
+            # Python -603).  Rule: a write to an object that a call receives
+            # is stored at its authored site; the placeholder marks the site
+            # and frame linking, which owns the storage, claims it.
+            from .loop_composer import local_object_a_call_receives
+            object_id = roles.get("object")
+            passed_to_call = (
+                object_id is not None
+                and field_state_cell is not None
+                and (data.get("attributes") or {}).get("attribute_slot")
+                is not None
+                and local_object_a_call_receives(graph_obj, object_id)
+            )
             scalar_writes.append(ScalarFieldWriteBlock(
-                None, value, str(source_dtype), int(node_id),
+                int(node_id) if passed_to_call else None,
+                value, str(source_dtype), int(node_id),
                 field_state_cell=field_state_cell,
+                slot_placeholder=passed_to_call,
+                local_object=passed_to_call,
             ))
         if scalar_writes:
             control, scalar_write_shortfalls = _install_lexical_sequence_mutations(
@@ -35861,6 +36187,40 @@ def _class_surface_ssa_program(
             graph_obj, planning_concordance, symbol,
             root_scope=graph_obj.graph.get("tensor_shape_concordance_scope"),
         )
+        from .precompile_to_ssa import while_test_read_ids
+
+        receiver_read_order: dict[int, tuple] = {}
+        receiver_call_order: dict[int, tuple] = {}
+        receiver_storing_calls: dict[int, frozenset[int]] = {}
+        if self_id is not None:
+            activity_schedules: list[Any] = []
+
+            def receiver_activity() -> Any:
+                from .control_activity import ActivitySchedule
+
+                if not activity_schedules:
+                    activity_schedules.append(ActivitySchedule(graph_obj))
+                return activity_schedules[0]
+
+            receiver_ids = set(map(int, (
+                graph_obj.graph.get("identity_table") or {}
+            ).get(_graph_receiver_formal(graph_obj), ()))) | {int(self_id)}
+            for field_slot in sorted({
+                int(slot) for kind, _value_id, slot in field_ops
+                if kind == "read"
+            }):
+                versions = _field_read_versions(
+                    graph_obj, receiver_ids, str(field_names[field_slot]),
+                    receiver_activity,
+                )
+                if versions is None:
+                    continue
+                receiver_read_order.update(versions.order)
+                receiver_call_order.update(versions.calls)
+                receiver_storing_calls.update({
+                    read_id: frozenset(versions.calls)
+                    for read_id in versions.order
+                })
         module_ir, shortfalls, shell_section_outputs = (
             lower_control_sections_to_ssa(
                 control,
@@ -35978,6 +36338,13 @@ def _class_surface_ssa_program(
                 field_ops=field_ops,
                 field_write_state_cells=tuple(
                     graph_obj.graph.get("field_write_state_cells") or ()
+                ),
+                field_read_order=receiver_read_order,
+                field_call_order=receiver_call_order,
+                field_read_storing_calls=receiver_storing_calls,
+                field_loop_test_reads=(
+                    frozenset() if self_id is None
+                    else while_test_read_ids(graph_obj)
                 ),
                 field_const_sources=const_sources,
                 field_count=field_count,
@@ -37562,8 +37929,23 @@ def _class_surface_ssa_program(
                 or identity.endswith("." + str(candidate))
                 for candidate in candidates
             ):
+                from .identity_concordance import current_identity_book
+
+                numeral_record = any(
+                    row[0] == identity
+                    for row in current_identity_book().page(
+                        "source_numeric_record_abi_concordance"
+                    ).rows()
+                )
                 if (
-                    record.get("constructor_complete") is False
+                    (
+                        record.get("constructor_complete") is False
+                        # A dataclass whose source has its ``__init__`` (see
+                        # ``_normalize_dataclass_constructor``): a literal
+                        # would bind its fields to the caller's own values.
+                        # A composite numeral stays a literal.
+                        or (record.get("source_derived") and not numeral_record)
+                    )
                     and authored_constructor_method(candidates) is not None
                 ):
                     # An ordinary class's projection view (fields its
@@ -37600,6 +37982,28 @@ def _class_surface_ssa_program(
                     )
                 return str(record_name), record
         return None
+
+    def constructed_child(data: Mapping[str, Any], identity: str) -> bool:
+        """Whether ``data`` is the ``__init__`` construction of ``identity``."""
+
+        attributes = dict(data.get("attributes") or {})
+        candidates = tuple(
+            str(candidate) for candidate in (
+                attributes.get("class_ref"),
+                attributes.get("static_python_reference"),
+            ) if candidate
+        )
+        return (
+            str(data.get("type") or data.get("op") or "").casefold() == "call"
+            and any(
+                candidate == identity
+                or candidate.endswith("." + identity)
+                or identity.endswith("." + candidate)
+                for candidate in candidates
+            )
+            and authored_constructor_method(candidates) is not None
+            and abi_record_for_call(data) is None
+        )
 
     # A value retained for a later source-linked call can be produced inside a
     # numerical region even though it is not a public function result.  The
@@ -42291,6 +42695,69 @@ def _class_surface_ssa_program(
             # written by the materialization that needs the receipts this
             # edge produces.
             record_fields = dict(record.get("fields") or {})
+            # Program: ``def deep(box: Box, v): return add(box.acc, v)``.
+            # Wrong record: ``box.acc`` named no declared parameter record, so
+            # ``add``'s use of ``total`` never reached ``deep``'s ``box`` and
+            # the call was refused (the held record "has no such field").
+            # Rule: an object a parameter holds is a member of that
+            # parameter's record, under its field path.
+            held_objects = [(
+                {
+                    value_id: name
+                    for value_id, name in direct_field_by_value.items()
+                }, record_fields, (),
+            )]
+            while held_objects:
+                held_reads, holder_fields, holder_path = held_objects.pop()
+                for held_id, held_name in held_reads.items():
+                    held_field = dict(holder_fields.get(held_name) or {})
+                    held_schema = dict(abi_records.get(
+                        str(held_field.get("record") or "")
+                    ) or {})
+                    if str(held_field.get("storage") or "") != "record" or (
+                        not held_schema or len(holder_path) > 8
+                    ):
+                        continue
+                    held_path = (*holder_path, str(held_name))
+                    held_identity = str(
+                        held_schema.get("identity") or held_field["record"]
+                    )
+                    _frame_post(
+                        RECORD_PARAMETER_ROW_HANDLE,
+                        (access_scope, (str(source_symbol), int(held_id))),
+                        (key, ".".join(held_path), held_identity),
+                        stage=RECORD_FORWARDING,
+                        cells=(
+                            _frame_graph_cell(source_graph, int(held_id)),
+                            access_book.latest_ref(CONTRACT_DEMAND_PAGE, (
+                                DemandKind.PARAMETER_RECORD,
+                                str(record.get("identity") or ""),
+                            )),
+                        ),
+                        reason=GRAPH_ID_WITHOUT_CANONICAL_CELL,
+                    )
+                    deeper = {
+                        int(data.get("value_id", node_id)): str(
+                            (data.get("attributes") or {}).get("attribute")
+                        )
+                        for node_id, data in source_graph.nodes(data=True)
+                        if str(
+                            data.get("type") or data.get("op") or ""
+                        ).casefold() == "getattr"
+                        and any(
+                            parent in source_graph
+                            and int(source_graph.nodes[parent].get(
+                                "value_id", parent
+                            )) == int(held_id)
+                            and str(role) in {"value", "object", "base"}
+                            for parent, role in data.get("parents") or ()
+                        )
+                    }
+                    if deeper:
+                        held_objects.append((
+                            deeper, dict(held_schema.get("fields") or {}),
+                            held_path,
+                        ))
             for node_id, data in source_graph.nodes(data=True):
                 operation = str(
                     data.get("type") or data.get("op") or ""
@@ -43295,6 +43762,110 @@ def _class_surface_ssa_program(
             return current_identity_book().latest_ref(
                 RECEIVER_FIELD_SLOT_READ, (slot_read_scope, int(value_id)),
             ) is not None
+        activity_schedules: list[Any] = []
+
+        def field_activity() -> Any:
+            from .control_activity import ActivitySchedule
+
+            if not activity_schedules:
+                activity_schedules.append(ActivitySchedule(graph))
+            return activity_schedules[0]
+
+        def load_versioned_reads(
+            parameter_name: str, parameter_ids: set[int], field_name: str,
+            field: Mapping[str, Any], path: str | None = None,
+        ) -> int | None:
+            """Give each read of a stored field its Load of the field's
+            incoming slot (program and rule: ``_field_read_versions``), and
+            return that slot.  ``path`` names a field of an object the
+            parameter holds; a method's own fields have a slot arena."""
+
+            if str(field.get("storage") or "") != "scalar" or bool(
+                field.get("optional", False)
+            ) or path is None and (
+                str(parameter_name) == str(_graph_receiver_formal(graph))
+            ):
+                return None
+            slot_name = str(field_name) if path is None else str(path)
+            versions = _field_read_versions(
+                graph, parameter_ids, str(field_name), field_activity,
+            )
+            if versions is None or any(
+                slot_loaded(read_id) for read_id in versions.reads
+            ):
+                return None
+            from .precompile_to_ssa import (
+                _inject_field_slot_access, while_test_read_ids,
+            )
+
+            slot_id = _record_field_incoming_slot(
+                symbol, str(parameter_name), slot_name, tuple(
+                    _frame_graph_cell(graph, read_id)
+                    for read_id in versions.reads
+                ),
+            )
+            if slot_id is None:
+                raise ValueError(
+                    f"{symbol}: field {parameter_name}.{slot_name} is read "
+                    "before a store into it and has no cell to name its "
+                    "incoming slot (field_version_unslotted)"
+                )
+            slot_value = values.get(int(slot_id))
+            if slot_value is None:
+                from .concordance_declarations import (
+                    RECORD_FIELD_INCOMING_SLOT,
+                )
+
+                slot_value = _adopt_graph_formal(
+                    function, graph, int(slot_id),
+                    GLOBAL_MONOTONIC_IDS.declaration,
+                    current_identity_book().latest_ref(
+                        RECORD_FIELD_INCOMING_SLOT,
+                        (str(symbol), str(parameter_name), slot_name),
+                    ),
+                    dtype=str(field["dtype"]), shape=(),
+                    physical={"storage": "scalar", "rank": 0},
+                )
+                values[int(slot_id)] = slot_value
+            schedule = field_activity()
+            rebuilt, _locations = _inject_field_slot_access(
+                function, self_value_id=int(slot_id), non_self_param_ids=(),
+                field_ops=tuple(
+                    ("read", read_id, 0) for read_id in versions.reads
+                ),
+                field_count=1, separate_field_storage=True,
+                field_dtypes={0: str(field["dtype"])},
+                output_value_ids=tuple(
+                    function.metadata.get("source_output_value_ids", ())
+                ),
+                resident_field_locations={
+                    0: (slot_value, 0, str(field["dtype"])),
+                },
+                read_source_order=versions.order,
+                call_source_order=versions.calls,
+                read_storing_calls={
+                    read_id: frozenset(versions.calls)
+                    for read_id in versions.order
+                },
+                write_sites=versions.writes,
+                loop_test_reads=while_test_read_ids(graph),
+                lexical_read_scope=graph.graph.get("lexical_read_scope"),
+            )
+            loaded = set(versions.reads)
+            function.args = [
+                argument for argument in rebuilt.args
+                if int(argument.id) not in loaded
+            ]
+            if not any(
+                int(argument.id) == int(slot_id) for argument in function.args
+            ):
+                function.args.append(slot_value)
+            function.blocks = rebuilt.blocks
+            function.metadata.update(rebuilt.metadata)
+            values.clear()
+            values.update(function_values(function))
+            return int(slot_id)
+
         for parameter_name, record in declared_records.items():
             parameter_ids = set(map(
                 int, identities.get(str(parameter_name), ())
@@ -43302,6 +43873,9 @@ def _class_surface_ssa_program(
             if not parameter_ids:
                 continue
             for field_name, field in dict(record.get("fields") or {}).items():
+                load_versioned_reads(
+                    parameter_name, parameter_ids, field_name, field,
+                )
                 coalesce_record_field_storage(
                     parameter_ids,
                     str(field_name),
@@ -43651,6 +44225,77 @@ def _class_surface_ssa_program(
                     nested_path,
                     nested_storage_identity,
                 )
+                nested_slot = None if row_handle_id is not None else (
+                    load_versioned_reads(
+                        parameter_name, set(map(int, owner_ids)),
+                        str(nested_name), nested_field, nested_path,
+                    )
+                )
+                if nested_slot is None and not candidates and (
+                    row_handle_id is None
+                ):
+                    # Written here and never read: the write's Store made it.
+                    nested_slot = current_identity_book().page(
+                        "record_field_incoming_slot"
+                    ).latest((
+                        str(symbol), str(parameter_name), nested_path,
+                    ))
+                if (
+                    nested_slot is None and not candidates and access_receipts
+                    and row_handle_id is None
+                    and str(nested_field.get("storage") or "") == "scalar"
+                    and not _frame_cells(*_schema_declaration_cells(
+                        schema_identity, schema_name,
+                    ))
+                ):
+                    from .concordance_declarations import (
+                        RECORD_FIELD_INCOMING_SLOT, RECORD_PARAMETER_VALUE,
+                    )
+
+                    # Only a callee uses it (``add(box.acc, v)``), and the
+                    # class is the program's own, with no contract cell: the
+                    # slot derives from the held object's read, and from the
+                    # parameter where this function reads nothing of it
+                    # (``def mid(box, v): return deep(box, v)``).
+                    nested_slot = _record_field_incoming_slot(
+                        symbol, str(parameter_name), nested_path, (
+                            *(
+                                _frame_graph_cell(graph, owner_id)
+                                for owner_id in sorted(map(int, owner_ids))
+                            ),
+                            *(
+                                access_book.latest_ref(
+                                    RECORD_PARAMETER_VALUE,
+                                    (access_scope, value_key),
+                                )
+                                for value_key, parameter_key in sorted(
+                                    record_parameter_by_value.items()
+                                )
+                                if tuple(parameter_key) == (
+                                    str(symbol), str(parameter_name),
+                                )
+                            ),
+                        ),
+                    )
+                    if nested_slot is not None and (
+                        int(nested_slot) not in values
+                    ):
+                        slot_value = _adopt_graph_formal(
+                            function, graph, int(nested_slot),
+                            GLOBAL_MONOTONIC_IDS.declaration,
+                            current_identity_book().latest_ref(
+                                RECORD_FIELD_INCOMING_SLOT, (
+                                    str(symbol), str(parameter_name),
+                                    nested_path,
+                                ),
+                            ),
+                            dtype=str(nested_field["dtype"]), shape=(),
+                            physical={"storage": "scalar", "rank": 0},
+                        )
+                        function.args.append(slot_value)
+                        values[int(nested_slot)] = slot_value
+                if nested_slot is not None:
+                    candidates = (int(nested_slot),)
                 # A keyed row is materialized with EVERY scalar and
                 # fixed-shape span leaf of its declared record: a callee the
                 # row reaches may read or write a leaf this function never
@@ -44998,6 +45643,12 @@ def _class_surface_ssa_program(
                     if field_read is not None
                     and field_read[1] in parameter_ids
                     and field_read[2] == str(field_name)
+                    and not (
+                        # A Load of the incoming slot is no storage.
+                        storage == "scalar" and slot_loaded(field_read[0])
+                        and str(parameter_name)
+                        != str(_graph_receiver_formal(graph))
+                    )
                 )
                 # A scalar field's formal is its INCOMING value.  An authored
                 # read names it, and values written beside a read stay
@@ -46335,9 +46986,15 @@ def _class_surface_ssa_program(
                 if storage == "record":
                     nested_schema = str(field.get("record") or "")
                     nested_record_id = min(candidate_ids)
+                    # Program: ``box.acc.total = box.acc.total + v`` in a
+                    # callee.  Wrong record: the two reads of ``box.acc`` are
+                    # one storage, named by the first; ``total`` is read under
+                    # the second, so the held record had no field, and the
+                    # caller passed private storage for it.  Rule: the held
+                    # object's fields are those read under any of its reads.
                     materialize_nested_record(
                         nested_schema,
-                        set(map(int, candidate_ids)),
+                        {*map(int, candidate_ids), *map(int, field_read_ids)},
                         nested_record_id,
                         str(parameter_name),
                         str(field_name),
@@ -47528,7 +48185,25 @@ def _class_surface_ssa_program(
                     tuple(field.get("columns") or ())
                     if str(field.get("storage") or "") == "table" else ()
                 )
-                for physical_value_id in physical_value_ids:
+                # Program: ``box = Box(Acc(a)); add(box.acc, b); return
+                # box.acc.total``.  Wrong record: the ``Acc`` this frame
+                # builds has its class's own slots; stamping it with the
+                # container's field storage ("record") contradicted the
+                # scalar its one slot is.  Rule: the container names the
+                # object; it does not declare the object's storage.
+                built_member = (
+                    str(field.get("storage") or "") == "record"
+                    and value_id is not None
+                    and constructed_child(
+                        source_nodes_by_value_id.get(int(value_id), {}),
+                        str(dict(abi_records.get(
+                            str(field.get("record") or "")
+                        ) or {}).get("identity") or ""),
+                    )
+                )
+                for physical_value_id in (
+                    () if built_member else physical_value_ids
+                ):
                     value = values[int(physical_value_id)]
                     field_storage = str(field.get("storage") or "")
                     if field_storage == "reference":
@@ -47904,6 +48579,28 @@ def _class_surface_ssa_program(
                             stage=RECORD_LITERAL_MATERIALIZATION,
                             mode=Mode.CONCORD,
                         )
+                        fields.append(SSARecordFieldDescriptor(
+                            str(field_name), storage,
+                            storage_identity=(
+                                f"{record['identity']}.{field_name}"
+                            ),
+                            value_ids=(),
+                            record_id=int(value_id),
+                            dtype=child_identity,
+                            writable=False,
+                        ))
+                    elif value_id is not None and constructed_child(
+                        source_nodes_by_value_id.get(int(value_id), {}),
+                        child_identity,
+                    ):
+                        # Program: ``box = Box(Acc(a)); box.acc.total`` where
+                        # ``Acc`` is constructed by its ``__init__`` (its
+                        # fields are stored into).  Wrong record: the child
+                        # was asked for a row handle's dtype and refused.
+                        # Rule: the child is the object the ``__init__`` call
+                        # builds in this frame; its receiver id is its record
+                        # id ("materialize class constructors and fields"),
+                        # so the field links that record, never a copy.
                         fields.append(SSARecordFieldDescriptor(
                             str(field_name), storage,
                             storage_identity=(
@@ -50474,7 +51171,14 @@ def _class_surface_ssa_program(
                 retained.append(int(loop_id))
         return tuple(retained)
 
+    #: ``(function, read) -> calls``: field reads after a storing call whose
+    #: call has no site in the function, so no Load could be ordered after it.
+    unloaded_field_reads: dict[tuple[str, int], frozenset[int]] = {}
     compile_substage("materialize class constructors and fields")
+    records_before_constructors = {
+        str(symbol): len(table.records)
+        for symbol, table in all_record_tables.items()
+    }
     if class_table is not None:
         class_definitions = {
             str(record.identity): record for record in class_table.classes
@@ -51497,6 +52201,19 @@ def _class_surface_ssa_program(
                     later_values[0] if later_values else None
                 )
 
+    # Program: ``if a > b: acc = Acc(a)`` / ``else: acc = Acc(b * 2)`` then
+    # ``add(acc, 5)``, ``add`` returning the field it stores.  Wrong record:
+    # the merge of the two constructed objects had no record while its first
+    # call was linked, so the call took a temporary slot and its operand then
+    # disagreed with the merged field the call record named.  Rule: as for a
+    # late numeral literal (``complete_linked_literals``), merges built from
+    # new records are materialized now, before any call links.
+    for symbol, table in tuple(all_record_tables.items()):
+        if len(table.records) != records_before_constructors.get(
+            str(symbol), 0,
+        ):
+            materialize_record_phis(str(symbol))
+
     compile_substage("source-call records")
     report("building source-call records")
     # A returned record reaches a caller through its callee's own call
@@ -51678,6 +52395,174 @@ def _class_surface_ssa_program(
     call_anchor_value_ids: dict[tuple[str, int], int | None] = {}
     seen_calls: set[tuple[str, int, int | None]] = set()
 
+    def return_held_objects(symbol: str | None) -> None:
+        """Expand a returned object into the slots of the objects it holds.
+
+        Program: ``def make(v): return Box(Acc(v))``.  Wrong record:
+        ``Box``'s only field is the object this frame built, so its layout was
+        empty and the return named the record id, which is no value (refused,
+        "physical structure lacks SSA identity").  Rule: a returned object
+        crosses as its own fields and the slots of the objects it holds, in
+        declared order.  A composite numeral has its own return
+        (``complete_linked_literals``).
+        """
+
+        from .concordance_declarations import RECORD_RETURN_LAYOUT_STAGE
+        from .ssa_record_return_state import post_record_return_layout
+
+        function = all_functions.get(str(symbol))
+        table = all_record_tables.get(str(symbol))
+        if function is None or table is None:
+            return
+        numerals = {row[0] for row in numeric_record_abi_page.rows()}
+        defined = function_values(function)
+
+        def leaves_of(record_id: int, active: tuple[int, ...] = ()):
+            record = table.records.get(int(record_id))
+            if record is None or int(record_id) in active or (
+                str(record.identity) in numerals
+            ):
+                return None
+            leaves: list[int] = []
+            for field in record.fields:
+                if field.sequence_id is not None:
+                    return None
+                held = (
+                    tuple(map(int, field.value_ids))
+                    if field.record_id is None
+                    else leaves_of(field.record_id, (*active, int(record_id)))
+                )
+                if held is None:
+                    return None
+                leaves.extend(held)
+            return tuple(leaves)
+
+        layouts = _concordant_record_return_layouts(function)
+        expansions: dict[int, tuple[int, ...]] = {}
+        for record_id, record in table.records.items():
+            if any(field.record_id is not None for field in record.fields):
+                leaves = leaves_of(int(record_id))
+                if leaves and all(leaf in defined for leaf in leaves):
+                    expansions[int(record_id)] = leaves
+        output_ids = tuple(map(
+            int, function.metadata.get("source_output_value_ids", ()),
+        ))
+        changed = False
+        for block in function.blocks.values():
+            if not block.instrs or block.instrs[-1].op not in {
+                "Ret", "ret", "Return", "return"
+            }:
+                continue
+            terminator = block.instrs[-1]
+            returned_ids = tuple(int(value.id) for value in terminator.args)
+            # The record literal has already expanded the return by a layout
+            # that leaves the held object out (``Box(Acc(v), k)`` returned
+            # ``k`` alone); the authored outputs name what is returned.
+            incumbent = tuple(
+                leaf for output_id in output_ids
+                for leaf in layouts.get(output_id, (output_id,))
+            )
+            authored = (
+                output_ids if output_ids and incumbent == returned_ids
+                else returned_ids
+            )
+            selected = tuple(expansions.get(
+                value_id,
+                layouts.get(value_id, (value_id,))
+                if authored is output_ids else (value_id,),
+            ) for value_id in authored)
+            flat = tuple(leaf for leaves in selected for leaf in leaves)
+            if flat == returned_ids or not any(
+                value_id in expansions for value_id in authored
+            ) or any(leaf not in defined for leaf in flat):
+                continue
+            for value_id in authored:
+                if value_id in expansions:
+                    post_record_return_layout(
+                        function, table, value_id, expansions[value_id],
+                        stage=RECORD_RETURN_LAYOUT_STAGE,
+                    )
+                    layouts[value_id] = expansions[value_id]
+            terminator.args = [defined[leaf] for leaf in flat]
+            changed = True
+        if changed:
+            function.metadata["record_return_layouts"] = tuple(layouts.items())
+
+    def call_returned_storage(function: Any, value_id: int) -> bool:
+        """Whether a call was given ``value_id`` as storage and returned it:
+        the slot of an object that the returned object holds."""
+
+        return any(
+            instruction.op == "Call" and instruction.res is not None
+            and int(instruction.res.id) == int(value_id)
+            and any(int(argument.id) == int(value_id)
+                    for argument in instruction.args)
+            for block in function.blocks.values()
+            for instruction in block.instrs
+        )
+
+    def project_held_objects(symbol: str | None) -> bool:
+        """Give each read of a held object the record it names.
+
+        Program: ``p = make(a); add(p.acc, b)``, ``make`` returning
+        ``Box(Acc(v))``.  Wrong record: the call's result record names the
+        ``Acc`` it holds, and the read ``p.acc`` was a formal of its own with
+        no fields, so the call got private storage.  Rule: the read names the
+        held record; its fields are that record's own values.
+        """
+
+        graph = source_graphs_by_symbol.get(str(symbol))
+        table = all_record_tables.get(str(symbol))
+        function = all_functions.get(str(symbol))
+        if graph is None or table is None or function is None:
+            return False
+        projected = False
+        repeat = True
+        while repeat:
+            repeat = False
+            for node_id, data in graph.nodes(data=True):
+                if str(
+                    data.get("op") or data.get("type") or ""
+                ).casefold() != "getattr":
+                    continue
+                read_id = int(data.get("value_id", node_id))
+                holder = next((
+                    table.records.get(int(
+                        graph.nodes[parent].get("value_id", parent)
+                    ))
+                    for parent, role in data.get("parents") or ()
+                    if parent in graph
+                    and str(role) in {"value", "object", "base", "operand"}
+                ), None)
+                attribute = str(
+                    (data.get("attributes") or {}).get("attribute") or ""
+                )
+                held = None if holder is None else next((
+                    table.records.get(int(field.record_id))
+                    for field in holder.fields
+                    if str(field.name) == attribute
+                    and field.record_id is not None
+                ), None)
+                if (
+                    held is None or int(held.record_id) == read_id
+                    or read_id in table.records
+                ):
+                    continue
+                table.register(
+                    SSARecordDescriptor(
+                        read_id, str(held.identity), tuple(held.fields),
+                    ),
+                    sources=_frame_cells(
+                        _frame_graph_cell(graph, int(node_id)),
+                        _frame_table_cell(
+                            table, int(held.record_id), RECORD_DESCRIPTOR,
+                        ),
+                    ),
+                    stage=FRAME_BINDING,
+                )
+                repeat = projected = True
+        return projected
+
     def complete_linked_literals(symbol: str | None) -> None:
         """Materialize a finished caller's deferred numeral literals and the
         record merges built from them, before any caller of it links."""
@@ -51710,6 +52595,7 @@ def _class_surface_ssa_program(
                 # The completed literals are new records; merges built from
                 # them are materialized now, before any caller links.
                 materialize_record_phis(str(symbol))
+        return_held_objects(symbol)
         # A returned numeral crosses the return seam as its leaves, in its
         # declared order (the numeric record ABI concordance names the type);
         # its record id is correlation only and is never a returned value.
@@ -51786,6 +52672,8 @@ def _class_surface_ssa_program(
                 layouts.items()
             )
 
+    for symbol in tuple(all_functions):
+        return_held_objects(symbol)
     linked_symbol: str | None = None
     compile_substage("link source call records")
     for caller_symbol, planned_call, caller_graph, caller_module, caller_shell in compile_iter((
@@ -51800,6 +52688,7 @@ def _class_surface_ssa_program(
             linked_symbol = caller_symbol
         if caller_symbol is None:
             break
+        project_held_objects(caller_symbol)
         call_data = caller_graph.nodes.get(int(planned_call.callsite_id), {})
         call_operation = str(
             call_data.get("op") or call_data.get("type") or ""
@@ -53334,8 +54223,42 @@ def _class_surface_ssa_program(
                         all_functions[caller_symbol]
                     )
                     if caller_value_id not in caller_values:
+                        # Program: ``pack = Pack(oil_l=360.); pack.step(dt,
+                        # 2.); return pack.temp_k``, ``step`` storing into
+                        # ``self.temp_k`` only.  Wrong record: the callee's
+                        # receiver formal is ALSO the column of its one used
+                        # field, and cloning it whole marked the caller's
+                        # ``pack`` handle as ``temp_k``'s scalar storage.  The
+                        # caller's record table names another value for that
+                        # field, so the unused handle outlived the call as a
+                        # public float64 formal the book has no such row for.
+                        # Rule: the caller's own descriptor says which value
+                        # a field lives in.  When that is not this value,
+                        # this value is the record handle: it takes the
+                        # receiver role and none of the column's facts.
+                        column_field = (value.accounting or {}).get(
+                            "program_abi_field"
+                        )
+                        caller_descriptor = (
+                            None
+                            if all_record_tables.get(caller_symbol) is None
+                            else all_record_tables[caller_symbol].records.get(
+                                caller_value_id
+                            )
+                        )
+                        field_lives_elsewhere = any(
+                            str(field.name) == str(column_field)
+                            and field.value_ids
+                            and caller_value_id not in field.value_ids
+                            for field in (
+                                () if caller_descriptor is None
+                                or column_field is None
+                                else caller_descriptor.fields
+                            )
+                        )
                         receiver_value = clone_value(
-                            value,
+                            SSAValue(caller_value_id)
+                            if field_lives_elsewhere else value,
                             caller_value_id,
                             accounting={
                                 "linked_method_receiver_storage": str(
@@ -54400,6 +55323,8 @@ def _class_surface_ssa_program(
             record_table = all_record_tables.get(function_name)
             if graph is None or record_table is None:
                 continue
+            if project_held_objects(function_name):
+                changed = True
             resident_values = function_values(function)
             aliases = _concordant_function_aliases(function)
             unresolved_projections = []
@@ -54422,6 +55347,21 @@ def _class_surface_ssa_program(
                     for parent, role in node.get("parents") or ()
                 )
 
+            def merges_another_object(value_id: int, segment: list[int]) -> bool:
+                """Whether a name version merges a value outside ``segment``."""
+
+                node = graph.nodes.get(int(value_id), {})
+                if str(
+                    node.get("op") or node.get("type") or ""
+                ).casefold() != "phi":
+                    return False
+                return any(
+                    int(graph.nodes[parent].get("value_id", parent))
+                    not in segment
+                    for parent, role in node.get("parents") or ()
+                    if str(role) != "test" and parent in graph
+                )
+
             def object_segments(history_ids: tuple[int, ...]):
                 # Program: ``q = vec2(0.0, 0.0)`` then ``q, n = ident(v,
                 # n)`` and ``q.y``.  Wrong record: ``q``'s history (the
@@ -54432,9 +55372,20 @@ def _class_surface_ssa_program(
                 # names the object the call returned, not the one before;
                 # the history splits there and a descriptor extends only
                 # through the versions of its own object.
+                # Program: ``if a > b: acc = Acc(a)`` / ``else: acc =
+                # Acc(b * 2)`` then ``acc.total``.  Wrong record: the merge
+                # (12) of the two objects (6, 9) joined the last one's
+                # segment, so the read took object 9's storage in both arms
+                # (a=4, b=-3 gave 4, Python 404).  Rule: a merge is a version
+                # of an object only when every value it merges is; otherwise
+                # it names the merged record ``materialize_record_phis``
+                # publishes for it.
                 segment: list[int] = []
                 for value_id in history_ids:
-                    if segment and call_result_object(value_id):
+                    if segment and (
+                        call_result_object(value_id)
+                        or merges_another_object(value_id, segment)
+                    ):
                         yield tuple(segment)
                         segment = []
                     segment.append(int(value_id))
@@ -54462,6 +55413,72 @@ def _class_surface_ssa_program(
                 descriptors_by_owner.update(
                     (value_id, descriptor) for value_id in history_ids
                 )
+            read_activity = None
+            for node_id, data in graph.nodes(data=True):
+                if str(
+                    data.get("op") or data.get("type") or ""
+                ).casefold() != "setattr":
+                    continue
+                write_attributes = data.get("attributes") or {}
+                if not any(
+                    (instruction.attributes or {}).get("local_object_write")
+                    == int(node_id)
+                    for block in function.blocks.values()
+                    for instruction in block.instrs
+                ):
+                    continue
+                written_object = next((
+                    _exact_structural_value_origin(
+                        graph, int(graph.nodes[parent].get("value_id", parent)),
+                    )
+                    for parent, role in data.get("parents") or ()
+                    if str(role) == "object" and parent in graph
+                ), None)
+                descriptor = (
+                    None if written_object is None
+                    else descriptors_by_owner.get(int(written_object))
+                )
+                field = None if descriptor is None else next((
+                    item for item in descriptor.fields
+                    if str(item.name) == str(write_attributes.get("attribute"))
+                    and len(item.value_ids) == 1
+                    and item.storage is SSARecordFieldStorage.SCALAR
+                ), None)
+                if field is None or not (
+                    any(
+                        int(argument.id) == int(field.value_ids[0])
+                        for argument in function.args
+                    )
+                    or call_returned_storage(
+                        function, int(field.value_ids[0]),
+                    )
+                ):
+                    continue
+                from .precompile_to_ssa import _inject_field_slot_access
+                slot = int(write_attributes["attribute_slot"][1])
+                rebuilt, _locations = _inject_field_slot_access(
+                    function, self_value_id=int(field.value_ids[0]),
+                    non_self_param_ids=(),
+                    field_ops=(("write", int(node_id), slot),),
+                    field_count=slot + 1, separate_field_storage=True,
+                    field_dtypes={slot: str(field.dtype)},
+                    output_value_ids=tuple(
+                        function.metadata.get("source_output_value_ids", ())
+                    ),
+                    resident_field_locations={slot: (
+                        resident_values[int(field.value_ids[0])],
+                        int(field.offset or 0), str(field.dtype),
+                    )},
+                    field_write_state_cells=(
+                        write_attributes["field_state_cell"],
+                    ),
+                    lexical_read_scope=graph.graph.get("lexical_read_scope"),
+                )
+                function.args = rebuilt.args
+                function.blocks = rebuilt.blocks
+                function.metadata = rebuilt.metadata
+                resident_values = function_values(function)
+                changed = True
             for node_id, data in graph.nodes(data=True):
                 if str(
                     data.get("op") or data.get("type") or ""
@@ -54564,10 +55581,32 @@ def _class_surface_ssa_program(
                 receiver_data = graph.nodes.get(receiver_origin_id, {})
                 projection_attributes = data.get("attributes") or {}
                 declared_slot = projection_attributes.get("attribute_slot")
+                # Program: ``acc = Acc(a); box = Box(acc)``, then a loop that
+                # reads ``box.acc.total`` and calls ``add(box.acc, b)``.
+                # Wrong record: ``Box(acc)`` was a call the read waits for; it
+                # is a record literal with no code, so no Load was made and
+                # every read was the live slot (a=-3, b=-3 gave -133212,
+                # Python -36912).  Rule: building a record literal stores
+                # into none of its arguments.
                 causal_calls = {
                     int(parent) for parent, role in data.get("parents") or ()
                     if role == "after_write" and parent in graph
                     and isinstance(graph.nodes[parent].get("expr_obj"), ast.Call)
+                    and not (
+                        (graph.nodes[parent].get("attributes") or {}).get(
+                            "class_ref"
+                        ) is not None
+                        and int(graph.nodes[parent].get("value_id", parent))
+                        in record_table.records
+                        and int(parent) not in {
+                            int(instruction.attributes["plan_callsite_id"])
+                            for block in function.blocks.values()
+                            for instruction in block.instrs
+                            if instruction.op == "Call"
+                            and instruction.attributes.get("plan_callsite_id")
+                            is not None
+                        }
+                    )
                 }
                 live_call_sites = {
                     int(instruction.attributes["plan_callsite_id"])
@@ -54575,9 +55614,64 @@ def _class_surface_ssa_program(
                     if instruction.op == "Call"
                     and instruction.attributes.get("plan_callsite_id") is not None
                 }
+                # Program: ``p = make(a); n = p.total; add(p, b); return
+                # p.total * 100 + n``, ``make`` returning ``Acc(v)``.  Wrong
+                # record: only a direct construction (``class_ref``) had its
+                # reads loaded, so both reads WERE the live slot and ``n``
+                # took the later value (a=-3, b=-3 gave -606, Python -603).
+                # Rule: an object a called function builds and returns lives
+                # in the storage this frame gave that call, and a read of it
+                # is a Load in source order like any constructed object's.
+                # The reducer declares the slot (``attribute_slot``).
+                resident_value = resident_values.get(resident_id)
+                read_key = (str(function.name), int(projection_id))
+                unloaded_field_reads.pop(read_key, None)
                 if (
-                    (receiver_data.get("attributes") or {}).get("class_ref") is not None
+                    declared_slot is not None
+                    and (receiver_data.get("attributes") or {}).get("class_ref")
+                    is not None
                     and isinstance(receiver_data.get("expr_obj"), ast.Call)
+                    and field.storage is SSARecordFieldStorage.SCALAR
+                    and not causal_calls <= live_call_sites
+                ):
+                    unloaded_field_reads[read_key] = frozenset(
+                        causal_calls - live_call_sites
+                    )
+                # An object a returned object holds is a field read, not a
+                # call; the reducer named its class (``held_object_nodes``).
+                held_object_read = (
+                    receiver_data.get("attributes") or {}
+                ).get("held_object_class") is not None
+                returned_object_slot = (
+                    resident_value is not None
+                    and (
+                        (receiver_data.get("attributes") or {}).get(
+                            "result_class_ref"
+                        ) is not None
+                        or held_object_read
+                    )
+                    and (resident_value.accounting or {}).get(
+                        "linked_call_frame_storage"
+                    ) is not None
+                    and (
+                        any(
+                            int(argument.id) == resident_id
+                            for argument in function.args
+                        )
+                        or held_object_read
+                        and call_returned_storage(function, resident_id)
+                    )
+                )
+                if (
+                    (
+                        (receiver_data.get("attributes") or {}).get("class_ref")
+                        is not None
+                        or returned_object_slot
+                    )
+                    and (
+                        isinstance(receiver_data.get("expr_obj"), ast.Call)
+                        or held_object_read
+                    )
                     and field.storage is SSARecordFieldStorage.SCALAR
                     and declared_slot is not None
                     and projection_attributes.get("field_declaration_cell") is not None
@@ -54592,7 +55686,12 @@ def _class_surface_ssa_program(
                     # descriptor slot, not the constructor's historical value.
                     # Reuse method slot injection, retaining the resident arena
                     # identity/type and its already-linked call ordering.
-                    from .precompile_to_ssa import _inject_field_slot_access
+                    from .control_activity import ActivitySchedule
+                    from .precompile_to_ssa import (
+                        _inject_field_slot_access, while_test_read_ids,
+                    )
+                    if read_activity is None:
+                        read_activity = ActivitySchedule(graph)
                     slot = int(declared_slot[1])
                     rebuilt, _locations = _inject_field_slot_access(
                         function, self_value_id=resident_id,
@@ -54604,6 +55703,32 @@ def _class_surface_ssa_program(
                         resident_field_locations={slot: (
                             resident_values[resident_id], int(field.offset or 0), str(field.dtype),
                         )},
+                        # The read's place in the ingested activity graph
+                        # among the linked calls, so its Load stays ahead of
+                        # a later call that stores into this same arena.  A
+                        # call whose frame is not linked yet still names the
+                        # record value this arena is a field of.
+                        read_source_order={
+                            projection_id: read_activity.position(int(node_id)),
+                        },
+                        call_source_order={
+                            int(site): read_activity.position(int(site))
+                            for site in (
+                                *live_call_sites,
+                                *(
+                                    instruction.attributes["local_object_store"]
+                                    for block in function.blocks.values()
+                                    for instruction in block.instrs
+                                    if (instruction.attributes or {}).get(
+                                        "local_object_store"
+                                    ) is not None
+                                ),
+                            ) if site in graph
+                        },
+                        read_record_values={projection_id: frozenset((
+                            int(receiver_id), int(receiver_origin_id),
+                        ))},
+                        loop_test_reads=while_test_read_ids(graph),
                     )
                     function.args = rebuilt.args
                     function.blocks = rebuilt.blocks
@@ -57316,6 +58441,13 @@ def _class_surface_ssa_program(
                         # member the callee formal is (shared by every
                         # formal linked to it), else the lease minted for
                         # exactly this callee formal at this call.
+                        # Program: ``acc = make(a); add(acc, b)``, ``make``
+                        # returning ``Acc(v)``.  Wrong record: the slot of the
+                        # returned object's ``total`` was owned by a private
+                        # lease of ``make``, so ``add``'s linked claim to the
+                        # same slot was split to a fresh one and its store was
+                        # lost (a=-3, b=4 gave -303, Python 97).  Rule: result
+                        # edges prove record membership as argument edges do.
                         linked_owner = _linked_caller_member(
                             str(caller_symbol), record, int(callee_id),
                             callee_record_table,
@@ -57327,6 +58459,7 @@ def _class_surface_ssa_program(
                                 all_functions.get(str(record.callee_symbol)),
                                 int(callee_id),
                             ),
+                            follow_results=True,
                         )
                         owner = (
                             ("linked_member", int(linked_owner))
@@ -57337,7 +58470,22 @@ def _class_surface_ssa_program(
                             )
                         )
                         first_owner = owner_by_slot.setdefault(source_id, owner)
-                        if first_owner == owner:
+                        # Program: ``acc = Acc(a); add(acc, 5); acc.total``.
+                        # Wrong record: ``__init__`` received the object (3)
+                        # as its authored argument, ``add``'s one formal is
+                        # the field column proven to be that same caller
+                        # value (linked member 3), and the two spellings of
+                        # one owner split the slot: ``add`` stored into a
+                        # fresh lease nobody reads (a=-3, b=4 gave -296,
+                        # Python 204).  Rule: the owner is the caller value;
+                        # an authored argument and a linked member naming the
+                        # same value are one owner.
+                        if first_owner == owner or (
+                            linked_owner is not None
+                            and first_owner == (
+                                "authored_argument", int(linked_owner),
+                            )
+                        ):
                             distinct_bindings.append((callee_id, kind, source))
                             continue
                         replacement_id = slot_by_owner.get((source_id, owner))
@@ -59071,7 +60219,37 @@ def _class_surface_ssa_program(
                         # caller result id for scheduling, but make the Call
                         # result alias the exact frame argument that owns the
                         # returned storage.
-                        aliased_return_argument_index = next((
+                        #
+                        # Program: ``n = add(p, b); add(p, 5); return n``
+                        # with ``add`` ending ``return acc.total``.  Wrong
+                        # record: ``n`` was the storage of ``p.total`` and
+                        # read what the later call stored (a=b=-3 gave 5 for
+                        # n, Python -6).  Rule: a scalar field a callee
+                        # returns is its value at the return, a direct scalar
+                        # return; a handle, an arena or the object itself
+                        # (``return acc``, flattened to its one field) is
+                        # returned as the storage.
+                        callee_record_view = all_record_tables.get(
+                            str(record.callee_symbol)
+                        )
+                        returns_scalar_field = (
+                            callee_record_view is not None
+                            and not returns_structural_record
+                            and str(callee_output.dtype or "")
+                            not in {"", "unknown", "opaque_ref", "ptr"}
+                            and any(
+                                item.storage is SSARecordFieldStorage.SCALAR
+                                # A stored field lists its cell and its
+                                # current version.
+                                and int(callee_output.id)
+                                in tuple(map(int, item.value_ids))
+                                for view in callee_record_view.records.values()
+                                for item in view.fields
+                            )
+                        )
+                        aliased_return_argument_index = None if (
+                            returns_scalar_field
+                        ) else next((
                             index
                             for index, argument in enumerate(callee.args)
                             # The live Ret value is the storage authority.
@@ -59702,6 +60880,24 @@ def _class_surface_ssa_program(
                                     argument for argument in native_call.args
                                     if int(argument.id) == caller_id
                                 )
+                                continue
+                            # Program: ``def make(v): return Box(Acc(v), v +
+                            # 1)`` then ``add(make(a).acc, b)``.  Wrong
+                            # record: the ``Acc``'s slot was passed as the
+                            # caller's storage AND loaded back out of the
+                            # aggregate into the same id (refused: "Call reads
+                            # a value defined at").  Rule: as for a returned
+                            # list, a member that is the parameter this value
+                            # was passed as is that argument.
+                            passed_slot = next((
+                                actual for formal, actual in zip(
+                                    callee.args, native_call.args,
+                                )
+                                if int(formal.id) == int(callee_output.id)
+                                and int(actual.id) == caller_id
+                            ), None)
+                            if passed_slot is not None:
+                                values[caller_id] = passed_slot
                                 continue
                             output = values.get(caller_id)
                             if output is None or int(output.id) != caller_id:
@@ -60798,6 +61994,10 @@ def _class_surface_ssa_program(
                         if len(semantic_outputs) == len(original_arguments)
                         else ()
                     )
+                    if _return_is_expanded(
+                        function, original_arguments, layouts,
+                    ):
+                        continue
                     expanded = []
                     changed_return = False
                     for argument_index, argument in enumerate(
@@ -60981,6 +62181,27 @@ def _class_surface_ssa_program(
     module_metadata["frame_link_rounds"] = frame_round
     report(f"ssa-frame converged after {frame_round} rounds")
     compile_substage("post-frame cleanup")
+    if unloaded_field_reads:
+        (function_name, read_id), calls = next(iter(
+            sorted(unloaded_field_reads.items(), key=lambda item: item[0])
+        ))
+        raise ValueError(
+            "field read after a call that may store into the object, and that "
+            f"call has no site in {function_name}: read {read_id}, calls "
+            f"{tuple(sorted(calls))} (field_reload_without_call_site)"
+        )
+    for function_name, function in all_functions.items():
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                if (instruction.attributes or {}).get(
+                    "local_object_write"
+                ) is not None:
+                    raise ValueError(
+                        "field write on a local object that a call receives "
+                        "has no linked storage: write "
+                        f"{int(instruction.attributes['local_object_write'])} "
+                        f"in {function_name} (local_object_write_unstored)"
+                    )
     report("post-frame call and record cleanup start")
     # A resolved source call and its planning marker are mutually exclusive:
     # the former is the executable occurrence, while the latter was only its
@@ -63133,7 +64354,8 @@ def _class_surface_ssa_program(
     # with the cycling values named instead of spinning (the managed tire's
     # lowering sat 3.5 h in this loop on 2026-09-03).
     from .ssa_call_input_adapters import (
-        adapt_physical_call_inputs, physical_call_input_conflicts,
+        adapt_physical_call_inputs, contracted_formals_disagree,
+        physical_call_input_conflicts,
         scalar_region_formal,
         call_input_rank_updates,
     )
@@ -63147,7 +64369,7 @@ def _class_surface_ssa_program(
         )
     )
     physical_conflicts = physical_call_input_conflicts(all_functions)
-    if physical_conflicts:
+    if physical_conflicts or contracted_formals_disagree(all_functions):
         # Program: free ``use(s: S, hi)`` writes ``s.check``. Its specialized
         # frame carries ``s.check`` as a field formal and also the unused
         # opaque ``reference`` view of ``s`` itself, which the caller binds
@@ -63156,6 +64378,10 @@ def _class_surface_ssa_program(
         # formal is not a physical input; retire it (formal and actual as
         # one transaction) with the same pruning pass the module runs later,
         # then refuse only what remains in conflict.
+        # Program: ``acc = make(a); add(acc, b)``: the object ``make``
+        # returns is linked storage with no settled type, so no conflict was
+        # reported, and ``add``'s dead handle then gave it ``opaque_ref``
+        # against ``make``'s int64.  Same rule, same retirement.
         _prune_unused_callee_formals(
             all_functions, call_records, all_sequence_tables,
         )
@@ -64096,6 +65322,8 @@ def _class_surface_ssa_program(
         for block in function.blocks.values():
             for instruction in block.instrs:
                 if instruction.op not in {"Ret", "ret", "Return", "return"}:
+                    continue
+                if _return_is_expanded(function, instruction.args, layouts):
                     continue
                 expanded = []
                 changed_return = False
@@ -70112,6 +71340,7 @@ def _lower_ast_source_to_ssa_impl(
     chained_comparison_receipts.extend(_normalize_builtin_divmod(tree))
     chained_comparison_receipts.extend(_normalize_field_mapping_setdefault(tree))
     chained_comparison_receipts.extend(_normalize_stored_callable_defaults(tree))
+    chained_comparison_receipts.extend(_normalize_dataclass_constructor(tree))
     chained_comparison_receipts.extend(_normalize_mapping_get(tree))
     chained_comparison_receipts.extend(_normalize_set_constructor(tree))
     # Exception conversion runs after source pursuit has resolved native call
@@ -70591,6 +71820,9 @@ def _lower_ast_source_to_ssa_impl(
         )
         chained_comparison_receipts.extend(
             _normalize_stored_callable_defaults(discovered_tree)
+        )
+        chained_comparison_receipts.extend(
+            _normalize_dataclass_constructor(discovered_tree)
         )
         chained_comparison_receipts.extend(
             _normalize_mapping_get(discovered_tree)

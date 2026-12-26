@@ -8738,6 +8738,42 @@ def _normalize_lexical_values(
         if isinstance(node, ast.Call)
     }
     parameter_store_cache: dict[tuple[int, str], bool] = {}
+    rebound_field_names: set[str] = set()
+    for authored in storing_definitions.values():
+        for definition in authored:
+            for member in ast.walk(definition):
+                if isinstance(member, ast.Attribute) and not isinstance(
+                    member.ctx, ast.Load,
+                ) and getattr(definition, "name", None) != "__init__":
+                    rebound_field_names.add(str(member.attr))
+
+    def object_never_rebound(
+        class_identity: str, attr: str, holders: tuple[Any, ...],
+    ) -> bool:
+        """Whether no storing call can make ``attr`` hold another object.
+
+        Program: ``touch(box, b); return box.acc.total``, ``touch`` writing
+        ``box.acc.total``.  Wrong record: ``box.acc`` was refused as a field
+        the call may have stored into (record_stored_by_call), though the
+        store is into the object it holds.  Rule: a field holding an object
+        changes only where a function assigns that field; when every storing
+        call is of an authored function and none assigns a field of this
+        name, it still holds the same object.
+        """
+
+        if attr in rebound_field_names:
+            return False
+        declared = (class_field_classes or {}).get((class_identity, attr))
+        if declared is None or not class_has_instance_slots(str(declared)):
+            return False
+        for holder in holders:
+            for effect in storing_call_effects.get(holder, ()):
+                call = (graph.G.nodes.get(effect) or {}).get("expr_obj")
+                callee = getattr(call, "func", None)
+                name = getattr(callee, "id", getattr(callee, "attr", None))
+                if not storing_definitions.get(str(name)):
+                    return False
+        return not loop_body_storing_receivers
 
     def record_class_is_frozen(class_identity: str) -> bool:
         """Whether the record class declares frozen fields.
@@ -8765,6 +8801,54 @@ def _normalize_lexical_values(
                 is_dataclass(value) and value.__dataclass_params__.frozen
             )
         return False
+
+    #: Field names some class of this source declares to hold an object.
+    object_field_names = frozenset(
+        str(field) for _owner, field in (class_field_classes or {})
+    )
+
+    def held_object_may_store(
+        definition: Any, read: ast.Attribute, parents: Mapping[int, ast.AST],
+    ) -> bool:
+        """Whether ``definition`` may store into the object ``read`` names.
+
+        Program: ``def wr(box: Box, v): add(box.acc, v)``, called ``box =
+        Box(Acc(a)); wr(box, b); return box.acc.total``.  Wrong record:
+        ``box.acc`` in a call, or named (``q = box.acc; q.total = v``), was a
+        plain field read, so ``wr`` was read-only and the later read answered
+        the construction's ``a`` (12 of 16 wrong).  Rule: the object a field
+        holds escapes as a bare name does; a name given to it is that
+        object, and a call stores into it when its own parameter may be.
+        """
+
+        use = parents.get(id(read))
+        call = parents.get(id(use)) if isinstance(use, ast.keyword) else use
+        if isinstance(call, ast.Call) and call.func is not read:
+            callee = getattr(call.func, "id", getattr(call.func, "attr", None))
+            if callee is None:
+                return True
+            if isinstance(use, ast.keyword):
+                return use.arg is None or callee_may_store(
+                    str(callee), keyword=str(use.arg),
+                )
+            return callee_may_store(str(callee), position=next(
+                index for index, argument in enumerate(call.args)
+                if argument is read
+            ))
+        if isinstance(use, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = (
+                use.targets if isinstance(use, ast.Assign) else [use.target]
+            )
+            return any(
+                not isinstance(target, ast.Name)
+                or parameter_may_store(definition, target.id)
+                for target in targets
+            )
+        # A test of the object is no use of it as one.
+        return not isinstance(use, (
+            ast.Attribute, ast.Subscript, ast.Compare, ast.UnaryOp, ast.If,
+            ast.While, ast.Assert, ast.Expr, ast.FormattedValue,
+        ))
 
     def parameter_may_store(definition: Any, name: str) -> bool:
         """Whether ``definition`` may store into its parameter ``name``.
@@ -8851,6 +8935,11 @@ def _normalize_lexical_values(
                     stores = True
                     break
                 continue
+            if str(attribute.attr) in object_field_names and (
+                held_object_may_store(definition, attribute, parents)
+            ):
+                stores = True
+                break
             if isinstance(outer, ast.Attribute) or (
                 isinstance(outer, ast.Subscript)
                 and not isinstance(outer.ctx, ast.Load)
@@ -8902,37 +8991,556 @@ def _normalize_lexical_values(
                 return True
         return False
 
-    def storing_call_names(node: ast.AST) -> set[str]:
-        """Names in ``node`` that a call may store into."""
+    stored_field_cache: dict[str, frozenset[str]] = {}
 
-        names: set[str] = set()
+    def stored_field_names(callee: str) -> frozenset[str]:
+        """The field names ``callee`` assigns, itself or through its calls,
+        over every authored definition of that name."""
+
+        if callee in stored_field_cache:
+            return stored_field_cache[callee]
+        found: set[str] = set()
+        pending, seen = [str(callee)], set()
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            for definition in storing_definitions.get(name, ()):
+                for member in ast.walk(definition):
+                    if isinstance(member, ast.Attribute) and not isinstance(
+                        member.ctx, ast.Load,
+                    ):
+                        found.add(str(member.attr))
+                    elif isinstance(member, ast.Call):
+                        called = getattr(
+                            member.func, "id",
+                            getattr(member.func, "attr", None),
+                        )
+                        if called is not None:
+                            pending.append(str(called))
+        stored_field_cache[str(callee)] = frozenset(found)
+        return stored_field_cache[str(callee)]
+
+    def storing_call_operands(node: ast.AST) -> tuple[ast.AST, ...]:
+        """The Name and field operands in ``node`` a call may store into."""
+
+        operands: list[ast.AST] = []
         for call in source_walk(node):
             if not isinstance(call, ast.Call):
                 continue
             if (
                 isinstance(call.func, ast.Attribute)
-                and isinstance(call.func.value, ast.Name)
+                and isinstance(call.func.value, (ast.Name, ast.Attribute))
                 and callee_may_store(call.func.attr, receiver=True)
             ):
-                names.add(str(call.func.value.id))
+                operands.append(call.func.value)
             callee = (
                 call.func.id if isinstance(call.func, ast.Name)
                 else call.func.attr if isinstance(call.func, ast.Attribute)
                 else None
             )
             for index, argument in enumerate(call.args):
-                if isinstance(argument, ast.Name) and (
+                if isinstance(argument, (ast.Name, ast.Attribute)) and (
                     callee is None
                     or callee_may_store(callee, position=index)
                 ):
-                    names.add(str(argument.id))
+                    operands.append(argument)
             for keyword in call.keywords:
-                if isinstance(keyword.value, ast.Name) and (
+                if isinstance(keyword.value, (ast.Name, ast.Attribute)) and (
                     callee is None or keyword.arg is None
                     or callee_may_store(callee, keyword=keyword.arg)
                 ):
-                    names.add(str(keyword.value.id))
-        return names
+                    operands.append(keyword.value)
+        return tuple(operands)
+
+    def storing_call_names(node: ast.AST) -> set[str]:
+        """Names in ``node`` that a call may store into."""
+
+        return {
+            str(operand.id) for operand in storing_call_operands(node)
+            if isinstance(operand, ast.Name)
+        }
+
+    def refuse_shared_object_parameters(
+        call: ast.Call, stored_values: set[Any],
+    ) -> None:
+        """Refuse a call that gives one object to two parameters and may
+        store into it.
+
+        Program: ``def two(q: Acc, r: Acc, v): n = q.total; add(r, v); return
+        q.total * 10 + n`` called ``two(q, q, b)``.  Wrong record: ``q`` and
+        ``r`` are two parameters with a storage order each, so the store
+        through ``r`` did not order the reads through ``q`` (a=-3, b=-3 gave
+        -66, Python -63).  Rule: nothing records that two parameters are one
+        object, so it is refused by name.
+        """
+
+        if not stored_values:
+            return
+        passed: dict[int, str] = {}
+        for operand in (
+            *((call.func.value,) if isinstance(call.func, ast.Attribute)
+              else ()),
+            *call.args, *(keyword.value for keyword in call.keywords),
+        ):
+            if not isinstance(operand, (ast.Name, ast.Attribute)):
+                continue
+            for value in stored_object_values(ast.Call(
+                func=ast.Name(id="", ctx=ast.Load()), args=[operand],
+                keywords=[],
+            )):
+                if not isinstance(value, int) or value not in stored_values:
+                    continue
+                held_class = receiver_class_identity(value)
+                if held_class is None or not class_has_instance_slots(
+                    held_class
+                ):
+                    continue
+                if value in passed:
+                    raise ValueError(
+                        "one object is given to two parameters of a call that "
+                        f"may store into it: {passed[value]} and "
+                        f"{ast.unparse(operand)} in {ast.unparse(call)} at "
+                        f"line {getattr(call, 'lineno', '?')} "
+                        "(object_given_twice)"
+                    )
+                passed[value] = ast.unparse(operand)
+
+    def stored_object_values(node: ast.AST) -> set[int]:
+        """The values the calls in ``node`` may store into, as bound now.
+
+        Program: ``acc = Acc(a); box = Box(acc); add(box.acc, b); return
+        box.acc.total``.  Wrong record: only a Name argument was marked, so
+        the read answered the construction's ``a``.  Rule: ``box.acc`` names
+        the object ``box`` was built from (or the last one written there),
+        and a call that may store into ``box`` may store into every object
+        ``box`` was built from.
+        """
+
+        found: set[Any] = set()
+
+        def named(expression: ast.AST) -> int | None:
+            if isinstance(expression, ast.Name):
+                value = environment.get(expression.id)
+                return int(value) if isinstance(value, int) else None
+            if not isinstance(expression, ast.Attribute):
+                return None
+            holder = named(expression.value)
+            if holder is None:
+                return None
+            held = constructed_field_value(
+                None, expression.attr, receiver=holder, exact_operand=True,
+            )
+            if isinstance(held, tuple):
+                return held[0]
+            if held is None and is_local_object(holder):
+                # Held by an object a call returned; it may have no read yet.
+                found.add((holder, str(expression.attr)))
+                return held_object_nodes.get((holder, str(expression.attr)))
+            if held is None:
+                return parameter_held_nodes.get((holder, str(expression.attr)))
+            return held
+
+        frontier = [
+            value for operand in storing_call_operands(node)
+            if (value := named(operand)) is not None
+        ]
+        while frontier:
+            value = int(frontier.pop())
+            if value in found:
+                continue
+            found.add(value)
+            if value in graph.G and is_local_object(value):
+                frontier.extend(
+                    int(parent) for parent, _role in
+                    graph.G.nodes[value].get("parents") or ()
+                    if is_local_object(int(parent))
+                )
+        return found
+
+    #: ``(holder, field) -> read`` for an object held by one a call returned.
+    #:
+    #: Program: ``q = make(a).acc; n = q.total; add(q, b); return q.total *
+    #: 100 + n``, ``make`` returning ``Box(Acc(v))``.  Wrong record: ``q`` was
+    #: a field read, not an object, so its reads were not ordered around the
+    #: call (a=-3, b=-3 gave -606, Python -603) and ``p.acc.total = v`` was
+    #: dropped.  Rule: every read of ``p.acc`` is the one object ``p`` holds,
+    #: with its class's slots, as an object this function built is.
+    held_object_nodes: dict[tuple[int, str], int] = {}
+
+    #: The same for an object a parameter holds.
+    #:
+    #: Program: ``def wr(box: Box, v): box.acc.total = box.acc.total + v;
+    #: return box.acc.total * 2``.  Wrong record: the two ``box.acc`` were two
+    #: objects, so the last read was not ordered after the write (a=-3, b=-3
+    #: gave -6, Python -12).  Its storage is the caller's, so it is not an
+    #: object of this frame (``is_local_object``).
+    parameter_held_nodes: dict[tuple[int, str], int] = {}
+
+    def is_parameter_object(value: int) -> bool:
+        if int(value) in parameter_held_nodes.values():
+            return True
+        data = graph.G.nodes.get(int(value)) or {}
+        return str(data.get("type")) == "Input" and (
+            data.get("attributes") or {}
+        ).get("binding_kind") == "parameter"
+
+    def object_holders(value: int) -> tuple[Any, ...]:
+        """``value``, and what a store into would also be one into it."""
+
+        found: list[Any] = [int(value)]
+        while True:
+            key = next((
+                key for key, held in held_object_nodes.items()
+                if held == found[-1]
+            ), None)
+            if key is None:
+                return tuple(found)
+            found.extend((key, key[0]))
+
+    def held_object(expression: ast.AST, result: int) -> int:
+        """The one node of the object a returned object holds."""
+
+        data = graph.G.nodes.get(int(result)) or {}
+        if data.get("type") != "GetAttr" or not isinstance(
+            expression, ast.Attribute,
+        ) or id(expression) in method_lookup_ids:
+            return result
+        holder = next((
+            int(parent) for parent, role in data.get("parents") or ()
+            if str(role) == "value"
+        ), None)
+        parameter_holder = holder is not None and is_parameter_object(holder)
+        if holder is None or not (
+            parameter_holder or is_local_object(holder)
+        ):
+            return result
+        held_nodes = (
+            parameter_held_nodes if parameter_holder else held_object_nodes
+        )
+        if constructed_field_value(
+            None, expression.attr, receiver=holder, exact_operand=True,
+        ) is not None:
+            # Built in this frame: the constructor's operand is the object.
+            return result
+        held_class = receiver_class_identity(int(result))
+        if held_class is None or not class_has_instance_slots(held_class):
+            return result
+        reordered = tuple(
+            int(parent) for parent, role in data.get("parents") or ()
+            if str(role) == "after_write"
+        )
+        if parameter_holder and reordered:
+            holder_class = receiver_class_identity(holder)
+            if (
+                not set(reordered) <= {
+                    effect for effects in storing_call_effects.values()
+                    for effect in effects
+                }
+                or holder_class is None
+                or not object_never_rebound(
+                    holder_class, str(expression.attr), (holder,),
+                )
+            ):
+                # Written, or possibly rebound by a call: another object.
+                return result
+        elif reordered:
+            # A call may have made the field hold another object; no value
+            # names which.
+            raise ValueError(
+                "local record field read after a call that may store into it "
+                f"has no reloaded value: {ast.unparse(expression)} at line "
+                f"{getattr(expression, 'lineno', '?')} (record_stored_by_call)"
+            )
+        key = (holder, str(expression.attr))
+        first = held_nodes.setdefault(key, int(result))
+        if first == int(result) or first not in graph.G:
+            held_nodes[key] = int(result)
+            if not parameter_holder:
+                # The linker loads its fields as those of a returned object.
+                graph.G.nodes[int(result)].setdefault("attributes", {})[
+                    "held_object_class"
+                ] = str(held_class)
+            return result
+        _redirect_value(graph, int(result), first)
+        return first
+
+    def is_local_object(value: int) -> bool:
+        """Whether ``value`` is an object this function built or was
+        returned: a Call the ingestion gave a class, or an object one holds."""
+
+        if int(value) in held_object_nodes.values():
+            return True
+        data = graph.G.nodes.get(int(value)) or {}
+        if not isinstance(data.get("expr_obj"), ast.Call):
+            return False
+        attributes = data.get("attributes") or {}
+        class_name = attributes.get("class_ref") or attributes.get(
+            "result_class_ref"
+        )
+        return class_name is not None and not record_class_is_frozen(
+            str(class_name)
+        )
+
+    #: Objects whose one storage has two names after a merge, once one name
+    #: was stored through: value -> the values the stores went through.
+    #:
+    #: Program: ``p = Acc(a); q = Acc(b); if a > b: acc = p; else: acc = q;
+    #: add(acc, 5); return p.total``.  Wrong record: the merge selects field
+    #: values, so ``acc`` had storage of its own; the store never reached
+    #: ``p`` (16 of 16 port combinations wrong), nor a store into ``p`` the
+    #: merged name.  Rule: Python's merge selects the object, so a store
+    #: through one name is read through every other.  Until the merge selects
+    #: storage, the use through the other name is refused.
+    merged_object_stores: dict[int, set[int]] = {}
+    #: Uses of local objects inside loops: value -> the loops open there.  A
+    #: store later in the same body precedes the next iteration's use.
+    object_uses_in_loops: dict[int, set[int]] = {}
+    #: ``(loop, name, value)`` of each such use through a name.
+    object_name_uses: set[tuple[int, str, int]] = set()
+
+    def merge_operands(value: int) -> tuple[int, ...]:
+        data = graph.G.nodes.get(int(value)) or {}
+        if str(data.get("type")) not in {"Phi", "IfExp"}:
+            return ()
+        return tuple(
+            int(parent) for parent, role in data.get("parents") or ()
+            if str(role) != "test"
+        )
+
+    def merged_objects(value: int) -> frozenset[int]:
+        """``value`` and every local object a merge into it selects from."""
+
+        found: set[int] = set()
+        frontier = [int(value)]
+        while frontier:
+            member = frontier.pop()
+            if member not in found:
+                found.add(member)
+                frontier.extend(merge_operands(member))
+        return frozenset(
+            member for member in found if is_local_object(member)
+        )
+
+    def refuse_merged_alias(
+        value: int, occurrence: ast.AST | None = None,
+    ) -> None:
+        spelled = (
+            "an object" if occurrence is None
+            else f"{ast.unparse(occurrence)} at line "
+            f"{getattr(occurrence, 'lineno', '?')}"
+        )
+        raise ValueError(
+            "an object selected by a branch was stored through one name and "
+            f"is used through another in {statement.name}: {spelled}; the "
+            "selected name has no storage in common with it "
+            "(merged_object_alias)"
+        )
+
+    def note_object_stores(values: Iterable[int]) -> None:
+        for stored in values:
+            if not isinstance(stored, int):
+                continue
+            objects = merged_objects(int(stored))
+            if not objects:
+                continue
+            aliases = {
+                int(node) for node in graph.G
+                if node != stored and merge_operands(node)
+                and merged_objects(node) & objects
+            }
+            if merge_operands(int(stored)):
+                aliases.update(objects)
+            open_loops = {
+                int(loop) for _names, _values, loop
+                in loop_body_storing_receivers
+            }
+            for alias in aliases:
+                merged_object_stores.setdefault(alias, set()).add(int(stored))
+                if object_uses_in_loops.get(alias, set()) & open_loops:
+                    refuse_merged_alias(alias)
+
+    def note_object_use(value: int, occurrence: ast.AST) -> None:
+        if not is_local_object(value) and not merge_operands(value):
+            return
+        # A name merged from an object is current when every store into that
+        # object went through the name itself (or through a merge between
+        # them): ``add(acc, 5); return acc.total``.
+        frontier = [(int(value), frozenset({int(value)}))]
+        while frontier:
+            member, through = frontier.pop()
+            if not merged_object_stores.get(member, set()) <= through:
+                refuse_merged_alias(value, occurrence)
+            frontier.extend(
+                (operand, through | {operand})
+                for operand in merge_operands(member)
+                if operand not in through
+            )
+        open_loops = {
+            int(loop) for _names, _values, loop in loop_body_storing_receivers
+        }
+        object_uses_in_loops.setdefault(int(value), set()).update(open_loops)
+        if isinstance(occurrence, ast.Name):
+            object_name_uses.update(
+                (loop, str(occurrence.id), int(value)) for loop in open_loops
+            )
+
+    def refuse_carried_object(
+        loop: ast.AST, before: Mapping[str, Any],
+    ) -> None:
+        """Refuse a name a loop rebinds to an object from outside it.
+
+        Program: ``acc = p; for i in range(3): t = t * 10 + acc.total; acc =
+        q``.  Wrong record: the loop carries values, and an object is named
+        by the binding it was built at, so every iteration read ``p`` (a=-3,
+        b=-3: -333, Python -366); ``p, q = q, p`` the same.  Rule: the name
+        is another object on a later iteration.  An object the body itself
+        builds or is returned (``p = step(p, b)``) is carried by its field
+        values and stays as it is.
+        """
+
+        built_here = {
+            id(member) for nested in loop.body for member in ast.walk(nested)
+        }
+        for name, entry in before.items():
+            now = environment.get(name)
+            if (
+                not isinstance(entry, int) or not isinstance(now, int)
+                or now == entry
+                or (id(loop), str(name), int(entry)) not in object_name_uses
+            ):
+                continue
+            outside = tuple(
+                member for member in merged_objects(now)
+                if id(graph.G.nodes[member].get("expr_obj")) not in built_here
+            )
+            if merged_objects(entry) and outside:
+                raise ValueError(
+                    f"{name!r} names another object on a later iteration of "
+                    f"the loop at line {getattr(loop, 'lineno', '?')} in "
+                    f"{statement.name}; the loop carries no object identity "
+                    "(loop_carried_object)"
+                )
+
+    def refuse_merged_object_write(receiver: int, occurrence: ast.AST) -> None:
+        """Refuse a field write through a name a branch selected.
+
+        Program: ``acc`` merged from ``p`` and ``q``; ``acc.total =
+        acc.total + 1; return acc.total``.  Wrong record: the write named a
+        version of the merge, which has no field storage, and the read
+        answered the selected construction's value (16 of 16 port
+        combinations wrong).  Rule: the write is the selected object's; a
+        merge that selects no storage cannot hold it.
+        """
+
+        if not merge_operands(receiver) or not merged_objects(receiver):
+            return
+        raise ValueError(
+            "a field is written through a name a branch selected an object "
+            f"for in {statement.name}: {ast.unparse(occurrence)} at line "
+            f"{getattr(occurrence, 'lineno', '?')} (merged_object_write)"
+        )
+
+    def refuse_uncarried_collection_read(
+        receiver: int, occurrence: ast.Attribute,
+    ) -> None:
+        """Refuse a read of a returned object's ``list``/``dict`` field.
+
+        Program: ``def cnt(v): m = made(v); return len(m.parts)``, ``made``
+        storing ``[v, 2, 7]`` into ``parts: list`` (or ``list[int]``, wrong
+        since 618cfe89a).  Wrong record: the field's rows stay in the
+        callee's frame, and the caller read the length of a list of its own
+        that nothing fills (0, 16 of 16 wrong).  Rule: no rows of a returned
+        object's collection cross the return, so the object may be kept and
+        passed, but its collection may not be read from the caller.
+        """
+
+        origin = int(receiver)
+        while origin in graph.G and str(
+            graph.G.nodes[origin].get("type")
+            or graph.G.nodes[origin].get("op") or ""
+        ).casefold() == "getattr":
+            held_by = next((
+                int(parent) for parent, role
+                in graph.G.nodes[origin].get("parents") or ()
+                if str(role) in {"value", "object", "base", "operand"}
+            ), None)
+            if held_by is None:
+                break
+            origin = held_by
+        data = graph.G.nodes.get(origin) or {}
+        if (
+            not isinstance(data.get("expr_obj"), ast.Call)
+            or (data.get("attributes") or {}).get("class_ref") is not None
+        ):
+            return
+        declaration = field_schema_cell(int(receiver), str(occurrence.attr))
+        if declaration is None:
+            return
+        fact = field_state_book.page(_CLASS_FIELD_DECLARATION).cell(
+            declaration.row, declaration.column,
+        )
+        try:
+            annotation = ast.parse(
+                str(getattr(fact, "annotation", "")), mode="eval",
+            ).body
+        except SyntaxError:
+            return
+        if annotation_aggregate_kind(annotation) not in {
+            "list", "dict", "set", "bytearray",
+        }:
+            return
+        raise ValueError(
+            "a list or dict held by an object a call returned is read, and "
+            f"its rows do not cross the return, in {statement.name}: "
+            f"{ast.unparse(occurrence)} at line "
+            f"{getattr(occurrence, 'lineno', '?')} (returned_collection_read)"
+        )
+
+    def refuse_unstored_result_write(
+        receiver: int, occurrence: ast.Attribute,
+    ) -> None:
+        """Refuse a write to a returned object's field that has no slot.
+
+        Program: ``p = make(a); p.k = p.k + b; return p.k``, ``make``
+        returning ``Box(Acc(v), v + 1)``.  Wrong record: ``Box`` has no
+        instance storage, so the write had no destination and the read
+        answered the factory's value (12 of 16 wrong).  Rule: an object a
+        call returned is no literal of this frame whose field a write could
+        revise; without a slot there is nowhere to store it.
+        """
+
+        data = graph.G.nodes.get(int(receiver)) or {}
+        attributes = data.get("attributes") or {}
+        if (
+            not isinstance(data.get("expr_obj"), ast.Call)
+            or attributes.get("class_ref") is not None
+        ):
+            return
+        class_identity = receiver_class_identity(int(receiver))
+        if class_identity is None:
+            # ``def make(v): p = Pt(v, 5); return p`` names no class for what
+            # it returns, so ``make(a).y = b`` was dropped the same way (16 of
+            # 16 wrong).
+            called = data["expr_obj"].func
+            if not storing_definitions.get(str(
+                getattr(called, "id", getattr(called, "attr", None))
+            )):
+                return
+        elif (
+            field_schema_cell(int(receiver), str(occurrence.attr)) is None
+            or _resolve_instance_attribute_slot(
+                class_identity, occurrence.attr,
+            ) is not None
+        ):
+            return
+        raise ValueError(
+            "a field of an object a call returned is written and has no "
+            f"storage in {statement.name}: {ast.unparse(occurrence)} at line "
+            f"{getattr(occurrence, 'lineno', '?')} (returned_object_write)"
+        )
+
     #: Per loop being reduced, innermost last: ``(receiver, field) ->
     #: (name, pre-loop value id)`` for the fields of locally constructed
     #: records that the loop body writes.  At the loop exit each becomes a
@@ -10131,6 +10739,22 @@ def _normalize_lexical_values(
         except (KeyError, PermissionError):
             return None
         return member.slot if member.kind == "attribute" else None
+
+    def class_has_instance_slots(class_identity: str) -> bool:
+        """Whether the class's layout gives any field a slot."""
+
+        try:
+            record = navigation_table.class_record(
+                canonical_known_class_identities.get(
+                    class_identity, class_identity,
+                )
+            )
+        except KeyError:
+            return False
+        return any(
+            member.kind == "attribute" and member.slot is not None
+            for member in record.members
+        )
     exception_local_names = {
         target.id
         for handler in (
@@ -12631,13 +13255,20 @@ def _normalize_lexical_values(
                     str(lambda_name), reference, occurrence=expression,
                 )
         result = resolve_expression_value(expression)
+        if isinstance(expression, ast.Attribute) and isinstance(result, int):
+            result = held_object(expression, int(result))
+        if isinstance(expression, (ast.Name, ast.Attribute)) and isinstance(
+            result, int,
+        ):
+            note_object_use(int(result), expression)
         if isinstance(expression, ast.Call):
             # IdentityBook.project_cells evaluates clock=projected.clock
             # before IdentityPage(..., book=projected) can touch the book.
             # Publish possible call stores only after resolving that call's
             # operands. Recursive expression resolution preserves left/right
             # order, so acc.add(b) + acc.total still refuses its stale read.
-            names = storing_call_names(expression)
+            stored_values = stored_object_values(expression)
+            refuse_shared_object_parameters(expression, stored_values)
             if (
                 isinstance(result, int) and result in graph.G
                 and isinstance(graph.G.nodes[result].get("expr_obj"), ast.Call)
@@ -12683,19 +13314,29 @@ def _normalize_lexical_values(
                     graph.G.nodes[result].setdefault("attributes", {})[
                         "call_receiver_field_state_cells"
                     ] = call_cells
-            storing_call_values.update(
-                int(environment[name]) for name in names
-                if isinstance(environment.get(name), int)
-            )
+            storing_call_values.update(stored_values)
             if isinstance(result, int) and result in graph.G and isinstance(
                 graph.G.nodes[result].get("expr_obj"), ast.Call,
             ):
-                for name in names:
-                    actual = environment.get(name)
-                    if isinstance(actual, int):
-                        effects = storing_call_effects.setdefault(int(actual), [])
-                        if result not in effects:
-                            effects.append(int(result))
+                called = getattr(
+                    expression.func, "id",
+                    getattr(expression.func, "attr", None),
+                )
+                stored_fields = (
+                    frozenset() if called is None or not stored_values
+                    else stored_field_names(str(called))
+                )
+                if stored_fields:
+                    # Which fields a caller's earlier read must stay ahead of
+                    # (``_field_read_versions`` in the shell).
+                    graph.G.nodes[result].setdefault("attributes", {})[
+                        "call_stored_fields"
+                    ] = tuple(sorted(stored_fields))
+                for actual in sorted(stored_values, key=str):
+                    effects = storing_call_effects.setdefault(actual, [])
+                    if result not in effects:
+                        effects.append(int(result))
+            note_object_stores(stored_values)
         return result
 
     def resolve_expression_value(expression: ast.AST | None) -> int | None:
@@ -13419,6 +14060,7 @@ def _normalize_lexical_values(
                         occurrence=expression,
                     )
             elif isinstance(receiver, int):
+                refuse_uncarried_collection_read(int(receiver), expression)
                 expression_id = id(expression)
                 attribute_id = (
                     expression_id
@@ -13489,18 +14131,60 @@ def _normalize_lexical_values(
                         (int(receiver), str(expression.attr))
                     )
                 )
-                call_stored_field = (
-                    isinstance(receiver_expression, ast.Call)
-                    and receiver_class is not None
-                    and isinstance(expression.value, ast.Name)
+                # Program: ``p = make(a); add(p, b); n = p.total; add(p, 5);
+                # return p.total * 100 + n``, ``make`` returning ``Acc(v)``.
+                # Wrong record: only a direct construction (``class_ref``)
+                # was an object here, so no read of ``p.total`` was ordered
+                # after the calls that store into it, nothing needed ``add(p,
+                # 5)`` and it was removed; and ``p.total = n + b`` was
+                # dropped, its later read answering the factory's value.
+                # Rule: an object a call returns is an object of its recorded
+                # class; a field with a declared slot in that class is
+                # reloaded after a storing call and read at its last write.
+                # The factory's own arguments are not field values.
+                held_receiver = int(receiver) in held_object_nodes.values()
+                local_receiver = held_receiver or isinstance(
+                    receiver_expression, ast.Call,
+                )
+                receiver_holders = object_holders(int(receiver))
+                returned_object_class = (
+                    lookup_class
+                    if receiver_class is None
+                    and local_receiver
+                    and lookup_class is not None
                     and id(expression) not in method_lookup_ids
-                    and not record_class_is_frozen(str(receiver_class))
+                    and _resolve_instance_attribute_slot(
+                        lookup_class, expression.attr,
+                    ) is not None
+                    else None
+                )
+                object_class = receiver_class or returned_object_class
+                call_stored_field = (
+                    local_receiver
+                    and object_class is not None
+                    and isinstance(expression.value, (ast.Name, ast.Attribute))
+                    and id(expression) not in method_lookup_ids
+                    and not record_class_is_frozen(str(object_class))
+                    and not object_never_rebound(
+                        str(object_class), str(expression.attr),
+                        receiver_holders,
+                    )
                     and (
-                        int(receiver) in storing_call_values
+                        (int(receiver), str(expression.attr))
+                        in loop_written_slots
+                        or any(
+                            holder in storing_call_values
+                            for holder in receiver_holders
+                        )
                         or any(
                             loop_stores_into(
-                                str(expression.value.id), int(receiver),
+                                getattr(expression.value, "id", None),
+                                int(receiver),
                                 names, values, depth,
+                            )
+                            or any(
+                                holder in values
+                                for holder in receiver_holders[1:]
                             )
                             for depth, (names, values, _loop) in enumerate(
                                 loop_body_storing_receivers
@@ -13509,7 +14193,7 @@ def _normalize_lexical_values(
                     )
                 )
                 call_reload_slot = (
-                    _resolve_instance_attribute_slot(receiver_class, expression.attr)
+                    _resolve_instance_attribute_slot(object_class, expression.attr)
                     if call_stored_field else None
                 )
                 if call_stored_field and call_reload_slot is None:
@@ -13519,15 +14203,18 @@ def _normalize_lexical_values(
                     raise ValueError(
                         "local record field read after a call that may store "
                         f"into it has no reloaded value: "
-                        f"{expression.value.id}.{expression.attr} at line "
+                        f"{ast.unparse(expression)} at line "
                         f"{getattr(expression, 'lineno', '?')} "
                         "(record_stored_by_call)"
                     )
                 if (
-                    isinstance(receiver_expression, ast.Call)
+                    local_receiver
                     and not call_stored_field
                     and not stable_method_lookup
-                    and len(matching_records) == 1
+                    and (
+                        len(matching_records) == 1
+                        or returned_object_class is not None
+                    )
                     and isinstance(constructed_state, _FieldState)
                     and constructed_state.kind in {
                         _FieldStateKind.WRITTEN,
@@ -13699,7 +14386,10 @@ def _normalize_lexical_values(
                 if call_stored_field:
                     read_inputs.extend(
                         (effect, "after_write")
-                        for effect in storing_call_effects.get(int(receiver), ())
+                        for effect in dict.fromkeys(
+                            effect for holder in receiver_holders
+                            for effect in storing_call_effects.get(holder, ())
+                        )
                         if effect in graph.G and effect != attribute_id
                     )
                 # The cursor cell's effect, when that cell is a write or a
@@ -13833,14 +14523,16 @@ def _normalize_lexical_values(
                     attribute_id,
                     tuple(read_inputs),
                 )
-                if isinstance(expression.value, ast.Name):
+                if isinstance(expression.value, ast.Name) or call_stored_field:
                     # Mirror ``SetAttr``'s ``attribute_slot`` (see
                     # ``bind_target``) on the read side: the field's real
                     # position in its class's declared instance storage, not
-                    # a name invented at this call site.
+                    # a name invented at this call site.  ``box.acc.total``
+                    # in a loop after ``add(box.acc, b)`` lacked it: every
+                    # iteration read the last store.
                     class_identity = parameter_class_names.get(
-                        expression.value.id
-                    ) or receiver_class
+                        getattr(expression.value, "id", None)
+                    ) or object_class
                     if class_identity is not None:
                         slot = _resolve_instance_attribute_slot(
                             class_identity, expression.attr
@@ -19156,6 +19848,14 @@ def _normalize_lexical_values(
                 # known; the write remains correctly wired via
                 # ``object``/``value`` either way.
                 class_identity = parameter_class_names.get(target.value.id)
+                if class_identity is None and (
+                    int(receiver) in held_object_nodes.values()
+                    or isinstance(
+                        graph.G.nodes[int(receiver)].get("expr_obj"), ast.Call,
+                    )
+                ):
+                    # An object this function built or was returned.
+                    class_identity = receiver_class_identity(int(receiver))
                 if class_identity is not None:
                     slot = _resolve_instance_attribute_slot(
                         class_identity, target.attr
@@ -19164,6 +19864,24 @@ def _normalize_lexical_values(
                         node_data.setdefault("attributes", {})[
                             "attribute_slot"
                         ] = (class_identity, slot)
+            elif isinstance(target.value, ast.Attribute) and (
+                int(receiver) in held_object_nodes.values()
+                or isinstance(
+                    graph.G.nodes[int(receiver)].get("expr_obj"), ast.Call,
+                )
+            ):
+                # ``box.acc.total = v``: the object ``box`` was built from.
+                class_identity = receiver_class_identity(int(receiver))
+                slot = _resolve_instance_attribute_slot(
+                    class_identity, target.attr
+                ) if class_identity is not None else None
+                if slot is not None:
+                    node_data.setdefault("attributes", {})[
+                        "attribute_slot"
+                    ] = (class_identity, slot)
+            refuse_merged_object_write(int(receiver), target)
+            refuse_unstored_result_write(int(receiver), target)
+            note_object_stores((int(receiver),))
             return
         if isinstance(target, ast.Subscript):
             if isinstance(value, _StaticPythonReference):
@@ -19886,6 +20604,15 @@ def _normalize_lexical_values(
                 _remove_node(graph, index_id)
         return member_id
 
+    #: ``(object, field)`` a loop writes of an object a call returned.
+    #:
+    #: Program: ``p = make(a); for i in range(3): p.x = p.x + b; return
+    #: p.x``.  Wrong record: the loop carries the fields of an object built
+    #: here as values; ``p`` has none, so nothing needed the write and the
+    #: read answered the factory's value (12 of 16 wrong).  Rule: such a
+    #: field is its slot, read as it is after a call that stores into it.
+    loop_written_slots: set[tuple[int, str]] = set()
+
     def capture_loop_field_entries(body_statement: ast.stmt) -> None:
         """Push the pre-loop value of every constructed-record field the
         loop body writes (``loop_field_entry_values``).  A ``while``
@@ -19914,7 +20641,28 @@ def _normalize_lexical_values(
                     )
                     if value is not None:
                         entry_values[key] = (str(target.value.id), int(value))
+                    elif is_local_object(receiver_id):
+                        loop_written_slots.add(key)
+                        graph.G.nodes[int(receiver_id)].setdefault(
+                            "attributes", {}
+                        )["fields_read_from_slots"] = True
         loop_field_entry_values.append(entry_values)
+
+    def loop_storing_receivers(loop: ast.stmt) -> tuple[Any, Any, int]:
+        """The names and objects the calls in ``loop``'s body may store
+        into, as bound now (``loop_body_storing_receivers``)."""
+
+        return (
+            frozenset(
+                name for nested in loop.body
+                for name in storing_call_names(nested)
+            ),
+            frozenset(
+                value for nested in loop.body
+                for value in stored_object_values(nested)
+            ),
+            id(loop),
+        )
 
     def loop_site_fact(site):
         from ...compiler.concordance_declarations import SOURCE_LOOP_CONTROL_SITE
@@ -19928,16 +20676,12 @@ def _normalize_lexical_values(
             ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
         )):
             return reduce_statement_body(body_statement)
-        names = storing_call_names(body_statement)
-        entry_values = {name: environment.get(name) for name in names}
+        entry_values = stored_object_values(body_statement)
         result = reduce_statement_body(body_statement)
         # The statement's calls ran on the values bound when it began.  A
         # name it binds first was marked by its call's own resolution, at
         # the value the call received; its value now may be a new binding.
-        storing_call_values.update(
-            int(stored) for stored in entry_values.values()
-            if isinstance(stored, int)
-        )
+        storing_call_values.update(entry_values)
         return result
 
     def record_closure_environment(
@@ -21885,7 +22629,19 @@ def _normalize_lexical_values(
                             "attributes", {}
                         )["result_class_ref"] = str(sequence_value_record)
             else:
-                resolve_expression(body_statement.test)
+                # Program: ``p = Acc(a); while p.total < 9: add(p, 2)``.
+                # Wrong record: the body's storing calls were noted after the
+                # test was read, so the test named the construction's ``a``
+                # and the loop never ended.  Rule: as for the fields the body
+                # writes (``capture_loop_field_entries``), the test is read
+                # every iteration, after the body's stores.
+                loop_body_storing_receivers.append(
+                    loop_storing_receivers(body_statement)
+                )
+                try:
+                    resolve_expression(body_statement.test)
+                finally:
+                    loop_body_storing_receivers.pop()
                 # The same ordering is essential for while loops: a parameter
                 # first read by the predicate is the initial version consumed
                 # by the header, not a name that appeared only after entry.
@@ -21914,19 +22670,9 @@ def _normalize_lexical_values(
                 if isinstance(target, ast.Attribute)
                 and isinstance(target.value, ast.Name)
             ))
-            loop_storing_names = frozenset(
-                name
-                for nested in body_statement.body
-                for name in storing_call_names(nested)
+            loop_body_storing_receivers.append(
+                loop_storing_receivers(body_statement)
             )
-            loop_body_storing_receivers.append((
-                loop_storing_names,
-                frozenset(
-                    int(environment[name]) for name in loop_storing_names
-                    if isinstance(environment.get(name), int)
-                ),
-                id(body_statement),
-            ))
             try:
                 for nested in body_statement.body:
                     reduce_statement(nested)
@@ -21938,6 +22684,7 @@ def _normalize_lexical_values(
                 loop_carried_tuple_entries.difference_update(
                     carried_tuple_entries.items()
                 )
+            refuse_carried_object(body_statement, before_loop)
             for nested in body_statement.orelse:
                 reduce_statement(nested)
             loop_id = id(body_statement)

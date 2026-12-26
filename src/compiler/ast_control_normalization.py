@@ -1803,6 +1803,229 @@ def _normalize_stored_callable_defaults(
     return tuple(receipts)
 
 
+def _normalize_dataclass_constructor(
+    tree: ast.Module,
+) -> tuple[dict[str, Any], ...]:
+    """Write out the ``__init__`` that ``@dataclass`` generates.
+
+    Program: ``@dataclass class Acc: total: int``; ``acc = Acc(a);
+    add(acc, b); return acc.total * 100 + a``, ``add`` storing into
+    ``acc.total``.  Wrong record: with no ``__init__`` in the source the
+    construction is a record literal, whose field IS the caller's value
+    ``a``; the store through ``acc`` then changed ``a`` itself (a=-3, b=4:
+    101, Python 97), and two records built from one value shared it.  The
+    same class with an authored ``__init__`` has its own storage per
+    construction.  Rule: Python's decorator generates that ``__init__``
+    (one parameter per field in order, each assigned on ``self``), so a
+    dataclass one of whose fields is stored through a parameter gets it in
+    its source and is constructed as every other class is.  So does one
+    stored through a name a function returned it to (``p = make(a); p.total =
+    p.total + b``) or through the field that holds it (``box.acc.total =
+    b``): neither is a literal the write could revise, and the write was
+    dropped (12 of 16 wrong).
+
+    Left as declared, to be refused by name where it cannot be carried: a
+    class with bases, ``__post_init__``, decorator arguments, a field that is
+    not ``int``, ``float`` or ``bool``, or a default that is not a literal
+    (a ``field(...)`` default is not).  The field types are the ones measured
+    against Python: a ``float32`` slot is refused by the call adapter
+    (``vec2`` in ``test_record_field_rebinding``, authored ``__init__`` too),
+    and record, list and array fields are not measured.  Also one
+    whose field some function stores through a parameter with NO annotation
+    (``def put(record, v): record.total = ...``): such a callee has no class
+    for ``record`` and its store is dropped, so a class with slots answers
+    the construction's value (an authored ``__init__`` does: 12 of 16 port
+    combinations wrong).  Refusing the read is the only right answer here
+    until that parameter takes its class from the call.
+    """
+
+    receipts: list[dict[str, Any]] = []
+
+    def last_name(node: ast.AST | None) -> str:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                node = ast.parse(node.value, mode="eval").body
+            except SyntaxError:
+                return ""
+        if isinstance(node, ast.Subscript):
+            node = node.value
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return node.id if isinstance(node, ast.Name) else ""
+
+    every_method = {
+        id(member) for owner in ast.walk(tree)
+        if isinstance(owner, ast.ClassDef) for member in owner.body
+        if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    def returns_class(function: ast.AST, name: str) -> bool:
+        return last_name(function.returns) == name or any(
+            isinstance(node, ast.Return) and isinstance(node.value, ast.Call)
+            and last_name(node.value.func) == name
+            for node in ast.walk(function)
+        )
+
+    def stored_through_result(cls: ast.ClassDef, fields: set[str]) -> bool:
+        makers = {
+            function.name for function in ast.walk(tree)
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and returns_class(function, cls.name)
+        }
+        holders = {
+            member.target.id for owner in ast.walk(tree)
+            if isinstance(owner, ast.ClassDef) for member in owner.body
+            if isinstance(member, ast.AnnAssign)
+            and isinstance(member.target, ast.Name)
+            and any(
+                isinstance(part, ast.AST) and last_name(part) == cls.name
+                for part in (
+                    member.annotation, *ast.walk(member.annotation),
+                )
+            )
+        }
+
+        def names_it(value: ast.AST | None) -> bool:
+            return (
+                isinstance(value, ast.Call)
+                and last_name(value.func) in makers
+            ) or (isinstance(value, ast.Attribute) and value.attr in holders)
+
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            names = {
+                target.id for node in ast.walk(function)
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+                and names_it(node.value)
+                for target in (
+                    node.targets if isinstance(node, ast.Assign)
+                    else [node.target]
+                )
+                if isinstance(target, ast.Name)
+            }
+            if any(
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Store) and node.attr in fields
+                and (
+                    names_it(node.value) or (
+                        isinstance(node.value, ast.Name)
+                        and node.value.id in names
+                    )
+                )
+                for node in ast.walk(function)
+            ):
+                return True
+        return False
+
+    def stored_through_parameter(cls: ast.ClassDef, fields: set[str]) -> bool:
+        stored = stored_through_result(cls, fields)
+        own_methods = {
+            id(member) for member in cls.body
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            arguments = (
+                *function.args.posonlyargs, *function.args.args,
+                *function.args.kwonlyargs,
+            )
+            stored_names = {
+                node.value.id for node in ast.walk(function)
+                if isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Store)
+                and node.attr in fields
+                and isinstance(node.value, ast.Name)
+            }
+            for position, argument in enumerate(arguments):
+                if argument.arg not in stored_names:
+                    continue
+                if (
+                    (id(function) in own_methods and position == 0)
+                    or last_name(argument.annotation) == cls.name
+                ):
+                    stored = True
+                elif argument.annotation is None and not (
+                    position == 0 and id(function) in every_method
+                ):
+                    return False
+        return stored
+
+    for cls in [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]:
+        if cls.bases or cls.keywords or len(cls.decorator_list) != 1 or (
+            isinstance(cls.decorator_list[0], ast.Call)
+            or last_name(cls.decorator_list[0]) != "dataclass"
+        ):
+            continue
+        if any(
+            isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and member.name in {"__init__", "__new__", "__post_init__"}
+            for member in cls.body
+        ):
+            continue
+        fields = [
+            member for member in cls.body
+            if isinstance(member, ast.AnnAssign)
+            and isinstance(member.target, ast.Name)
+            and last_name(member.annotation) != "ClassVar"
+        ]
+        if not fields or any(
+            last_name(member.annotation) not in {"int", "float", "bool"}
+            for member in fields
+        ):
+            continue
+
+        def literal(node: ast.AST) -> bool:
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+                node = node.operand
+            return isinstance(node, ast.Constant)
+
+        if not all(
+            member.value is None or literal(member.value) for member in fields
+        ) or not stored_through_parameter(
+            cls, {member.target.id for member in fields},
+        ):
+            continue
+
+        def located(node: ast.AST, source: ast.AST) -> Any:
+            for child in ast.walk(node):
+                ast.copy_location(child, source)
+            return node
+
+        initializer = ast.parse("def __init__(self): pass").body[0]
+        located(initializer, fields[0])
+        initializer.args.args.extend(
+            located(ast.arg(
+                arg=member.target.id,
+                annotation=copy.deepcopy(member.annotation),
+            ), member)
+            for member in fields
+        )
+        initializer.args.defaults = [
+            copy.deepcopy(member.value) for member in fields
+            if member.value is not None
+        ]
+        initializer.body = [
+            located(ast.Assign(
+                targets=[ast.Attribute(
+                    value=ast.Name(id="self", ctx=ast.Load()),
+                    attr=member.target.id, ctx=ast.Store(),
+                )],
+                value=ast.Name(id=member.target.id, ctx=ast.Load()),
+            ), member)
+            for member in fields
+        ]
+        cls.body.insert(cls.body.index(fields[-1]) + 1, initializer)
+        receipts.append({
+            "line": int(getattr(cls, "lineno", -1)),
+            "column": int(getattr(cls, "col_offset", -1)),
+            "dataclass_constructor": cls.name,
+            "fields": tuple(member.target.id for member in fields),
+        })
+    return tuple(receipts)
+
+
 def _normalize_field_mapping_setdefault(
     tree: ast.Module,
 ) -> tuple[dict[str, Any], ...]:

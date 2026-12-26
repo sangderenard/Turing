@@ -14279,6 +14279,8 @@ class _ControlSSABuilder(TiledObject):
                     "field_state_cell": block.field_state_cell,
                     "binding": "scalar_record_field_assignment",
                     "slot_placeholder": bool(block.slot_placeholder),
+                    **({"local_object_write": int(block.effect_node_id)}
+                       if block.local_object else {}),
                 })
             # The write IS one ``reducer_field_state`` cell (its WRITTEN
             # revision).  The emitted value is that cell's SSA version: post
@@ -28802,6 +28804,24 @@ def find_ssa_cycles(function: Function) -> tuple[SSACycle, ...]:
     return tuple(sorted(cycles))
 
 
+def while_test_read_ids(graph: Any) -> frozenset[int]:
+    """The field reads that stand inside a ``while`` test: each evaluation of
+    the test reads the field anew."""
+
+    tested = {
+        id(member) for _node, data in graph.nodes(data=True)
+        if isinstance(data.get("expr_obj"), ast.While)
+        for member in ast.walk(data["expr_obj"].test)
+    }
+    return frozenset(
+        int(data.get("value_id", node_id))
+        for node_id, data in graph.nodes(data=True)
+        if tested and id(data.get("expr_obj")) in tested
+        and str(data.get("type") or data.get("op") or "").casefold()
+        == "getattr"
+    )
+
+
 def _inject_field_slot_access(
     control_function: Function,
     *,
@@ -28821,6 +28841,12 @@ def _inject_field_slot_access(
     field_write_state_cells: tuple[Any, ...] = (),
     lexical_read_scope: Any = None,
     resident_field_locations: Mapping[int, tuple[SSAValue, int, str]] | None = None,
+    read_source_order: Mapping[int, tuple] | None = None,
+    call_source_order: Mapping[int, tuple] | None = None,
+    read_record_values: Mapping[int, frozenset[int]] | None = None,
+    read_storing_calls: Mapping[int, frozenset[int]] | None = None,
+    write_sites: Mapping[Any, int] | None = None,
+    loop_test_reads: frozenset[int] = frozenset(),
 ) -> tuple[Function, dict[int, tuple[int, int, str]]]:
     """Rewrite a method's control function to pass instance state as a slot arena.
 
@@ -29160,6 +29186,10 @@ def _inject_field_slot_access(
             instruction.op in {"Store", "store"}
             and (instruction.attributes or {}).get("slot_placeholder")
             and position not in placeholder_positions
+            # Frame linking claims these, and refuses one left unclaimed
+            # (``local_object_write_unstored``).
+            and (instruction.attributes or {}).get("local_object_write")
+            is None
         ):
             raise ValueError(
                 "receiver field slot placeholder Store "
@@ -29311,8 +29341,17 @@ def _inject_field_slot_access(
             group += [*prelude, Instr(
                 "Store", [source, address], None,
                 attributes={
-                    "opaque_reference_storage": True, "field_slot": int(slot),
-                } if slot_dtype == "opaque_ref" else {},
+                    **({
+                        "opaque_reference_storage": True,
+                        "field_slot": int(slot),
+                    } if slot_dtype == "opaque_ref" else {}),
+                    **({
+                        "local_object_store": int(
+                            authored.attributes["local_object_write"]
+                        ),
+                    } if (authored.attributes or {}).get("local_object_write")
+                       is not None else {}),
+                },
             )]
             # A placeholder that named the field by a read is replaced; one
             # that names the field's incoming formal stays (it writes that
@@ -29382,7 +29421,207 @@ def _inject_field_slot_access(
                     and flat[store_position][0] == flat[position][0]
                 ):
                     position = store_position
+            # Program: ``add(acc, b); x = acc.total; add(acc, b); return
+            # x * 100 + acc.total`` (and ``for ...: t = t * 10 + acc.total;
+            # add(acc, b)``), ``add`` storing into ``acc.total``.  Wrong
+            # value: ``x``'s only consumer is the final expression, so its
+            # Load was placed right before it -- after the second call's
+            # Store into the same caller-owned slot -- and ``x`` read the
+            # later value (a=-3, b=4 gave 505, Python 105).  Rule: the same
+            # one as for a later write above, for a write another frame
+            # makes: a read stays ahead of any LATER call that receives its
+            # record -- the slot's arena, or the record value the arena is a
+            # field of while that call's frame is not linked yet
+            # (``read_record_values``).  "Later" is the ingested activity
+            # graph's order (``ActivitySchedule.position``), given for the
+            # read and for every call (``read_source_order``,
+            # ``call_source_order``).  Graph ids are not that order: ``for i
+            # in range(3): t = t * 10 + p.total; add(p, b)`` then ``p.total``
+            # is unrolled into copies with ids above the last read's, which
+            # was then hoisted over all three stores (a=-3, b=-3 gave -36903,
+            # Python -36912).  A call in another block
+            # than the read's first use is refused by name: the read's own
+            # block is not recorded here, and placing its Load in either
+            # block would guess.
+            read_order = (read_source_order or {}).get(int(value_id))
+            if read_order is not None:
+                def stores_later(callsite: Any) -> bool:
+                    order = (call_source_order or {}).get(int(callsite))
+                    if order is None:
+                        raise ValueError(
+                            "record field read has no recorded order against "
+                            f"call site {int(callsite)} in "
+                            f"{control_function.name} "
+                            "(field_reload_order_unrecorded)"
+                        )
+                    return tuple(order) > tuple(read_order)
+
+                record_ids = {
+                    int(field_locations[int(slot)][0]),
+                    *map(int, (read_record_values or {}).get(int(value_id), ())),
+                }
+                # A direct write to the same local object is a store like a
+                # call's; its own graph node (``local_object_store``) has a
+                # place in the same order.
+                address_arena = {
+                    int(item.res.id): int(item.args[0].id)
+                    for _block, item in flat
+                    if item.op == "GetElementPtr" and item.res is not None
+                }
+
+                def storing_site(item: Any) -> int | None:
+                    attributes = item.attributes or {}
+                    if write_sites and item.op in {"Store", "store"}:
+                        # A direct write to the parameter's field, already
+                        # at its authored site.
+                        site = write_sites.get(
+                            attributes.get("field_state_cell")
+                        )
+                        if site is not None:
+                            return int(site)
+                    if item.op == "Call":
+                        site = attributes.get("plan_callsite_id")
+                        if read_storing_calls is not None:
+                            # The graph says which calls store this field.
+                            return (
+                                int(site) if site is not None and int(site)
+                                in read_storing_calls.get(int(value_id), ())
+                                else None
+                            )
+                        return None if site is None or not any(
+                            int(argument.id) in record_ids
+                            for argument in item.args
+                        ) else int(site)
+                    site = attributes.get("local_object_store")
+                    return None if site is None or address_arena.get(
+                        int(item.args[1].id)
+                    ) not in record_ids else int(site)
+
+                # The other half of the same order: a read whose first use
+                # was scheduled ahead of an EARLIER storing call would load
+                # the value from before that store.
+                for call_position in range(min(position, len(flat)), len(flat)):
+                    call_block, call = flat[call_position]
+                    callsite = storing_site(call)
+                    if (
+                        callsite is not None
+                        and call_block == flat[position][0]
+                        and not stores_later(callsite)
+                    ):
+                        raise ValueError(
+                            "record field read is scheduled before an earlier "
+                            "call that may store into the same record: read "
+                            f"%{int(value_id)} (slot {int(slot)}) in "
+                            f"{control_function.name}, call site "
+                            f"{int(callsite)} (field_read_before_earlier_store)"
+                        )
+                for call_position in range(min(position, len(flat))):
+                    call_block, call = flat[call_position]
+                    callsite = storing_site(call)
+                    if (
+                        callsite is None or not stores_later(callsite)
+                    ):
+                        continue
+                    if call_block != flat[position][0]:
+                        raise ValueError(
+                            "record field read is followed by a call that "
+                            "may store into the same record before the "
+                            "read's first use in another block: read "
+                            f"%{int(value_id)} (slot {int(slot)}) in "
+                            f"{control_function.name}, call site "
+                            f"{int(callsite)} (field_reload_across_blocks)"
+                        )
+                    control_function.metadata.setdefault(
+                        "field_reload_placement_receipts", [],
+                    ).append((
+                        int(value_id), int(slot), int(callsite),
+                        "read_ahead_of_later_storing_call",
+                    ))
+                    position = call_position
+                    break
             _post_slot_read(int(value_id), int(slot), address)
+            if int(value_id) in loop_test_reads:
+                # Program: ``while p.total < 9: p.total = p.total + 2`` and
+                # ``while p.total < 9: add(p, 2)``.  Wrong record: the latch
+                # evaluates the test again with the value the first Load
+                # gave, so the loop never ended.  Rule: as for the lengths a
+                # test reads (``_latch_length_rereads``), the latch's test
+                # loads the field again.
+                # The latch's test can span several blocks (``while p.total <
+                # 9 and i < 3``): those from the declared latch to the header.
+                from .identity_concordance import loop_scope_declarations
+
+                def reached(start: str, stop: str) -> set[str]:
+                    found: set[str] = set()
+                    frontier = [str(start)]
+                    while frontier:
+                        name = frontier.pop()
+                        if name in found or name not in control_function.blocks:
+                            continue
+                        found.add(name)
+                        frontier.extend(
+                            str(onward) for onward
+                            in control_function.blocks[name].successors
+                            if str(onward) != stop
+                        )
+                    return found
+
+                latches: set[str] = set()
+                after_header: set[str] = set()
+                for declaration in loop_scope_declarations(
+                    _slot_book(), control_function.name,
+                ):
+                    if declaration["boundary"] is None:
+                        continue
+                    header, latch, _exit = map(str, declaration["boundary"])
+                    if any(
+                        item.op == Handler.Phi.value
+                        and (item.attributes or {}).get("binding")
+                        == "while_condition"
+                        for block, item in flat if block == header
+                    ):
+                        latches |= reached(latch, header)
+                        after_header |= reached(header, "")
+                stored_here = any(
+                    other_kind == "write" and int(other_slot) == int(slot)
+                    for other_kind, _other, other_slot in field_ops
+                ) or bool(read_source_order)
+                reloaded: dict[str, SSAValue] = {}
+                for use_position, (use_block, use) in enumerate(flat):
+                    if use_block == flat[position][0] or not any(
+                        int(argument.id) == int(value_id)
+                        for argument in use.args
+                    ):
+                        continue
+                    if use_block not in latches or use.op == Handler.Phi.value:
+                        if not stored_here or use_block not in after_header:
+                            continue
+                        raise ValueError(
+                            "record field read of a loop test is used outside "
+                            f"the test's own blocks: read %{int(value_id)} "
+                            f"(slot {int(slot)}) in {control_function.name}, "
+                            f"block {use_block} (loop_test_field_reload)"
+                        )
+                    if use_block not in reloaded:
+                        again = SSAValue(
+                            fresh(value_dtype=value_dtype), dtype=value_dtype,
+                        )
+                        publish_row(again)
+                        reprelude, readdress, _dtype = slot_address(slot)
+                        reloaded[use_block] = again
+                        insertions.append((
+                            use_position, schedule_index, use_block, [
+                                *reprelude, Instr(
+                                    "Load", [readdress], again,
+                                    attributes=dict(group[-1].attributes or {}),
+                                ),
+                            ],
+                        ))
+                    use.args = [
+                        reloaded[use_block]
+                        if int(argument.id) == int(value_id) else argument
+                        for argument in use.args
+                    ]
         else:
             group = []
             reference = reference_sources.get(int(value_id))
@@ -32204,6 +32443,10 @@ def lower_control_sections_to_ssa(
     receiver_parameter: str | None = None,
     field_ops: tuple[tuple[str, int, int], ...] = (),
     field_write_state_cells: tuple[Any, ...] = (),
+    field_read_order: Mapping[int, tuple] | None = None,
+    field_call_order: Mapping[int, tuple] | None = None,
+    field_read_storing_calls: Mapping[int, frozenset[int]] | None = None,
+    field_loop_test_reads: frozenset[int] = frozenset(),
     field_const_sources: Mapping[int, Any] | None = None,
     field_count: int = 0,
     field_names: tuple[str, ...] = (),
@@ -35963,6 +36206,15 @@ def lower_control_sections_to_ssa(
             separate_field_storage=bool(declared_contracts),
             field_accounting=scalar_field_accounting,
             field_physical=scalar_field_physical,
+            # Program: ``was = self.n; self.bump(v); return self.n * 100 +
+            # was``.  Wrong record: the read's Load was placed before its
+            # first use, after the call that stores ``n`` (a=-3, b=-3 gave
+            # -606, Python -603).  Rule: as for a local object, a read stays
+            # ahead of a later call that stores its field.
+            read_source_order=field_read_order,
+            call_source_order=field_call_order,
+            read_storing_calls=field_read_storing_calls,
+            loop_test_reads=field_loop_test_reads,
             receiver_accounting=(
                 {
                     "program_abi_record": str(record_identity),

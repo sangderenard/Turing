@@ -1054,6 +1054,33 @@ def physical_call_input_conflicts(functions):
     return tuple(conflicts)
 
 
+def contracted_formals_disagree(functions):
+    """Whether one caller value is bound to contracted formals of two types.
+
+    ``physical_call_input_conflicts`` compares an actual with its formal, so
+    it does not see linked frame storage whose own type is not settled yet.
+    """
+    wanted = {}
+    for caller in functions.values():
+        for block in caller.blocks.values():
+            for instruction in block.instrs:
+                callee = functions.get(str(instruction.attributes.get('callee', '')))
+                if (instruction.op not in {'Call', 'call'} or callee is None
+                        or len(instruction.args) != len(callee.args)):
+                    continue
+                for actual, formal in zip(instruction.args, callee.args):
+                    accounting = formal.accounting or {}
+                    storage = accounting.get('program_abi_storage')
+                    formal_type = accounting.get('physical_dtype') or formal.dtype
+                    if (storage == 'keyed' or formal_type in {None, '', 'unknown', 'ptr'}
+                            or not (storage or accounting.get('physical_dtype'))):
+                        continue
+                    first = wanted.setdefault((caller.name, int(actual.id)), formal_type)
+                    if first != formal_type:
+                        return True
+    return False
+
+
 def _read_only_module_inputs(functions):
     """Encode existing SSA identities/operand occurrences, never infer effects.
 

@@ -17114,10 +17114,19 @@ def _sequence_effect_read_edges(graph: Any) -> frozenset[tuple[int, int]]:
             return int(loop_node), loop
         return int(effect_id), expression
 
+    # Program: ``for i in range(3): n = add(p, b); add(p, 1); s = s * 10 +
+    # n``, unrolled.  Wrong record: an iteration's copies kept their authored
+    # lines here, so every copy of the first call preceded every copy of the
+    # second.  Rule: a copy sits in its iteration's slot (``_unrolled_line``).
+    from .fortran_c_shell import _unrolled_line
+
     ordered_effects = sorted({
         (
             (
-                int(expression.end_lineno),
+                _unrolled_line(
+                    graph.G.nodes[int(effect_id)].get("attributes") or {},
+                    int(expression.end_lineno),
+                ),
                 int(getattr(expression, "end_col_offset", 0) or 0),
             ),
             int(effect_id),
@@ -26500,11 +26509,9 @@ def _propagate_callsite_tensor_specializations(
             aggregate_descriptors
         )
         if record_descriptors:
-            parameter_records = copy.deepcopy(dict(
-                specialized.G.graph.get("parameter_record_abi") or {}
-            ))
-            parameter_records.update(copy.deepcopy(record_descriptors))
-            specialized.G.graph["parameter_record_abi"] = parameter_records
+            specialized.G.graph["parameter_record_abi"] = (
+                _callsite_parameter_records(specialized, record_descriptors)
+            )
         _apply_callsite_tensor_descriptors(specialized, descriptors)
         _apply_callsite_aggregate_descriptors(
             specialized, aggregate_descriptors,
@@ -39328,6 +39335,54 @@ def _fold_callsite_structural_values(
         _rebuild_graph_edges(graph)
 
 
+def _callsite_parameter_records(
+    specialized: Any, record_descriptors: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The callee's record parameters with this call's actual layouts.
+
+    Program: ``acc = make(a); add(acc, b)``, ``make`` returning ``Acc(v)`` and
+    ``add(acc: Acc, v)`` storing ``acc.total``.  Wrong record: the actual's
+    view, which ``make`` published, replaced ``add``'s whole view of ``acc``,
+    and with it ``mutable: True`` by ``make``'s ``False``.  ``add`` was then
+    lowered with separate read and write columns and no Store.  Rule: the
+    actual states the layout; ``mutable`` states whether THIS callee stores
+    into the field, so it comes from the callee's own view, or, for a field
+    that view does not hold, from the callee's own ``setattr`` on that formal.
+    """
+
+    graph = specialized.G
+    own_records = graph.graph.get("parameter_record_abi") or {}
+    records = copy.deepcopy(dict(own_records))
+    formals = {
+        node_id: str((data.get("attributes") or {}).get("binding_name") or "")
+        for node_id, data in graph.nodes(data=True)
+        if str(data.get("type") or data.get("op") or "").casefold() == "input"
+    }
+    stored = {
+        (formals[parent], str((data.get("attributes") or {}).get("attribute")))
+        for _node_id, data in graph.nodes(data=True)
+        if str(data.get("type") or data.get("op") or "").casefold()
+        == "setattr"
+        for parent, role in data.get("parents") or ()
+        if str(role) == "object" and parent in formals
+    }
+    for name, record in copy.deepcopy(dict(record_descriptors)).items():
+        own_fields = dict(
+            dict(own_records.get(name) or {}).get("fields") or {}
+        )
+        fields = dict(dict(record).get("fields") or {})
+        for field_name, field in fields.items():
+            own = own_fields.get(field_name)
+            if own is not None and "mutable" in own:
+                field["mutable"] = bool(own["mutable"])
+            elif (str(name), str(field_name)) in stored:
+                field["mutable"] = True
+        records[name] = (
+            {**dict(record), "fields": fields} if fields else record
+        )
+    return records
+
+
 def _apply_callsite_tensor_descriptors(
     graph: Any,
     descriptors: Mapping[str, Mapping[str, Any]],
@@ -40930,6 +40985,34 @@ def _post_callsite_loop_element_classes(
         )
 
 
+def _call_reachability_cell(caller, call_id, caller_scope, callee_scope):
+    """The row saying this call reaches ``callee_scope``, or None.
+
+    Program: ``for b in bits: helper(x, b)`` with ``bits`` a bound tuple; also
+    ``for i in range(3): p = make(i)`` with ``make`` returning a record.
+    Wrong record: unrolling copies the call per iteration, and the copy's own
+    id has no reachability row, so its exact return was refused.  Rule: an
+    unrolled call (``unrolled_from``) is its authored call, whose row is the
+    reachability authority.
+    """
+
+    from .concordance_declarations import SOURCE_FUNCTION_REACHABILITY
+    from .identity_concordance import current_identity_book
+
+    book, seen, authored = current_identity_book(), set(), int(call_id)
+    while authored not in seen:
+        seen.add(authored)
+        data = caller.G.nodes.get(authored, {})
+        binding = book.latest_ref(SOURCE_FUNCTION_REACHABILITY, (
+            caller_scope, int(data.get("value_id", authored)), callee_scope,
+        ))
+        origin = (data.get("attributes") or {}).get("unrolled_from")
+        if binding is not None or origin is None:
+            return binding
+        authored = int(origin)
+    return None
+
+
 def _callsite_return_shape_sources(caller, original, specialized, call_id, return_id, descriptor):
     """Read the selected return's shape through its existing exact call edge."""
     from ..common.tensors.topological_reducer import node_identity_cell, _source_numeric_scope
@@ -40944,30 +41027,7 @@ def _callsite_return_shape_sources(caller, original, specialized, call_id, retur
     selected_scope = specialized.G.graph.get("authored_function_identity") or _source_numeric_scope(specialized.G)
     if selected_scope != callee_scope:
         raise ValueError("selected return belongs to a different source callee")
-    call_value = int(caller.G.nodes[int(call_id)].get("value_id", call_id))
-    binding = book.latest_ref(SOURCE_FUNCTION_REACHABILITY, (caller_scope, call_value, callee_scope))
-    # Program: ``for b in bits: helper(x, b)`` with ``bits`` a bound tuple.
-    # Wrong record: unrolling copies the call per iteration, and the copy's
-    # own id has no reachability row, so its exact return was refused.  Rule:
-    # an unrolled call (``unrolled_from``) is its authored call, whose row is
-    # the reachability authority.
-    authored = int(call_id)
-    seen_unrolled = {authored}
-    while binding is None:
-        origin = (caller.G.nodes.get(authored, {}).get("attributes") or {}).get(
-            "unrolled_from"
-        )
-        if origin is None or int(origin) in seen_unrolled:
-            break
-        authored = int(origin)
-        seen_unrolled.add(authored)
-        authored_value = int(
-            caller.G.nodes.get(authored, {}).get("value_id", authored)
-        )
-        binding = book.latest_ref(
-            SOURCE_FUNCTION_REACHABILITY,
-            (caller_scope, authored_value, callee_scope),
-        )
+    binding = _call_reachability_cell(caller, call_id, caller_scope, callee_scope)
     if binding is None or book.page(SOURCE_FUNCTION_REACHABILITY).cell(binding.row, binding.column) is not True:
         raise ValueError("selected return has no exact source call reachability authority")
     outputs = tuple(specialized.G.graph.get("function_outputs") or ())
@@ -41362,10 +41422,7 @@ def _callsite_return_record_sources(
     selected_scope = specialized.G.graph.get("authored_function_identity") or _source_numeric_scope(specialized.G)
     if selected_scope != callee_scope:
         raise ValueError("selected record return belongs to a different source callee")
-    call_value = int(caller.G.nodes[int(call_id)].get("value_id", call_id))
-    binding = book.latest_ref(
-        SOURCE_FUNCTION_REACHABILITY, (caller_scope, call_value, callee_scope),
-    )
+    binding = _call_reachability_cell(caller, call_id, caller_scope, callee_scope)
     if binding is None or book.page(SOURCE_FUNCTION_REACHABILITY).cell(
         binding.row, binding.column,
     ) is not True:
@@ -42621,11 +42678,9 @@ def _callsite_literal_shell_type(
         aggregate_descriptors
     )
     if record_descriptors:
-        parameter_records = copy.deepcopy(dict(
-            specialized.G.graph.get("parameter_record_abi") or {}
-        ))
-        parameter_records.update(copy.deepcopy(record_descriptors))
-        specialized.G.graph["parameter_record_abi"] = parameter_records
+        specialized.G.graph["parameter_record_abi"] = (
+            _callsite_parameter_records(specialized, record_descriptors)
+        )
     _apply_callsite_tensor_descriptors(specialized, tensor_descriptors)
     _apply_callsite_aggregate_descriptors(
         specialized, aggregate_descriptors,
