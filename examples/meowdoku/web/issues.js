@@ -75,6 +75,7 @@ async function load(append = false) {
       const team = validPeople(ticket.assignees)
         ? ticket.assignees.map(person => person.username).join(", ") || "unassigned"
         : "team unavailable";
+      if (!title.includes(ticket.id)) row.append(el("small", `Ticket ${ticket.id}`));
       row.append(el("small", `${state} · ${team} · ${when}`));
       row.onclick = () => {
         if (activeEditor?.saving()) {
