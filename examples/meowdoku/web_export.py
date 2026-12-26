@@ -105,9 +105,34 @@ def largest_component(verts: np.ndarray, normals: np.ndarray) -> tuple[np.ndarra
 CAP_GRID = 8
 
 
-def token_mesh(*args, **kwargs):
-    """``phong_tiles.token_mesh`` under the export's simplify filter."""
-    return _token_mesh(*args, cap_grid=CAP_GRID, **kwargs)
+def glyph_missing(token: str, family: str, weight: str = "normal") -> str | None:
+    """Why ``token`` cannot be cut from ``family`` here, or None. Matplotlib answers a font this machine does not have
+    with another one, and a glyph that one lacks with its "missing character" box: on Linux, without Segoe UI Emoji,
+    every emoji piece was that box, 3,756 triangles each."""
+    from matplotlib import font_manager
+    try:
+        path = font_manager.findfont(font_manager.FontProperties(family=family, weight=weight), fallback_to_default=False)
+    except ValueError:
+        return f"{family} is not installed"
+    font = font_manager.get_font(path)
+    lacking = [ch for ch in token if ch not in "\ufe0e\ufe0f\u200d" and not font.get_char_index(ord(ch))]
+    return f"{family} has no U+{ord(lacking[0]):04X}" if lacking else None
+
+
+def token_mesh(token: str, family: str, weight: str = "normal", **kwargs):
+    """``phong_tiles.token_mesh`` under the export's simplify filter; ``LookupError`` when this machine cannot draw it."""
+    if missing := glyph_missing(token, family, weight):
+        raise LookupError(missing)
+    return _token_mesh(token, family, weight, cap_grid=CAP_GRID, **kwargs)
+
+
+def emoji_mesh(name: str, glyph: str, **kwargs):
+    """A piece the games cannot do without: its emoji, or a disc where this machine lacks the font."""
+    try:
+        return token_mesh(glyph, "Segoe UI Emoji", "normal", **kwargs)
+    except LookupError as error:
+        print(f"[export] {name} is a disc here: {error}", flush=True)
+        return token_mesh("\u25cf", "DejaVu Sans", "normal", depth_ratio=0.22, outline_subdivisions=1)
 
 
 # ---------------------------------------------------------------- terrain
@@ -399,8 +424,7 @@ def game_mesh_assets(material_index: dict) -> dict:
         print(f"[export] bulb mesh skipped: {error}", flush=True)
     from meowdoku.invaders import EMOJI, EMOJI_BODY_ONLY, EMOJI_SUBDIVISIONS
     for name, glyph in EMOJI.items():
-        verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.3,
-                                    outline_subdivisions=EMOJI_SUBDIVISIONS.get(name, 1))
+        verts, normals = emoji_mesh(name, glyph, depth_ratio=0.3, outline_subdivisions=EMOJI_SUBDIVISIONS.get(name, 1))
         if name in EMOJI_BODY_ONLY:
             verts, normals = largest_component(verts, normals)
         pack(name, verts, normals)
@@ -409,7 +433,7 @@ def game_mesh_assets(material_index: dict) -> dict:
     for name, glyph in SCROLLER_EMOJI.items():
         if name not in meshes:
             try:
-                verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.45, outline_subdivisions=2)
+                verts, normals = emoji_mesh(name, glyph, depth_ratio=0.45, outline_subdivisions=2)
                 pack(name, *largest_component(verts, normals))
             except Exception as error:  # noqa: BLE001  (the page falls back to a disc)
                 print(f"[export] {name} mesh skipped: {error}", flush=True)
@@ -417,15 +441,14 @@ def game_mesh_assets(material_index: dict) -> dict:
     from meowdoku.sidescroller import EMOJI as SIDE_EMOJI, EMOJI_SUBDIVISIONS as SIDE_SUBDIVISIONS
     for name, glyph in SIDE_EMOJI.items():
         if name not in meshes:
-            verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.3,
-                                        outline_subdivisions=SIDE_SUBDIVISIONS.get(name, 1))
+            verts, normals = emoji_mesh(name, glyph, depth_ratio=0.3, outline_subdivisions=SIDE_SUBDIVISIONS.get(name, 1))
             pack(name, *largest_component(verts, normals))
     # Tile Quest's own glyphs (the tiles and kinds the shared tables lack).
     from meowdoku.tilequest import EMOJI as TILE_EMOJI, EMOJI_SUBDIVISIONS as TILE_SUBDIVISIONS
     for name, glyph in TILE_EMOJI.items():
         if name not in meshes:
             try:
-                verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.3,
+                verts, normals = emoji_mesh(name, glyph, depth_ratio=0.3,
                                             outline_subdivisions=TILE_SUBDIVISIONS.get(name, 1))
                 pack(name, *largest_component(verts, normals))
             except Exception as error:  # noqa: BLE001  (the page falls back to a disc)
@@ -435,7 +458,7 @@ def game_mesh_assets(material_index: dict) -> dict:
     for name, glyph in DELVE_EMOJI.items():
         if name not in meshes:
             try:
-                verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.3,
+                verts, normals = emoji_mesh(name, glyph, depth_ratio=0.3,
                                             outline_subdivisions=DELVE_SUBDIVISIONS.get(name, 1))
                 pack(name, *largest_component(verts, normals))
             except Exception as error:  # noqa: BLE001  (the page falls back to a disc)
@@ -445,7 +468,7 @@ def game_mesh_assets(material_index: dict) -> dict:
     for name, glyph in HERO_EMOJI.items():
         if name not in meshes:
             try:
-                verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.3, outline_subdivisions=1)
+                verts, normals = emoji_mesh(name, glyph, depth_ratio=0.3, outline_subdivisions=1)
                 pack(name, *largest_component(verts, normals))
             except Exception as error:  # noqa: BLE001  (the page falls back to a disc)
                 print(f"[export] {name} mesh skipped: {error}", flush=True)
@@ -454,7 +477,7 @@ def game_mesh_assets(material_index: dict) -> dict:
     for name, glyph in BOARDWALK_EMOJI.items():
         if name not in meshes:
             try:
-                verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.3, outline_subdivisions=1)
+                verts, normals = emoji_mesh(name, glyph, depth_ratio=0.3, outline_subdivisions=1)
                 pack(name, *largest_component(verts, normals))
             except Exception as error:  # noqa: BLE001  (the page falls back to a disc)
                 print(f"[export] {name} mesh skipped: {error}", flush=True)
@@ -463,7 +486,7 @@ def game_mesh_assets(material_index: dict) -> dict:
     for name, glyph in WALK_EMOJI.items():
         if name not in meshes:
             try:
-                verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.3,
+                verts, normals = emoji_mesh(name, glyph, depth_ratio=0.3,
                                             outline_subdivisions=WALK_SUBDIVISIONS.get(name, 1))
                 pack(name, *largest_component(verts, normals))
             except Exception as error:  # noqa: BLE001  (the page falls back to a disc)
@@ -473,7 +496,7 @@ def game_mesh_assets(material_index: dict) -> dict:
     for name, glyph in PURR_EMOJI.items():
         if name not in meshes:
             try:
-                verts, normals = token_mesh(glyph, "Segoe UI Emoji", "normal", depth_ratio=0.3, outline_subdivisions=1)
+                verts, normals = emoji_mesh(name, glyph, depth_ratio=0.3, outline_subdivisions=1)
                 pack(name, *largest_component(verts, normals))
             except Exception as error:  # noqa: BLE001  (the page falls back to a disc)
                 print(f"[export] {name} mesh skipped: {error}", flush=True)
