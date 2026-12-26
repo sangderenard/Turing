@@ -1,0 +1,7 @@
+2026-12-26 AS-BUILT HOUSE CAMERA EXPOSURE THROUGH NODUS (Windows, Turing base 8eda5aa29)
+
+`examples/meowdoku/house_camera_exposure.py` uses the placed head and authored detent table, package geometry and original PBR16 rows, and the packaged Bright Studio lamp gains. It submits the room's triangles to Spectral's existing Studio material adapter and uses native T5. Lamp gains apply to the packaged PBR colors. These are the house's existing RGB material projections, not measured lamp spectra.
+
+`tests/house_camera_nodus_receipt.py` deployed the exposure as a `NODUSPYROW 2` byte row in the existing Nodus headless build. The disposable canvas was top-level clocked by the harness with `NODUS_STEP_GUARD=2`. Each request to the row performs one native stage. Both placed cameras returned ticket 1 with a nonempty 32×32 PNG. The front camera had 604 lit pixels and the oblique camera 620. Both used 161,346 packed triangles, 14,640 emitter roots, and 3,072 sensor roots. The receipts and PNGs are in `studio-game/logs`.
+
+The standalone package camera and Nodus test use as-built geometry and lamp settings. Neither reads live geometry deltas or the photo desk's shutter order. The head's native sampler still uses its existing pixel-cone law. A trial substituting the table's image distance for the native sampler's pupil spacing returned an all-black exposure in both paths. That trial was reverted. The live house's scene/material capture and its shutter and album cables remain open.

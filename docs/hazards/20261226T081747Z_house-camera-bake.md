@@ -1,0 +1,7 @@
+# 2026-12-26 Bright Studio house camera bake
+
+The as-built export had used the photo-room stand-placement volume to select geometry. The authored paper sweep lies below its floor cutoff. The exporter now retains groups assigned to the camera room, including that sweep, and still uses overlap for the remaining geometry. The optional subject selection uses the packaged Fabricator assembler geometry on the stage, aims the placed oblique head at its center, and uses the authored lamp levels.
+
+The native PNG receipt had multiplied the result of `render_linear_srgb` by 255 after clamping it to [0, 1]. That function already returns display bytes. The writer now saves those bytes directly. The guarded native room check reached T5 and returned a 32 x 32 PNG plus a float32 sensor with 1,024 lit pixels. The earlier native 112 x 112 assembler attempt did not give a usable image. The high-resolution still runs through Marble Studio's existing GPU photo worker outside the live house.
+
+The full-set GPU worker completed the 1024 x 1024 exposure in 150.765 seconds, after 6.766 seconds of worker preparation. It recorded 27,328,512 sensor sites and 1,437,392 forward ray jobs. The original PNG and finite three-channel HDR are in `studio-game/artifacts/house-camera-bake`. The 1024 x 610 display finish uses the existing Studio retone with subject-metered white (8.620894394991444), exponential tone, firefly filtering, 0.65 edge smoothing, 0.78 saturation and 1.1 gamma. The crop removes the directly visible light panel. The prior 640 x 640 GPU exposure took 51.547 seconds.
