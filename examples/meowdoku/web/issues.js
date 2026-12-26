@@ -52,7 +52,9 @@ const listedRows = new Map();
 
 async function load(append = false) {
   const generation = ++listGeneration;
-  byId("more").disabled = true;
+  const more = byId("more");
+  // Native disabled can drop keyboard focus while the page loads.
+  more.setAttribute("aria-disabled", "true");
   try {
     const offset = append ? nextOffset ?? 0 : 0;
     const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(offset) });
@@ -100,20 +102,26 @@ async function load(append = false) {
       byId("list").replaceChildren();
     }
     // Inserts ahead of an offset can repeat a ticket on the next page.
+    let firstAdded;
     for (const [id, row] of rows) {
       const previous = listedRows.get(id);
       if (previous) previous.replaceWith(row);
-      else byId("list").append(row);
+      else {
+        byId("list").append(row);
+        firstAdded ??= row;
+      }
       listedRows.set(id, row);
     }
-    nextOffset = result.next_offset; byId("more").hidden = nextOffset === null;
+    nextOffset = result.next_offset;
+    if (append && document.activeElement === more) firstAdded?.focus();
+    more.hidden = nextOffset === null;
     if (!listedRows.size && nextOffset === null) byId("list").append(el("p", "No matching tickets."));
     status(!listedRows.size && nextOffset !== null
       ? "No tickets on this page. Select Load more to keep looking."
       : "Tickets are up to date.");
     return generation;
   } catch (error) { if (generation === listGeneration) status(error.message); }
-  finally { if (generation === listGeneration) byId("more").disabled = false; }
+  finally { if (generation === listGeneration) more.removeAttribute("aria-disabled"); }
 }
 
 function latestTicketLink(id) {
@@ -495,7 +503,9 @@ byId("scope").onchange = byId("filter").onchange = () => {
   status("Loading tickets…");
   return load();
 };
-byId("more").onclick = () => load(true);
+byId("more").onclick = event => {
+  if (!event.currentTarget.hasAttribute("aria-disabled")) return load(true);
+};
 try {
   const who = await request("/api/whoami");
   if (typeof who?.signed_in !== "boolean") {
