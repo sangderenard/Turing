@@ -97,7 +97,12 @@ async function load(append = false) {
     }
     byId("all-option").hidden = result.can_review_all !== true;
     byId("assigned-option").hidden = result.can_view_assigned !== true;
+    let focusedId;
     if (!append) {
+      // A visitor may have tabbed into the old list while Refresh was pending.
+      for (const [id, button] of listedRows) {
+        if (button === document.activeElement) { focusedId = id; break; }
+      }
       listedRows.clear();
       byId("list").replaceChildren();
     }
@@ -116,8 +121,10 @@ async function load(append = false) {
       listedRows.set(id, row);
     }
     nextOffset = result.next_offset;
-    if (append && document.activeElement === more) {
-      if (firstAdded) firstAdded.focus();
+    if (focusedId) {
+      (listedRows.get(focusedId) ?? firstAdded ?? byId("filter")).focus();
+    } else if (document.activeElement === more) {
+      if (append && firstAdded) firstAdded.focus();
       // An empty or overlapping final page can hide Load more without adding a row.
       else if (nextOffset === null) (byId("list").lastElementChild ?? byId("filter")).focus();
     }
