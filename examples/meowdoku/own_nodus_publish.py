@@ -1,0 +1,111 @@
+"""Publish a local Nodus graph to the signed-in account's Meowdoku view."""
+
+import argparse
+import json
+from pathlib import Path
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
+
+from meowdoku.own_nodus_graph import FEED, MAX_BYTES, REGISTER, VIEW, _graph, instance_id
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Publisher:
+    """One account-authenticated registration, with an idempotent client instance ID."""
+
+    def __init__(self, origin, session_file, label, *, instance=None):
+        target = urlsplit(origin)
+        if (target.scheme != "https" or not target.hostname or target.username or target.password or
+                target.path not in ("", "/") or target.query or target.fragment):
+            raise ValueError("Expected the HTTPS origin of Meowdoku")
+        with Path(session_file).open(encoding="utf-8") as file:
+            credential = file.read(4097).strip()
+        if not credential or len(credential) > 4096 or any(not 32 < ord(c) < 127 for c in credential):
+            raise ValueError("Invalid session credential")
+        self.origin = f"https://{target.netloc}"
+        self.instance = instance_id(instance) if instance is not None else uuid4().hex
+        self.label = label
+        self.feed = f"{FEED}/{self.instance}"
+        self.view = f"{self.origin}{VIEW}?instance={self.instance}"
+        self._headers = {"Authorization": f"Bearer {credential}", "Content-Type": "application/json"}
+        self._opener = build_opener(NoRedirect())
+        self._graph_id = None
+
+    def _post(self, path, body, expected):
+        request = Request(self.origin + path, data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+                          headers=self._headers)
+        with self._opener.open(request, timeout=5) as response:
+            if response.status != expected:
+                raise ValueError("Meowdoku did not accept the graph request")
+
+    def register(self):
+        self._post(REGISTER, {"instance": self.instance, "label": self.label}, 201)
+
+    def publish(self, local_port):
+        if not 1024 <= local_port <= 65535:
+            raise ValueError("Expected a local graph page port")
+        local = f"http://127.0.0.1:{local_port}/api/graph"
+        with self._opener.open(local, timeout=4) as response:
+            body = response.read(MAX_BYTES + 1)
+        if len(body) > MAX_BYTES:
+            raise ValueError("Local graph is too large")
+        snapshot = _graph(json.loads(body))
+        if self._graph_id is not None and snapshot["id"] != self._graph_id:
+            raise ValueError("The local graph was replaced")
+        self._post(self.feed, snapshot, 202)
+        self._graph_id = snapshot["id"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", type=int, help="Local Nodus graph page port")
+    parser.add_argument("origin", help="HTTPS origin of Meowdoku")
+    parser.add_argument("--session-file", required=True, type=Path, help="Existing authorized Play session endpoint credential")
+    parser.add_argument("--label", help="Label to show on the owner's page")
+    parser.add_argument("--instance", help="Keep this registration ID when restarting the publisher")
+    parser.add_argument("--announce-registration", action="store_true", help="Print the view URL before waiting for a snapshot")
+    args = parser.parse_args()
+    if not 1024 <= args.port <= 65535:
+        parser.error("Expected a local graph page port")
+    try:
+        publisher = Publisher(args.origin, args.session_file, args.label or f"Nodus on port {args.port}",
+                              instance=args.instance)
+        publisher.register()
+    except HTTPError as error:
+        print(f"Meowdoku registration refused (HTTP {error.code}).", flush=True)
+        return 1
+    except (URLError, OSError, ValueError):
+        print("Could not register with Meowdoku.", flush=True)
+        return 1
+    if args.announce_registration:
+        print("Registered " + publisher.view, flush=True)
+    announced = False
+    failures = 0
+    while failures < 10:
+        try:
+            publisher.publish(args.port)
+            if not announced:
+                print(publisher.view, flush=True)
+                announced = True
+            failures = 0
+        except HTTPError as error:
+            if error.code in (401, 403, 404) and error.url == publisher.origin + publisher.feed:
+                print(f"Owned graph publication refused (HTTP {error.code}).", file=sys.stderr)
+                return 1
+            failures += 1
+        except (URLError, OSError, ValueError, TypeError, KeyError):
+            failures += 1
+        time.sleep(2)
+    print("Could not publish the local graph.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

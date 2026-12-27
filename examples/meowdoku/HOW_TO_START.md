@@ -17,6 +17,15 @@ client's normal trust store.
 
 The authenticated MCP URL for OAuth clients is `https://home.speaktome.dev/mcp` (or the duckdns URL, still accepted); the external guest MCP URL is
 `https://stichka.duckdns.org:8766/mcp/guest`.
+
+An isolated Nodus graph can register under an existing signed-in Meowdoku account
+through `POST /api/nodus/own-graph/register`. The publisher creates a new instance
+ID, authenticates with the existing session over HTTPS, and sends its local graph
+to that ID's feed. The account's graph page at `/api/nodus/own-graph/view` lists
+its active registrations. This graph publication leaves the native House mesh
+link available to the House. The isolated Go To launcher requires registration
+before it starts the graph and waits for the first accepted reading before it
+submits the order.
 The router forwards external 8766 to Apache on this machine's port 443;
 Apache forwards to the stable TLS listener on local port 8766. Retained
 Apache access records and the server log ring are
