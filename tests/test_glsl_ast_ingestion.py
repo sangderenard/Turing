@@ -250,6 +250,28 @@ def test_chained_assignment_copies_both_float_out_parameters():
     assert namespace["main"](1.0) == 324.0
 
 
+def test_min_max_have_distinct_comparison_and_branch_occurrences():
+    result = lower_glsl_source_to_ast('''
+      float twice(float x) { return x * 2.0; }
+      uniform float x;
+      out float answer;
+      void main() { answer = min(max(twice(x), 1.0), 4.0); }
+    ''')
+    assert result.complete, result.shortfall_report()
+    main = result.module.body[-1]
+    selects = [node for node in ast.walk(main) if isinstance(node, ast.IfExp)]
+    assert len(selects) == 2
+    for select in selects:
+        assert select.test.left is not select.body
+        assert select.test.comparators[0] is not select.orelse
+    calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "twice"]
+    assert len(calls) == 1
+    namespace = {}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert [namespace["main"](x) for x in (0.0, 1.0, 3.0)] == [1.0, 2.0, 4.0]
+
+
 def test_ast_reader_vectors_and_structs_are_dataclass_records():
     result=lower_glsl_source_to_ast('''
       struct Ray { vec3 origin; vec3 direction; float t; };

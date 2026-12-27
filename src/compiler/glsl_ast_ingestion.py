@@ -1230,12 +1230,15 @@ class _ASTExpressionParser:
             return _typed(ast.BinOp(left=args[0], op=ast.Mod(), right=args[1]), result_type)
         if name in {"min", "max"}:
             self._arity(token, args, 2)
+            # Each argument is evaluated once, but its comparison and
+            # selected read are distinct source-control occurrences.
+            left, right = (arg if isinstance(arg, ast.Constant) else self._stable(arg, token)
+                           for arg in args)
             comparison = ast.Lt() if name == "min" else ast.Gt()
             condition = ast.Compare(
-                left=args[0], ops=[comparison], comparators=[args[1]]
+                left=self._reuse(left), ops=[comparison], comparators=[self._reuse(right)]
             )
-            return _typed(ast.IfExp(test=condition, body=args[0], orelse=args[1]),
-                          result_type)
+            return _typed(ast.IfExp(test=condition, body=left, orelse=right), result_type)
         if name == "clamp":
             self._arity(token, args, 3)
             lower = self._lower_call(_Token("max", token.line, token.column), args[:2])
@@ -1265,11 +1268,11 @@ class _ASTExpressionParser:
             ), "float")
         if name == "smoothstep":
             self._arity(token, args, 3)
-            ratio = ast.BinOp(
+            ratio = _typed(ast.BinOp(
                 left=ast.BinOp(left=args[2], op=ast.Sub(), right=args[0]),
                 op=ast.Div(),
                 right=ast.BinOp(left=args[1], op=ast.Sub(), right=args[0]),
-            )
+            ), result_type)
             t = self._lower_call(
                 _Token("clamp", token.line, token.column),
                 [ratio, ast.Constant(value=0.0), ast.Constant(value=1.0)],
