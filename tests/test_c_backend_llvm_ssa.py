@@ -41,7 +41,9 @@ _REAL_TRANSLATED_SYMBOLS = {
     "batched_matmul_indexed_double",
     "where_double",
     "broadcast_double",
+    "broadcast_binary_double",
     "broadcast_int64",
+    "broadcast_bool",
     "reduce_dim_double",
     "sum_dim_int64",
     "mean_dim",
@@ -117,11 +119,14 @@ def test_translation_table_uses_only_real_c_function_definitions():
 
     defined = set(
         re.findall(
-            r"(?m)^define(?:\s+internal)?\s+(?:void|double|i32|i64)\s+@([A-Za-z0-9_]+)",
+            r"(?m)^define(?:\s+internal)?\s+(?:void|double|float|i32|i64)\s+@([A-Za-z0-9_]+)",
             LLVM_SSA_MODULE,
         )
     )
-    assert defined == _REAL_TRANSLATED_SYMBOLS
+    assert defined == _REAL_TRANSLATED_SYMBOLS | {
+        "binary_float", "binary_scalar_float", "binary_value_float", "index_select_float",
+        "matmul_float", "pad_float_nd", "unary_float",
+    }
     assert {entry.c_symbol for entry in TRANSLATIONS} == _REAL_TRANSLATED_SYMBOLS
     assert {entry.llvm_symbol for entry in TRANSLATIONS} == _REAL_TRANSLATED_SYMBOLS
 

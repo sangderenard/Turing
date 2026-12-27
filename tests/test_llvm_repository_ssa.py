@@ -207,6 +207,30 @@ def test_tensor_instruction_materializes_real_repository_ssa_kernel_operands():
     )
 
 
+@pytest.mark.parametrize(
+    ("dtype", "kernel"), [("float32", "matmul_float"), ("float64", "matmul_double")]
+)
+def test_matmul_selects_a_kernel_with_matching_buffer_storage(dtype, kernel):
+    left = SSAValue(1000, dtype, shape=(2, 3))
+    right = SSAValue(1001, dtype, shape=(3, 1))
+    result = SSAValue(1002, dtype, shape=(2, 1))
+    caller = Function(
+        "program", [left, right],
+        {"entry": BasicBlock("entry", [
+            Instr("MatMul", [left, right], result),
+            Instr(Handler.Ret.value, [result], None),
+        ])},
+    )
+    module = IRModule({"program": caller})
+    _seed_values(module, caller)
+
+    assert lower_tensor_calls_to_repository_ssa(module, c_backend_repository_ssa_reference()) == ()
+    call, = (instruction for instruction in caller.blocks["entry"].instrs
+             if instruction.op == Handler.Call.value)
+    assert call.attributes["callee"] == kernel
+    assert [formal.accounting["physical_dtype"] for formal in module.functions[kernel].args[:3]] == [dtype] * 3
+
+
 def test_basic_index_publishes_exact_selected_shape_for_downstream_gather():
     source = SSAValue(900, "float64", shape=(2, 3, 4, 6))
     selected = SSAValue(901, "float64")
