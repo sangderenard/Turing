@@ -9,6 +9,9 @@ One axis of the feeds is the series axis: the samples of a signal. A signal is
 one f32 tensor on a cable, [2, n] when complex (its real parts over its
 imaginary ones) and [1, n] when real. Every other axis is structure, and is
 worked out here: a value is an array of lanes, each a weighted sum of signals.
+An array at a program boundary uses one named signal per lane, keeping the
+series axis intact. Products can contract the matrix dimensions of two live
+arrays when both carry the same series as a batch axis.
 So a solver's pivoting, its reshapes and what it does to constants leave no
 rows; what it does to signals does. A named output is a signal of its own, and
 whatever uses it is joined to it, which keeps the shape of the graph.
@@ -161,6 +164,34 @@ def _each(function: Callable, *arrays: np.ndarray) -> np.ndarray:
 
 
 @dataclass
+class SeriesPorts:
+    """A tensor boundary and its wires in row-major order outside the series axis."""
+
+    shape: tuple[int, ...]
+    axis: int
+    words: tuple[str, ...]
+    complex: bool
+
+    def pack(self, values: Any) -> dict[str, np.ndarray]:
+        values = _array(values)
+        if values.shape != self.shape or (np.iscomplexobj(values) and not self.complex):
+            raise ValueError(f"expected {self.shape} with complex={self.complex}, got {values.shape}")
+        lanes = np.moveaxis(values, self.axis, -1).reshape(len(self.words), self.shape[self.axis])
+        return {
+            word: np.stack((lane.real, lane.imag)) if self.complex else lane.real[None, :]
+            for word, lane in zip(self.words, lanes)
+        }
+
+    def unpack(self, held: Mapping[str, np.ndarray]) -> np.ndarray:
+        lanes = []
+        for word in self.words:
+            pair = held[word]
+            lanes.append(pair[0] + 1j * pair[1] if self.complex else pair[0])
+        moved = np.stack(lanes).reshape((*self.shape[:self.axis], *self.shape[self.axis + 1:], self.shape[self.axis]))
+        return np.moveaxis(moved, -1, self.axis)
+
+
+@dataclass
 class RowProgram:
     """What ``text`` writes: constants, and tables of rows in postfix.
 
@@ -176,6 +207,15 @@ class RowProgram:
     outputs: dict[str, str] = field(default_factory=dict)
     feeds: list[str] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
+    feed_ports: dict[str, SeriesPorts] = field(default_factory=dict)
+    output_ports: dict[str, SeriesPorts] = field(default_factory=dict)
+
+    def pack_feeds(self, feeds: Mapping[str, Any]) -> dict[str, np.ndarray]:
+        return {word: lane for name, ports in self.feed_ports.items()
+                for word, lane in ports.pack(feeds[name]).items()}
+
+    def unpack_outputs(self, held: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+        return {name: ports.unpack(held) for name, ports in self.output_ports.items()}
 
     def constant(self, name: str, values: Any) -> str:
         values = np.atleast_2d(np.asarray(values, dtype=np.float32))
@@ -196,7 +236,10 @@ class RowProgram:
         lines += [f"constant {name} {numbers(values)}" for name, values in self.constants.items()]
         lines += [f"hold {name} {after} {numbers(first)}" for name, after, first in self.holds]
         lines += [f"table {name} {program}" for name, program in self.tables]
-        lines += [f"output {name}" for name in self.outputs.values()]
+        outputs = dict.fromkeys(self.outputs.values())
+        for ports in self.output_ports.values():
+            outputs.update(dict.fromkeys(ports.words))
+        lines += [f"output {name}" for name in outputs]
         return "\n".join(lines) + "\n"
 
 
@@ -226,10 +269,25 @@ class _Writer:
         self.taken_names: set[str] = {"d", "sqrt", *_REAL_FUNCTIONS}
         self.owner = ""
         for name, i in names.items():
-            word = self.fresh(f"{name}_in")
-            self.out.feeds.append(word)
-            self.real[word] = not np.iscomplexobj(values[i])
-            self.live[i] = self.signal_value(word, values[i].shape, series[name])
+            shape = values[i].shape
+            axis = series[name] % len(shape)
+            lanes = np.empty((*shape[:axis], 1, *shape[axis + 1:]), dtype=object)
+            if not lanes.size or not self.n:
+                raise RowProgramUnsupported(f"{name}: empty feed {shape}")
+            complex_feed = np.iscomplexobj(values[i])
+            words = []
+            for at in np.ndindex(lanes.shape):
+                word = self.fresh(self.lane_name(f"{name}_in", at, lanes.size))
+                words.append(word)
+                lanes[at] = Lane({(word, None): 1})
+                self.real[word] = not complex_feed
+            self.out.feeds.extend(words)
+            self.out.feed_ports[name] = SeriesPorts(shape, axis, tuple(words), complex_feed)
+            self.live[i] = _Value(lanes, axis, self.n)
+
+    @staticmethod
+    def lane_name(name: str, at: tuple[int, ...], size: int) -> str:
+        return name if size == 1 else name + "_" + "_".join(map(str, at))
 
     def fresh(self, name: str) -> str:
         base = word = _word(name)
@@ -489,7 +547,10 @@ class _Writer:
     def matmul(self, ids: list[int], shape: tuple[int, ...]) -> _Value:
         left, right = ids
         if left in self.live and right in self.live:
-            raise RowProgramUnsupported("a matrix product of two signals")
+            for operand in (self.live[left], self.live[right]):
+                if operand.axis >= operand.lanes.ndim - 2:
+                    raise RowProgramUnsupported("a live matrix product must carry the series on a batch axis")
+            return self.matrix_batch(ids, shape, self.live[left])
         live, flipped = (self.live[left], False) if left in self.live else (self.live[right], True)
         rank = live.lanes.ndim
         if live.axis == rank - (2 if flipped else 1):       # along the series: every sample into every place
@@ -501,13 +562,20 @@ class _Writer:
             return _Value(out, live.axis, self.n)
         if live.axis >= rank - 2:
             raise RowProgramUnsupported("a product whose rows are the series")
-        a = self.lanes_of(left, (*shape[:-1], self.values[left].shape[-1]), live.axis + len(shape) - rank)
-        b = self.lanes_of(right, (*shape[:-2], *self.values[right].shape[-2:]), live.axis + len(shape) - rank)
+        return self.matrix_batch(ids, shape, live)
+
+    def matrix_batch(self, ids: list[int], shape: tuple[int, ...], live: _Value) -> _Value:
+        left, right = ids
+        axis = live.axis + len(shape) - live.lanes.ndim
+        a = self.lanes_of(left, (*shape[:-1], self.values[left].shape[-1]), axis)
+        b = self.lanes_of(right, (*shape[:-2], *self.values[right].shape[-2:]), axis)
+        if not a.shape[-1]:
+            raise RowProgramUnsupported("an empty matrix contraction")
         total = None
         for k in range(a.shape[-1]):
             part = _each(self.product, a[..., :, k:k + 1], b[..., k:k + 1, :])
             total = part if total is None else _each(lambda x, y: x + y, total, part)
-        return _Value(total, live.axis + len(shape) - rank, live.length)
+        return _Value(total, axis, live.length)
 
     def along(self, lane: Lane, matrix: np.ndarray) -> Lane:
         x = self.signal(lane, "in")
@@ -527,7 +595,13 @@ class _Writer:
         used = 0
         for i, name in named.items():
             if i in self.live:
-                self.out.outputs[name] = self.signal(self.live[i].lanes.flat[0], name)
+                value = self.live[i]
+                if value.lanes.size == 1:
+                    word = self.signal(value.lanes.flat[0], name)
+                    self.out.outputs[name] = word
+                    self.out.output_ports[name] = SeriesPorts(value.shape, value.axis, (word,), not self.real[word])
+                else:
+                    self.matrix_output(name, value, np.iscomplexobj(self.values[i]))
         for step in self.program.steps:
             if step.op_name in _ONLY_ITS_SHAPE or not any(i in self.live for i in step.input_ids):
                 continue
@@ -537,8 +611,11 @@ class _Writer:
             value = self.step(step)
             if step.result_id in named:
                 name = named[step.result_id]
-                if value.lanes.size != 1 or value.length != self.n:
-                    raise RowProgramUnsupported(f"{name}: a named output has to be one signal, not {value.shape}")
+                if value.length != self.n:
+                    raise RowProgramUnsupported(f"{name}: output {value.shape} must keep the series length {self.n}")
+                if value.lanes.size != 1:
+                    self.live[step.result_id] = self.matrix_output(name, value, np.iscomplexobj(self.values[step.result_id]))
+                    continue
                 lane = value.lanes.flat[0]
                 program, real = self.program_of(lane)
                 ((signal, at), weight), = lane.terms.items() if len(lane.terms) == 1 else (((None, None), 0),)
@@ -554,18 +631,45 @@ class _Writer:
                     self.out.tables.append((word, program))
                     self.real[word] = real
                 self.out.outputs[name] = word
+                self.out.output_ports[name] = SeriesPorts(value.shape, value.axis, (word,), not real)
                 value = self.signal_value(word, value.shape, value.axis)
             self.live[step.result_id] = value
         for name, i in self.program.outputs.items():
-            if name in self.out.outputs:
+            if name in self.out.output_ports:
+                continue
+            primary = named[i]
+            if primary in self.out.output_ports:
+                self.out.output_ports[name] = self.out.output_ports[primary]
+                if primary in self.out.outputs:
+                    self.out.outputs[name] = self.out.outputs[primary]
                 continue
             word = self.fresh(name)         # it does not depend on any feed
             v = np.broadcast_to(self.values[i].reshape(-1), (self.n,))
             self.real[word] = not np.iscomplexobj(v)
             self.out.tables.append((word, self.out.constant("level", [v.real] if self.real[word] else [v.real, v.imag])))
             self.out.outputs[name] = word
+            self.out.output_ports[name] = SeriesPorts((self.n,), 0, (word,), not self.real[word])
         self.out.counts = {"steps": len(self.program.steps), "steps on signals": used, "tables": len(self.out.tables)}
         return self.out
+
+    def matrix_output(self, name: str, value: _Value, complex_output: bool) -> _Value:
+        lanes = np.empty_like(value.lanes)
+        if not lanes.size:
+            raise RowProgramUnsupported(f"{name}: empty output {value.shape}")
+        words = []
+        for at in np.ndindex(lanes.shape):
+            program, real = self.program_of(value.lanes[at])
+            if real and complex_output:
+                program = f"{self.out.constant('as_complex', [[1], [0]])} {program} @"
+            elif not real and not complex_output:
+                raise RowProgramUnsupported(f"{name}: a complex lane cannot be exported as a real output")
+            word = self.fresh(self.lane_name(name, at, lanes.size))
+            self.out.tables.append((word, program))
+            self.real[word] = real and not complex_output
+            lanes[at] = Lane({(word, None): 1})
+            words.append(word)
+        self.out.output_ports[name] = SeriesPorts(value.shape, value.axis, tuple(words), complex_output)
+        return _Value(lanes, value.axis, value.length)
 
 
 def write(program: FusedProgram, values: Mapping[int, np.ndarray], series: Mapping[str, int]) -> RowProgram:
