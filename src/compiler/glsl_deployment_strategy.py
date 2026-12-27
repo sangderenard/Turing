@@ -31696,14 +31696,11 @@ def _tensor_descriptor_rule(
                 and not any(isinstance(arg, ast.Starred) for arg in expression.args)
                 and isinstance(expression.args[0], ast.Constant)
                 and type(expression.args[0].value) is int
-                and expression.args[0].value > 0
-                and not all(
-                    isinstance(arg, ast.Constant) and type(arg.value) is int and arg.value >= 0
-                    for arg in expression.args
-                )
+                and 0 < expression.args[0].value < 2**31
             ):
-                # Two individually authored dimensions fix the result's
-                # rank even when one dimension needs a runtime extent.
+                # Two individually authored dimensions fix the rank. The
+                # target shape is usable only after the source count check,
+                # including when both dimensions are literals.
                 return {
                     "shape": (), "dtype": source["dtype"], "rank": 2,
                     "metadata_state": "dynamic",

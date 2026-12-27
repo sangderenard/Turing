@@ -1122,11 +1122,18 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                         )
                     accounting[key] = int(new_id)
                 value.accounting = accounting
+            # Folding caller outputs changes their locations only. The
+            # original guarded reshape still proves the callee's geometry.
+            reshape_proofs = tuple(
+                cause for cause, _ in book.edges_into(prior)
+                if cause.page == TENSOR_RUNTIME_RESHAPE_VALIDITY
+                and cause.row[1:] == (row[2], int(output_id))
+            )
             book.post(
                 TENSOR_METADATA_RESULT_BINDING, row,
                 (int(output_id), tuple(map(int, formal_ids)), current_ids),
                 stage=AGGREGATE_ABI_LEGALIZATION,
-                provenance=Derived((prior, *rebinding_cells,
+                provenance=Derived((prior, *rebinding_cells, *reshape_proofs,
                                     *((incoming,) if incoming is not None else ()))),
                 mode=Mode.REVISE,
             )

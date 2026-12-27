@@ -8040,7 +8040,6 @@ class CorrelationTable:
 
         from .concordance_declarations import (
             SSA_BLOCK, SSA_CONTROL_EDGE, SSA_VALUE,
-            TENSOR_METADATA_CALL_BINDING,
             TENSOR_METADATA_RESULT_BINDING, TENSOR_RUNTIME_RESHAPE_VALIDITY,
         )
         from .native_faults import RESHAPE_INVALID_SHAPE
@@ -8135,16 +8134,17 @@ class CorrelationTable:
 
                 cast = definition(narrowed, "Cast", (width,))
                 extent = definition(source_count, "extent", (source,))
-                extent_formal = next((
-                    value for value in function.args
-                    if int(value.id) == source_count
-                    and (value.accounting or {}).get("tensor_extent_for") == source
-                    and (value.accounting or {}).get("tensor_extent_kind") == "element_count"
-                ), None)
-                book_has_count_binding = extent_formal is not None and any(
-                    binding_row[4] == function.name
-                    and source_count in book.page(TENSOR_METADATA_CALL_BINDING).latest(binding_row)[1]
-                    for binding_row in book.page(TENSOR_METADATA_CALL_BINDING).rows()
+                # Extents that crossed a Call retain their exact source
+                # through the shared geometry proof used by tensor kernels.
+                from .tensor_ssa_lowering import _dynamic_tensor_geometry_evidence
+
+                inherited_geometry = (
+                    _dynamic_tensor_geometry_evidence(module, function, source)
+                    if extent is None else None
+                )
+                inherited_count = (
+                    inherited_geometry is not None
+                    and int(inherited_geometry[0][2].id) == source_count
                 )
                 safe = definition(safe_width, "Const" if fixed_rows is not None else "Max")
                 rem = definition(remainder, "Mod", (source_count, safe_width))
@@ -8158,8 +8158,11 @@ class CorrelationTable:
                     and cast.attributes.get("conversion_kind")
                     == "integer_conversion"
                     and cast.attributes.get("overflow") == "trap"
-                    and (book_has_count_binding or extent is not None
-                         and extent.attributes.get("extent_kind") == "element_count")
+                    and (
+                        extent is not None
+                        and extent.attributes.get("extent_kind") == "element_count"
+                        or inherited_count
+                    )
                     and safe is not None and (
                         safe.attributes.get("constant") == fixed_rows
                         if fixed_rows is not None
@@ -8301,30 +8304,12 @@ class CorrelationTable:
                     ))
                 }
 
-                def derives_from_view(binding_row):
-                    # Folding an unchanged element count onto the incoming
-                    # formal revises the result row. Its earlier revision
-                    # still carries the exact guarded view that was returned.
-                    latest = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, binding_row)
-                    pending = [latest]
-                    visited = set()
-                    while pending:
-                        revision = pending.pop()
-                        if revision in visited:
-                            continue
-                        visited.add(revision)
-                        for parent, _stage in book.edges_into(revision):
-                            if parent == ref:
-                                return True
-                            if (book_has_count_binding and parent.page == latest.page
-                                    and parent.row == binding_row):
-                                pending.append(parent)
-                    return False
-
                 valid = set(result_bindings) == expected_bindings and all(
                     book.page(TENSOR_METADATA_RESULT_BINDING).latest(
                         binding_row)[1] == (shape, rank, source_count)
-                    and derives_from_view(binding_row)
+                    and ref in {source for source, _stage in book.edges_into(
+                        book.latest_ref(TENSOR_METADATA_RESULT_BINDING, binding_row)
+                    )}
                     for binding_row in result_bindings
                 )
             if not valid:

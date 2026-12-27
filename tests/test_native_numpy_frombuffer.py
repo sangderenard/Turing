@@ -14,21 +14,8 @@ from src.compiler.ssa_llvm_backend import (
 )
 
 
-@pytest.mark.parametrize("offset", [0, 1], ids=["saved-row", "keyword-dtype"])
-def test_bytes_frombuffer_runtime_reshape_matches_numpy(tmp_path, offset):
+def _compile_bytes_row(source, tmp_path):
     repo = Path(__file__).resolve().parents[1]
-    cases = json.loads(
-        (repo / "tools/python_rows/repro_cases.json").read_text(encoding="utf-8"),
-    )
-    source = cases["frombuffer_f64"]["source"]
-    if offset:
-        source = """import numpy as arrays
-
-def root(request, lanes):
-    rows = arrays.frombuffer(request, dtype="<f8", offset=1).reshape(5, lanes)
-    return float(rows[2].max())
-"""
-    prefix = b"@" * offset
     contract = ExtractionContract(
         repo / "extraction_contracts/program_extraction.yaml",
     ).with_program_abi({
@@ -76,27 +63,64 @@ def root(request, lanes):
         np.testing.assert_array_equal(octets, list(payload))
         assert buffers[result.id].dtype == np.float64
         return buffers[result.id].item()
+    return execute, namespace["root"]
+
+
+@pytest.mark.parametrize("offset", [0, 1], ids=["saved-row", "keyword-dtype"])
+def test_bytes_frombuffer_runtime_reshape_matches_numpy(tmp_path, offset):
+    repo = Path(__file__).resolve().parents[1]
+    cases = json.loads(
+        (repo / "tools/python_rows/repro_cases.json").read_text(encoding="utf-8"),
+    )
+    source = cases["frombuffer_f64"]["source"]
+    if offset:
+        source = """import numpy as arrays
+
+def root(request, lanes):
+    rows = arrays.frombuffer(request, dtype="<f8", offset=1).reshape(5, lanes)
+    return float(rows[2].max())
+"""
+    prefix = b"@" * offset
+    execute, reference = _compile_bytes_row(source, tmp_path)
 
     for lanes in (1, 3, 7):
         values = np.linspace(-11.0, 3.0, 5 * lanes, dtype="<f8")
         # A positive explicit count ignores extra bytes, including a partial
         # trailing element. The reshape must see the decoded count, not len.
         payload = prefix + values.tobytes() + (b"" if offset else b"!")
-        assert execute(payload, lanes) == namespace["root"](payload, lanes)
+        assert execute(payload, lanes) == reference(payload, lanes)
 
     values = np.zeros((5, 3), dtype="<f8")
     values[2] = [np.inf, np.nan, 0.0]
     payload = prefix + values.tobytes()
-    assert np.isnan(execute(payload, 3)) and np.isnan(namespace["root"](payload, 3))
+    assert np.isnan(execute(payload, 3)) and np.isnan(reference(payload, 3))
     values[2] = [0.0, 0.0, -0.0]
     payload = prefix + values.tobytes()
-    assert np.signbit(execute(payload, 3)) == np.signbit(namespace["root"](payload, 3))
+    assert np.signbit(execute(payload, 3)) == np.signbit(reference(payload, 3))
 
     invalid = ((prefix + bytes(8), 2), (prefix, 0))
     if offset:
         invalid += ((prefix + values.tobytes() + b"!", 3), (b"", 1))
     for payload, lanes in invalid:
         with pytest.raises(ValueError):
-            namespace["root"](payload, lanes)
+            reference(payload, lanes)
         with pytest.raises(ValueError):
+            execute(payload, lanes)
+
+
+def test_bytes_frombuffer_literal_reshape_checks_the_live_count(tmp_path):
+    source = """import numpy as np
+
+def root(request, lanes):
+    rows = np.frombuffer(request, np.float64, lanes).reshape(2, 3)
+    return float(rows[1, 0])
+"""
+    execute, reference = _compile_bytes_row(source, tmp_path)
+    payload = np.linspace(-2.0, 3.0, 12, dtype="<f8").tobytes()
+    assert execute(payload, 6) == reference(payload, 6)
+
+    for lanes in (4, 8):
+        with pytest.raises(ValueError, match="cannot reshape"):
+            reference(payload, lanes)
+        with pytest.raises(ValueError, match="invalid reshape shape"):
             execute(payload, lanes)

@@ -8,13 +8,13 @@ from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
     c_backend_repository_ssa_reference,
 )
 from src.compiler.concordance_declarations import (
-    SSA_VALUE, TENSOR_METADATA_RESULT_BINDING,
+    SSA_VALUE, TENSOR_DECLARED_INPUT_EXTENT, TENSOR_METADATA_RESULT_BINDING,
     TENSOR_RUNTIME_RESHAPE_VALIDITY,
 )
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import (
-    CorrelationTable, EDGE_PAGE, identity_book,
+    CorrelationTable, identity_book,
 )
 from src.compiler.ssa_record_return_state import function_scope_of
 
@@ -65,6 +65,24 @@ def test_runtime_reshape_validity_rejects_wrong_geometry_and_guard():
     finally:
         module.tensor_tables[function.name].tensors[row[2]] = descriptor
 
+    owner_name, _, rank_id, count_id = book.page(
+        TENSOR_DECLARED_INPUT_EXTENT
+    ).latest((row[0], fact[0]))
+    assert count_id == fact[3]
+    owner = module.functions[owner_name]
+    call = next(instruction for block in owner.blocks.values()
+                for instruction in block.instrs
+                if instruction.op == "Call"
+                and instruction.attributes.get("callee") == function.name)
+    slot = next(index for index, argument in enumerate(function.args)
+                if int(argument.id) == count_id)
+    original_count = call.args[slot]
+    call.args[slot] = next(actual for actual in call.args if int(actual.id) == rank_id)
+    try:
+        assert CorrelationTable._tensor_runtime_reshape_validity_findings(module)
+    finally:
+        call.args[slot] = original_count
+
     guard = next(instruction for block in function.blocks.values()
                  for instruction in block.instrs
                  if instruction.op == "CondBr" and instruction.args
@@ -90,7 +108,7 @@ def test_runtime_reshape_validity_rejects_wrong_geometry_and_guard():
         stores[0].args[0] = original
 
 
-def test_runtime_reshape_metadata_result_cites_validated_view():
+def test_runtime_reshape_metadata_result_cites_validated_view(monkeypatch):
     module = _runtime_reshape_module()
     book = identity_book(module)
     validity_page = book.page(TENSOR_RUNTIME_RESHAPE_VALIDITY)
@@ -105,51 +123,30 @@ def test_runtime_reshape_metadata_result_cites_validated_view():
     assert validity in {source for source, _stage in book.edges_into(ref)}
     assert not CorrelationTable._tensor_runtime_reshape_validity_findings(module)
 
-    original = result_page.cells[(ref.row, ref.column)]
-    result_page.cells[(ref.row, ref.column)] = (
-        original[0], (original[1][1], original[1][0], original[1][2]),
-        original[2],
-    )
-    try:
+    original = result_page.latest(binding)
+    forged = (original[0], (original[1][1], original[1][0], original[1][2]), original[2])
+    latest = result_page.latest
+    with monkeypatch.context() as patch:
+        patch.setattr(result_page, "latest", lambda candidate, default=None:
+                      forged if candidate == binding else latest(candidate, default))
         assert CorrelationTable._tensor_runtime_reshape_validity_findings(module)
-    finally:
-        result_page.cells[(ref.row, ref.column)] = original
 
-    edge_page = book.page(EDGE_PAGE)
-    edge_row = next((ref.key, source.key, stage.name)
-                    for source, stage in book.edges_into(ref)
-                    if source == validity)
-    edge_fact = edge_page.cells.pop((edge_row, 0))
-    edge_stamp = edge_page.stamps.pop((edge_row, 0))
-    edge_page.row_columns.pop(edge_row)
-    edge_page.scopes[ref.key].pop(edge_row)
-    try:
+    edges_into = book.edges_into
+    with monkeypatch.context() as patch:
+        patch.setattr(book, "edges_into", lambda cell: tuple(
+            edge for edge in edges_into(cell) if not (cell == ref and edge[0] == validity)
+        ))
         assert CorrelationTable._tensor_runtime_reshape_validity_findings(module)
-    finally:
-        edge_page.cells[(edge_row, 0)] = edge_fact
-        edge_page.stamps[(edge_row, 0)] = edge_stamp
-        edge_page.row_columns[edge_row] = [0]
-        edge_page.scopes[ref.key][edge_row] = None
 
-    binding_cells = {key: value for key, value in result_page.cells.items()
-                     if key[0] == binding}
-    binding_stamps = {key: value for key, value in result_page.stamps.items()
-                      if key[0] == binding}
-    columns = result_page.row_columns.pop(binding)
-    for key in binding_cells:
-        result_page.cells.pop(key)
-        result_page.stamps.pop(key)
-    result_page._reindex()
-    try:
+    rows = result_page.rows
+    with monkeypatch.context() as patch:
+        patch.setattr(result_page, "rows", lambda: tuple(
+            candidate for candidate in rows() if candidate != binding
+        ))
         assert CorrelationTable._tensor_runtime_reshape_validity_findings(module)
-    finally:
-        result_page.cells.update(binding_cells)
-        result_page.stamps.update(binding_stamps)
-        result_page.row_columns[binding] = columns
-        result_page._reindex()
 
 
-def test_runtime_reshape_physical_view_cites_exact_source_and_receipt():
+def test_runtime_reshape_physical_view_cites_exact_source_and_receipt(monkeypatch):
     module = _runtime_reshape_module()
     book = identity_book(module)
     validity_page = book.page(TENSOR_RUNTIME_RESHAPE_VALIDITY)
@@ -175,28 +172,18 @@ def test_runtime_reshape_physical_view_cites_exact_source_and_receipt():
     assert not CorrelationTable._tensor_runtime_reshape_validity_findings(module)
 
     value_page = book.page(SSA_VALUE)
-    value_page.cells[(result_ref.row, result_ref.column)] = replace(
-        result_fact, physical_dtype=None,
-    )
-    try:
+    cell = value_page.cell
+    forged = replace(result_fact, physical_dtype=None)
+    with monkeypatch.context() as patch:
+        patch.setattr(value_page, "cell", lambda row, column, default=None:
+                      forged if (row, column) == (result_ref.row, result_ref.column)
+                      else cell(row, column, default))
         assert CorrelationTable._tensor_runtime_reshape_validity_findings(module)
-    finally:
-        value_page.cells[(result_ref.row, result_ref.column)] = result_fact
 
-    edge_page = book.page(EDGE_PAGE)
-    edge_row = next(
-        (result_ref.key, source.key, stage.name)
-        for source, stage in book.edges_into(result_ref)
-        if source == validity_ref
-    )
-    edge_fact = edge_page.cells.pop((edge_row, 0))
-    edge_stamp = edge_page.stamps.pop((edge_row, 0))
-    edge_page.row_columns.pop(edge_row)
-    edge_page.scopes[result_ref.key].pop(edge_row)
-    try:
+    edges_into = book.edges_into
+    with monkeypatch.context() as patch:
+        patch.setattr(book, "edges_into", lambda cell: tuple(
+            edge for edge in edges_into(cell)
+            if not (cell == result_ref and edge[0] == validity_ref)
+        ))
         assert CorrelationTable._tensor_runtime_reshape_validity_findings(module)
-    finally:
-        edge_page.cells[(edge_row, 0)] = edge_fact
-        edge_page.stamps[(edge_row, 0)] = edge_stamp
-        edge_page.row_columns[edge_row] = [0]
-        edge_page.scopes[result_ref.key][edge_row] = None

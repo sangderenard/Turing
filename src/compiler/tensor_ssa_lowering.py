@@ -15189,9 +15189,13 @@ def lower_tensor_calls_to_repository_ssa(
                         )
                         if (
                             runtime_inferred_axis
-                            and not explicit_reshape_shape
-                            and not tuple(result.shape or ())
                             and not complete_dynamic
+                            and (
+                                # Literal target dimensions describe the view
+                                # only after the source's live count agrees.
+                                booked_element_count(source) is None
+                                or not (explicit_reshape_shape or result.shape)
+                            )
                         ):
                             from .native_faults import RESHAPE_INVALID_SHAPE
 
@@ -15320,6 +15324,13 @@ def lower_tensor_calls_to_repository_ssa(
                                 shape_value, rank, invalid, first_extent,
                             ))
                             complete_dynamic = True
+                            literal_width = constants.get(int(args[2].id))
+                            if (first_extent > 0 and type(literal_width) is int
+                                    and 0 <= literal_width < 2**31):
+                                # The passing branch makes this shape exact
+                                # for the view, without reshaping its carrier.
+                                result.shape = (first_extent, literal_width)
+                                explicit_reshape_shape = True
                         if (
                             not explicit_reshape_shape
                             and not tuple(result.shape or ())
