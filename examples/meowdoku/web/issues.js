@@ -461,7 +461,9 @@ byId("create-form").onsubmit = async event => {
   const detailAtSubmit = detailGeneration;
   let result, addressWarning;
   sending = true; syncLeaveWarning();
-  for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
+  // Keep Send focusable for retry. The sending guard blocks repeat submissions.
+  byId("send").setAttribute("aria-disabled", "true");
+  for (const id of ["cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
   byId("create-status").textContent = "Sending…";
   try {
     result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
@@ -472,7 +474,11 @@ byId("create-form").onsubmit = async event => {
     byId("create-status").textContent = "";
     addressWarning = consumeNewFlag();
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
-  finally { sending = false; syncLeaveWarning(); for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
+  finally {
+    sending = false; syncLeaveWarning();
+    byId("send").removeAttribute("aria-disabled");
+    for (const id of ["cancel", "title", "description", "attach-details"]) byId(id).disabled = false;
+  }
   // A new report can start while the submitted ticket is still loading.
   const receipt = byId("receipt");
   const confirmation = `Ticket ${result.id} submitted.` + addressWarning;
