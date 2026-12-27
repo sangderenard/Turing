@@ -249,6 +249,16 @@ _C_MATH_INTRINSICS = {
     # ``@atan2``): C spells the same libm call.
     "atan2": "atan2",
 }
+_C_MATH_INTRINSICS.update({
+    (symbol.removesuffix(".f64") + ".f32" if symbol.endswith(".f64") else symbol + "f"):
+    function + "f"
+    for symbol, function in _C_MATH_INTRINSICS.items()
+})
+_C_MATH_INTRINSICS.update({
+    "llvm.copysign.f32": "copysignf",
+    "llvm.rint.f32": "rintf",
+})
+
 
 #: Python's ``%`` and ``//`` are FLOORED -- the remainder carries the
 #: divisor's sign -- while C's ``%`` and ``/`` truncate toward zero. The

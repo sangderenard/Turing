@@ -16,7 +16,10 @@ from math import prod
 from typing import Any, Iterable, Mapping
 
 from ..common.tensors.abstraction_methods.indexing import normalize_basic_index
-from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import c_tensor_opcode
+from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+    F32_KERNELS,
+    c_tensor_opcode,
+)
 from ..transmogrifier.dtype_layout import dtype_byte_size
 from ..transmogrifier.ssa import (
     IRModule,
@@ -4468,6 +4471,7 @@ def _scalar_elementwise_execution(module, function, instruction, fact, *, book, 
     callee = str(instruction.attributes.get("callee") or "")
     physical = posted_ssa_value_fact(function, int(instruction.res.id), book=book)
     kernel_dtype = {"binary_scalar_double": "float64",
+                    "binary_scalar_float": "float32",
                     "binary_scalar_int64": "int64"}.get(callee)
     selected = module.functions.get(callee)
     args = instruction.args
@@ -4648,15 +4652,17 @@ def _elementwise_extent_execution(module, function, instruction, fact, *, book, 
             and tuple(int(value.id) for value in instruction.args) == (source_id,)
         ) else None
     args = instruction.args
-    selected = module.functions.get("unary_double")
+    unary_kernel = instruction.attributes.get("callee")
+    kernel_dtype = {"unary_double": "float64", "unary_float": "float32"}.get(unary_kernel)
+    selected = module.functions.get(unary_kernel)
     table = module.tensor_tables.get(function.name)
     descriptor = None if table is None else table.by_id(int(instruction.res.id))
-    if (instruction.attributes.get("callee") != "unary_double"
+    if (kernel_dtype is None
             or instruction.attributes.get("ssa_output_argument") != 1
             or len(args) != 4 or int(args[0].id) != source_id
             or int(args[2].id) != count_id
             or descriptor is None or int(args[1].id) != descriptor.data_value_id
-            or source.physical_dtype != "float64" or result.physical_dtype != "float64"
+            or source.physical_dtype != kernel_dtype or result.physical_dtype != kernel_dtype
             or selected is None or len(selected.args) != 4
             or selected.metadata.get("ssa_output_argument") != 1):
         return None
@@ -9064,7 +9070,7 @@ def _post_scalar_kernel_input_conversion(
         int(operand_position),
     )
     fact = (
-        int(source.id), int(converted.id), str(source.dtype), "float64",
+        int(source.id), int(converted.id), str(source.dtype), str(converted.dtype),
         str(callee),
     )
     if cell is None:
@@ -9641,6 +9647,11 @@ def lower_tensor_calls_to_repository_ssa(
             provenance=Derived((cell,)), mode=Mode.CONCORD,
         )
 
+    def f32_kernel(result: SSAValue, *operands: SSAValue) -> bool:
+        return result.dtype == "float32" and all(
+            operand.dtype == "float32" for operand in operands
+        )
+
     def call(
         callee: str,
         arguments: list[SSAValue],
@@ -9649,6 +9660,21 @@ def lower_tensor_calls_to_repository_ssa(
         *,
         output_argument: int | None = None,
     ) -> Instr:
+        # The Spectral row's F32 Fourier matrix used to cross an F64 matmul
+        # boundary and acquire a cast of every element on every call. Only
+        # select the F32 kernel when the result and its floating inputs agree.
+        floating_inputs = {
+            "matmul_double": (0, 1),
+            "index_select_double": (0,),
+            "pad_double_nd": (0, 6),
+            "binary_double": (0, 1),
+            "binary_scalar_double": (0, 1),
+            "unary_double": (0,),
+        }.get(callee)
+        if floating_inputs is not None and f32_kernel(
+            result, *(arguments[position] for position in floating_inputs)
+        ):
+            callee = F32_KERNELS[callee]
         # The imported C/LLVM tensor kernels use double-backed buffers even
         # when a value's semantic dtype is Boolean (comparisons and masks are
         # represented as 0.0/1.0). Preserve that physical ABI on every shaped
@@ -20154,6 +20180,7 @@ def lower_tensor_calls_to_repository_ssa(
                         if role == "kw:value"
                     ), None) if len(roles) == len(args) else None
                     authored_value = _attribute(instruction.attributes, "value")
+                    pad_dtype = "float32" if f32_kernel(result, source) else "float64"
                     pad_value_operand = None
                     if pad_refusal is None:
                         if value_operand is not None and int(value_operand.id) in constants:
@@ -20162,15 +20189,15 @@ def lower_tensor_calls_to_repository_ssa(
                             authored_value, bool,
                         ):
                             pad_value_operand, value_def = constant(
-                                float(authored_value), "float64",
+                                float(authored_value), pad_dtype,
                             )
                             prefix.append(value_def)
                         elif value_operand is not None and str(
                             value_operand.dtype or ""
-                        ) == "float64" and not tuple(value_operand.shape or ()):
+                        ) in {"float64", pad_dtype} and not tuple(value_operand.shape or ()):
                             pad_value_operand = value_operand
                         elif authored_value is None and value_operand is None:
-                            pad_value_operand, value_def = constant(0.0, "float64")
+                            pad_value_operand, value_def = constant(0.0, pad_dtype)
                             prefix.append(value_def)
                         else:
                             pad_refusal = "pad has no admitted fill value operand"
@@ -21008,6 +21035,10 @@ def lower_tensor_calls_to_repository_ssa(
                             else "broadcast_double"
                         )
                         kernel_dtype = "int64" if int64_binary else "float64"
+                        if f32_kernel(result, *(value for value in data_args if value.shape)):
+                            kernel_dtype = "float32"
+                        if kernel_dtype == "float32":
+                            scalar_kernel = F32_KERNELS[scalar_kernel]
                         count_value = source_count if kind == "unary" else result_count
                         count = need_count(source if kind == "unary" else result, count_value)
                         binary_output = result
@@ -21024,17 +21055,21 @@ def lower_tensor_calls_to_repository_ssa(
                             prefix.append(opcode_instruction)
                             if kind == "unary":
                                 unary_output = (
-                                    own_dynamic_tensor(result, count, "float64", prefix)
+                                    own_dynamic_tensor(result, count, kernel_dtype, prefix)
                                     if unary_geometry is not None and private_dynamic_result(result)
                                     else result
                                 )
+                                unary_kernel = (
+                                    F32_KERNELS["unary_double"] if f32_kernel(result, source)
+                                    else "unary_double"
+                                )
                                 emitted.append(call(
-                                    "unary_double", [source, unary_output, count, opcode_ssa], result,
+                                    unary_kernel, [source, unary_output, count, opcode_ssa], result,
                                     instruction, output_argument=1,
                                 ))
                                 if unary_geometry is not None:
-                                    selected = reference.module.functions["unary_double"]
-                                    link_repository_function("unary_double", selected)
+                                    selected = reference.module.functions[unary_kernel]
+                                    link_repository_function(unary_kernel, selected)
                                     # unary_double's pointer formals acquire
                                     # their exact pointee types from its Loads
                                     # and Stores. Publish that incumbent ABI
@@ -21063,20 +21098,20 @@ def lower_tensor_calls_to_repository_ssa(
                                     position for position, operand in enumerate(data_args)
                                     if int(operand.id) == int(scalar.id)
                                 )
-                                if not int64_binary and str(scalar.dtype).casefold() != "float64":
-                                    promoted = fresh(shape=(), dtype="float64")
+                                if not int64_binary and str(scalar.dtype).casefold() != kernel_dtype:
+                                    promoted = fresh(shape=(), dtype=kernel_dtype)
                                     prefix.append(Instr(
                                         "Cast", [scalar], promoted,
                                         attributes={
                                             "source_dtype": str(scalar.dtype),
-                                            "target_dtype": "float64",
+                                            "target_dtype": kernel_dtype,
                                             "scalar_kernel_operand": True,
                                         },
                                     ))
                                     _post_scalar_kernel_input_conversion(
                                         book, function, str(block_name),
                                         int(result.id), int(scalar_position),
-                                        scalar, promoted,
+                                        scalar, promoted, scalar_kernel,
                                     )
                                     scalar = promoted
                                 reverse, reverse_def = constant(
@@ -21316,14 +21351,14 @@ def lower_tensor_calls_to_repository_ssa(
                                     if (
                                         not int64_binary
                                         and str(scalar.dtype or "").casefold()
-                                        != "float64"
+                                        != kernel_dtype
                                     ):
-                                        promoted = fresh(shape=(), dtype="float64")
+                                        promoted = fresh(shape=(), dtype=kernel_dtype)
                                         prefix.append(Instr(
                                             "Cast", [scalar], promoted,
                                             attributes={
                                                 "source_dtype": str(scalar.dtype),
-                                                "target_dtype": "float64",
+                                                "target_dtype": kernel_dtype,
                                                 "scalar_kernel_operand": True,
                                             },
                                         ))
@@ -21337,7 +21372,7 @@ def lower_tensor_calls_to_repository_ssa(
                                             book, function, str(block_name),
                                             int(result.id),
                                             int(scalar_position), scalar,
-                                            promoted,
+                                            promoted, scalar_kernel,
                                         )
                                         scalar = promoted
                                     reverse, reverse_def = constant(
