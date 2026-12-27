@@ -47,7 +47,35 @@ def test_ast_path_uses_canonical_existing_call_names():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     ]
     assert result.complete, result.shortfall_report()
-    assert sorted(calls) == ["sin", "sqrt"]
+    assert sorted(calls) == ["__glsl_sqrt", "sin"]
+    assert any(node.module == "math" and node.names[0].name == "sqrt"
+               for node in result.module.body if isinstance(node, ast.ImportFrom))
+
+
+@pytest.mark.parametrize("expression", ["length(vec3(x, 3.0, 4.0))",
+                                        "normalize(vec3(x, 3.0, 4.0)).x"])
+def test_glsl_vector_square_root_emits_float32_ssa(expression):
+    from pathlib import Path
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    root = Path(__file__).resolve().parents[1]
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [{
+        "function": "main", "parameter": "x", "storage": "scalar",
+        "dtype": "float32", "rank": 0, "shape": [], "python_type": "float",
+    }]}).with_execution_file(root / "extraction_contracts/vehicle_full_native_execution.yaml")
+    source = "uniform float x; out float answer; void main(){ answer = " + expression + "; }"
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "main", source_language="glsl", extraction_contract=contract,
+        progress_bars=False,
+    )
+    assert exports
+    roots = [instruction for fn in module.functions.values() for block in fn.blocks.values()
+             for instruction in block.instrs if str(instruction.op) == "Sqrt"]
+    assert len(roots) == 1
+    assert roots[0].args[0].dtype == roots[0].res.dtype == "float32"
 
 
 def test_ast_path_reports_webgl_only_calls_without_placeholder_nodes():
