@@ -447,6 +447,8 @@ def local_model(args, tie=None, listening=_port_listening, healthy=_healthy, pop
     # mmap stays on (the default): never --load-mode none, it filled the page file on 2026-11-20.
     command = [str(args.llama_server), "--model", str(args.model_file), "--alias", args.alias, "--host", "127.0.0.1",
                "--port", str(args.port), "--device", args.device, "--fit", "on", "-c", str(args.context), "-np", "1", "--jinja"]
+    if args.command == "narrate":
+        command.extend(("--reasoning", "off"))
     with (state / "llama-server.out.log").open("ab") as out, (state / "llama-server.err.log").open("ab") as err:
         server = popen(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL, **spawn_kwargs())
         try:
@@ -681,7 +683,7 @@ def build_parser():
     n.add_argument("--hermes-root", type=Path, default=DEFAULT_HERMES_ROOT)
     n.add_argument("--program-dir", type=Path, default=DEFAULT_PROGRAM)
     n.add_argument("--hermes-exe", type=Path, help="override the Hermes executable")
-    n.add_argument("--timeout-seconds", type=float, default=65)
+    n.add_argument("--timeout-seconds", type=float, default=120)
     n.add_argument("--gemini-model", help="Use this remote Gemini model instead of loading llama.cpp")
     n.add_argument("--gemini-key-file", type=Path, help="Existing Gemini DPAPI key file for the running Windows user")
     local_model_arguments(n, port=11437, context=65536, health=90, required=False)

@@ -425,6 +425,7 @@ def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path,
     from io import StringIO
 
     args = _serve_args(tmp_path)
+    args.command = "narrate"
     args.hermes_exe = tmp_path / "hermes.exe"
     args.gemini_model = None
     args.gemini_key_file = None
@@ -456,8 +457,13 @@ def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path,
 
     monkeypatch.setattr(A.subprocess, "Popen", start_agent)
     monkeypatch.setattr(A, "kill_tree", lambda _: events.append("stop model"))
+    def start_model(command, **_):
+        assert command[-2:] == ["--reasoning", "off"]
+        events.append("start model")
+        return _FakeServer()
+
     hooks = dict(tie=lambda: "children are tied", listening=lambda _: False, healthy=lambda _: True,
-                 popen=lambda *_, **__: events.append("start model") or _FakeServer())
+                 popen=start_model)
     with pytest.raises(SystemExit, match="nonempty prompt"):
         A.narrate(args, stdin=StringIO(""), **hooks)
     assert events == []
