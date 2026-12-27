@@ -216,13 +216,14 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
       updating = true;
       syncLeaveWarning();
-      save.disabled = true; select.disabled = true; note.disabled = true;
+      // Keep both Save buttons focusable for retry. The submit guards prevent concurrent saves.
+      save.setAttribute("aria-disabled", "true"); select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
         if (generation === detailGeneration) await show(id, null, { readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
-      finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; syncLeaveWarning(); }
+      finally { updating = false; save.removeAttribute("aria-disabled"); select.disabled = false; note.disabled = false; syncLeaveWarning(); }
     };
     const team = document.createElement("section"); team.className = "team";
     team.append(el("h3", "Ticket team"));
@@ -279,11 +280,11 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         saveTeam.disabled = roster.operators.length === 0;
         teamForm.append(count, saveTeam, teamFeedback);
         teamForm.onsubmit = async event => {
-          event.preventDefault(); if (assigning) return;
+          event.preventDefault(); if (assigning || saveTeam.disabled) return;
           if (updating) { teamFeedback.textContent = "Wait for the status save to finish, then save your ticket team."; return; }
           assigning = true;
           syncLeaveWarning();
-          saveTeam.disabled = true;
+          saveTeam.setAttribute("aria-disabled", "true");
           for (const checkbox of checkboxes) checkbox.disabled = true;
           try {
             await request(`/api/issues/${id}/assignments`, {
@@ -293,7 +294,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
             if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
             await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
-          finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; syncLeaveWarning(); }
+          finally { assigning = false; saveTeam.removeAttribute("aria-disabled"); for (const checkbox of checkboxes) checkbox.disabled = false; syncLeaveWarning(); }
         };
         team.append(teamForm);
       } catch (error) { team.append(el("p", error.message)); }
