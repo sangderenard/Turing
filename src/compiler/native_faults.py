@@ -112,6 +112,12 @@ TENSOR_INDEX_OUT_OF_RANGE = 101
 #: replaced by the length of the selector span.
 SCATTER_INCOMPATIBLE_SHAPE = 102
 
+#: NumPy's offset/count cannot describe whole elements inside the buffer.
+FROMBUFFER_INVALID_EXTENT = 103
+
+#: Min and max have no identity for a zero-size reduction axis.
+EMPTY_EXTREMUM = 104
+
 
 class NativeIndexError(RuntimeError, IndexError):
     """``IndexError`` raised from a native validation code."""
@@ -253,4 +259,8 @@ def validation_fault(code: int, runtime_message: str) -> RuntimeError:
         return NativeValueError(f"incompatible broadcast shapes ({runtime_message})")
     if int(code) == SCATTER_INCOMPATIBLE_SHAPE:
         return NativeValueError(f"incompatible scatter update shape ({runtime_message})")
+    if int(code) == FROMBUFFER_INVALID_EXTENT:
+        return NativeValueError(f"invalid frombuffer offset or count ({runtime_message})")
+    if int(code) == EMPTY_EXTREMUM:
+        return NativeValueError(f"zero-size reduction has no identity ({runtime_message})")
     return RuntimeError(runtime_message)

@@ -293,6 +293,12 @@ defaults:
     parameters: {reason: provenance_not_declared}
 
 rules:
+  - id: numpy-byte-buffer-tensor
+    match: {identity: numpy.frombuffer}
+    action: intrinsic
+    parameters:
+      lowering_namespace: abstract_tensor
+
   # Exact result transport is part of the native call ABI. Arbitrary Python
   # objects remain shell-owned handles; scalar clock readings return inline.
   - id: native-pickle-object-result

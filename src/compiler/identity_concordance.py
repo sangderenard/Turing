@@ -8040,6 +8040,7 @@ class CorrelationTable:
 
         from .concordance_declarations import (
             SSA_BLOCK, SSA_CONTROL_EDGE, SSA_VALUE,
+            TENSOR_METADATA_CALL_BINDING,
             TENSOR_METADATA_RESULT_BINDING, TENSOR_RUNTIME_RESHAPE_VALIDITY,
         )
         from .native_faults import RESHAPE_INVALID_SHAPE
@@ -8055,9 +8056,10 @@ class CorrelationTable:
             fact = page.cell(ref.row, ref.column)
             valid = (
                 isinstance(row, tuple) and len(row) == 3
-                and isinstance(fact, tuple) and len(fact) == 12
+                and isinstance(fact, tuple) and len(fact) in (12, 13)
                 and all(type(item) is int for item in fact[:10])
-                and all(isinstance(item, str) for item in fact[10:])
+                and all(isinstance(item, str) for item in fact[10:12])
+                and (len(fact) == 12 or type(fact[12]) is int and 0 < fact[12] < 2**31)
             )
             function = module.functions.get(str(row[1])) if valid else None
             valid = (valid and function is not None
@@ -8067,7 +8069,8 @@ class CorrelationTable:
             if valid:
                 (source, width, narrowed, source_count, safe_width,
                  remainder, quotient, shape, rank, invalid,
-                 fault_name, pass_name) = fact
+                 fault_name, pass_name) = fact[:12]
+                fixed_rows = fact[12] if len(fact) == 13 else None
                 table = module.tensor_tables.get(function.name)
                 descriptor = None if table is None else table.by_id(row[2])
                 valid = (
@@ -8132,7 +8135,18 @@ class CorrelationTable:
 
                 cast = definition(narrowed, "Cast", (width,))
                 extent = definition(source_count, "extent", (source,))
-                safe = definition(safe_width, "Max")
+                extent_formal = next((
+                    value for value in function.args
+                    if int(value.id) == source_count
+                    and (value.accounting or {}).get("tensor_extent_for") == source
+                    and (value.accounting or {}).get("tensor_extent_kind") == "element_count"
+                ), None)
+                book_has_count_binding = extent_formal is not None and any(
+                    binding_row[4] == function.name
+                    and source_count in book.page(TENSOR_METADATA_CALL_BINDING).latest(binding_row)[1]
+                    for binding_row in book.page(TENSOR_METADATA_CALL_BINDING).rows()
+                )
+                safe = definition(safe_width, "Const" if fixed_rows is not None else "Max")
                 rem = definition(remainder, "Mod", (source_count, safe_width))
                 div = definition(quotient, "FloorDiv", (source_count, safe_width))
                 vector = definition(shape, "Const")
@@ -8144,13 +8158,17 @@ class CorrelationTable:
                     and cast.attributes.get("conversion_kind")
                     == "integer_conversion"
                     and cast.attributes.get("overflow") == "trap"
-                    and extent is not None
-                    and extent.attributes.get("extent_kind") == "element_count"
-                    and safe is not None and len(safe.args) == 2
-                    and int(safe.args[0].id) == narrowed
-                    and len(definitions.get(int(safe.args[1].id), ())) == 1
-                    and definitions[int(safe.args[1].id)][0][1].attributes.get(
-                        "constant") == 1
+                    and (book_has_count_binding or extent is not None
+                         and extent.attributes.get("extent_kind") == "element_count")
+                    and safe is not None and (
+                        safe.attributes.get("constant") == fixed_rows
+                        if fixed_rows is not None
+                        else len(safe.args) == 2
+                        and int(safe.args[0].id) == narrowed
+                        and len(definitions.get(int(safe.args[1].id), ())) == 1
+                        and definitions[int(safe.args[1].id)][0][1].attributes.get(
+                            "constant") == 1
+                    )
                     and rem is not None and div is not None
                     and vector is not None
                     and tuple(vector.attributes.get("values", ())) == (0, 0)
@@ -8166,22 +8184,29 @@ class CorrelationTable:
                 valid = all(len(items) == 1 for items in predicate_defs)
                 if valid:
                     predicates = tuple(items[0][1] for items in predicate_defs)
-                    width_guard = next((item for item in predicates
-                                        if item.op == "Le"), None)
+                    width_guard = next((
+                        item for item in predicates
+                        if item.op == ("And" if fixed_rows is not None else "Le")
+                    ), None)
                     remainder_guard = next((item for item in predicates
                                             if item.op == "Ne"), None)
                     valid = (
                         width_guard is not None and remainder_guard is not None
                         and len(width_guard.args) == len(remainder_guard.args) == 2
-                        and int(width_guard.args[0].id) == narrowed
                         and int(remainder_guard.args[0].id) == remainder
-                        and int(width_guard.args[1].id)
-                        == int(remainder_guard.args[1].id)
-                        and len(definitions.get(
-                            int(width_guard.args[1].id), ())) == 1
-                        and definitions[int(width_guard.args[1].id)][0][1]
-                        .attributes.get("constant") == 0
+                        and (zero := definition(int(remainder_guard.args[1].id), "Const")) is not None
+                        and zero.attributes.get("constant") == 0
                     )
+                    if valid:
+                        zero_id = int(remainder_guard.args[1].id)
+                        if fixed_rows is None:
+                            valid = tuple(int(arg.id) for arg in width_guard.args) == (narrowed, zero_id)
+                        else:
+                            explicit, mismatch = (int(arg.id) for arg in width_guard.args)
+                            valid = (
+                                definition(explicit, "Ge", (narrowed, zero_id)) is not None
+                                and definition(mismatch, "Ne", (narrowed, quotient)) is not None
+                            )
             if valid:
                 stores = tuple(
                     instruction for block in function.blocks.values()
@@ -8202,7 +8227,8 @@ class CorrelationTable:
                         slots.setdefault(index.attributes.get("constant"), []).append(
                             int(store.args[0].id)
                         )
-                valid = slots.get(0) == [quotient] and slots.get(1) == [narrowed]
+                dimensions = (quotient, narrowed) if fixed_rows is None else (safe_width, quotient)
+                valid = slots.get(0) == [dimensions[0]] and slots.get(1) == [dimensions[1]]
             if valid:
                 guarded = tuple(
                     (block, instruction) for block in function.blocks.values()
@@ -8274,13 +8300,31 @@ class CorrelationTable:
                         int, call.attributes.get("output_ids", ()),
                     ))
                 }
+
+                def derives_from_view(binding_row):
+                    # Folding an unchanged element count onto the incoming
+                    # formal revises the result row. Its earlier revision
+                    # still carries the exact guarded view that was returned.
+                    latest = book.latest_ref(TENSOR_METADATA_RESULT_BINDING, binding_row)
+                    pending = [latest]
+                    visited = set()
+                    while pending:
+                        revision = pending.pop()
+                        if revision in visited:
+                            continue
+                        visited.add(revision)
+                        for parent, _stage in book.edges_into(revision):
+                            if parent == ref:
+                                return True
+                            if (book_has_count_binding and parent.page == latest.page
+                                    and parent.row == binding_row):
+                                pending.append(parent)
+                    return False
+
                 valid = set(result_bindings) == expected_bindings and all(
                     book.page(TENSOR_METADATA_RESULT_BINDING).latest(
                         binding_row)[1] == (shape, rank, source_count)
-                    and ref in {source for source, _stage in book.edges_into(
-                        book.latest_ref(TENSOR_METADATA_RESULT_BINDING,
-                                        binding_row)
-                    )}
+                    and derives_from_view(binding_row)
                     for binding_row in result_bindings
                 )
             if not valid:

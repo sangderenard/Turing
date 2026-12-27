@@ -437,6 +437,10 @@
         for (int i = 0; i < dim; ++i) before *= shape[i];
         for (int i = dim + 1; i < ndim; ++i) after *= shape[i];
         int count = shape[dim];
+        if (count == 0 && (op == 2 || op == 3)) {
+            turing_validation_error(104);
+            return;
+        }
         for (int b = 0; b < before; ++b) {
             for (int tail = 0; tail < after; ++tail) {
                 double accum;
@@ -447,8 +451,8 @@
                     double value = a[(b * count + d) * after + tail];
                     if (op == 0) accum += value;
                     else if (op == 1) accum *= value;
-                    else if (op == 2 && value < accum) accum = value;
-                    else if (op == 3 && value > accum) accum = value;
+                    else if (op == 2 && !isnan(accum) && (isnan(value) || value <= accum)) accum = value;
+                    else if (op == 3 && !isnan(accum) && (isnan(value) || value >= accum)) accum = value;
                     else if (op == 4 && value != 0.0) accum = 1.0;
                     else if (op == 5 && value == 0.0) accum = 0.0;
                 }
@@ -1226,6 +1230,19 @@
     void create_arange(double start, double step, int n, double* out) {
         for (int i = 0; i < n; i++) {
             out[i] = start + i * step;
+        }
+    }
+
+    static void decode_octets_float64(
+        const int64_t *octets, int64_t offset, int32_t count, double *out
+    ) {
+        for (int32_t element = 0; element < count; ++element) {
+            uint64_t word = 0;
+            const int64_t start = offset + 8 * (int64_t)element;
+            for (unsigned digit = 0; digit < 8; ++digit) {
+                word |= ((uint64_t)octets[start + digit] & UINT64_C(255)) << (8 * digit);
+            }
+            memcpy(&out[element], &word, sizeof(word));
         }
     }
 

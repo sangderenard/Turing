@@ -22,7 +22,7 @@ from ...common.tensors.operator_catalog import (
 
 _PROCESS_GRAPH_OPERATORS = frozenset({
     "Call", "Constant", "Deploy", "Deepcopy", "GetAttr", "Indexed",
-    "IndexedStore", "Join", "SetAttr", "stream_publish",
+    "IndexedStore", "Join", "SetAttr", "stream_publish", "tensor_frombuffer",
 })
 _KNOWN_OPERATORS = CANONICAL_ABSTRACT_TENSOR_OPERATORS | _PROCESS_GRAPH_OPERATORS
 
@@ -127,6 +127,12 @@ def _operator(
 
 
 PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
+    _operator(
+        "numpy.frombuffer",
+        operator="tensor_frombuffer",
+        inputs=("$args",),
+        description="interpret an octet buffer as a rank-one tensor",
+    ),
     _operator(
         "src.common.tensors.abstraction.AbstractTensor.matmul",
         "src.common.tensors.abstraction.AbstractTensor.__matmul__",

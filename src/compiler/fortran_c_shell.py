@@ -72094,6 +72094,18 @@ def _lower_ast_source_to_ssa_impl(
         ),
         progress=report,
     )
+    if tensor_ssa_reference is None and any(
+        (data.get("attributes") or {}).get("numpy_buffer_dtype") is not None
+        for _, data in graph.G.nodes(data=True)
+    ):
+        # A bytes buffer construction needs the repository's counted tensor
+        # kernels as well as its shape plan. The ordinary source entry picks
+        # that incumbent reference when the caller did not supply one.
+        from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+            c_backend_repository_ssa_reference,
+        )
+
+        tensor_ssa_reference = c_backend_repository_ssa_reference()
     # Program: the pursued repository compressor's ``lz_encode`` destructures
     # ``length, distance = _longest_matches(...)``.  Dependency normalization
     # retains the exact generated ``length = __turing_assignment_value_N[0]``

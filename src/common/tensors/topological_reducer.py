@@ -16113,11 +16113,16 @@ def _normalize_lexical_values(
                             static_reference_node(callee),
                             "callee",
                         ))
+                buffer_dtype = call_attributes.get("numpy_buffer_dtype")
                 for index, argument in enumerate(expression.args):
+                    if buffer_dtype is not None and index == 1:
+                        continue
                     resolved = resolved_call_argument(argument)
                     if isinstance(resolved, int):
                         resolved_inputs.append((resolved, f"arg:{index}"))
                 for keyword in expression.keywords:
+                    if buffer_dtype is not None and keyword.arg == "dtype":
+                        continue
                     resolved = resolved_call_argument(keyword.value)
                     if isinstance(resolved, int):
                         resolved_inputs.append((
