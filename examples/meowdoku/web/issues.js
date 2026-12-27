@@ -384,8 +384,10 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       ? checkboxes.find(box => box.value === active.value) : null;
     const selection = statusDraft && active === statusDraft.note
       ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
-    byId("detail").replaceChildren(heading, meta, latest, description, details, team, form, history);
-    if (saveButton && active === saveButton) {
+    const detail = byId("detail");
+    const refreshFocus = refresh !== undefined && detail.contains(active);
+    detail.replaceChildren(heading, meta, latest, description, details, team, form, history);
+    if (refreshFocus || (saveButton && active === saveButton)) {
       heading.tabIndex = -1;
       heading.focus();
     } else if (selection) {
