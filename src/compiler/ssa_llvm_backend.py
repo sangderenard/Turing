@@ -233,6 +233,12 @@ def _fused_opcode_name(opcode: int) -> str | None:
         return None
 
 
+from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+    F32_KERNELS as _F32_REPOSITORY_KERNELS,
+    float32_llvm_spelling as _float32_llvm_spelling,
+)
+
+
 def _fusable_elementwise(
     instruction: _Any,
     constants: dict[int, str],
@@ -241,17 +247,29 @@ def _fusable_elementwise(
 
     Returns ``(kind, spelling, array_operands, scalar_operands, count,
     reverse)`` or ``None`` when the call is not a constant-opcode elementwise
-    step over doubles with a scalar spelling.  ``kind`` is "binary",
+    step over a single floating format with a scalar spelling.  ``kind`` is "binary",
     "scalar" or "unary".  Array operands carry ``count`` elements; scalar
     operands are single cells read once before the loop.
     """
 
     callee = instruction.attributes.get("callee")
-    if callee not in {"binary_double", "binary_scalar_double", "unary_double"}:
-        return None
     result = instruction.res
-    if result is None or _value_llvm_type(result) != "double":
+    if result is None:
         return None
+    lane_type = _value_llvm_type(result)
+    kernels = {"binary_double", "binary_scalar_double", "unary_double"}
+    if lane_type == "float":
+        callee = next(
+            (wide for wide in kernels if _F32_REPOSITORY_KERNELS[wide] == callee),
+            None,
+        )
+    elif lane_type != "double":
+        return None
+    if callee not in kernels:
+        return None
+
+    def lane_spelling(spelling: str) -> str:
+        return _float32_llvm_spelling(spelling) if lane_type == "float" else spelling
     output_argument = instruction.attributes.get("ssa_output_argument")
     arguments = list(instruction.args)
     if output_argument is not None:
@@ -280,11 +298,11 @@ def _fusable_elementwise(
             return None
         opcode_name = _fused_opcode_name(constant(opcode_value))
         spelling = _FUSED_UNARY.get(opcode_name or "")
-        if spelling is None or _value_llvm_type(source) != "double":
+        if spelling is None or _value_llvm_type(source) != lane_type:
             return None
         if _value_element_count(source) != count:
             return None
-        return "unary", spelling, [source], [], count, False
+        return "unary", lane_spelling(spelling), [source], [], count, False
     if callee == "binary_double":
         if len(arguments) != 4:
             return None
@@ -295,11 +313,11 @@ def _fusable_elementwise(
         spelling = _FUSED_BINARY.get(opcode_name or "")
         if spelling is None:
             return None
-        if _value_llvm_type(left) != "double" or _value_llvm_type(right) != "double":
+        if _value_llvm_type(left) != lane_type or _value_llvm_type(right) != lane_type:
             return None
         if _value_element_count(left) != count or _value_element_count(right) != count:
             return None
-        return "binary", spelling, [left, right], [], count, False
+        return "binary", lane_spelling(spelling), [left, right], [], count, False
     if len(arguments) != 5:
         return None
     source, scalar, count_value, opcode_value, reverse_value = arguments
@@ -310,11 +328,11 @@ def _fusable_elementwise(
     reverse = constant(reverse_value)
     if spelling is None or reverse is None:
         return None
-    if _value_llvm_type(source) != "double" or _value_llvm_type(scalar) != "double":
+    if _value_llvm_type(source) != lane_type or _value_llvm_type(scalar) != lane_type:
         return None
     if _value_element_count(source) != count or _value_element_count(scalar) != 1:
         return None
-    return "scalar", spelling, [source], [scalar], count, bool(reverse)
+    return "scalar", lane_spelling(spelling), [source], [scalar], count, bool(reverse)
 
 
 def _intrinsic_declarations_from_templates(
@@ -1610,7 +1628,11 @@ from .native_faults import INT_OVERFLOW as _INT_OVERFLOW_CODE
 # arena/aggregate paths emit directly. This is the one home for intrinsic
 # declarations; both module emitters seed from it.
 _LLVM_INTRINSIC_DECLARATIONS: dict[str, str] = {
-    **_intrinsic_declarations_from_templates(_BINARY, _UNARY),
+    **_intrinsic_declarations_from_templates(
+        _BINARY, _UNARY,
+        *({key: _float32_llvm_spelling(spelling) for key, spelling in table.items()}
+          for table in (_FUSED_BINARY, _FUSED_UNARY)),
+    ),
     "llvm.memcpy.p0.p0.i64": (
         "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)"
     ),
@@ -3658,6 +3680,8 @@ def _emit_repository_call_module(
                 run: list[tuple[int, _Any, tuple]] = [
                     (instruction_index, instruction, fused_step)]
                 lane_count = int(fused_step[4])
+                lane_type = _value_llvm_type(instruction.res)
+                lane_alignment = 4 if lane_type == "float" else 8
                 probe = instruction_index + 1
                 while probe < len(scheduled_instructions):
                     probe_block, probe_instruction = scheduled_instructions[probe]
@@ -3665,7 +3689,8 @@ def _emit_repository_call_module(
                         break
                     probe_step = _fusable_elementwise(
                         probe_instruction, fused_constants)
-                    if probe_step is None or int(probe_step[4]) != lane_count:
+                    if (probe_step is None or int(probe_step[4]) != lane_count
+                            or _value_llvm_type(probe_instruction.res) != lane_type):
                         break
                     run.append((probe, probe_instruction, probe_step))
                     probe += 1
@@ -3696,7 +3721,7 @@ def _emit_repository_call_module(
                         if operand_id in run_ids or operand_id in hoisted:
                             continue
                         hoisted[operand_id] = load_as(
-                            operand, "double", f"{lane}.s{operand_id}")
+                            operand, lane_type, f"{lane}.s{operand_id}")
                 body.append(f"  br label %{lane}.header")
                 body.append(f"{lane}.header:")
                 body.append(
@@ -3720,10 +3745,10 @@ def _emit_repository_call_module(
                     address = f"%{lane}.p{operand_id}"
                     loaded = f"%{lane}.v{operand_id}"
                     body.append(
-                        f"  {address} = getelementptr double, ptr "
+                        f"  {address} = getelementptr {lane_type}, ptr "
                         f"{pointer(operand)}, i64 %{lane}.i"
                     )
-                    body.append(f"  {loaded} = load double, ptr {address}, align 8")
+                    body.append(f"  {loaded} = load {lane_type}, ptr {address}, align {lane_alignment}")
                     registers[operand_id] = loaded
                     return loaded
 
@@ -3751,10 +3776,10 @@ def _emit_repository_call_module(
                     if outside_uses > 0 or step_id in output_pointer:
                         address = f"%{lane}.o{step_id}"
                         body.append(
-                            f"  {address} = getelementptr double, ptr "
+                            f"  {address} = getelementptr {lane_type}, ptr "
                             f"{pointer(step_result)}, i64 %{lane}.i"
                         )
-                        body.append(f"  store double {out}, ptr {address}, align 8")
+                        body.append(f"  store {lane_type} {out}, ptr {address}, align {lane_alignment}")
                     fused_handled.add(step_index)
                     fused_heads[step_index] = instruction
                 body.append(f"  %{lane}.next = add i64 %{lane}.i, 1")
