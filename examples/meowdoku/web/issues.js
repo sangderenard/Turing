@@ -536,7 +536,10 @@ byId("create-form").onsubmit = async event => {
 function showSignIn() {
   byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
   byId("signin").hidden = false;
-  byId("account-content").hidden = true;
+  const account = byId("account-content");
+  const moveFocus = account.contains(document.activeElement);
+  account.hidden = true;
+  if (moveFocus) byId("signin-link").focus();
 }
 byId("new-ticket").onclick = openForm;
 byId("cancel").onclick = () => {
