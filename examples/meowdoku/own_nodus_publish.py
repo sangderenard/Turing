@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -71,9 +72,12 @@ def main():
     parser.add_argument("--label", help="Label to show on the owner's page")
     parser.add_argument("--instance", help="Keep this registration ID when restarting the publisher")
     parser.add_argument("--announce-registration", action="store_true", help="Print the view URL before waiting for a snapshot")
+    parser.add_argument("--startup-timeout", type=float, default=90, help="Seconds to wait for the first graph reading")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         parser.error("Expected a local graph page port")
+    if not 1 <= args.startup_timeout <= 600:
+        parser.error("Expected a startup timeout between 1 and 600 seconds")
     try:
         publisher = Publisher(args.origin, args.session_file, args.label or f"Nodus on port {args.port}",
                               instance=args.instance)
@@ -88,7 +92,9 @@ def main():
         print("Registered " + publisher.view, flush=True)
     announced = False
     failures = 0
-    while failures < 10:
+    opening_deadline = time.monotonic() + args.startup_timeout
+    last_failure = "no graph reading"
+    while failures < 10 if announced else time.monotonic() < opening_deadline:
         try:
             publisher.publish(args.port)
             if not announced:
@@ -99,11 +105,16 @@ def main():
             if error.code in (401, 403, 404) and error.url == publisher.origin + publisher.feed:
                 print(f"Owned graph publication refused (HTTP {error.code}).", file=sys.stderr)
                 return 1
+            last_failure = f"HTTP {error.code} from {'Meowdoku' if error.url == publisher.origin + publisher.feed else 'Nodus'}"
             failures += 1
-        except (URLError, OSError, ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError) as error:
+            last_failure = f"invalid graph reading ({type(error).__name__})"
+            failures += 1
+        except (URLError, OSError) as error:
+            last_failure = f"graph connection failed ({type(error).__name__})"
             failures += 1
         time.sleep(2)
-    print("Could not publish the local graph.", file=sys.stderr)
+    print(f"Could not publish the local graph: {last_failure}.", file=sys.stderr)
     return 1
 
 
