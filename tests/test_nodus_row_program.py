@@ -1,12 +1,21 @@
 import numpy as np
 import pytest
 
-from src.common.tensors.numpy_backend import NumPyTensorOperations
-from src.compiler.nodus_row_program import RowProgramUnsupported, record, run_with_numpy, write
+from src.common.tensors.fused_ir import FusedProgram, Meta, OpStep
+from src.compiler.nodus_row_program import RowProgramUnsupported, run_with_numpy, write
 
 
-def tensor(values):
-    return NumPyTensorOperations.get_tensor(values, cls=NumPyTensorOperations)
+def matrix_program(left, right, *, names=("left", "right"), outputs=None):
+    values = {0: left, 1: right, 2: left @ right}
+    program = FusedProgram(
+        version=1,
+        feeds={0, 1},
+        steps=[OpStep(step_id=0, op_name="matmul", input_ids=[0, 1], attrs={}, result_id=2)],
+        outputs={"product": 2} if outputs is None else outputs,
+        meta={key: Meta(shape=value.shape, dtype=str(value.dtype)) for key, value in values.items()},
+        extras={"feed_names": {names[0]: 0, names[1]: 1}},
+    )
+    return program, values
 
 
 @pytest.mark.parametrize("complex_inputs", [False, True])
@@ -17,12 +26,11 @@ def test_live_matrix_products_export_each_lane(complex_inputs):
         left = left + 2j
         right = right - 3j
 
-    def run(feeds):
-        product = feeds["admittance"] @ feeds["potential"]
-        return {"current": product, "alias": product, "source": feeds["potential"]}
-
-    recorded, values = record(run, {"admittance": tensor(left), "potential": tensor(right)})
-    rows = write(recorded, values, {"admittance": 0, "potential": 0})
+    program, values = matrix_program(
+        left, right, names=("admittance", "potential"),
+        outputs={"current": 2, "alias": 2, "source": 1},
+    )
+    rows = write(program, values, {"admittance": 0, "potential": 0})
     assert len(rows.feeds) == 6
     assert len(rows.output_ports["current"].words) == 2
     assert rows.output_ports["alias"].words == rows.output_ports["current"].words
@@ -36,20 +44,18 @@ def test_live_matrix_products_export_each_lane(complex_inputs):
 
 
 def test_live_product_cannot_contract_the_series_axis():
-    left = tensor(np.arange(6.0).reshape(2, 3))
-    right = tensor(np.arange(6.0).reshape(3, 2))
-    recorded, values = record(lambda x: {"product": x["left"] @ x["right"]},
-                              {"left": left, "right": right})
+    left = np.arange(6.0).reshape(2, 3)
+    right = np.arange(6.0).reshape(3, 2)
+    program, values = matrix_program(left, right)
     with pytest.raises(RowProgramUnsupported, match="series on a batch axis"):
-        write(recorded, values, {"left": 1, "right": 0})
+        write(program, values, {"left": 1, "right": 0})
 
 
 def test_live_matrix_product_broadcasts_leading_batch_axes():
     left = np.arange(24.0).reshape(2, 3, 2, 2)
     right = np.arange(6.0).reshape(3, 2, 1)
-    recorded, values = record(lambda x: {"product": x["left"] @ x["right"]},
-                              {"left": tensor(left), "right": tensor(right)})
-    rows = write(recorded, values, {"left": 1, "right": 0})
+    program, values = matrix_program(left, right)
+    rows = write(program, values, {"left": 1, "right": 0})
     feeds = rows.pack_feeds({"left": left, "right": right})
     result = rows.unpack_outputs(run_with_numpy(rows, feeds))["product"]
     np.testing.assert_array_equal(result, left @ right)

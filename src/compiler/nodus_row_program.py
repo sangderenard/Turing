@@ -1,9 +1,6 @@
-"""A recorded tensor program as Nodus tables of tensor rows, without SSA.
+"""Write a supplied tensor program as Nodus tables of tensor rows, without SSA.
 
-``record`` runs a callable once on Turing's own forward capture and returns the
-dual IR of what it did: a ``FusedProgram`` whose ``OpStep``s are in the order
-they ran. ``write`` turns that program into tables of ``abstract_tensor.*``
-rows joined by cables (a row program, ``nodus/docs/TENSOR_NAMES.md``).
+The writer takes a FusedProgram supplied by its caller.
 
 One axis of the feeds is the series axis: the samples of a signal. A signal is
 one f32 tensor on a cable, [2, n] when complex (its real parts over its
@@ -25,8 +22,7 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
-from ..common.tensors.autograd import GradTape, _tensor_identity, autograd
-from ..common.tensors.fused_ir import FusedProgram, Meta, OpStep
+from ..common.tensors.fused_ir import FusedProgram, OpStep
 
 
 class RowProgramUnsupported(NotImplementedError):
@@ -37,54 +33,64 @@ def _array(value: Any) -> np.ndarray:
     return np.array(getattr(value, "data", value))
 
 
-class _Recorder(GradTape):
-    """The tape, and each value as it was when its step ran.
-
-    ``index_set`` writes in place, so one tensor is several values: each gets
-    an id of its own.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.steps: list[OpStep] = []
-        self.values: dict[int, np.ndarray] = {}
-        self.current: dict[int, int] = {}
-        self.kept: list[Any] = []       # an identity is only good while its tensor lives
-        self.next_id = 0
-
-    def name(self, tensor: Any, *, fresh: bool = False) -> int:
-        key = _tensor_identity(tensor)
-        if fresh or key not in self.current:
-            self.kept.append(tensor)
-            self.current[key] = self.next_id
-            self.values[self.next_id] = _array(tensor)
-            self.next_id += 1
-        return self.current[key]
-
-    def record(self, op, inputs, result, *, start=None, end=None, params=None):
-        inputs = list(inputs) if isinstance(inputs, (list, tuple, set)) else [inputs]
-        ids = [self.name(value) for value in inputs]
-        self.steps.append(OpStep(
-            step_id=len(self.steps), op_name=str(op), input_ids=ids,
-            attrs=dict(params or {}), result_id=self.name(result, fresh=True),
-        ))
-        return result
-
-
-def record(run: Callable[[Mapping[str, Any]], Mapping[str, Any]],
-           feeds: Mapping[str, Any]) -> tuple[FusedProgram, dict[int, np.ndarray]]:
-    """The dual IR of one ``run(feeds)``, and the value every id had."""
-    tape = _Recorder()
-    names = {name: tape.name(value) for name, value in feeds.items()}
-    with autograd.forward_capture(tape):
-        outputs = run(feeds)
-    ids = {str(name): tape.name(value) for name, value in outputs.items()}
-    program = FusedProgram(
-        version=1, feeds=set(names.values()), steps=tape.steps, outputs=ids,
-        meta={i: Meta(shape=v.shape, dtype=str(v.dtype)) for i, v in tape.values.items()},
-        extras={"feed_names": names},
-    )
-    return program, tape.values
+# WARNING: DEGENERATIVE TRASH. Do not use or uncomment this recorder.
+# It cheapens the repo by using the most brute-force possible way to make
+# Nodus fluff out of Python crap: execute Python once, tape whatever tensor
+# operations happened, then inflate that tape into rows. The tape has no
+# source process graph or control flow and misses every path the example
+# run did not take. Retained in comments as a record of the mistake.
+#
+# from ..common.tensors.autograd import GradTape, _tensor_identity, autograd
+# from ..common.tensors.fused_ir import Meta
+#
+# class _Recorder(GradTape):
+#     """The tape, and each value as it was when its step ran.
+#
+#     ``index_set`` writes in place, so one tensor is several values: each gets
+#     an id of its own.
+#     """
+#
+#     def __init__(self) -> None:
+#         super().__init__()
+#         self.steps: list[OpStep] = []
+#         self.values: dict[int, np.ndarray] = {}
+#         self.current: dict[int, int] = {}
+#         self.kept: list[Any] = []       # an identity is only good while its tensor lives
+#         self.next_id = 0
+#
+#     def name(self, tensor: Any, *, fresh: bool = False) -> int:
+#         key = _tensor_identity(tensor)
+#         if fresh or key not in self.current:
+#             self.kept.append(tensor)
+#             self.current[key] = self.next_id
+#             self.values[self.next_id] = _array(tensor)
+#             self.next_id += 1
+#         return self.current[key]
+#
+#     def record(self, op, inputs, result, *, start=None, end=None, params=None):
+#         inputs = list(inputs) if isinstance(inputs, (list, tuple, set)) else [inputs]
+#         ids = [self.name(value) for value in inputs]
+#         self.steps.append(OpStep(
+#             step_id=len(self.steps), op_name=str(op), input_ids=ids,
+#             attrs=dict(params or {}), result_id=self.name(result, fresh=True),
+#         ))
+#         return result
+#
+#
+# def record(run: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+#            feeds: Mapping[str, Any]) -> tuple[FusedProgram, dict[int, np.ndarray]]:
+#     """The dual IR of one ``run(feeds)``, and the value every id had."""
+#     tape = _Recorder()
+#     names = {name: tape.name(value) for name, value in feeds.items()}
+#     with autograd.forward_capture(tape):
+#         outputs = run(feeds)
+#     ids = {str(name): tape.name(value) for name, value in outputs.items()}
+#     program = FusedProgram(
+#         version=1, feeds=set(names.values()), steps=tape.steps, outputs=ids,
+#         meta={i: Meta(shape=v.shape, dtype=str(v.dtype)) for i, v in tape.values.items()},
+#         extras={"feed_names": names},
+#     )
+#     return program, tape.values
 
 
 # ---- lanes -------------------------------------------------------------------
