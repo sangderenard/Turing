@@ -92,6 +92,43 @@ def test_timeout_bounds_and_invalid_pixels(monkeypatch):
     assert error.value.status == 404
 
 
+def test_machine_options_through_dm_http_without_a_render_host(server):
+    payload = registration()
+    machine = {
+        'identity': 'house:machine:lab/vcr', 'kind': 'machine', 'name': 'Lab VCR',
+        'extensions': {'machine-sim': {'controls': [
+            {'id': 'vcr.power', 'label': 'POWER', 'action': 'on', 'drag': False, 'rear': True},
+        ]}},
+    }
+    payload['map']['world']['objects'].append(machine)
+    headers = _cookie(server, 'dm-machine', 'operator')
+    status, _, world = _call(server.port, BASE, 'POST', headers, payload)
+    assert status == 201
+    commands = BASE + '/' + world['world_id'] + '/commands'
+    for verb in ('look', 'examine', 'inspect'):
+        body = {'operation': verb, 'request_id': verb, 'at': machine['identity']}
+        status, _, receipt = _call(server.port, commands, 'POST', headers, body)
+        assert status == 200 and receipt['state'] == 'complete'
+        assert receipt['result']['options'] == [
+            {'id': 'vcr.power', 'label': 'POWER', 'action': 'on', 'gesture': 'press',
+             'rear': True, 'extension': 'machine-sim'}]
+        assert 'Options: POWER.' in receipt['result']['text']
+        assert _call(server.port, commands, 'POST', headers, body)[2]['replayed'] is True
+    _, _, receipt = _call(server.port, commands, 'POST', headers,
+                          {'operation': 'look', 'request_id': 'room', 'at': 'r'})
+    assert 'options' not in receipt['result']
+
+
+def test_server_can_install_another_observation_extension():
+    def exits(node):
+        return [{'id': 'exits', 'label': 'Exits'}] if node.get('kind') == 'courtyard' else []
+
+    service = StaticWorlds(observation_extensions=(('navigation', exits),))
+    world = service.register(1, registration())
+    receipt = service.command(1, world['world_id'], {'operation': 'look', 'request_id': 'look', 'at': 'r'})
+    assert receipt['result']['options'] == [{'id': 'exits', 'label': 'Exits', 'extension': 'navigation'}]
+
+
 def test_valid_png_chunks_with_corrupt_pixel_data_rejected():
     import struct, zlib
     def chunk(kind, data):

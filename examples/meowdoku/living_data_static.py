@@ -19,6 +19,7 @@ import time
 
 from meowdoku.living_data_query import GraphView, QueryError, _integer, _text
 from meowdoku.living_data_cursor import CursorError, _fields
+from meowdoku import dm_machine_sim
 
 MAX_WORLDS = 4
 MAX_COMMANDS = 32
@@ -35,6 +36,9 @@ FOYER_MAX_SIDE = 640               # a visitor's picture is at most 640 px a sid
 FOYER_GREETING = ("This is a demo: one shared world anyone in the foyer may walk and photograph. Nothing here is yours; "
                   "an admin makes intern accounts (man foyer).")
 SHA = re.compile(r'^[0-9a-f]{64}$')
+OBSERVATIONS = ('inspect', 'look', 'examine')
+COMMANDS = (*OBSERVATIONS, 'render-phong', 'export-scene')
+OBSERVATION_EXTENSIONS = (('machine-sim', dm_machine_sim.observation_options),)
 
 
 def _digest(body):
@@ -179,8 +183,10 @@ def _scene_snapshot(value, world):
 
 
 class StaticWorlds:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, observation_extensions=OBSERVATION_EXTENSIONS):
         self.clock = clock
+        # Providers are installed by the server. Registered maps supply data only.
+        self.observation_extensions = tuple(observation_extensions)
         self.lock = threading.RLock()
         self.worlds = {}
 
@@ -202,7 +208,7 @@ class StaticWorlds:
                 'source_sha256': world['source'], 'renderer_identity': world['renderer'],
                 'map_sha256': world['map_digest'],
                 'authority': 'registered browser-host snapshot; not server-attested live physics',
-                'capabilities': ['inspect', 'render-phong', 'export-scene'], 'simulation': False,
+                'capabilities': list(COMMANDS), 'simulation': False,
                 'scene_sha256': world.get('scene', {}).get('scene_sha256'),
                 'ray_available': False}
 
@@ -270,8 +276,8 @@ class StaticWorlds:
                        'edge_offset', 'position', 'facing', 'width', 'height', 'optics'})
         request_id = _rid(body.get('request_id')); digest = _digest(body)
         operation = body.get('operation')
-        if operation not in ('inspect', 'render-phong', 'export-scene'):
-            raise CursorError('supported DM commands: inspect, render-phong, export-scene')
+        if operation not in COMMANDS:
+            raise CursorError('supported DM commands: ' + ', '.join(COMMANDS))
         with self.lock:
             world = self._owned(owner, identity)
             old = world['commands'].get(request_id)
@@ -295,7 +301,7 @@ class StaticWorlds:
             if 'scene' not in world:
                 raise CursorError('host has not admitted its realized scene snapshot', 409)
             entry['result'] = world['scene']
-        elif operation == 'inspect':
+        elif operation in OBSERVATIONS:
             _fields(body, {'request_id', 'operation', 'at', 'layer', 'radius', 'limit', 'offset', 'edge_offset'})
             layer = body.get('layer', 'world')
             if layer not in ('world', 'layout'):
@@ -307,6 +313,12 @@ class StaticWorlds:
             # Analytic data comes from the exact registered object record.
             result['object'] = deepcopy(graph.nodes[at])
             result['text'] = f"{result['at'].get('name') or at}: {result['total']} declared graph references within {result['radius']} hops."
+            observed = world['graph'].nodes.get(at, graph.nodes[at])
+            options = [{**option, 'extension': name} for name, provide in self.observation_extensions
+                       for option in provide(observed)]
+            if options:
+                result['options'] = options
+                result['text'] += ' Options: ' + ', '.join(option['label'] for option in options) + '.'
             if len(json.dumps(result).encode()) > MAX_PNG:
                 raise CursorError('analytic object response exceeds 2 MiB', 413)
             entry['result'] = result
