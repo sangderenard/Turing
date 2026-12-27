@@ -1664,9 +1664,10 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
     if heads := data.get("camera_heads"):
         with (out/"camera-heads.txt").open("w",encoding="utf-8") as target:
             for head in heads:
-                chip, = (chip for board in head["circuit"]["boards"] for chip in board["chips"])
-                if chip["source"] != "nodus.studio.camera.head":
-                    raise ValueError(f"Camera head {head['board']} has no pose firmware")
+                pose_firmware = [chip for board in head["circuit"]["boards"] for chip in board["chips"]
+                                 if chip["source"] == "nodus.studio.camera.head"]
+                if len(pose_firmware) != 1:
+                    raise ValueError(f"Camera head {head['board']} needs exactly one pose firmware chip")
                 numbers = " ".join(str(value) for value in (*head["eye"],*head["direction"]))
                 target.write(f'{json.dumps(head["owner"])} {json.dumps(head["board"])} {numbers}\n')
     # Marble Studio's material program, built from spectral-analyzer here,
