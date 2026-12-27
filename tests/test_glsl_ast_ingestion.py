@@ -48,7 +48,7 @@ def test_ast_path_uses_canonical_existing_call_names():
     ]
     assert result.complete, result.shortfall_report()
     assert sorted(calls) == ["__glsl_sqrt", "sin"]
-    assert any(node.module == "math" and node.names[0].name == "sqrt"
+    assert any(node.module == "math" and {item.name for item in node.names} == {"sin", "sqrt"}
                for node in result.module.body if isinstance(node, ast.ImportFrom))
 
 
@@ -76,6 +76,39 @@ def test_glsl_vector_square_root_emits_float32_ssa(expression):
              for instruction in block.instrs if str(instruction.op) == "Sqrt"]
     assert len(roots) == 1
     assert roots[0].args[0].dtype == roots[0].res.dtype == "float32"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_ops"),
+    [
+        ("answer = exp(-x) + cos(x) + sin(x);", {"exp", "cos", "sin"}),
+        ("vec3 up = x < 0.0 ? vec3(0.0, 1.0, 2.0) : vec3(1.0, 2.0, 3.0);"
+         "answer = normalize(cross(vec3(0.0, 0.0, x), up)).y;", {"sqrt"}),
+    ],
+)
+def test_glsl_phase_and_conditional_record_fields_keep_float32(body, expected_ops):
+    from pathlib import Path
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    root = Path(__file__).resolve().parents[1]
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [{
+        "function": "main", "parameter": "x", "storage": "scalar",
+        "dtype": "float32", "rank": 0, "shape": [], "python_type": "float",
+    }]}).with_execution_file(root / "extraction_contracts/vehicle_full_native_execution.yaml")
+    module, _, exports = lower_ast_source_to_ssa(
+        "uniform float x; out float answer; void main(){" + body + "}",
+        "main", source_language="glsl", extraction_contract=contract, progress_bars=False,
+    )
+    assert exports
+    matching = [instruction for fn in module.functions.values() for block in fn.blocks.values()
+                for instruction in block.instrs
+                if str(instruction.op).casefold() in expected_ops]
+    assert {str(instruction.op).casefold() for instruction in matching} == expected_ops
+    assert all(instruction.args[0].dtype == instruction.res.dtype == "float32"
+               for instruction in matching)
 
 
 def test_ast_path_reports_webgl_only_calls_without_placeholder_nodes():

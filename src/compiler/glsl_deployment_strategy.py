@@ -3834,6 +3834,22 @@ def _planned_scalar_dtypes_from_graph(
         return int(interval[0]), int(interval[1])
 
     scalar: dict[int, str] = {}
+    from .concordance_declarations import CLASS_FIELD_DECLARATION
+    from ..transmogrifier.dtype_layout import (
+        source_annotation_dtype, source_annotation_states_width,
+    )
+
+    field_page = _range_book().page(CLASS_FIELD_DECLARATION)
+    for node_id, data in G.nodes(data=True):
+        attributes = data.get("attributes") or {}
+        declaration = attributes.get("field_declaration_cell")
+        if (operation(data) != "getattr" or attributes.get("value_kind") != "scalar"
+                or declaration is None or declaration.page != CLASS_FIELD_DECLARATION):
+            continue
+        field = field_page.cell(declaration.row, declaration.column)
+        if field is not None and source_annotation_states_width(field.annotation):
+            scalar[int(node_id)] = source_annotation_dtype(field.annotation)
+
     element: dict[int, str] = dict(assumed_elements or {})
     # A list of lists holds one element class per row: ``row_element`` is
     # the class every row of a collection-of-collections shares.
@@ -6387,6 +6403,11 @@ def _dtype_producer_cells(graph: Any, value_id: int, *extra: Any) -> tuple:
         )
         if canonical is not None:
             cells.append(book.latest_ref(VALUE_TYPE_ABI, canonical.row))
+    node = graph.G.nodes.get(int(value_id), {})
+    if str(node.get("op") or node.get("type") or "").casefold() == "getattr":
+        field = (node.get("attributes") or {}).get("field_declaration_cell")
+        if field is not None:
+            cells.append(field)
     cells.extend(extra)
     return tuple(dict.fromkeys(
         cell for cell in cells if isinstance(cell, Ref)

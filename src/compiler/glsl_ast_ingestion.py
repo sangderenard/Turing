@@ -330,7 +330,7 @@ class _ReaderContext:
         self.buffer_layouts: dict[str, tuple] = {}
         # ``bit_reinterpretation`` functions the document calls.
         self.imports: set[str] = set()
-        self.uses_square_root = False
+        self.math_imports: set[str] = set()
         # Local ``const int K = 8;`` integral constants, by source name: a
         # GLSL constant expression, so it may size a local array.
         self.constants: dict[str, int] = {}
@@ -1030,11 +1030,12 @@ class _ASTExpressionParser:
                  else _typed(_call(component, [part]), component) for part in parts]
         return self._construct(token.text, parts)
 
-    def _square_root(self, value: ast.expr) -> ast.expr:
-        # A resolved math.sqrt lowers to the existing Sqrt operation; an
-        # unbound name is otherwise captured as a shader input.
-        self.context.uses_square_root = True
-        return _typed(_call("__glsl_sqrt", [value]), _type_of(value))
+    def _math_call(self, name: str, value: ast.expr) -> ast.expr:
+        # A lexical math binding resolves to the existing scalar operation.
+        # A bare name could be captured as a shader input.
+        self.context.math_imports.add(name)
+        callee = "__glsl_sqrt" if name == "sqrt" else name
+        return _typed(_call(callee, [value]), _type_of(value))
 
     def _vector_call(self, token: _Token, args: Sequence[ast.expr],
                      vector: tuple[str, int]) -> ast.expr:
@@ -1061,7 +1062,7 @@ class _ASTExpressionParser:
                                component)
             if name == "dot":
                 return total
-            magnitude = self._square_root(total)
+            magnitude = self._math_call("sqrt", total)
             if name == "length":
                 return magnitude
             # GLSL defines normalize(v) as v / length(v): divide each
@@ -1115,7 +1116,7 @@ class _ASTExpressionParser:
                 # where GLSL evaluates it (k >= 0).
                 factor = _typed(_binary(
                     _typed(_binary(self._reuse(eta), "*", self._reuse(cosine)), component),
-                    "+", self._square_root(self._reuse(k))), component)
+                    "+", self._math_call("sqrt", self._reuse(k))), component)
                 refracted = _typed(_binary(
                     _typed(_binary(self._reuse(eta), "*", i), component), "-",
                     _typed(_binary(factor, "*", n), component)), component)
@@ -1297,20 +1298,21 @@ class _ASTExpressionParser:
                     ),
                 ),
             ), "float")
-        if name == "sqrt":
+        if name in {"sqrt", "exp", "sin", "cos"}:
             self._arity(token, args, 1)
-            return self._square_root(args[0])
+            return self._math_call(name, args[0])
         if name == "inversesqrt":
             self._arity(token, args, 1)
             return _typed(ast.BinOp(
                 left=ast.Constant(value=1.0),
                 op=ast.Div(),
-                right=self._square_root(args[0]),
+                right=self._math_call("sqrt", args[0]),
             ), result_type)
         if name == "length":
             self._arity(token, args, 1)
             value = self._stable(args[0], token)
-            return self._square_root(
+            return self._math_call(
+                "sqrt",
                 _typed(_binary(self._reuse(value), "*", value), result_type)
             )
         if name == "distance":
@@ -2600,9 +2602,13 @@ def lower_glsl_source_to_ast(
         # the tensor state library can route to any device.
         prelude.append(ast.ImportFrom(module="src.common.tensors.abstraction",
                                       names=[ast.alias(name="AbstractTensor")], level=0))
-    if context.uses_square_root:
+    if context.math_imports:
         prelude.append(ast.ImportFrom(
-            module="math", names=[ast.alias(name="sqrt", asname="__glsl_sqrt")], level=0))
+            module="math",
+            names=[ast.alias(name=name, asname="__glsl_sqrt" if name == "sqrt" else None)
+                   for name in sorted(context.math_imports)],
+            level=0,
+        ))
     if context.imports:
         prelude.append(ast.ImportFrom(
             module="src.common.tensors.abstraction_methods.bit_reinterpretation",
