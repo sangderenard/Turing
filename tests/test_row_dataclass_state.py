@@ -898,3 +898,19 @@ def root(a: int, b: int) -> int:
     return acc.total
 ''', "root", name="row_post_init", extraction_contract=str(CONTRACT),
             progress=lambda _message: None)
+
+
+def test_returned_dict_store_runs_after_its_call(tmp_path):
+    source = """
+def make(n, m):
+    return {"a": n, "b": m + 1}
+
+def root(a: int, b: int) -> int:
+    result = make(a, b)
+    result["a"] = 7
+    result["c"] = b
+    return result["a"] * 1000 + result["b"] * 100 + result["c"] * 10 + len(result)
+"""
+    _answers_as_python(
+        source, {"a": "int64", "b": "int64"}, "returned_dict_store", tmp_path,
+    )

@@ -3,7 +3,7 @@
 ``partition_authored_source`` keeps the class with the selected method
 alone, so ``Rec.run``'s unit sees ``history`` only through run's unannotated
 ``self.history = ...``; the unit's declared complete source sees
-``__init__``'s annotated declaration as well.  Both views post the same
+``reset``'s annotated declaration as well.  Both views post the same
 ``class_field_declaration`` row.  The smaller view never contradicts the
 larger one, while two different annotations still disagree.
 """
@@ -22,7 +22,7 @@ from src.compiler.project_compilation_product import partition_authored_source
 
 SOURCE = '''
 class Rec:
-    def __init__(self) -> None:
+    def reset(self) -> None:
         self.history: dict[int, list[int]] = {}
         self.steps = 0
 

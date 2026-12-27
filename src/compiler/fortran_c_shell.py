@@ -13470,8 +13470,14 @@ def _field_slot_ops(
         for history in (tuple(identity.get(parameter_name, ())),)
         if history
     }
+    # For d = make(); d["a"] = 7; d["c"] = b, the two returned-table
+    # stores used to run in the prologue before make filled the arena.
+    # The lexical mutation owns each store at its authored position.
     lexical_mapping_effects = {
-        int(mutation.effect_node_id) for mutation in _source_mapping_mutations(graph_obj)
+        int(mutation.effect_node_id)
+        for mutation in _source_mapping_mutations(
+            graph_obj, returned_mapping_ids=returned_mapping_ids,
+        )
         if mutation.operator == "update"
     }
 
@@ -17303,6 +17309,7 @@ def _install_lexical_sequence_mutations(
     *,
     extra_mutations: Iterable[Any] = (),
     scalar_writes: Iterable[Any] = (),
+    returned_mapping_ids: frozenset[int] = frozenset(),
 ):
     """Place non-loop sequence effects into their authored control scope."""
 
@@ -17328,8 +17335,9 @@ def _install_lexical_sequence_mutations(
     native_effects = {int(mutation.effect_node_id) for mutation in extra_mutations
         if mutation.operator in {'object_construct', 'object_materialize', 'object_update'}}
     mutations = tuple((
-        *(mutation for mutation in _sequence_append_call_mutations(graph.G)
-          if int(mutation.effect_node_id) not in native_effects),
+        *(mutation for mutation in _sequence_append_call_mutations(
+            graph.G, returned_mapping_ids=returned_mapping_ids,
+        ) if int(mutation.effect_node_id) not in native_effects),
         *extra_mutations,
         *tuple(scalar_writes),
     ))
@@ -32333,10 +32341,14 @@ def _class_surface_ssa_program(
             getattr(shell, 'dispatch_subgraphs', ()), native_identity_reductions)
         from .control_source import post_control_rewrite as _post_control_rewrite
         _post_control_rewrite(graph, control)
+        returned_mapping_ids = _returned_mapping_ids(
+            graph_obj, source_function_table,
+        )
         control, lexical_sequence_shortfalls = _install_lexical_sequence_mutations(
             control,
             graph,
             getattr(shell, "dispatch_subgraphs", ()),
+            returned_mapping_ids=returned_mapping_ids,
             extra_mutations=(*native_constructor_mutations, *(mutation
                 for mutation in _dict_literal_mutations(graph_obj)
                 if mutation.sequence_value_id not in native_constructor_ids)),
@@ -32643,9 +32655,7 @@ def _class_surface_ssa_program(
             graph_obj,
             contract_scope=symbol,
             native_object_value_ids=native_handle_ids,
-            returned_mapping_ids=_returned_mapping_ids(
-                graph_obj, source_function_table,
-            ),
+            returned_mapping_ids=returned_mapping_ids,
             retained_storage_identities=frozenset(retained_storage_identities),
             # A contract-declared keyed field is a lookup table, but it is a
             # program-ABI record field, NOT a class-field aggregate: seeding
