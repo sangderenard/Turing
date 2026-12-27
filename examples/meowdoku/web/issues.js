@@ -208,6 +208,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     const save = el("button", "Save status and note"); save.type = "submit";
     const feedback = el("p", "Resolving preserves the report and its history; it does not delete the ticket."); feedback.setAttribute("role", "status");
     form.append(label, select, noteLabel, note, save, feedback);
+    const checkboxes = [];
     let updating = false, assigning = false, currentTeamDraft = null;
     form.onsubmit = async event => {
       event.preventDefault(); if (updating) return;
@@ -220,7 +221,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       save.setAttribute("aria-disabled", "true"); select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
-        if (generation === detailGeneration) await show(id, null, { saveButton: save, readTeamDraft: currentTeamDraft });
+        if (generation === detailGeneration) await show(id, null, { saveButton: save, checkboxes, readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
       finally { updating = false; save.removeAttribute("aria-disabled"); select.disabled = false; note.disabled = false; syncLeaveWarning(); }
@@ -241,7 +242,6 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         const available = new Set(roster.operators.map(person => person.id));
         if (ticket.assignees.some(person => !available.has(person.id))) throw new Error(incompleteTeam);
         const teamForm = document.createElement("form");
-        const checkboxes = [];
         const assigned = new Set(ticket.assignees.map(person => person.id));
         const limit = max_assignees ?? roster.max_assignees;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit < assigned.size ||
@@ -379,11 +379,22 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     syncLeaveWarning();
     // Check after the ticket and roster reads so moving away during a save wins.
     const saveButton = statusSave?.saveButton ?? statusDraft?.saveButton;
-    const focusHeading = saveButton && document.activeElement === saveButton;
+    const active = document.activeElement;
+    const focusedBox = statusSave?.checkboxes.includes(active)
+      ? checkboxes.find(box => box.value === active.value) : null;
+    const selection = statusDraft && active === statusDraft.note
+      ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
     byId("detail").replaceChildren(heading, meta, latest, description, details, team, form, history);
-    if (focusHeading) {
+    if (saveButton && active === saveButton) {
       heading.tabIndex = -1;
       heading.focus();
+    } else if (selection) {
+      note.focus();
+      note.setSelectionRange(...selection);
+    } else if (statusDraft && active === statusDraft.select) {
+      select.focus();
+    } else {
+      focusedBox?.focus();
     }
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
