@@ -34,6 +34,12 @@ BUILTIN_ITERABLE_ELEMENTS = MappingProxyType({
     "builtins.bytearray": ("builtins.int", "int64"),
 })
 
+NUMPY_FIXED_CAST_DTYPES = MappingProxyType({
+    "numpy.int32": "int32",
+    "numpy.uint8": "uint8",
+    "numpy.float64": "float64",
+})
+
 
 @dataclass(frozen=True, slots=True)
 class PythonProgramStep:
@@ -198,6 +204,9 @@ PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
     _operator("builtins.float", operator="float", description="scalar extraction/cast"),
     _operator("builtins.int", operator="int", description="integer cast"),
     _operator("builtins.bool", operator="bool", description="truth-value cast"),
+    *(_operator(identity, operator="to_dtype", attributes={"target_dtype": dtype},
+                description=f"explicit conversion to {dtype}")
+      for identity, dtype in NUMPY_FIXED_CAST_DTYPES.items()),
     _operator("builtins.abs", operator="abs"),
     _operator("builtins.min", operator="min", inputs=("$args",)),
     _operator("builtins.max", operator="max", inputs=("$args",)),

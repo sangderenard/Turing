@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import shlex
+import shutil
 import struct
 import sys
 from tempfile import TemporaryDirectory
@@ -38,7 +39,12 @@ def camera_from_package(package, owner, detents):
                        aperture_radius_m=pupil), irradiance
 
 
-def capture_geometry(package, owner, subject=None, full_lamps=False):
+def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_order=None, lamp_levels=None,
+                     named_sources=None, source_groups=None, archived_frame=None, ownership_package=None,
+                     part_offsets=None, player_eye=None):
+    if archived_frame is not None:
+        if subject is not None or package != archived_frame.package:
+            raise ValueError('An archived frame uses the retained package and instance poses')
     vertices = np.memmap(package / 'geometry.f32', dtype='<f4', mode='r').reshape(-1, 6)
     pbr = np.fromfile(package / 'pbr.f32', dtype='<f4').reshape(-1, 16)
     low = high = None
@@ -79,16 +85,39 @@ def capture_geometry(package, owner, subject=None, full_lamps=False):
     room = owner.split('/', 1)[0]
     groups = [shlex.split(line)[0] for line in
               (package / 'blueprint-geometry-groups.txt').read_text(encoding='utf-8').splitlines()]
+    rooms = package / 'blueprint-geometry-rooms.txt'
+    if not rooms.is_file() and archived_frame is not None and ownership_package is not None:
+        for index_name in ('blueprint-geometry-groups.txt', 'blueprint-geometry-group-members.f64'):
+            if (ownership_package / index_name).read_bytes() != (package / index_name).read_bytes():
+                raise ValueError('The room ownership index does not match the archived scene')
+        rooms = ownership_package / rooms.name
     owned_groups = {group for group, location in
                     (shlex.split(line) for line in
-                     (package / 'blueprint-geometry-rooms.txt').read_text(encoding='utf-8').splitlines())
+                     rooms.read_text(encoding='utf-8').splitlines())
                     if location == room}
     members = np.fromfile(package / 'blueprint-geometry-group-members.f64', dtype='<f8')
     if not owned_groups or len(members) != len(placements) or not np.isin(members, np.arange(len(groups))).all():
         raise ValueError('The camera room is missing its packaged geometry ownership')
     room_geometry = np.isin(members, [i for i, group in enumerate(groups) if group in owned_groups])
+    if player_eye is not None:
+        # The handheld camera uses the neighborhood around its shutter pose.
+        low, high = player_eye - 8., player_eye + 8.
     subject_runs = set()
     aim = None
+    posed_subject = []
+    if live_order is not None:
+        subject_runs = {i for first, count in live_order['parts'] for i in range(first, first + count)}
+        if subject_runs and max(subject_runs) >= len(placements):
+            raise ValueError('The live photo subject does not belong to this package')
+        if lamp_levels is None:
+            raise ValueError('The shutter did not carry the Studio light levels')
+    if lamp_levels is not None:
+        if set(lamp_levels) != set(lamps):
+            raise ValueError('The shutter did not carry the Studio light levels')
+        for group, (profile, _) in lamps.items():
+            if profile != lamp_levels[group][0]:
+                raise ValueError(f'{group}: the resolved lamp profile changed')
+        lamps = lamp_levels
     if subject is not None:
         if subject_fields is None:
             raise ValueError(f'No front-facing studio subject named {subject}')
@@ -107,14 +136,34 @@ def capture_geometry(package, owner, subject=None, full_lamps=False):
         if index in camera_instances:
             continue
         first, count, material = map(int, fields[:3])
+        records = vertices[first:first + count]
+        if archived_frame is not None:
+            records = archived_frame.mesh_updates.get(first, records)
+            count = len(records)
         if count == 0:
             continue
         translation = np.asarray(fields[8:11], np.float32)
         axes = np.asarray(fields[11:20], np.float32).reshape(3, 3)
-        triangles = (vertices[first:first + count, :3] @ axes + translation).reshape(-1, 3, 3)
+        triangles = (records[:, :3] @ axes + translation).reshape(-1, 3, 3)
+        pose = live_order['stands'].get(int(fields[3])) if live_order is not None else None
+        if pose is None and archived_frame is not None:
+            pose = archived_frame.poses[int(fields[3])]
+            if not pose[:3, :3].any():
+                continue
+        if pose is not None:
+            triangles = triangles @ pose[:3, :3] + pose[3, :3]
+        if part_offsets and index in part_offsets:
+            triangles += part_offsets[index]
         if index in subject_runs:
-            triangles += offset
-        if not room_geometry[index] and index not in subject_runs:
+            if live_order is None:
+                triangles += offset
+            else:
+                place = live_order['subject']
+                staged = triangles @ place[:3, :3] + place[3, :3]
+                posed_subject.append(staged.reshape(-1, 3))
+                batches.append(staged)
+                ids.append(np.full(len(staged), material, np.int32))
+        if player_eye is not None or (not room_geometry[index] and (index not in subject_runs or live_order is not None)):
             # Keep complete faces from other groups only if they overlap the bay.
             intersects = ((triangles.min(axis=1) <= high) & (triangles.max(axis=1) >= low)).all(axis=1)
             triangles = triangles[intersects]
@@ -133,15 +182,44 @@ def capture_geometry(package, owner, subject=None, full_lamps=False):
                 # Its lamp's authored dimmer multiplies that emission at the surface.
                 emission[8:11] *= gain
                 material_rows.append(emission)
+                if named_sources is not None:
+                    from camera_designer.studio_named_emitters import KEYS, named_emitter
+                    if profile in KEYS:
+                        definition, _ = named_emitter(profile)
+                        named_sources.append(dict(material=material_copies[key], profile=profile,
+                                                  revision=definition['revision'], gain=gain, filter=None))
+                        if source_groups is not None:
+                            source_groups[material_copies[key]] = group
             material = material_copies[key]
         batches.append(triangles)
         ids.append(np.full(len(triangles), material, np.int32))
-    if not material_copies:
+    if not batches:
+        raise ValueError('No house geometry overlaps the camera scene')
+    if not material_copies and player_eye is None:
         raise ValueError('No Bright Studio lamp surfaces overlap the bay')
     triangles = np.concatenate(batches)
     ids = np.concatenate(ids)
+    if player_eye is not None:
+        # Reserve part of the worker's one-million-triangle contract for the
+        # optional camera housing and flash. Keep the closest complete faces.
+        player_budget = 800_000
+        if len(triangles) > player_budget:
+            nearest = np.maximum(triangles.min(axis=1) - player_eye, player_eye - triangles.max(axis=1))
+            distance = np.maximum(0., nearest).max(axis=1)
+            keep = np.sort(np.argsort(distance, kind='stable')[:player_budget])
+            triangles, ids = triangles[keep], ids[keep]
+            materials_in_view = set(ids.tolist())
+            material_copies = {key: index for key, index in material_copies.items() if index in materials_in_view}
+            if named_sources is not None:
+                named_sources[:] = [source for source in named_sources if source['material'] in materials_in_view]
+            if source_groups is not None:
+                for material in source_groups.keys() - materials_in_view:
+                    del source_groups[material]
     positions = triangles.reshape(-1, 3)
     bounds = (positions.min(axis=0), positions.max(axis=0))
+    if posed_subject:
+        placed = np.concatenate(posed_subject)
+        aim = (placed.min(axis=0) + placed.max(axis=0)) / 2
     return triangles, ids, np.asarray(material_rows), bounds, len(material_copies), aim
 
 
@@ -265,37 +343,316 @@ def camera_tick(packet):
     return struct.pack('<I', len(receipt_bytes)) + receipt_bytes + png
 
 
-def studio_gpu_photo(options):
+def _shoe_flash(camera, triangles, ids, pbr):
+    from engine_mesh import build_engine_mesh, material_table, merge_engine_meshes
+    from flash_parts import camera_flash
+    from studio_room_parts import studio_camera_head
+
+    unit = camera_flash(power_stops=-4.)
+    body = studio_camera_head(shoe_flash=unit)
+    graph = body.build_graph()
+    pupil = next(node for node in graph['nodes'] if node['identity'] == 'studio-camera.front_glass')
+    graph['nodes'] = [node for node in graph['nodes'] if node['identity'].startswith('camera-flash')]
+    graph['edges'] = [edge for edge in graph['edges']
+                      if edge['a'].startswith('camera-flash') and edge['b'].startswith('camera-flash')]
+    mesh = merge_engine_meshes(list(build_engine_mesh(graph)))
+    flash_triangles = mesh.tri_vertices()
+    start, end = mesh.part_ranges[mesh.part_names.index('node_camera-flash_window')]
+    window = flash_triangles[start:end]
+    front = np.isclose(window[:, :, 2], window[:, :, 2].min()).all(axis=1)
+    if not np.any(front):
+        raise ValueError('The hot-shoe flash has no forward emitting face')
+    materials = material_table()['pbr']
+    material = len(pbr) + len(materials)
+    aperture = materials[mesh.material_ids[start]].copy()
+    aperture[5] = 0.
+    aperture[8:11] = 0.
+    flash_ids = mesh.material_ids + len(pbr)
+    flash_ids[start:end][front] = material
+    eye = np.asarray(camera['eye_m'])
+    forward = np.asarray(camera['target_m']) - eye
+    forward /= np.linalg.norm(forward)
+    right = np.cross(forward, [0., 1., 0.])
+    right /= np.linalg.norm(right)
+    basis = np.array([right, np.cross(right, forward), -forward])
+    flash_triangles = (flash_triangles - pupil['reference_position']) @ basis + eye
+    return (np.concatenate((triangles, flash_triangles)), np.concatenate((ids, flash_ids)),
+            np.concatenate((pbr, materials, aperture[None, :])),
+            material)
+
+
+def _studio_gpu_render(camera, triangles, ids, pbr, seconds, output, *, named_sources=(), filament_frames=(),
+                       sweeps_per_second=60, camera_visible=False, flash_material=None, flash_interval=None):
     from camera_designer.marble_preview_worker import run
 
-    board, camera, _ = camera_from_package(options.package, options.camera, options.detents)
-    triangles, ids, pbr, _, emitters, aim = capture_geometry(
-        options.package, options.camera, options.subject, full_lamps=options.full_lamps)
-    if aim is not None:
-        camera['target_m'] = aim
     camera = {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in camera.items()}
-    camera['resolution'] = options.resolution
-    config = dict(camera=camera, camera_visible=False, transport='fixed:3',
+    housing_budget = 65536 if camera_visible else 0
+    config = dict(camera=camera, camera_visible=camera_visible, transport='fixed:3',
                   surface_transport='studio-pbr-mixture-v1', camera_estimator='gpu-caustic',
-                  triangle_budget=max(300000, len(triangles) + 1024), max_bounces=4,
+                  triangle_budget=max(300000, len(triangles) + 1024 + housing_budget), max_bounces=4,
                   fixtures=dict(vertices=triangles.ravel().tolist(), material_ids=ids.tolist(),
                                 pbr=pbr.ravel().tolist()),
                   emitter_sampling=dict(version=1, seed=42, ray_budget=32768, refresh_each_sweep=False))
+    if named_sources:
+        config['fixtures']['emitter_profiles'] = dict(version=1, records=named_sources)
+    if filament_frames:
+        config['fixtures']['emissive_material_ids'] = sorted(
+            set(np.unique(ids[np.any(pbr[ids, 8:11] > 0, axis=1)]).tolist())
+            | {source['material'] for source in named_sources}
+            | ({flash_material} if flash_material is not None else set()))
+        states = []
+        for start, end, sources in filament_frames:
+            surface = config['fixtures']['pbr']
+            if flash_interval is not None and flash_interval[0] <= start < flash_interval[1]:
+                material_rows = pbr.copy()
+                material_rows[flash_material, 8:11] = flash_interval[2]
+                surface = material_rows.ravel().tolist()
+            states.append(dict(t0=start, t1=end, pbr=surface, emitter_profiles=dict(version=1, records=sources)))
+        config['exposure_state_frames'] = states
+        config['exposure_substeps'] = max(math.ceil(seconds * sweeps_per_second), len(filament_frames) * 4)
     with TemporaryDirectory() as path:
         scratch = Path(path)
         config_path, payload = scratch / 'camera.json', scratch / 'subject.npz'
         config_path.write_text(json.dumps(config), encoding='utf-8')
         np.savez(payload, vertices=np.empty((0, 3, 3), np.float32),
                  material_ids=np.empty(0, np.int32), pbr=np.empty((0, 16), np.float32))
-        status = run(payload, config_path, scratch / 'exposure', seconds=options.seconds)
+        status = run(payload, config_path, scratch / 'exposure', seconds=seconds)
         if not status.get('image'):
             raise RuntimeError(f'Studio GPU exposure returned no photo: {status.get("state")}')
-        options.output.write_bytes((scratch / 'exposure' / status['image']).read_bytes())
+        output.write_bytes((scratch / 'exposure' / status['image']).read_bytes())
         if status.get('hdr'):
             hdr = scratch / 'exposure' / status['hdr']
-            options.output.with_suffix(hdr.suffix).write_bytes(hdr.read_bytes())
+            output.with_suffix(hdr.suffix).write_bytes(hdr.read_bytes())
+    return status
+
+
+def studio_gpu_photo(options):
+    board, camera, _ = camera_from_package(options.package, options.camera, options.detents)
+    triangles, ids, pbr, _, emitters, aim = capture_geometry(
+        options.package, options.camera, options.subject, full_lamps=options.full_lamps)
+    if aim is not None:
+        camera['target_m'] = aim
+    camera['resolution'] = options.resolution
+    status = _studio_gpu_render(camera, triangles, ids, pbr, options.seconds, options.output)
     return dict(camera=options.camera, board=board, subject=options.subject, triangles=len(triangles),
                 emitters=emitters, estimator='marble-studio-gpu', status=status)
+
+
+def live_studio_photo(packet):
+    """Free-running camera card. Consume a shutter and return ticket, shape and RGB."""
+    return _live_studio_photo(packet, return_hdr=False)
+
+
+def live_studio_hdr(packet):
+    """Send the completed sensor archive to the rack's HDR retouch card."""
+    return _live_studio_photo(packet, return_hdr=True)
+
+
+def _filament_schedule(timeline, named_sources, source_groups, *, visible_subset=False):
+    duration, *lines = timeline.splitlines()
+    duration = float(duration)
+    if not 0 < duration <= 4.:
+        raise ValueError('Invalid firing camera exposure interval')
+    slices = []
+    for line in lines:
+        name, *values = line.split()
+        if name == 'slice':
+            start = float(values[0])
+            if not 0 <= start < duration or (start <= slices[-1][0] if slices else start != 0):
+                raise ValueError('Invalid firing camera slice boundary')
+            slices.append((start, {}))
+        else:
+            temperature, gain = map(float, values)
+            if not slices or name in slices[-1][1]:
+                raise ValueError('Unmatched Fresnel in camera slice')
+            slices[-1][1][name] = dict(temperature_k=temperature, gain=gain)
+    groups = set(source_groups.values())
+    if not slices or any(not groups <= states.keys() or (not visible_subset and states.keys() != groups)
+                         for _, states in slices):
+        raise ValueError('Incomplete Fresnel state for a camera slice')
+    return [
+        (start, end, [{**source, **states[source_groups[source['material']]]} for source in named_sources])
+        for (start, states), end in zip(slices, [*(start for start, _ in slices[1:]), duration], strict=True)]
+
+
+def _live_studio_photo(packet, *, return_hdr):
+    from PIL import Image
+
+    count, head = struct.unpack_from('<II', packet)
+    words = np.frombuffer(packet, dtype='<f8', count=count, offset=8)
+    ticket, width, height = map(int, words[1:4])
+    failure = struct.pack('<QII', ticket, 0, 0)
+    if width == height == 0:
+        return failure  # The desk can send a staging order without opening the shutter.
+    try:
+        package = Path(os.environ['NODUS_HOUSE_CAMERA_PACKAGE'])
+        owners = [shlex.split(line)[0] for line in (package / 'camera-heads.txt').read_text(encoding='utf-8').splitlines()]
+        owner = owners[head]
+        board, camera, _ = camera_from_package(package, owner, None)
+        parts, stands = map(int, words[37:39])
+        first_stand = 39 + 2 * parts
+        end = first_stand + 17 * stands
+        mode = float(words[-1]) if count == end + 1 else 0.
+        floor_shot, player_view = mode == 1., mode == 2.
+        if words[0] != 1346914640. or not (width > 0 and height > 0) or (
+                count != end and not (floor_shot or player_view)):
+            raise ValueError('Malformed House shutter order')
+        order = dict(parts=words[39:first_stand].astype(int).reshape(-1, 2), subject=words[21:37].reshape(4, 4),
+                     stands={int(row[0]): row[1:].reshape(4, 4) for row in words[first_stand:end].reshape(-1, 17)})
+        capture = packet[8 + count * 8:].decode('utf-8')
+        timed_capture, _, archive_text = capture.partition('archive_slices\n')
+        lamp_text, _, timeline = timed_capture.partition('fresnel_slices ')
+        lamp_lines = [shlex.split(line) for line in lamp_text.splitlines() if line.strip()]
+        shoe = next((float(row[1]) for row in lamp_lines if row[0] == 'shoe_sync'), None)
+        levels = {group: (profile, float(level)) for group, profile, level in
+                  (row for row in lamp_lines if row[0] != 'shoe_sync')}
+        if floor_shot:
+            group = 'photo_studio/underlight/modifier'
+            levels[group] = (levels[group][0], 0.)
+        named_sources = []
+        source_groups = {}
+        eye, direction = words[4:7], words[7:10]
+        triangles, ids, pbr, _, emitters, focus = capture_geometry(
+            package, owner, live_order=order, lamp_levels=levels,
+            named_sources=named_sources, source_groups=source_groups,
+            player_eye=eye if player_view else None)
+        filament_frames = (
+            _filament_schedule(timeline, named_sources, source_groups, visible_subset=player_view)
+            if timeline else []
+        )
+        resolution = int(os.environ.get('NODUS_HOUSE_SPECTRAL_RESOLUTION', '512'))
+        if resolution not in (128, 256, 512, 768, 1024, 2048, 4096):
+            raise ValueError('Unsupported Spectral sensor resolution')
+        aspect = width / height
+        field = math.tan(math.radians(float(words[13])) / 2) * max(1., aspect)
+        camera.update(eye_m=eye, target_m=eye + direction,
+                      fov_degrees=math.degrees(2 * math.atan(field)), resolution=resolution,
+                      white_balance=os.environ.get('NODUS_HOUSE_SPECTRAL_WHITE_BALANCE', 'as_shot'))
+        if focus is not None:
+            camera['focus_distance_m'] = max(.1, float((focus - eye) @ direction))
+        machine_seconds = filament_frames[-1][1] if filament_frames else None
+        optical_seconds = os.environ.get('NODUS_HOUSE_SPECTRAL_OPTICAL_SECONDS')
+        if machine_seconds is None:
+            if optical_seconds is not None:
+                raise ValueError('Optical slice exposure requires the machine-timed shutter')
+            seconds = float(os.environ.get('NODUS_HOUSE_SPECTRAL_SECONDS', '30'))
+        else:
+            seconds = float(optical_seconds) if optical_seconds is not None else machine_seconds
+        if not 0 < seconds <= 3600:
+            raise ValueError('Spectral exposure must be in (0, 3600] seconds')
+        optical_frames = filament_frames
+        if machine_seconds is not None and seconds != machine_seconds:
+            optical_frames = [(start * seconds / machine_seconds, end * seconds / machine_seconds, sources)
+                              for start, end, sources in filament_frames]
+            # Close the final slice on the requested optical shutter boundary.
+            start, _, sources = optical_frames[-1]
+            optical_frames[-1] = (start, seconds, sources)
+        held_slice = None
+        if filament_frames and os.environ.get('NODUS_HOUSE_SPECTRAL_PROGRESSIVE_STILL') == '1':
+            # This is the same held-slice exposure used for consecutive stills.
+            # The firing camera supplies both the scene and the filament state.
+            start, end, named_sources = filament_frames[0]
+            held_slice = [start, end]
+            optical_frames = []
+        flash = flash_material = flash_interval = None
+        if shoe is not None:
+            from flash_pack_law import ready_pulse
+
+            if machine_seconds is None or not 0 <= shoe < machine_seconds:
+                raise ValueError('Shoe sync lies outside the firing shutter')
+            triangles, ids, pbr, flash_material = _shoe_flash(camera, triangles, ids, pbr)
+            pulse = ready_pulse(-4.)
+            pulse_end = shoe + len(pulse) * .0001
+            if pulse_end >= machine_seconds:
+                raise ValueError('The shutter closes during the shoe flash')
+            ratio = seconds / machine_seconds
+            # The spectral gain is referenced to the Studio's 650 W key at gain 16.
+            gain = float(np.mean(pulse) / (650. / 16.))
+            frames = optical_frames or [(0., seconds, named_sources)]
+            optical_frames = []
+            start_flash, end_flash = shoe * ratio, pulse_end * ratio
+            for start, finish, sources in frames:
+                points = sorted({start, finish, *(t for t in (start_flash, end_flash) if start < t < finish)})
+                for left, right in zip(points, points[1:]):
+                    optical_frames.append((left, right, sources))
+            flash_interval = (start_flash, end_flash, gain)
+            flash = dict(contact='ISO 518 X sync', start_s=shoe, end_s=pulse_end,
+                         optical_energy_j=sum(pulse) * .0001, spectrum='neutral flash approximation',
+                         power_stops=-4.)
+            if held_slice is not None:
+                # Linear transport through a held scene can integrate the pulse before
+                # tracing. The packet still carries its shutter-relative timing and energy.
+                average_gain = gain * (pulse_end - shoe) / machine_seconds
+                pbr[flash_material, 8:11] = average_gain
+                optical_frames = []
+                flash_interval = None
+                flash.update(integration='held-scene pulse energy', average_gain=average_gain)
+        if os.environ.get('NODUS_HOUSE_PHOTO_TRACE'):
+            print(f'[spectral shutter] rendering ticket {ticket} at {resolution}, floor={floor_shot}, shoe={shoe}', flush=True)
+        with TemporaryDirectory() as temp:
+            output = Path(temp) / 'spectral.png'
+            status = _studio_gpu_render(camera, triangles, ids, pbr, seconds, output, named_sources=named_sources,
+                                        filament_frames=optical_frames,
+                                        camera_visible=os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1',
+                                        flash_material=flash_material, flash_interval=flash_interval)
+            if status.get('state') != 'complete' or not status.get('sensor_sites'):
+                raise RuntimeError(f'Spectral exposure did not finish: {status.get("state")}')
+            crop_w = min(resolution, max(1, round(resolution * aspect)))
+            crop_h = min(resolution, max(1, round(resolution / aspect)))
+            metadata = dict(ticket=ticket, camera=owner, board=board, estimator='marble-studio-gpu',
+                            triangles=len(triangles), emitters=emitters, width=crop_w, height=crop_h,
+                            lamps={name: dict(profile=profile, emission_gain=gain)
+                                   for name, (profile, gain) in levels.items()},
+                            named_emitters=named_sources,
+                            status=status)
+            metadata.update(floor_shot=floor_shot, shoe_flash=flash)
+            if player_view:
+                metadata['player_shutter_pose'] = dict(eye_m=eye.tolist(), direction=direction.tolist(),
+                                                       vertical_fov_degrees=float(words[13]), aspect=aspect)
+            if filament_frames:
+                metadata['fresnel_slices'] = filament_frames
+                metadata['machine_shutter_seconds'] = machine_seconds
+                metadata['optical_exposure_seconds'] = seconds
+                metadata['optical_slice_intervals'] = [(start, end) for start, end, _ in optical_frames]
+                if held_slice is not None:
+                    metadata['held_machine_slice'] = held_slice
+            if archive_text:
+                archived_slices = []
+                for line in archive_text.splitlines():
+                    start, stream, sequence, tick, *pose = line.split()
+                    values = list(map(float, pose))
+                    if len(values) != 6 or not all(map(math.isfinite, values)):
+                        raise ValueError('Invalid archived shutter pose')
+                    archived_slices.append(dict(machine_start=float(start), source_stream=int(stream),
+                                                sequence=int(sequence), tick=int(tick), eye_m=values[:3],
+                                                direction=values[3:]))
+                metadata['archived_slices'] = archived_slices
+                metadata['archived_photo_order'] = {
+                    'parts': order['parts'].tolist(), 'subject': order['subject'].tolist(),
+                    'stands': {str(key): pose.tolist() for key, pose in order['stands'].items()},
+                    'optics': {name: camera[name] for name in ('fov_degrees', 'focus_distance_m',
+                                                              'focal_length_m', 'aperture_radius_m', 'white_balance')},
+                    'aspect': aspect,
+                }
+            hdr = output.with_suffix('.npz')
+            if return_hdr:
+                record = json.dumps(metadata).encode('utf-8')
+                return struct.pack('<QIII', ticket, crop_w, crop_h, len(record)) + record + hdr.read_bytes()
+            x, y = (resolution - crop_w) // 2, (resolution - crop_h) // 2
+            with Image.open(output) as image:
+                result = image.convert('RGB').crop((x, y, x + crop_w, y + crop_h))
+                receipt_dir = os.environ.get('NODUS_HOUSE_SPECTRAL_RECEIPTS')
+                if receipt_dir:
+                    receipt = Path(receipt_dir)
+                    receipt.mkdir(parents=True, exist_ok=True)
+                    result.save(receipt / f'{ticket}.png')
+                    if hdr.exists():
+                        shutil.copyfile(hdr, receipt / f'{ticket}.npz')
+                    (receipt / f'{ticket}.json').write_text(json.dumps(metadata), encoding='utf-8')
+                return struct.pack('<QII', ticket, crop_w, crop_h) + result.tobytes()
+    except Exception as error:
+        print(f'[spectral shutter] ticket {ticket}: {error}', file=sys.stderr, flush=True)
+        return failure
 
 
 def main():

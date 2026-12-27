@@ -1,0 +1,11 @@
+# 2026-12-26 Camera media and progressive exposure (measured on Windows)
+
+The Studio camera's rear media board changes the physical camera assembly from one board to two. The property lowerer now finds the unique pose chip by its published camera pose role across the firing head's boards. The cloned House loaded with the fabricated media board. The offscreen host fired the real camera and returned a Spectral fixed:3 still. Its folder-backed card recorded the PNG and an unmodified, DEFLATE-compressed linear NPZ in Both mode. Existing Raw, Processed and Both receipts were checked against the same HDR packet.
+
+An older retained geometry package lacked the room index. Its fallback reads the room table only from the exact same group/member layout. A newer package containing extra camera hardware correctly failed the layout comparison. The camera job uses the corresponding original package for replay, and the newer installed camera has its own archive.
+
+The progressive worker stores a sum, so its brightness scales with the number of sampled sensor sites. A wall-clock exposure gives a different sample count when GPU throughput varies. Completed progressive stills now record their actual site count, and their display uses a common radiometric sample scale before the existing Marble retouch. The camera card retains the unchanged worker NPZ. Native timed exposures preserve their shutter integration.
+
+The portable Fabricator restores the internal tree wires and exposes outside crossings as real nested canvas boundary chains. The initial direct wires at canvas roots had no local edges to publish on. The revision built with the existing canvas port resolver, loaded on the blank map, accepted a normal inventory placement, and completed the bench-rc PCB order with 120 V on the exported power inputs. Its 2,275 firmware positions and operation codes match the Studio clone's run at exactly the same ticks. The existing camera stages the archived Studio view for the film. The completed job trace provides gantry motion. The host alone supplied ordinary graph ticks.
+
+Existing Photo Desk and AVI regression checks passed, 8 of 8. The native capsule exporter built successfully and the archived camera return landed on the card.

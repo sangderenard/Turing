@@ -1,0 +1,9 @@
+2026-12-26 ASSEMBLER TIMING RING AND SCALAR SELECTION (Windows, base 3b43c0be8)
+
+The assembler's reduced `numpy.where` case mixed rank-zero selects with the rank-one position select. The pre-fix audit reported one tensor metadata call binding without a live call proof and three extent reads of SSA value 57 before its definition in region 7. The scalar selection now uses the existing SSA `Select` when the operands each have one proved scalar element, the mask is bool, and the selected values already have the exact result dtype. The scalar-kernel operand receipt derives the selection from the operand and result cells. The position select still uses the tensor broadcast path.
+
+The reduced LLVM DLL matched Python for both outputs in 128 control states. Its concordance had zero findings across 224 rows in 18 functions. The imported NumPy cast regression passed all three tests.
+
+The full assembler lowered with zero concordance findings across 807 rows in 77 functions. The typed Nodus request has 27 live input columns after dropping unread `token` and `seek`. The product validator rejected `item_next` as `i64` against its `i32` declaration. Return values 198, 207 and 227 are all `int64` in the actual root SSA. Their producer casts carry the `numpy.int32` destination. The control concordance records value 198 as widened and 207 and 227 as kept `int32`. The mismatch between the latter records and materialized region outputs is still open. The native product is therefore unavailable.
+
+The addressed ring fixture ran the verified assembler CPython row on normal Nodus ticks. An addressed pause emitted zero outputs and resume emitted all 17. The four-board staged assembler passed ring inspection. Its six remaining findings concern the two memory sources, motion, CAM, network PHY and REST source declarations. The live shared House is still on its original package. No camera fired for this receipt.

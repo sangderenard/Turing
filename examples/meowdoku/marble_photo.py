@@ -1627,6 +1627,32 @@ def _display_params(params: dict) -> dict:
     return result
 
 
+def retouch_settings(params: dict) -> dict:
+    # Match the controls and direct preview contract before writing the
+    # live worker handoff. Merely finite values (exposure=2000) overflow
+    # exponentiation in the snapshot loop and must never reach it.
+    allowed = {"exposure": (-6, 6), "gamma": (.2, 3),
+               "red": (0, 3), "green": (0, 3), "blue": (0, 3),
+               "whitebalance": (-3, 3), "tint": (-3, 3), "intensity": (0, 3)}
+    clean = _display_params(params)
+    spectral_look = params.get("spectral_look", "compressed")
+    if spectral_look not in ("compressed", "nir_red", "uv_violet", "visible_reference"):
+        raise PhotoError("retouch.spectral_look must be a supported eight-band view", 400)
+    clean["spectral_look"] = spectral_look
+    for key in allowed:
+        if key in params:
+            try:
+                clean[key] = float(params[key])
+            except (TypeError, ValueError, OverflowError):
+                raise PhotoError(f"retouch.{key} must be a number", 400) from None
+            if not math.isfinite(clean[key]):
+                raise PhotoError(f"retouch.{key} must be finite", 400)
+            low, high = allowed[key]
+            if not low <= clean[key] <= high:
+                raise PhotoError(f"retouch.{key} is outside [{low},{high}]", 400)
+    return clean
+
+
 def _display_white_reference(linear: np.ndarray, params: dict) -> float:
     controls = _display_params(params)
     if controls["normalization"] == "manual":
@@ -2359,28 +2385,7 @@ class PhotoJobs:
         # already-finished photo, not only mid-exposure.
         if not _DIGEST.fullmatch(digest):
             raise PhotoError("invalid photo digest", 400)
-        # Match the controls and direct preview contract before writing the
-        # live worker handoff. Merely finite values (exposure=2000) overflow
-        # exponentiation in the snapshot loop and must never reach it.
-        allowed = {"exposure": (-6, 6), "gamma": (.2, 3),
-                   "red": (0, 3), "green": (0, 3), "blue": (0, 3),
-                   "whitebalance": (-3, 3), "tint": (-3, 3), "intensity": (0, 3)}
-        clean = _display_params(params)
-        spectral_look = params.get("spectral_look", "compressed")
-        if spectral_look not in ("compressed", "nir_red", "uv_violet", "visible_reference"):
-            raise PhotoError("retouch.spectral_look must be a supported eight-band view", 400)
-        clean["spectral_look"] = spectral_look
-        for key in allowed:
-            if key in params:
-                try:
-                    clean[key] = float(params[key])
-                except (TypeError, ValueError, OverflowError):
-                    raise PhotoError(f"retouch.{key} must be a number", 400) from None
-                if not math.isfinite(clean[key]):
-                    raise PhotoError(f"retouch.{key} must be finite", 400)
-                low, high = allowed[key]
-                if not low <= clean[key] <= high:
-                    raise PhotoError(f"retouch.{key} is outside [{low},{high}]", 400)
+        clean = retouch_settings(params)
         result = {"ok": True}
         with self.lock:
             status = self._status_locked(digest)

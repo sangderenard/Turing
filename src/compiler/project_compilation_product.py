@@ -168,6 +168,7 @@ def compiler_toolchain_fingerprint() -> dict[str, Any]:
         "src/transmogrifier/graph/graph_express2.py",
         "src/transmogrifier/graph/node_special_cases.py",
         "src/transmogrifier/graph/python_special_cases.py",
+        "src/transmogrifier/graph/python_identity_programs.py",
         "src/transmogrifier/ssa.py",
         "src/transmogrifier/ssa_registry.py",
         "src/transmogrifier/tensor_ssa_reference.py",
