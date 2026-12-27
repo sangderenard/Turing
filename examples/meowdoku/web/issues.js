@@ -97,7 +97,12 @@ async function load(append = false) {
     }
     byId("all-option").hidden = result.can_review_all !== true;
     byId("assigned-option").hidden = result.can_view_assigned !== true;
+    let focusedId;
     if (!append) {
+      // A visitor may have tabbed into the old list while Refresh was pending.
+      for (const [id, button] of listedRows) {
+        if (button === document.activeElement) { focusedId = id; break; }
+      }
       listedRows.clear();
       byId("list").replaceChildren();
     }
@@ -116,8 +121,10 @@ async function load(append = false) {
       listedRows.set(id, row);
     }
     nextOffset = result.next_offset;
-    if (append && document.activeElement === more) {
-      if (firstAdded) firstAdded.focus();
+    if (focusedId) {
+      (listedRows.get(focusedId) ?? firstAdded ?? byId("filter")).focus();
+    } else if (document.activeElement === more) {
+      if (append && firstAdded) firstAdded.focus();
       // An empty or overlapping final page can hide Load more without adding a row.
       else if (nextOffset === null) (byId("list").lastElementChild ?? byId("filter")).focus();
     }
@@ -209,13 +216,14 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
       updating = true;
       syncLeaveWarning();
-      save.disabled = true; select.disabled = true; note.disabled = true;
+      // Keep both Save buttons focusable for retry. The submit guards prevent concurrent saves.
+      save.setAttribute("aria-disabled", "true"); select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
         if (generation === detailGeneration) await show(id, null, { readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
-      finally { updating = false; save.disabled = false; select.disabled = false; note.disabled = false; syncLeaveWarning(); }
+      finally { updating = false; save.removeAttribute("aria-disabled"); select.disabled = false; note.disabled = false; syncLeaveWarning(); }
     };
     const team = document.createElement("section"); team.className = "team";
     team.append(el("h3", "Ticket team"));
@@ -272,11 +280,11 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         saveTeam.disabled = roster.operators.length === 0;
         teamForm.append(count, saveTeam, teamFeedback);
         teamForm.onsubmit = async event => {
-          event.preventDefault(); if (assigning) return;
+          event.preventDefault(); if (assigning || saveTeam.disabled) return;
           if (updating) { teamFeedback.textContent = "Wait for the status save to finish, then save your ticket team."; return; }
           assigning = true;
           syncLeaveWarning();
-          saveTeam.disabled = true;
+          saveTeam.setAttribute("aria-disabled", "true");
           for (const checkbox of checkboxes) checkbox.disabled = true;
           try {
             await request(`/api/issues/${id}/assignments`, {
@@ -286,7 +294,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
             if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
             await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
-          finally { assigning = false; saveTeam.disabled = false; for (const checkbox of checkboxes) checkbox.disabled = false; syncLeaveWarning(); }
+          finally { assigning = false; saveTeam.removeAttribute("aria-disabled"); for (const checkbox of checkboxes) checkbox.disabled = false; syncLeaveWarning(); }
         };
         team.append(teamForm);
       } catch (error) { team.append(el("p", error.message)); }
@@ -452,26 +460,41 @@ byId("create-form").onsubmit = async event => {
   // Retire older refreshes before they can change the selection during this POST.
   const submission = ++submissionGeneration;
   const detailAtSubmit = detailGeneration;
-  let result, addressWarning;
+  let result, addressWarning, focusReceipt;
   sending = true; syncLeaveWarning();
-  for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
+  // Keep Send focusable for retry. The sending guard blocks repeat submissions.
+  byId("send").setAttribute("aria-disabled", "true");
+  // Enter in Title can submit without moving focus to Send.
+  const lockedControls = ["cancel", "title", "description", "attach-details"].map(byId);
+  if (lockedControls.includes(document.activeElement)) byId("send").focus();
+  for (const control of lockedControls) control.disabled = true;
   byId("create-status").textContent = "Sending…";
   try {
     result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
     if (typeof result?.id !== "string" || !/^[a-f0-9]{32}$/.test(result.id)) {
       throw new Error("The server did not confirm a ticket ID");
     }
+    focusReceipt = byId("create-panel").contains(document.activeElement);
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
     addressWarning = consumeNewFlag();
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
-  finally { sending = false; syncLeaveWarning(); for (const id of ["send", "cancel", "title", "description", "attach-details"]) byId(id).disabled = false; }
+  finally {
+    sending = false; syncLeaveWarning();
+    byId("send").removeAttribute("aria-disabled");
+    for (const control of lockedControls) control.disabled = false;
+  }
   // A new report can start while the submitted ticket is still loading.
   const receipt = byId("receipt");
   const confirmation = `Ticket ${result.id} submitted.` + addressWarning;
   // List and detail reads can stall or overwrite the shared status.
   if (receipt) receipt.textContent = confirmation;
   status(receipt ? "Refreshing tickets…" : confirmation);
+  // Move focus out of the hidden form before the list request can stall.
+  if (focusReceipt) {
+    if (receipt) receipt.tabIndex = -1;
+    (receipt ?? byId("new-ticket")).focus();
+  }
   const previousList = listGeneration;
   const refreshedList = await load();
   if (submission !== submissionGeneration) return;
