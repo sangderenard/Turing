@@ -380,6 +380,25 @@ def test_glsl_source_evidence_keeps_token_declarations_after_comments():
     assert constants[0]._turing_source_cells[-1].fact.kind=='GLSLToken'
 
 
+def test_glsl_source_evidence_keeps_multiline_helper_body_coordinates():
+    from src.compiler.glsl_ast_ingestion import retain_glsl_source_evidence
+
+    source = """float helper(
+    float x)
+{float offset = 2.0;
+return x + offset + 3.0;}
+out float answer;
+void main(){answer = helper(1.0);}
+"""
+    result = lower_glsl_source_to_ast(source)
+    assert result.complete, result.shortfall_report()
+    retain_glsl_source_evidence(result.module, source)
+    literals = {node.value: node._glsl_source_location for node in ast.walk(result.module)
+                if isinstance(node, ast.Constant) and type(node.value) is float}
+    assert literals[2.0] == (3, 17, "2.0")
+    assert literals[3.0] == (4, 21, "3.0")
+
+
 def test_glsl_source_correspondence_rejects_changed_literal_location():
     import pytest
     from src.compiler.glsl_ast_ingestion import retain_glsl_source_evidence

@@ -2294,7 +2294,12 @@ def lower_glsl_source_to_ast(
         if depth:
             shortfalls.append(GLSLSourceShortfall("GLSL_FUNCTION",line,1,"Unclosed helper body"));continue
         helpers[helper_name] = _HelperSignature(signature, result_type)
-        source_functions[helper_name]=(cleaned[match.end():end-1],line,match.end()-cleaned.rfind("\n",0,match.end()))
+        body_start = match.end()
+        helper_body_line = cleaned.count("\n", 0, body_start) + 1
+        helper_body_column = body_start - cleaned.rfind("\n", 0, body_start)
+        source_functions[helper_name] = (
+            cleaned[body_start:end - 1], helper_body_line, helper_body_column,
+        )
 
     prefix = cleaned[:cleaned.find(body)]
     arguments: list[str] = []
