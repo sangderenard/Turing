@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import copy
 import keyword
+from bisect import bisect_right
 from dataclasses import dataclass
 import re
 from typing import Any, Mapping, Sequence
@@ -1854,7 +1855,48 @@ def _source_structs(cleaned, shortfalls):
     return structs
 
 
-def _expand_object_macros(cleaned, shortfalls):
+def _substitute_source_tokens(text, origins, pattern, replacement):
+    """Keep the exact authored use-site span of each expanded character."""
+    pieces, mapped = [], []
+    end = 0
+    for match in pattern.finditer(text):
+        start = match.start()
+        value = replacement(match)
+        pieces.extend((text[end:start], value))
+        mapped.extend(origins[end:start])
+        first, last = origins[start], origins[match.end() - 1]
+        mapped.extend([(first[0], last[1])] * len(value))
+        end = match.end()
+    pieces.append(text[end:])
+    mapped.extend(origins[end:])
+    return "".join(pieces), mapped
+
+
+def _restore_source_locations(module, source, expanded, origins):
+    """Anchor expanded tokens to authored spans before evidence is retained."""
+    source_lines = [0, *(match.end() for match in re.finditer("\n", source))]
+    expanded_lines = [0, *(match.end() for match in re.finditer("\n", expanded))]
+    for node in ast.walk(module):
+        location = getattr(node, "_glsl_source_location", None)
+        if location is None:
+            continue
+        line, column, spelling = location
+        if not 1 <= line <= len(expanded_lines):
+            continue
+        start = expanded_lines[line - 1] + column - 1
+        end = start + len(spelling)
+        if expanded[start:end] != spelling:
+            continue
+        authored_start = origins[start][0]
+        authored_end = origins[end - 1][1]
+        authored_line = bisect_right(source_lines, authored_start)
+        node._glsl_source_location = (
+            authored_line, authored_start - source_lines[authored_line - 1] + 1,
+            source[authored_start:authored_end],
+        )
+
+
+def _expand_object_macros(cleaned, origins, shortfalls):
     """Apply ``#define NAME body`` the way the GLSL preprocessor does.
 
     An object-like macro is textual replacement of the identifier token
@@ -1879,23 +1921,25 @@ def _expand_object_macros(cleaned, shortfalls):
                     "only object-like #define macros are expanded: " + text.strip()))
             else:
                 macros[definition.group(1)] = definition.group(3).strip()
-            lines[index] = ""
+            lines[index] = " " * len(text)
         elif keyword not in {"version", "extension"}:
             shortfalls.append(GLSLSourceShortfall(
                 "GLSL_PREPROCESSOR", index + 1, 1,
                 f"#{keyword} is not expanded"))
     text = "\n".join(lines)
     if not macros:
-        return text
+        return text, origins
     pattern = re.compile(r"\b(" + "|".join(map(re.escape, macros)) + r")\b")
     for _ in range(32):
-        expanded = pattern.sub(lambda match: macros[match.group(1)], text)
+        expanded, mapped = _substitute_source_tokens(
+            text, origins, pattern, lambda match: macros[match.group(1)],
+        )
         if expanded == text:
-            return text
-        text = expanded
+            return text, origins
+        text, origins = expanded, mapped
     shortfalls.append(GLSLSourceShortfall(
         "GLSL_PREPROCESSOR", 1, 1, "#define expansion did not settle (a macro names itself)"))
-    return text
+    return text, origins
 
 
 def _std430_element(glsl_type, types):
@@ -1991,7 +2035,7 @@ def _source_constant_arrays(cleaned, shortfalls):
     return "".join(pieces), arrays
 
 
-def _inline_global_scalar_constants(cleaned):
+def _inline_global_scalar_constants(cleaned, origins):
     """Replace each global ``const`` scalar with its literal initializer.
 
     ``const int N = 12;`` at document scope is a GLSL constant expression:
@@ -2011,20 +2055,22 @@ def _inline_global_scalar_constants(cleaned):
         pieces.append(cleaned[position:match.start()])
         if depth == 0:
             constants[match.group(1)] = match.group(2)
-            pieces.append(" " * (match.end() - match.start()))
+            pieces.append(re.sub(r"[^\n]", " ", match.group(0)))
         else:
             pieces.append(match.group(0))
         position = match.end()
     pieces.append(cleaned[position:])
     text = "".join(pieces)
     if not constants:
-        return text
+        return text, origins
     pattern = re.compile(r"\b(" + "|".join(map(re.escape, constants)) + r")\b")
-    # A negative literal is parenthesized so ``x-N`` stays a subtraction.
-    return pattern.sub(
-        lambda match: (f"({constants[match.group(1)]})"
-                       if constants[match.group(1)][:1] in "+-"
-                       else constants[match.group(1)]), text)
+
+    def initializer(match):
+        value = constants[match.group(1)]
+        # A negative literal is parenthesized so x-N stays a subtraction.
+        return f"({value})" if value[:1] in "+-" else value
+
+    return _substitute_source_tokens(text, origins, pattern, initializer)
 
 
 _TEXTURE = re.compile(
@@ -2247,8 +2293,12 @@ def lower_glsl_source_to_ast(
     """
 
     shortfalls: list[GLSLSourceShortfall] = []
-    cleaned = _inline_global_scalar_constants(_without_comments(_expand_object_macros(
-        _without_comments(str(source), keep_directives=True), shortfalls)))
+    source = str(source)
+    origins = [(index, index + 1) for index in range(len(source))]
+    expanded, origins = _expand_object_macros(
+        _without_comments(source, keep_directives=True), origins, shortfalls,
+    )
+    cleaned, origins = _inline_global_scalar_constants(_without_comments(expanded), origins)
     cleaned, constant_arrays = _source_constant_arrays(cleaned, shortfalls)
     try:
         body, body_line, entry_name = _main_body(cleaned)
@@ -2542,6 +2592,8 @@ def lower_glsl_source_to_ast(
         body=prelude + records + [_retain_literal_widths(fn) for fn in helper_definitions+[function]],
         type_ignores=[]
     )))
+    _restore_source_locations(module, source, cleaned, origins)
+
     def buffer_abi(name):
         element, extent, _scalar, layout = buffers[name]
         if layout is None:

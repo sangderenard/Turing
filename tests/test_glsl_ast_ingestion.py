@@ -399,6 +399,26 @@ void main(){answer = helper(1.0);}
     assert literals[3.0] == (4, 21, "3.0")
 
 
+def test_glsl_source_evidence_keeps_macro_use_sites_and_following_tokens():
+    from src.compiler.glsl_ast_ingestion import retain_glsl_source_evidence
+
+    source = """#define BASE 2.0
+#define SCALE (BASE * 3.0)
+const float OFFSET =
+    7.0;
+out float answer;
+void main(){answer = SCALE + OFFSET + 11.0;}
+"""
+    result = lower_glsl_source_to_ast(source)
+    assert result.complete, result.shortfall_report()
+    retain_glsl_source_evidence(result.module, source)
+    locations = {node.value: node._glsl_source_location for node in ast.walk(result.module)
+                 if isinstance(node, ast.Constant) and type(node.value) is float}
+    assert locations[2.0] == locations[3.0] == (6, 22, "SCALE")
+    assert locations[7.0] == (6, 30, "OFFSET")
+    assert locations[11.0] == (6, 39, "11.0")
+
+
 def test_glsl_source_correspondence_rejects_changed_literal_location():
     import pytest
     from src.compiler.glsl_ast_ingestion import retain_glsl_source_evidence
