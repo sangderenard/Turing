@@ -1045,7 +1045,8 @@ class _ASTExpressionParser:
                 rights = self._components(args[1], width, token)
             else:
                 self._arity(token, args, 1)
-                lefts = self._components(args[0], width, token)
+                vector_input = self._stable(args[0], token)
+                lefts = self._components(vector_input, width, token)
                 rights = [self._reuse(part) for part in lefts]
             total = _typed(_binary(lefts[0], "*", rights[0]), component)
             for a, b in zip(lefts[1:], rights[1:]):
@@ -1061,7 +1062,7 @@ class _ASTExpressionParser:
             divisor = self._stable(magnitude, token)
             return self._construct(_vector_type(component, width), [
                 _typed(_binary(self._reuse(part), "/", self._reuse(divisor)), component)
-                for part in self._components(args[0], width, token)])
+                for part in self._components(vector_input, width, token)])
         comparisons = {"lessThan": "<", "lessThanEqual": "<=", "greaterThan": ">",
                        "greaterThanEqual": ">=", "equal": "==", "notEqual": "!="}
         if name in comparisons:
@@ -1247,11 +1248,12 @@ class _ASTExpressionParser:
             )
         if name == "mix":
             self._arity(token, args, 3)
+            start = self._stable(args[0], token)
             return _typed(ast.BinOp(
-                left=args[0],
+                left=self._reuse(start),
                 op=ast.Add(),
                 right=ast.BinOp(
-                    left=ast.BinOp(left=args[1], op=ast.Sub(), right=args[0]),
+                    left=ast.BinOp(left=args[1], op=ast.Sub(), right=start),
                     op=ast.Mult(),
                     right=args[2],
                 ),
@@ -1605,7 +1607,7 @@ class _ASTStatementReader(_ASTExpressionParser):
                     raise _ExpressionError(operator, "Incompatible types in chained assignment")
                 value = parser._stable(value, operator)
                 statements.extend(parser.prelude)
-            statements.extend(self._assignment_store(target, value, operator))
+            statements.extend(self._assignment_store(target, self._reuse(value), operator))
         return statements
 
     def _assignment_store(self, target, value, token):

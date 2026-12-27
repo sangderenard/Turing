@@ -272,6 +272,35 @@ def test_min_max_have_distinct_comparison_and_branch_occurrences():
     assert [namespace["main"](x) for x in (0.0, 1.0, 3.0)] == [1.0, 2.0, 4.0]
 
 
+def test_glsl_normalize_mix_and_chained_stores_use_distinct_ast_occurrences():
+    import math
+
+    result = lower_glsl_source_to_ast('''
+      vec3 make_vec(float x) { return vec3(x, x, 0.0); }
+      float make_value(float x) { return x * 2.0; }
+      uniform float x;
+      out float answer;
+      void main() {
+        vec3 direction = normalize(make_vec(x));
+        float a;
+        float b;
+        a = b = mix(make_value(x), 4.0, 0.5);
+        answer = direction.x + a + b;
+      }
+    ''')
+    assert result.complete, result.shortfall_report()
+    main = result.module.body[-1]
+    nodes = [node for node in ast.walk(main) if isinstance(node, (ast.expr, ast.stmt))]
+    assert len({id(node) for node in nodes}) == len(nodes)
+    for function in ("make_vec", "make_value"):
+        calls = [node for node in nodes if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == function]
+        assert len(calls) == 1
+    namespace = {"__name__": __name__, "sqrt": math.sqrt}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert math.isclose(namespace["main"](1.0), 6.0 + math.sqrt(0.5))
+
+
 def test_ast_reader_vectors_and_structs_are_dataclass_records():
     result=lower_glsl_source_to_ast('''
       struct Ray { vec3 origin; vec3 direction; float t; };
