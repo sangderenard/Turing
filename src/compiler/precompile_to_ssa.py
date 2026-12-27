@@ -29161,12 +29161,15 @@ def _inject_field_slot_access(
     # field by its read value, which injection turns into a Load -- data, not
     # an address, so that Store does nothing and is replaced by the real one).
     arm_owned: dict[int, tuple[int, Any]] = {}
+    write_cells: dict[int, Ref] = {}
     placeholder_positions: set[int] = set()
     claimed_positions: set[int] = set()
     for op_index, (kind, value_id, _slot) in enumerate(field_ops):
         if kind != "write":
             continue
         cell = next(_write_cells, None)
+        if isinstance(cell, Ref):
+            write_cells[op_index] = cell
         position = arm_stores.get(cell)
         if position is None or position in claimed_positions:
             continue
@@ -29341,6 +29344,7 @@ def _inject_field_slot_access(
             group += [*prelude, Instr(
                 "Store", [source, address], None,
                 attributes={
+                    "field_state_cell": write_cell,
                     **({
                         "opaque_reference_storage": True,
                         "field_slot": int(slot),
@@ -29675,9 +29679,11 @@ def _inject_field_slot_access(
                     [stored_source, address],
                     None,
                     attributes={
-                        "opaque_reference_storage": True,
-                        "field_slot": int(slot),
-                    } if source_dtype == "opaque_ref" else {},
+                        **({"field_state_cell": write_cells[schedule_index]}
+                           if schedule_index in write_cells else {}),
+                        **({"opaque_reference_storage": True, "field_slot": int(slot)}
+                           if source_dtype == "opaque_ref" else {}),
+                    },
                 ),
             ]
             producer = producer_position.get(int(stored_source.id))

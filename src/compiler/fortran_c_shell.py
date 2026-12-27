@@ -9477,20 +9477,51 @@ def _homogeneous_aggregate_layout(book, attrs, scope):
     return dtypes.pop(), layout, (cell, *member_cells)
 
 
-def _reduced_initializer_list_fields(graph: Any) -> dict:
-    """Read list/primitive-handle fields from the reducer's exact identities."""
+def _reduced_initializer_fields(graph: Any) -> dict:
+    """Read record field layouts from the reducer's exact initializer writes."""
 
     from ..common.tensors.topological_reducer import _source_numeric_scope
     from .identity_concordance import current_identity_book
     from .thread_operations import PROCESS_OPERATORS, PROCESS_RESULT_DTYPES
     from ..common.tensors.topological_reducer import node_identity_cell
+    from .source_evidence_resolver import ClassEvidence, require_class
+    from .process_graph_facts import local_value, operands
 
     book = current_identity_book()
     proven = {}
     unproved = set()
+
+    def initializer_scalar(wrapper, scope, value_id):
+        answer = require_class(scope, value_id, book=book)
+        if isinstance(answer, ClassEvidence):
+            return (answer,), ()
+        target = wrapper.G
+        if target.nodes[value_id].get("type") != "Indexed":
+            return (), ()
+        links, projection_cell = operands(wrapper, value_id)
+        base_cells = tuple(cell for cell, role in links if role == "base")
+        if len(base_cells) != 1:
+            return (), ()
+        base = local_value(wrapper, base_cells[0])
+        # Every successful projection from a fresh, homogeneous display
+        # has its elements' class. A second reader could alias or mutate a
+        # mapping, so this early rule only consumes a display whose sole
+        # use is the indexed read. Spreads have no exact value operands.
+        expression = target.nodes[base].get("expr_obj")
+        if not isinstance(expression, ast.Dict) or any(key is None for key in expression.keys):
+            return (), ()
+        if set(target.successors(base)) != {value_id}:
+            return (), ()
+        members, display_cell = operands(wrapper, base)
+        values = tuple(local_value(wrapper, cell) for cell, role in members if role.startswith("values"))
+        if not values or len(values) != len(expression.values):
+            return (), ()
+        evidence = tuple(require_class(scope, value, book=book) for value in values)
+        return evidence, (projection_cell, display_cell)
+
     for entry in graph.function_table:
         target = getattr(getattr(entry, "graph", None), "G", None)
-        if target is None or target.graph.get("function_name") != "__init__":
+        if target is None or target.graph.get("function_name") not in {"__init__", "__post_init__"}:
             continue
         scope = _source_numeric_scope(target)
         for _node_id, data in target.nodes(data=True):
@@ -9526,34 +9557,42 @@ def _reduced_initializer_list_fields(graph: Any) -> dict:
                     )))
                     proven[field_cell] = receipt, cells
                 continue
-            if attrs.get("binding_kind") == "parameter":
-                # ``self.n = n`` with an unannotated ``n`` (issue 0aa576d3):
-                # the record view gets no receipt from an annotation, so the
-                # field's scalar dtype is read from the class the reducer
-                # proved for the formal (its call actuals), with that proof's
-                # cells.  Two writes that disagree leave the field unproved.
-                from .source_evidence_resolver import ClassEvidence, require_class
-                answer = require_class(scope, int(sources[0]), book=book)
-                dtype = {"builtins.int": "int64", "builtins.float": "float64",
-                         "builtins.bool": "bool", "int": "int64",
-                         "float": "float64", "bool": "bool"}.get(
-                    getattr(answer, "class_identity", None)) if isinstance(
-                    answer, ClassEvidence) else None
-                if dtype is None:
-                    continue
-                receipt = {"storage": "scalar", "dtype": dtype, "rank": 0,
-                           "mutable": False}
+            # The constructor can establish a scalar slot through any value
+            # whose exact source class is proved, including a call result or
+            # projection. Its initializer need not contain an annotation or
+            # a bare parameter. A guarded write in another method consumes
+            # this slot on the no-write arm, so it needs the constructor's
+            # evidence even when that arm has no authored read expression.
+            answers, projection_cells = initializer_scalar(entry.graph, scope, int(sources[0]))
+            identities = {
+                answer.class_identity if isinstance(answer, ClassEvidence)
+                and answer.precision_limbs == 1 else ""
+                for answer in answers
+            }
+            identity = next(iter(identities)) if len(identities) == 1 else ""
+            dtype = {"builtins.int": "int64", "builtins.float": "float64",
+                     "builtins.bool": "bool", "int": "int64",
+                     "float": "float64", "bool": "bool"}.get(identity)
+            if dtype is not None:
+                receipt = {
+                    "storage": "scalar", "dtype": dtype, "rank": 0,
+                    "mutable": False,
+                    "python_type": f"builtins.{identity.rsplit('.', 1)[-1]}",
+                }
                 previous = proven.get(field_cell)
                 if previous is not None and previous[0] != receipt:
                     unproved.add(field_cell)
                     continue
                 cells = tuple(dict.fromkeys((
                     *((previous[1]) if previous else ()),
-                    answer.subject_cell, *answer.proof_cells,
+                    node_identity_cell(entry.graph, int(_node_id)),
+                    *projection_cells,
+                    *(cell for answer in answers for cell in (answer.subject_cell, *answer.proof_cells)),
                 )))
                 proven[field_cell] = receipt, cells
                 continue
             if attrs.get("aggregate_kind") != "list":
+                unproved.add(field_cell)
                 continue
             homogeneous = _homogeneous_aggregate_layout(book, attrs, scope)
             if homogeneous is None:
@@ -27601,9 +27640,13 @@ def _class_surface_ssa_program(
         receiver_ids = set(map(int, identities.get(
             _graph_receiver_formal(planned_graph), (),
         )))
-        if method_owner is not None and receiver_ids:
+        if method_owner is not None or any(
+            (data.get("attributes") or {}).get("field_declaration_cell") is not None
+            for data in planned_graph.nodes.values()
+        ):
             from .concordance_declarations import (
                 CLASS_FIELD_DECLARATION as _ABI_FIELD_DECLARATION,
+                SOURCE_RECORD_VIEW_SCHEMA,
             )
 
             field_page = shape_identity_book.page(
@@ -27614,46 +27657,54 @@ def _class_surface_ssa_program(
                     data.get("type") or data.get("op") or ""
                 ).casefold() != "getattr":
                     continue
-                if not any(
-                    _exact_structural_value_origin(
-                        planned_graph,
-                        int(planned_graph.nodes[parent].get(
-                            "value_id", parent
-                        )),
-                    ) in receiver_ids
-                    and str(role) in {"value", "object", "base", "receiver"}
-                    for parent, role in data.get("parents") or ()
-                    if parent in planned_graph
-                ):
-                    continue
-                field_name = str(
-                    (data.get("attributes") or {}).get("attribute") or ""
-                )
-                matches = tuple(
-                    row for row in field_page.rows()
-                    if len(row) == 3
-                    and str(row[1]) == str(method_owner)
-                    and str(row[2]) == field_name
-                    and field_page.latest(row) is not None
-                )
-                if len(matches) != 1:
-                    continue
-                field_cell = shape_identity_book.latest_ref(
-                    _ABI_FIELD_DECLARATION, matches[0]
-                )
-                field_fact = field_page.cell(
-                    field_cell.row, field_cell.column
-                )
-                spelling = str(getattr(field_fact, "annotation", ""))
+                attributes = data.get("attributes") or {}
+                field_cell = attributes.get("field_declaration_cell")
+                if field_cell is None:
+                    if not any(
+                        _exact_structural_value_origin(
+                            planned_graph, int(planned_graph.nodes[parent].get("value_id", parent)),
+                        ) in receiver_ids
+                        and str(role) in {"value", "object", "base", "receiver"}
+                        for parent, role in data.get("parents") or () if parent in planned_graph
+                    ):
+                        continue
+                    matches = tuple(
+                        row for row in field_page.rows()
+                        if len(row) == 3
+                        and str(row[1]) == str(method_owner)
+                        and str(row[2]) == str(attributes.get("attribute") or "")
+                        and field_page.latest(row) is not None
+                    )
+                    if len(matches) != 1:
+                        continue
+                    field_cell = shape_identity_book.latest_ref(
+                        _ABI_FIELD_DECLARATION, matches[0],
+                    )
+                spelling = field_page.cell(field_cell.row, field_cell.column).annotation
+                type_cell = field_cell
                 try:
-                    annotation = ast.parse(spelling, mode="eval").body
+                    annotation = ast.parse(spelling, mode="eval").body if spelling else None
                 except SyntaxError:
                     continue
-                declared_types = _authored_annotation_python_types(annotation)
-                physical = _authored_annotation_field_receipt(annotation)
+                declared_types = () if annotation is None else _authored_annotation_python_types(annotation)
+                physical = None if annotation is None else _authored_annotation_field_receipt(annotation)
+                if annotation is None:
+                    # Constructor reduction can settle an unannotated
+                    # field. Read the exact class schema joined to this
+                    # occurrence's field, including caller-side reads.
+                    schema_cell = shape_identity_book.latest_ref(
+                        SOURCE_RECORD_VIEW_SCHEMA, field_cell.row[:2],
+                    )
+                    if schema_cell is not None:
+                        schema = shape_identity_book.page(schema_cell.page).cell(schema_cell.row, schema_cell.column)
+                        field = dict(dict(schema[1]).get(field_cell.row[-1], ()))
+                        if field.get("storage") == "scalar" and field.get("python_type"):
+                            physical = field
+                            declared_types = (field["python_type"],)
+                            type_cell = schema_cell
+                value_id = int(data.get("value_id", node_id))
                 if not declared_types or physical is None:
                     continue
-                value_id = int(data.get("value_id", node_id))
                 contract = value_contracts.setdefault(value_id, {})
                 for key in (
                     "storage", "dtype", "rank", "shape", "mutable",
@@ -27676,7 +27727,7 @@ def _class_surface_ssa_program(
                     contract.pop("python_type", None)
                 linked_value_type_source_cells_by_graph.setdefault(
                     id(planned_graph), {}
-                )[value_id] = (field_cell,)
+                )[value_id] = tuple(dict.fromkeys((field_cell, type_cell)))
 
         for parameter_name, record in dict(
             planned_graph.graph.get("parameter_record_abi") or {}
@@ -47340,6 +47391,13 @@ def _class_surface_ssa_program(
                     "reference": SSARecordFieldStorage.REFERENCE,
                 }[storage]
                 if optional:
+                    # Receiver payload writes can be owned by its slot
+                    # arena even when the copied record view is read-only.
+                    # The presence lane in the call frame follows the
+                    # concorded field write, just like the payload store.
+                    presence_writable = field_written and (
+                        mutable or str(parameter_name) == _graph_receiver_formal(graph)
+                    )
                     presence_ids = tuple(dict.fromkeys(
                         int(receipt["presence_value_id"])
                         for receipt in graph.graph.get(
@@ -47457,7 +47515,7 @@ def _class_surface_ssa_program(
                             "program_abi_record": str(record["identity"]),
                             "program_abi_parameter": str(parameter_name),
                             "program_abi_field": str(field_name),
-                            "program_abi_mutable": mutable,
+                            "program_abi_mutable": presence_writable,
                             "program_abi_field_written": field_written,
                             "program_abi_optional_presence": True,
                             "program_abi_optional_present_when": True,
@@ -47501,16 +47559,34 @@ def _class_surface_ssa_program(
                             int(presence.id) for presence in presence_values
                         ),
                         dtype="bool",
-                        writable=bool(mutable and field_written),
+                        writable=presence_writable,
                     ))
                     presence_write_count = 0
-                    if mutable and field_written:
+                    if presence_writable:
                         producers = {
                             int(instruction.res.id): instruction
                             for block in function.blocks.values()
                             for instruction in block.instrs
                             if instruction.res is not None
                         }
+                        writes = {}
+                        for effect_data in graph.nodes.values():
+                            effect = effect_data.get("attributes") or {}
+                            if (
+                                str(effect_data.get("op") or "").casefold() != "setattr"
+                                or effect.get("attribute") != field_name
+                                or effect.get("field_state_cell") is None
+                                or not any(
+                                    int(parent) in parameter_ids and role == "object"
+                                    for parent, role in effect_data.get("parents") or ()
+                                )
+                            ):
+                                continue
+                            (source_id,) = (
+                                parent for parent, role in effect_data["parents"]
+                                if role == "value"
+                            )
+                            writes[effect["field_state_cell"]] = graph.nodes[source_id]
 
                         def storage_base(value: Any) -> int:
                             current = value
@@ -47533,145 +47609,47 @@ def _class_surface_ssa_program(
                             rewritten = []
                             for instruction in block.instrs:
                                 rewritten.append(instruction)
+                                attributes = instruction.attributes or {}
                                 if (
                                     str(instruction.op).casefold() != "store"
                                     or len(instruction.args) < 2
-                                    or storage_base(instruction.args[1])
-                                    not in payload_ids
-                                    or instruction.attributes.get(
-                                        "optional_presence_write"
-                                    )
+                                    or attributes.get("optional_presence_write")
                                 ):
                                     continue
-                                became_present = SSAValue(
-                                    GLOBAL_MONOTONIC_IDS.mint(dtype="bool"), dtype="bool"
+                                state_cell = attributes.get("field_state_cell")
+                                source = writes.get(state_cell)
+                                if source is None and storage_base(instruction.args[1]) not in payload_ids:
+                                    continue
+                                # The producer of the assignment value can
+                                # dominate the guard, especially a literal
+                                # None. Only the store executes the update.
+                                # Read None from the effect's source, before
+                                # the payload coerces it to the slot dtype.
+                                producer = producers.get(int(instruction.args[0].id))
+                                expression = None if source is None else source.get("expr_obj")
+                                absent = (
+                                    isinstance(expression, ast.Constant) and expression.value is None
+                                ) or (
+                                    producer is not None and str(producer.op).casefold() == "const"
+                                    and "value" in (producer.attributes or {}) and producer.attributes["value"] is None
                                 )
-                                rewritten.extend((
-                                    Instr(
-                                        "Const", [], became_present,
-                                        attributes={
-                                            "value": True,
-                                            "optional_presence_write": True,
-                                            "program_abi_field": str(field_name),
-                                        },
-                                    ),
-                                    Instr(
-                                        "Store",
-                                        [became_present, presence_values[0]],
-                                        None,
-                                        attributes={
-                                            "optional_presence_write": True,
-                                            "program_abi_field": str(field_name),
-                                            "tie_policy": "incumbent",
-                                        },
-                                    ),
-                                ))
+                                receipt = {
+                                    "optional_presence_write": True,
+                                    "program_abi_field": str(field_name),
+                                    **({"field_state_cell": state_cell} if state_cell is not None else {}),
+                                }
+                                source_presence = (instruction.args[0].accounting or {}).get(
+                                    "ssa_optional_presence_id"
+                                )
+                                flag = values.get(source_presence) if not absent else None
+                                if flag is None:
+                                    flag = SSAValue(GLOBAL_MONOTONIC_IDS.mint(dtype="bool"), dtype="bool")
+                                    rewritten.append(Instr(
+                                        "Const", [], flag, attributes={**receipt, "value": not absent},
+                                    ))
+                                rewritten.append(Instr("Store", [flag, presence_values[0]], None, attributes=receipt))
                                 presence_write_count += 1
                             block.instrs = rewritten
-                        if presence_write_count == 0:
-                            # Some scalar SetAttr stores are materialized only
-                            # after linked record frames settle.  Preserve the
-                            # source effect now by attaching the presence
-                            # transition to its exact assignment-value
-                            # producer.  This keeps the presence formal live
-                            # through frame growth without inferring from a
-                            # field name or moving the effect across control.
-                            source_effects = []
-                            for effect_node_id, effect_data in graph.nodes(
-                                data=True
-                            ):
-                                effect_attributes = (
-                                    effect_data.get("attributes") or {}
-                                )
-                                if (
-                                    str(
-                                        effect_data.get("type")
-                                        or effect_data.get("op") or ""
-                                    ).casefold() != "setattr"
-                                    or str(effect_attributes.get("attribute"))
-                                    != str(field_name)
-                                    or not any(
-                                        int(parent) in parameter_ids
-                                        and str(role) in {
-                                            "value", "object", "base",
-                                            "receiver",
-                                        }
-                                        for parent, role in (
-                                            effect_data.get("parents") or ()
-                                        )
-                                    )
-                                ):
-                                    continue
-                                for parent, role in (
-                                    effect_data.get("parents") or ()
-                                ):
-                                    if str(role) != "value" or parent not in graph:
-                                        continue
-                                    source_effects.append((
-                                        int(effect_node_id),
-                                        int(graph.nodes[parent].get(
-                                            "value_id", parent
-                                        )),
-                                    ))
-                            for effect_node_id, source_value_id in tuple(
-                                dict.fromkeys(source_effects)
-                            ):
-                                inserted = False
-                                for block in function.blocks.values():
-                                    for index, instruction in enumerate(
-                                        tuple(block.instrs)
-                                    ):
-                                        if (
-                                            instruction.res is None
-                                            or int(instruction.res.id)
-                                            != int(source_value_id)
-                                        ):
-                                            continue
-                                        became_present = SSAValue(
-                                            GLOBAL_MONOTONIC_IDS.mint(dtype="bool"),
-                                            dtype="bool",
-                                        )
-                                        block.instrs[index + 1:index + 1] = (
-                                            Instr(
-                                                "Const", [], became_present,
-                                                attributes={
-                                                    "value": True,
-                                                    "optional_presence_write": True,
-                                                    "program_abi_field": str(
-                                                        field_name
-                                                    ),
-                                                    "source_effect_node_id": int(
-                                                        effect_node_id
-                                                    ),
-                                                },
-                                            ),
-                                            Instr(
-                                                "Store",
-                                                [
-                                                    became_present,
-                                                    presence_values[0],
-                                                ],
-                                                None,
-                                                attributes={
-                                                    "optional_presence_write": True,
-                                                    "program_abi_field": str(
-                                                        field_name
-                                                    ),
-                                                    "source_effect_node_id": int(
-                                                        effect_node_id
-                                                    ),
-                                                    "tie_policy": "incumbent",
-                                                    "placement": (
-                                                        "assignment_value_producer"
-                                                    ),
-                                                },
-                                            ),
-                                        )
-                                        presence_write_count += 1
-                                        inserted = True
-                                        break
-                                    if inserted:
-                                        break
                     optional_materializations.append({
                         "parameter": str(parameter_name),
                         "field": str(field_name),
@@ -72750,7 +72728,7 @@ def _lower_ast_source_to_ssa_impl(
     from .thread_regions import ingest_thread_regions
     ingest_thread_regions(graph)
     _install_concorded_type_expectation_vocabularies(graph)
-    reduced_initializer_fields = _reduced_initializer_list_fields(graph)
+    reduced_initializer_fields = _reduced_initializer_fields(graph)
     if reduced_initializer_fields:
         # The first schema pass intentionally cannot type unannotated list
         # fields. Clock -> Page(book=clock) needs the exact reduced member

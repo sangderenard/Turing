@@ -33970,6 +33970,22 @@ def _remove_dead_metadata_nodes(
                     int(member.value_id) for member in layout.members
                 )
 
+    field_state_dependencies = {
+        cell
+        for data in graph.G.nodes.values()
+        for attributes in (data.get("attributes") or {},)
+        for cell in (
+            attributes.get("observed_field_state_cell"),
+            *(attributes.get("call_receiver_field_state_cells") or ()),
+        )
+        if cell is not None
+    }
+    returned_field_values = {
+        int(value)
+        for states in (graph.G.graph.get("return_record_field_states") or {}).values()
+        for _receiver, _field, value in states
+    }
+
     def is_candidate(node_id: int, data: Mapping[str, Any]) -> bool:
         if (
             int(node_id) in effect_ids or int(node_id) in shape_dependencies
@@ -33989,6 +34005,23 @@ def _remove_dead_metadata_nodes(
         ):
             return False
         attributes = data.get("attributes") or {}
+        # A one-sided field write makes the reducer record an incoming read
+        # and a merge even in a method that never reads the merged field.
+        # The guard already owns the store to resident storage. Its other
+        # arm just leaves that storage alone. If no source read, call or
+        # return asks for the merged value, both speculative value nodes can
+        # retire while the authored SetAttr and its field state stay live.
+        dead_field_merge = (
+            data.get("type") == "Phi"
+            and attributes.get("record_field_state") is not None
+            and attributes.get("producer_kind") != "aggregate_phi"
+            and attributes.get("field_state_cell") not in field_state_dependencies
+            and node_id not in returned_field_values
+            and graph.G.graph.get("function_name") not in {"__init__", "__post_init__"}
+            and (graph.G.nodes.get(attributes.get("initial_value_id"), {}).get("attributes") or {}).get(
+                "initial_record_field_state"
+            )
+        )
         dead_pure_tensor_call = bool(
             # Clock.add stores clock, but its name also marked the call as
             # a tensor candidate and deleted the unused result here. The
@@ -34025,6 +34058,7 @@ def _remove_dead_metadata_nodes(
                     "Tuple", "List", "Set",
                 }
                 or dead_pure_tensor_call
+                or dead_field_merge
             )
         )
 

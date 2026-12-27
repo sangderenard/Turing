@@ -21841,6 +21841,14 @@ def _normalize_lexical_values(
                         "attribute": attribute_name,
                         "initial_record_field_state": True,
                     }
+                    # The no-write arm reads the same receiver slot that
+                    # the other arm writes. It has no authored GetAttr AST;
+                    # carry its declaration from that receiver to the read.
+                    declaration = declared_field_schema_cell(
+                        receiver_class, attribute_name,
+                    ) if receiver_class is not None else None
+                    if declaration is not None:
+                        initial_attributes["field_declaration_cell"] = declaration
                     if field_kind is not None:
                         mapping_contract = dict(
                             (class_field_mapping_contracts or {}).get((
