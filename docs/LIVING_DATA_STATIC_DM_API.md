@@ -3,7 +3,7 @@
 Implemented locally, not deployed. This slice exposes the registered Living
 Data map as analytic data and requests images from its existing Pluck Phong
 renderer. It does not start a game engine or simulation. The current commands
-are `inspect`, `render-phong` and `export-scene`, not arbitrary DM edits or tensor writes.
+are `inspect`, `look`, `examine`, `render-phong` and `export-scene`.
 
 ## Authentication and ownership
 
@@ -28,7 +28,7 @@ Base: `/api/living-data/dm/worlds`. JSON requests only.
   shape. Both world and layout projections are retained separately. No uploaded
   script, shader, worker or WASM is executed by the REST service.
 - GET `/{world_id}`: public attachment identity, capabilities and provenance.
-- POST `/{world_id}/commands`: submit `inspect` or `render-phong`.
+- POST `/{world_id}/commands`: submit an observation, render or scene export.
 - GET `/{world_id}/commands/{request_id}`: retrieve its result.
 - POST `/{world_id}/host`: owner plus host_token polls or completes a render.
 - POST `/{world_id}/close` with `{}`: detach and discard retained data/frames.
@@ -45,6 +45,22 @@ including its authored transform/form/material/semantic properties, plus the
 existing graph query and a short text description. Radius/node/edge pagination
 parameters are the same as the graph query endpoint. No missing geometry or
 world state is reconstructed from narration.
+
+`look` and `examine` accept the same fields as `inspect`. On a machine, the
+Machine Sim extension adds authored controls to `result.options` and names them
+in `result.text`. Each option includes the control ID, label, authored action,
+press or drag gesture, and whether it is on the rear. These observations use the
+registered map and need no picture or render host. To include House controls,
+register the map from the House gateway's `GET /api/objects/map`. It carries the
+package's `face_control` bindings on the machine they belong to. Listed controls
+describe the package. Operating them and checking live power require a separate
+command path.
+
+To install an observation extension in Meowdoku, register its name and provider in
+`living_data_static.OBSERVATION_EXTENSIONS`. A provider receives the observed
+node and returns option records with an `id` and `label`. The service attaches
+the registered extension name to each option. Maps supply data for installed
+providers.
 
 Render example:
 
