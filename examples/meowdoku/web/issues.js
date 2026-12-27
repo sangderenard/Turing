@@ -460,7 +460,7 @@ byId("create-form").onsubmit = async event => {
   // Retire older refreshes before they can change the selection during this POST.
   const submission = ++submissionGeneration;
   const detailAtSubmit = detailGeneration;
-  let result, addressWarning;
+  let result, addressWarning, focusReceipt;
   sending = true; syncLeaveWarning();
   // Keep Send focusable for retry. The sending guard blocks repeat submissions.
   byId("send").setAttribute("aria-disabled", "true");
@@ -471,6 +471,7 @@ byId("create-form").onsubmit = async event => {
     if (typeof result?.id !== "string" || !/^[a-f0-9]{32}$/.test(result.id)) {
       throw new Error("The server did not confirm a ticket ID");
     }
+    focusReceipt = byId("create-panel").contains(document.activeElement);
     pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
     addressWarning = consumeNewFlag();
@@ -486,6 +487,11 @@ byId("create-form").onsubmit = async event => {
   // List and detail reads can stall or overwrite the shared status.
   if (receipt) receipt.textContent = confirmation;
   status(receipt ? "Refreshing tickets…" : confirmation);
+  // Move focus out of the hidden form before the list request can stall.
+  if (focusReceipt) {
+    if (receipt) receipt.tabIndex = -1;
+    (receipt ?? byId("new-ticket")).focus();
+  }
   const previousList = listGeneration;
   const refreshedList = await load();
   if (submission !== submissionGeneration) return;
