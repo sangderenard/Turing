@@ -464,7 +464,10 @@ byId("create-form").onsubmit = async event => {
   sending = true; syncLeaveWarning();
   // Keep Send focusable for retry. The sending guard blocks repeat submissions.
   byId("send").setAttribute("aria-disabled", "true");
-  for (const id of ["cancel", "title", "description", "attach-details"]) byId(id).disabled = true;
+  // Enter in Title can submit without moving focus to Send.
+  const lockedControls = ["cancel", "title", "description", "attach-details"].map(byId);
+  if (lockedControls.includes(document.activeElement)) byId("send").focus();
+  for (const control of lockedControls) control.disabled = true;
   byId("create-status").textContent = "Sending…";
   try {
     result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
@@ -479,7 +482,7 @@ byId("create-form").onsubmit = async event => {
   finally {
     sending = false; syncLeaveWarning();
     byId("send").removeAttribute("aria-disabled");
-    for (const id of ["cancel", "title", "description", "attach-details"]) byId(id).disabled = false;
+    for (const control of lockedControls) control.disabled = false;
   }
   // A new report can start while the submitted ticket is still loading.
   const receipt = byId("receipt");
