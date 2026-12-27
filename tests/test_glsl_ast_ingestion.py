@@ -200,6 +200,56 @@ def test_ast_reader_inout_helper_copies_out_to_the_caller():
     assert ns['main']()==6.0
 
 
+def test_chained_assignment_runs_rhs_once_and_stores_right_to_left():
+    result = lower_glsl_source_to_ast('''
+      int next_value(inout int calls) { calls += 1; return 2; }
+      out float answer;
+      void main() {
+        int calls = 0;
+        int index = 1;
+        int values[3];
+        float converted;
+        converted = index = values[index] = next_value(calls);
+        answer = converted + float(index * 10 + values[1] * 100
+                                   + values[2] * 1000 + calls * 10000);
+      }
+    ''')
+    assert result.complete, result.shortfall_report()
+    namespace = {}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert namespace["main"]() == 10222.0
+
+
+def test_chained_assignment_copies_both_float_out_parameters():
+    result = lower_glsl_source_to_ast('''
+      float intersect(float determinant, out float u, out float v) {
+        if (abs(determinant) < 1e-9) { u = v = 0.0; return -1.0; }
+        u = 2.0;
+        v = 3.0;
+        return 4.0;
+      }
+      uniform float determinant;
+      out float answer;
+      void main() {
+        float u = 8.0;
+        float v = 9.0;
+        float distance = intersect(determinant, u, v);
+        answer = distance + 10.0 * u + 100.0 * v;
+      }
+    ''')
+    assert result.complete, result.shortfall_report()
+    helper = next(node for node in result.module.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "intersect")
+    annotations = [node.annotation.value for node in ast.walk(helper)
+                   if isinstance(node, ast.AnnAssign)
+                   and isinstance(node.annotation, ast.Constant)]
+    assert annotations and set(annotations) == {"float32"}
+    namespace = {}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert namespace["main"](0.0) == -1.0
+    assert namespace["main"](1.0) == 324.0
+
+
 def test_ast_reader_vectors_and_structs_are_dataclass_records():
     result=lower_glsl_source_to_ast('''
       struct Ray { vec3 origin; vec3 direction; float t; };

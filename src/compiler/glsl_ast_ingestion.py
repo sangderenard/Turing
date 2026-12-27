@@ -417,6 +417,9 @@ class _ASTExpressionParser:
             probe = probe.value
         if isinstance(probe, ast.Name):
             return value
+        return self._hold(value, token)
+
+    def _hold(self, value: ast.expr, token: _Token) -> ast.expr:
         glsl_type = _type_of(value)
         if self.context is None or not self.context.types.known(glsl_type):
             raise _ExpressionError(
@@ -1548,13 +1551,12 @@ class _ASTStatementReader(_ASTExpressionParser):
             return [ast.AugAssign(target=ast.Name(id=local, ctx=ast.Store()),
                 op=ast.Add() if op.text=="++" else ast.Sub(), value=ast.Constant(1))]
         depth = 0
-        assignment = None
+        assignments = []
         for i, t in enumerate(tokens):
             depth += (t.text in "([") - (t.text in ")]")
             if depth == 0 and t.text in _ASSIGNMENTS:
-                assignment = i
-                break
-        if assignment is None:
+                assignments.append(i)
+        if not assignments:
             # An expression statement: a void call, or a call whose result is
             # discarded.  Anything else has no effect GLSL can observe.
             value, prelude = self.expression(tokens)
@@ -1563,40 +1565,75 @@ class _ASTStatementReader(_ASTExpressionParser):
             if not isinstance(value, ast.Call):
                 raise _ExpressionError(token, "Expected assignment or supported statement")
             return prelude + [ast.Expr(value=value)]
+        if len(assignments) > 1:
+            return self._chained_assignment(tokens, assignments)
+        assignment = assignments[0]
         target, target_prelude = self.expression(tokens[:assignment])
         value, prelude = self.expression(tokens[assignment+1:])
-        op = tokens[assignment].text
+        return (target_prelude + prelude
+                + self._assignment_store(target, value, tokens[assignment]))
+
+    def _chained_assignment(self, tokens, assignments):
+        operators = [tokens[index] for index in assignments]
+        for operator in operators:
+            if operator.text != "=":
+                raise _ExpressionError(operator, "Chained compound assignment is unsupported")
+
+        value, statements = self.expression(tokens[assignments[-1]+1:])
+        parser = _ASTExpressionParser((), source_calls=self.source_calls,
+                                      context=self.context)
+        value = parser._hold(_copied_read(self.context, value, operators[-1]),
+                             operators[-1])
+        statements.extend(parser.prelude)
+        starts = [0, *(index + 1 for index in assignments[:-1])]
+        for start, end, operator in reversed(list(zip(starts, assignments, operators))):
+            target, target_prelude = self.expression(tokens[start:end])
+            statements.extend(target_prelude)
+            target_type = _type_of(target)
+            if target_type != _type_of(value):
+                parser.prelude = []
+                if target_type == "double" and _type_of(value) in {"int", "uint", "float"}:
+                    value = parser._lower_call(_Token("double", operator.line, operator.column),
+                                               [value])
+                else:
+                    value = parser._implicit_argument(operator, target_type, value)
+                if target_type != _type_of(value):
+                    raise _ExpressionError(operator, "Incompatible types in chained assignment")
+                value = parser._stable(value, operator)
+                statements.extend(parser.prelude)
+            statements.extend(self._assignment_store(target, value, operator))
+        return statements
+
+    def _assignment_store(self, target, value, token):
+        op = token.text
         lanes_row = getattr(target, "_glsl_buffer_lanes", None)
         if lanes_row is not None:
-            return target_prelude + prelude + self._buffer_store(
-                target, lanes_row, op, value, tokens[assignment])
+            return self._buffer_store(target, lanes_row, op, value, token)
         if getattr(target, "_glsl_buffer_struct", None) is not None:
             raise _ExpressionError(
                 token, "a whole struct buffer element is stored field by field")
         component_select = getattr(target, "_glsl_component_select", None)
         if component_select is not None:
-            return target_prelude + prelude + self._component_select_store(
-                target, component_select, op, value, tokens[assignment])
+            return self._component_select_store(target, component_select, op, value, token)
         swizzle = getattr(target, "_glsl_swizzle", None)
         if swizzle is not None:
-            return target_prelude + prelude + self._swizzle_store(
-                target, swizzle, op, value, tokens[assignment])
+            return self._swizzle_store(target, swizzle, op, value, token)
         if not isinstance(target,(ast.Name,ast.Subscript,ast.Attribute)):
             raise _ExpressionError(token,"Invalid assignment target")
+        prelude = []
         if op != "=" and _vector_shape(_type_of(target)) and self.context is not None:
             parser = _ASTExpressionParser((), source_calls=self.source_calls,
                                           context=self.context)
             value = parser._vector_binary(
-                _Token(op[:-1], tokens[assignment].line, tokens[assignment].column),
-                self._reuse(target), value)
-            prelude = prelude + parser.prelude
+                _Token(op[:-1], token.line, token.column), self._reuse(target), value)
+            prelude = parser.prelude
             op = "="
         target.ctx=ast.Store()
         if op=="=":
             # GLSL assignment copies a vector, struct or array (_value_copy).
             value = _copied_read(self.context, value, token)
-            return target_prelude + prelude + [ast.Assign(targets=[target],value=value)]
-        return target_prelude + prelude + [ast.AugAssign(target=target,op=_BINARY_AST[op[:-1]](),value=value)]
+            return prelude + [ast.Assign(targets=[target],value=value)]
+        return prelude + [ast.AugAssign(target=target,op=_BINARY_AST[op[:-1]](),value=value)]
 
     def _component_select_store(self, target, component_select, op, value, token):
         """``q[k] = v`` with a runtime ``k``: store the selected component.
