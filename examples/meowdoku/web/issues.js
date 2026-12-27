@@ -414,7 +414,13 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     activeEditor = null;
     syncLeaveWarning();
     if (statusSave) {
-      byId("detail").replaceChildren(el("p", `Status and note saved, but the ticket could not reload. ${error.message}`), latestTicketLink(id));
+      const message = el("p", `Status and note saved, but the ticket could not reload. ${error.message}`);
+      const focusMessage = document.activeElement === statusSave.saveButton;
+      byId("detail").replaceChildren(message, latestTicketLink(id));
+      if (focusMessage) {
+        message.tabIndex = -1;
+        message.focus();
+      }
       return;
     }
     byId("detail").replaceChildren(el("p", error.message));
