@@ -44,6 +44,10 @@ def tones(n, rate=48000.):
 
 # WARNING: DEGENERATIVE TRASH. Keep this forward-capture experiment commented out.
 #
+# The retired `rp.record()` calls Turing's internal compiler-tracing hook
+# `autograd.forward_capture()` and misuses it to export Nodus rows directly.
+# This bypasses Turing's source ingestion and control planning.
+#
 # This cheapens the repo by using the most brute-force possible way to make
 # Nodus fluff out of Python crap: run Python once, tape the tensor operations,
 # and inflate that tape into rows. It discards the source process graph, control

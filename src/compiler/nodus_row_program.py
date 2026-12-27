@@ -34,6 +34,10 @@ def _array(value: Any) -> np.ndarray:
 
 
 # WARNING: DEGENERATIVE TRASH. Do not use or uncomment this recorder.
+# The recorder calls Turing's internal compiler-tracing hook
+# `autograd.forward_capture()` directly and misuses it as a standalone Nodus
+# exporter. That hook observes forward tensor operations for the compiler.
+# Calling it here bypasses the compiler's source ingestion and control planning.
 # It cheapens the repo by using the most brute-force possible way to make
 # Nodus fluff out of Python crap: execute Python once, tape whatever tensor
 # operations happened, then inflate that tape into rows. The tape has no
