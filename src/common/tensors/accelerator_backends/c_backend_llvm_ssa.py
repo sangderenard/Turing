@@ -3822,6 +3822,58 @@ exit:
 }
 """
 
+# These kernels have the same algorithm and indexing in either floating
+# format. Instantiate the single-precision definitions from the authored
+# bodies so changes to the algorithms apply to both storage widths.
+F32_KERNELS = {
+    "binary_value": "binary_value_float",
+    "binary_double": "binary_float",
+    "binary_scalar_double": "binary_scalar_float",
+    "unary_double": "unary_float",
+    "matmul_double": "matmul_float",
+    "index_select_double": "index_select_float",
+    "pad_double_nd": "pad_float_nd",
+}
+
+
+def float32_llvm_spelling(text: str) -> str:
+    """Instantiate the floating types and calls of a width-parametric LLVM kernel."""
+    def single_symbol(match: re.Match[str]) -> str:
+        symbol = match.group(1)
+        if symbol in F32_KERNELS:
+            return "@" + F32_KERNELS[symbol]
+        if symbol.startswith("llvm.") and symbol.endswith(".f64"):
+            return "@" + symbol[:-3] + "f32"
+        if symbol in C_SSA_EXTERNAL_PRIMITIVES and not symbol.startswith("llvm."):
+            return "@" + symbol + "f"
+        return match.group(0)
+
+    text = re.sub(r"@(\w[\w.]*)", single_symbol, text)
+    # The selected kernels' double loads/stores are the only alignment
+    # statements to change. Integer index widths and alignments are preserved.
+    text = re.sub(r"((?:load|store) double[^\n]*align )8\b", r"\g<1>4", text)
+    return re.sub(r"\bdouble\b", "float", text)
+
+
+def _add_float32_kernels(module: str) -> str:
+    definitions = []
+    for symbol in F32_KERNELS:
+        pattern = rf"(?ms)^define [^\n@]*@{symbol}\([^{{]*\{{.*?^}}"
+        definition = re.search(pattern, module)
+        if definition is None:
+            raise ValueError(f"missing width-parametric LLVM kernel {symbol!r}")
+        definitions.append(float32_llvm_spelling(definition[0]))
+    externals = set()
+    for declaration in re.findall(r"(?m)^declare double @[^\n]+", module):
+        converted = float32_llvm_spelling(declaration)
+        if any(converted.split("(", 1)[0].split("@", 1)[1] + "(" in body
+               for body in definitions):
+            externals.add(converted)
+    return "\n".join((module, *sorted(externals), *definitions, ""))
+
+
+LLVM_SSA_MODULE = _add_float32_kernels(LLVM_SSA_MODULE)
+
 
 @dataclass(frozen=True)
 class CBackendLLVMSSA:
@@ -5057,7 +5109,7 @@ def extract_llvm_function(symbol: str) -> str:
 
     pattern = re.compile(
         rf"(?ms)^define(?:[ \t]+internal)?[ \t]+"
-        rf"(?:void|double|i32|i64)[ \t]+@{re.escape(symbol)}"
+        rf"(?:void|double|float|i32|i64)[ \t]+@{re.escape(symbol)}"
         rf"\([^{{]*\)[ \t]*\{{"
     )
     match = pattern.search(LLVM_SSA_MODULE)
@@ -5180,7 +5232,12 @@ def c_backend_repository_ssa_reference():
     )
     if not imported.complete:
         raise ValueError(imported.shortfall_report())
-    for symbol, output_specification in C_SSA_OUTPUT_ARGUMENTS.items():
+    output_arguments = C_SSA_OUTPUT_ARGUMENTS | {
+        F32_KERNELS[symbol]: position
+        for symbol, position in C_SSA_OUTPUT_ARGUMENTS.items()
+        if symbol in F32_KERNELS
+    }
+    for symbol, output_specification in output_arguments.items():
         function = imported.module.functions[symbol]
         named_positions = (
             (("out", int(output_specification)),)
@@ -5193,7 +5250,12 @@ def c_backend_repository_ssa_reference():
         )
         if isinstance(output_specification, int):
             function.metadata["ssa_output_argument"] = int(output_specification)
-    for symbol, argument_indices in C_SSA_I32_POINTER_ARGUMENTS.items():
+    i32_pointer_arguments = C_SSA_I32_POINTER_ARGUMENTS | {
+        F32_KERNELS[symbol]: positions
+        for symbol, positions in C_SSA_I32_POINTER_ARGUMENTS.items()
+        if symbol in F32_KERNELS
+    }
+    for symbol, argument_indices in i32_pointer_arguments.items():
         function = imported.module.functions[symbol]
         for argument_index in argument_indices:
             function.args[int(argument_index)].dtype = "int32"
@@ -5227,7 +5289,10 @@ def c_backend_repository_ssa_reference():
         imported.module,
         operations,
         "c_backend_llvm_ssa.LLVM_SSA_MODULE",
-        C_SSA_EXTERNAL_PRIMITIVES,
+        C_SSA_EXTERNAL_PRIMITIVES | frozenset(
+            declaration.split("@", 1)[1].split("(", 1)[0]
+            for declaration in re.findall(r"(?m)^declare float @[^\n]+", LLVM_SSA_MODULE)
+        ),
         {"ensure_tensor": SSATensorProgram.constant},
         (__package__ + ".c_backend", str(Path(__file__).with_name("c_backend.py")),
          "CTensorOperations"),
