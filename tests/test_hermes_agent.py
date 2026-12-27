@@ -418,3 +418,47 @@ def test_token_acl_failure_preserves_previous_installation():
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr or done.stdout
     assert "ACL failure preserved previous token" in done.stdout
+
+
+def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path, monkeypatch, capsys):
+    import json
+    from io import StringIO
+
+    args = _serve_args(tmp_path)
+    args.hermes_exe = tmp_path / "hermes.exe"
+    args.timeout_seconds = 5
+    events = []
+
+    class FakeAgent:
+        returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def communicate(self, timeout):
+            assert timeout == 5
+            return "Framed prose\n", ""
+
+    def start_agent(command, **options):
+        home = tmp_path / "h" / "house-narrator"
+        assert command[1:] == ["--oneshot", "A House turn"]
+        assert options["env"]["HERMES_HOME"] == str(home)
+        assert options["cwd"] == str(home)
+        assert json.loads((home / "config.yaml").read_text())["platform_toolsets"]["cli"] == []
+        assert "You narrate" in (home / "SOUL.md").read_text()
+        events.append("agent")
+        return FakeAgent()
+
+    monkeypatch.setattr(A.subprocess, "Popen", start_agent)
+    monkeypatch.setattr(A, "kill_tree", lambda _: events.append("stop model"))
+    hooks = dict(tie=lambda: "children are tied", listening=lambda _: False, healthy=lambda _: True,
+                 popen=lambda *_, **__: events.append("start model") or _FakeServer())
+    with pytest.raises(SystemExit, match="nonempty prompt"):
+        A.narrate(args, stdin=StringIO(""), **hooks)
+    assert events == []
+    assert A.narrate(args, stdin=StringIO("A House turn"), **hooks) == 0
+    assert events == ["start model", "agent", "stop model"]
+    assert capsys.readouterr().out == "Framed prose\n"
