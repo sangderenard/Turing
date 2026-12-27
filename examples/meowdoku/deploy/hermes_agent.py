@@ -537,11 +537,14 @@ SpeakToMe. Your whole job is to return the narration for this request.
 
 
 def narrator_profile(args, home):
-    model = {
-        "provider": "custom",
-        "base_url": f"http://127.0.0.1:{args.port}/v1",
-        "default": args.alias,
-    }
+    if args.gemini_model:
+        model = {"provider": "gemini", "default": args.gemini_model}
+    else:
+        model = {
+            "provider": "custom",
+            "base_url": f"http://127.0.0.1:{args.port}/v1",
+            "default": args.alias,
+        }
     # JSON is valid YAML. This dedicated home has no MCP servers, toolsets,
     # fallback providers, credentials or inherited resident character.
     config = {
@@ -558,23 +561,49 @@ def narrate(args, *, stdin=None, **hooks):
     prompt = (stdin if stdin is not None else sys.stdin).read(24577)
     if not prompt.strip() or len(prompt.encode("utf-16-le")) > 49152:
         raise SystemExit("Narration needs a nonempty prompt within the Hermes command-line budget")
-    home = Path(args.hermes_root) / "house-narrator"
+    gemini_key = None
+    if args.gemini_model:
+        if args.llama_server or args.model_file or args.alias:
+            raise SystemExit("Choose either Gemini or the local model for this narrator")
+        if args.gemini_key_file:
+            from gemini_agent import AgentError, read_key
+            try:
+                gemini_key = read_key(str(args.gemini_key_file))
+            except AgentError:
+                raise SystemExit("Could not open the Gemini key file for this Windows user") from None
+        elif not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            raise SystemExit("Gemini narration needs GEMINI_API_KEY, GOOGLE_API_KEY or --gemini-key-file")
+    elif not (args.llama_server and args.model_file and args.alias and args.state_dir):
+        raise SystemExit("Local narration needs --llama-server, --model-file, --alias and --state-dir")
+    elif args.gemini_key_file:
+        raise SystemExit("--gemini-key-file needs --gemini-model")
+    profile = "house-narrator-gemini" if args.gemini_model else "house-narrator"
+    home = Path(args.hermes_root) / profile
     home.mkdir(parents=True, exist_ok=True)
     lock = acquire_lock(home / "narrator.lock")
     if lock is None:
         raise SystemExit("The House narrator profile is already processing a turn")
     try:
         narrator_profile(args, home)
-        with local_model(args, **hooks):
+        model = contextlib.nullcontext() if args.gemini_model else local_model(args, **hooks)
+        with model:
             environment = hermes_environment(home)
             for key in ("HERMES_INFERENCE_MODEL", "HERMES_INFERENCE_PROVIDER", "NODUS_REMOTE_TOKEN"):
                 environment.pop(key, None)
+            if gemini_key:
+                environment.pop("GOOGLE_API_KEY", None)
+                environment["GEMINI_API_KEY"] = gemini_key
             # Hermes' one-shot mode returns just the final answer on stdout.
             command = [str(_exe(args)), "--oneshot", prompt]
             with subprocess.Popen(command, env=environment, cwd=str(home), stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, text=True, encoding="utf-8", **spawn_kwargs()) as agent:
                 try:
                     reply, _ = agent.communicate(timeout=args.timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    kill_tree(agent)
+                    agent.wait()
+                    print(f"House narration exceeded {args.timeout_seconds:g} seconds.", file=sys.stderr)
+                    return TIMEOUT_EXIT
                 except BaseException:
                     kill_tree(agent)
                     agent.wait()
@@ -586,15 +615,15 @@ def narrate(args, *, stdin=None, **hooks):
         release_lock(lock)
 
 
-def local_model_arguments(parser, *, port, context, health):
-    parser.add_argument("--llama-server", type=Path, required=True)
-    parser.add_argument("--model-file", type=Path, required=True)
-    parser.add_argument("--alias", required=True)
+def local_model_arguments(parser, *, port, context, health, required=True):
+    parser.add_argument("--llama-server", type=Path, required=required)
+    parser.add_argument("--model-file", type=Path, required=required)
+    parser.add_argument("--alias", required=required)
     parser.add_argument("--port", type=int, default=port)
     parser.add_argument("--device", default="CUDA0")
     parser.add_argument("--context", type=int, default=context)
     parser.add_argument("--health-seconds", type=float, default=health)
-    parser.add_argument("--state-dir", type=Path, required=True, help="where the llama-server logs go")
+    parser.add_argument("--state-dir", type=Path, required=required, help="where the llama-server logs go")
 
 
 def build_parser():
@@ -653,7 +682,9 @@ def build_parser():
     n.add_argument("--program-dir", type=Path, default=DEFAULT_PROGRAM)
     n.add_argument("--hermes-exe", type=Path, help="override the Hermes executable")
     n.add_argument("--timeout-seconds", type=float, default=65)
-    local_model_arguments(n, port=11437, context=65536, health=90)
+    n.add_argument("--gemini-model", help="Use this remote Gemini model instead of loading llama.cpp")
+    n.add_argument("--gemini-key-file", type=Path, help="Existing Gemini DPAPI key file for the running Windows user")
+    local_model_arguments(n, port=11437, context=65536, health=90, required=False)
     return parser
 
 

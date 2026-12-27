@@ -426,6 +426,8 @@ def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path,
 
     args = _serve_args(tmp_path)
     args.hermes_exe = tmp_path / "hermes.exe"
+    args.gemini_model = None
+    args.gemini_key_file = None
     args.timeout_seconds = 5
     events = []
 
@@ -462,3 +464,43 @@ def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path,
     assert A.narrate(args, stdin=StringIO("A House turn"), **hooks) == 0
     assert events == ["start model", "agent", "stop model"]
     assert capsys.readouterr().out == "Framed prose\n"
+
+
+def test_gemini_narrator_uses_remote_profile_without_launching_llama(tmp_path, monkeypatch, capsys):
+    import json
+    from io import StringIO
+
+    args = A.build_parser().parse_args([
+        "narrate", "--hermes-root", str(tmp_path), "--gemini-model", "gemini-test-model",
+    ])
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="Gemini narration needs"):
+        A.narrate(args, stdin=StringIO("A House turn"))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only")
+    monkeypatch.setattr(A, "local_model", lambda *a, **k: pytest.fail("remote narration started llama.cpp"))
+
+    class FakeAgent:
+        returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def communicate(self, timeout):
+            return "Gemini prose\n", ""
+
+    def start_agent(command, **options):
+        home = tmp_path / "house-narrator-gemini"
+        assert options["cwd"] == str(home)
+        assert options["env"]["GEMINI_API_KEY"] == "test-only"
+        config = (home / "config.yaml").read_text()
+        assert json.loads(config)["model"] == {"provider": "gemini", "default": "gemini-test-model"}
+        assert "test-only" not in config
+        return FakeAgent()
+
+    monkeypatch.setattr(A.subprocess, "Popen", start_agent)
+    assert A.narrate(args, stdin=StringIO("A House turn")) == 0
+    assert capsys.readouterr().out == "Gemini prose\n"
