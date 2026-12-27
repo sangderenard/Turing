@@ -199,6 +199,8 @@ PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
             ("int_bits_to_float", ("int32", "float32")),
             ("int_bits_to_uint", ("int32", "uint32")),
             ("uint_bits_to_int", ("uint32", "int32")),
+            ("int64_bits_to_float64", ("int64", "float64")),
+            ("float64_bits_to_int64", ("float64", "int64")),
         )
     ),
     _operator("builtins.float", operator="float", description="scalar extraction/cast"),

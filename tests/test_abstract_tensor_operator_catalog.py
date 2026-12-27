@@ -53,6 +53,61 @@ def test_frontend_qualified_tensor_call_is_abstracted_during_ast_ingestion():
         assert call._abstract_tensor_frontend_reference == expected
 
 
+def test_early_screening_recognizes_imported_frontend_aliases():
+    import ast
+
+    from src.compiler.ast_control_normalization import _filter_torch_device_placement
+
+    tree = ast.parse("""
+import numpy as arrays
+import torch as tensors
+import numpy as shadowed
+
+def root(values, shadowed):
+    left = arrays.asarray(values)
+    right = tensors.Tensor(values)
+    return shadowed.asarray(values)
+""")
+    _filter_torch_device_placement(tree)
+    left, right, user_call = (statement.value for statement in tree.body[-1].body)
+    for call in (left, right):
+        assert isinstance(call.func, ast.Name)
+        assert call.func.id == "tensor"
+        assert call._abstract_tensor_frontend_reference == "tensor"
+    assert isinstance(user_call.func, ast.Attribute)
+    assert not hasattr(user_call, "_abstract_tensor_frontend_reference")
+
+
+def test_numpy_ndarray_annotation_uses_the_abstract_tensor_parameter_abi():
+    from types import SimpleNamespace
+
+    from src.compiler.authored_parameter_abi import _authored_tensor_parameter_value_abi
+
+    graph = SimpleNamespace(
+        graph={"function_parameter_annotations": {
+            "numpy_array": "numpy.ndarray",
+            "import_alias": "arrays.ndarray",
+            "conventional_alias": "np.ndarray",
+            "torch_tensor": "torch.Tensor",
+            "unrelated": "other.ndarray",
+            "shadow": "shadowed.ndarray",
+        }},
+        python_bindings={"arrays": np, "shadowed": object()},
+    )
+    receipts = _authored_tensor_parameter_value_abi(graph)
+    assert set(receipts) == {
+        "numpy_array", "import_alias", "conventional_alias", "torch_tensor",
+    }
+    assert receipts["numpy_array"] == receipts["torch_tensor"] == {
+        "python_type": "AbstractTensor",
+        "storage": "span",
+        "rank": 1,
+        "mutable": False,
+    }
+    assert receipts["import_alias"] == receipts["numpy_array"]
+    assert receipts["conventional_alias"] == receipts["numpy_array"]
+
+
 def test_public_abstract_tensor_api_is_explicitly_classified():
     public = {
         name for name in dir(AbstractTensor)
