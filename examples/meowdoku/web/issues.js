@@ -220,7 +220,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       save.setAttribute("aria-disabled", "true"); select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
-        if (generation === detailGeneration) await show(id, null, { readTeamDraft: currentTeamDraft });
+        if (generation === detailGeneration) await show(id, null, { saveButton: save, readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
       finally { updating = false; save.removeAttribute("aria-disabled"); select.disabled = false; note.disabled = false; syncLeaveWarning(); }
@@ -291,7 +291,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
               operator_ids: checkboxes.filter(item => item.checked).map(item => Number(item.value)),
               version: ticket.version,
             });
-            if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
+            if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback, saveButton: saveTeam });
             await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
           finally { assigning = false; saveTeam.removeAttribute("aria-disabled"); for (const checkbox of checkboxes) checkbox.disabled = false; syncLeaveWarning(); }
@@ -377,7 +377,14 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         select.value !== ticket.status || currentTeamDraft?.(),
     };
     syncLeaveWarning();
+    // Check after the ticket and roster reads so moving away during a save wins.
+    const saveButton = statusSave?.saveButton ?? statusDraft?.saveButton;
+    const focusHeading = saveButton && document.activeElement === saveButton;
     byId("detail").replaceChildren(heading, meta, latest, description, details, team, form, history);
+    if (focusHeading) {
+      heading.tabIndex = -1;
+      heading.focus();
+    }
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
       url.searchParams.set("id", ticket.id);
