@@ -113,7 +113,11 @@ async function load(append = false) {
       listedRows.set(id, row);
     }
     nextOffset = result.next_offset;
-    if (append && document.activeElement === more) firstAdded?.focus();
+    if (append && document.activeElement === more) {
+      if (firstAdded) firstAdded.focus();
+      // An empty or overlapping final page can hide Load more without adding a row.
+      else if (nextOffset === null) (byId("list").lastElementChild ?? byId("filter")).focus();
+    }
     more.hidden = nextOffset === null;
     if (!listedRows.size && nextOffset === null) byId("list").append(el("p", "No matching tickets."));
     status(!listedRows.size && nextOffset !== null
