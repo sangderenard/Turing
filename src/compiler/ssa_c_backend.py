@@ -269,6 +269,15 @@ _C_MATH_INTRINSICS.update({
 #: form; these are the same correction in C, kept as named helpers because
 #: the fix needs each operand twice and a macro would evaluate side
 #: effects twice with it.
+_FLOAT_FLOORED_HELPERS = (
+    "static double turing_fmod(double a, double b) {",
+    "    double r = fmod(a, b);",
+    "    return (r != 0.0 && ((r < 0.0) != (b < 0.0))) ? r + b : r;",
+    "}",
+    "static double turing_ffloordiv(double a, double b) {",
+    "    return floor(a / b);",
+    "}",
+)
 _FLOORED_HELPERS = (
     "static long long turing_imod(long long a, long long b) {",
     "    long long r = a % b;",
@@ -288,13 +297,7 @@ _FLOORED_HELPERS = (
     "    __int128 q = a / b, r = a % b;",
     "    return (r != 0 && ((r ^ b) < 0)) ? q - 1 : q;",
     "}",
-    "static double turing_fmod(double a, double b) {",
-    "    double r = fmod(a, b);",
-    "    return (r != 0.0 && ((r < 0.0) != (b < 0.0))) ? r + b : r;",
-    "}",
-    "static double turing_ffloordiv(double a, double b) {",
-    "    return floor(a / b);",
-    "}",
+    *_FLOAT_FLOORED_HELPERS,
     # Python's int.bit_length: the bits of |v| (0 for 0, 64 for INT64_MIN),
     # the C spelling of the Fortran lane's turing_python_bit_length.
     "static long long turing_bit_length(long long v) {",
@@ -703,6 +706,7 @@ def emit_ssa_function_to_c(
     outputs: tuple[int, ...] = ()
     shortfalls: list[CEmissionShortfall] = list(precision_refusals)
     emitted_tables: dict[str, str] = {}
+    uses_floored_helpers = False
     precision_present = any(
         instruction.attributes.get("precision_section")
         for block in function.blocks.values()
@@ -817,6 +821,7 @@ def emit_ssa_function_to_c(
         elif op.casefold() in _BINARY_MATH and len(args) == 2:
             rendered = f"{_BINARY_MATH[op.casefold()]}({args[0]}, {args[1]})"
         elif op in _FLOORED and len(args) == 2:
+            uses_floored_helpers = True
             # This lane is all-double, so only the floating spelling can
             # apply; the floored correction is the same one either way.
             rendered = f"{_FLOORED[op][1]}({args[0]}, {args[1]})"
@@ -936,12 +941,14 @@ def emit_ssa_function_to_c(
         # `zig cc` is, honours it. And -ffast-math overrides everything
         # here, so a precision section must never be built under it.
         "#pragma STDC FP_CONTRACT OFF",
+        "#ifndef TURING_EXPORT",
         "#if defined(_WIN32)",
         "#define TURING_EXPORT __declspec(dllexport)",
         "#else",
         "#define TURING_EXPORT __attribute__((visibility(\"default\")))",
         "#endif",
-        *_FLOORED_HELPERS,
+        "#endif",
+        *(_FLOAT_FLOORED_HELPERS if uses_floored_helpers else ()),
         header,
         *emitted_tables.values(),
         *lines,
