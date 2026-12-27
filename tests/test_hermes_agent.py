@@ -424,12 +424,13 @@ def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path,
     import json
     from io import StringIO
 
-    args = _serve_args(tmp_path)
-    args.command = "narrate"
-    args.hermes_exe = tmp_path / "hermes.exe"
-    args.gemini_model = None
-    args.gemini_key_file = None
-    args.timeout_seconds = 5
+    model_args = _serve_args(tmp_path)
+    args = A.build_parser().parse_args([
+        "narrate", "--hermes-root", str(model_args.hermes_root),
+        "--hermes-exe", str(tmp_path / "hermes.exe"),
+        "--llama-server", str(model_args.llama_server), "--model-file", str(model_args.model_file),
+        "--alias", model_args.alias, "--state-dir", str(model_args.state_dir),
+    ])
     events = []
 
     class FakeAgent:
@@ -442,7 +443,7 @@ def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path,
             pass
 
         def communicate(self, timeout):
-            assert timeout == 5
+            assert timeout == 600
             return "Framed prose\n", ""
 
     def start_agent(command, **options):

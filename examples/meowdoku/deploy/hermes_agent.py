@@ -683,7 +683,8 @@ def build_parser():
     n.add_argument("--hermes-root", type=Path, default=DEFAULT_HERMES_ROOT)
     n.add_argument("--program-dir", type=Path, default=DEFAULT_PROGRAM)
     n.add_argument("--hermes-exe", type=Path, help="override the Hermes executable")
-    n.add_argument("--timeout-seconds", type=float, default=120)
+    n.add_argument("--timeout-seconds", type=float, default=600,
+                   help="Maximum inference time after model startup, in seconds (default: %(default)s)")
     n.add_argument("--gemini-model", help="Use this remote Gemini model instead of loading llama.cpp")
     n.add_argument("--gemini-key-file", type=Path, help="Existing Gemini DPAPI key file for the running Windows user")
     local_model_arguments(n, port=11437, context=65536, health=90, required=False)
