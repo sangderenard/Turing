@@ -105,11 +105,14 @@ async function load(append = false) {
     let firstAdded;
     for (const [id, row] of rows) {
       const previous = listedRows.get(id);
-      if (previous) previous.replaceWith(row);
-      else {
-        byId("list").append(row);
-        firstAdded ??= row;
+      if (previous) {
+        // Keep the button focused if the visitor moved to it during the request.
+        previous.replaceChildren(...row.childNodes);
+        previous.onclick = row.onclick;
+        continue;
       }
+      byId("list").append(row);
+      firstAdded ??= row;
       listedRows.set(id, row);
     }
     nextOffset = result.next_offset;
