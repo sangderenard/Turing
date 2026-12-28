@@ -68,6 +68,16 @@ _PROGRAMS = {
     # A local array written and read in place.
     "local_float_array": (
         "void main(){ float a[4]; a[1] = 2.5; o[0] = a[1] + a[3]; }\n", 2.5),
+    "local_array_indexed_by_loop_counter": ("""
+        void main() {
+            int values[64];
+            int active = int(o[0]) + 4;
+            for (int b = 0; b < active; ++b) {
+                values[b] = b + 1;
+            }
+            o[0] = float(values[2]);
+        }
+        """, 3.0),
     "local_int_stack_loop": ("""
         void main() {
             int stack[64];

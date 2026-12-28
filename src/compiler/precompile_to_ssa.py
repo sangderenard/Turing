@@ -5864,10 +5864,26 @@ class _ControlSSABuilder(TiledObject):
         code 71, as ``pop`` reports).
         """
 
-        index = (
-            self.external_value(int(index_id), dtype="int64")
-            if literal is None else self.constant_value(int(literal))
-        )
+        if literal is None:
+            index = self.external_value(int(index_id))
+            if index.dtype in {None, "", "unknown"}:
+                index = self.external_value(int(index_id), dtype="int64")
+            elif index.dtype != "int64":
+                # A bounds check uses its own index width. Refining the
+                # authored index would retype a loop header Phi while its
+                # seed, update and declared physical layout stay unchanged.
+                from .ssa_call_input_adapters import _numeric_conversion_attributes
+
+                widened = self.fresh_value(
+                    dtype="int64", transform=CONTROL_CAST, operands=(index,),
+                )
+                self.emit(Handler.Cast, [index], widened, attributes={
+                    **_numeric_conversion_attributes(index.dtype, "int64"),
+                    "target_dtype": "int64",
+                })
+                index = widened
+        else:
+            index = self.constant_value(int(literal))
         descriptor = self.sequence_descriptors.get(int(sequence_id))
         if descriptor is None:
             if literal is not None and int(literal) < 0:
