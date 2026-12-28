@@ -48348,8 +48348,8 @@ def _class_surface_ssa_program(
                     if (field_cell is not None and field_storage == "scalar"
                             and field_physical["rank"] == 0 and not value.shape
                             and dtype in _NATIVE_SCALAR_FIELD_DTYPES and value.dtype == dtype
-                            and _frame_physical_fields(function, int(value.id)).get(
-                                "physical_dtype") is None):
+                            and getattr(_posted_ssa_value_fact(function, int(value.id)),
+                                        "physical_dtype", None) is None):
                         field_physical["physical_dtype"] = dtype
                     _revise_ssa_value(
                         function, int(value.id), dtype=value.dtype,
