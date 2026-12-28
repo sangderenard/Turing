@@ -8025,10 +8025,23 @@ class ProcessGraph(TiledObject):
                 data.setdefault("extra_args", {})[
                     "extraction_occurrences"
                 ] = occurrence_receipts
+        def resident_source_occurrence(node):
+            # Exception normalization can replace a function's body after
+            # pursuit has linked its calls. Follow the recorded source copy
+            # so the surviving call retains the exact definition edge.
+            seen = set()
+            while isinstance(node, ast.AST) and id(node) not in seen:
+                node_id = id(node)
+                if node_id in self.G:
+                    return node_id
+                seen.add(node_id)
+                node = getattr(node, "_turing_source_copy", None)
+            return None
+
         for definition, call in parent_links:
-            definition_id = id(definition)
-            call_id = id(call)
-            if definition_id not in self.G or call_id not in self.G:
+            definition_id = resident_source_occurrence(definition)
+            call_id = resident_source_occurrence(call)
+            if definition_id is None or call_id is None:
                 continue
             self.connect(
                 definition_id,

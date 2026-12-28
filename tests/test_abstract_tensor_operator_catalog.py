@@ -203,3 +203,46 @@ def f(x, y):
     native = execution.buffers[output.id]
     np.testing.assert_allclose(native, expected, rtol=4e-16, atol=0)
     assert not np.signbit(native[1])
+
+
+def test_numpy_hypot_accepts_starred_tensor_slice(tmp_path):
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from tests.test_runtime_sized_spans import BASE_CONTRACT, _run
+
+    values = np.array([
+        [8., 2., 1.], [4., 8., 2.], [3., 5., 8.], [4., 12., 15.], [1., 0., 9.],
+    ])
+    source = """import numpy as np
+
+def f(x, fail):
+    if fail:
+        raise ValueError("invalid input")
+    return np.hypot(*x[2:4])
+"""
+    contract = ExtractionContract(BASE_CONTRACT).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "f", "parameter": "x", "storage": "span", "rank": 2,
+             "dtype": "float64", "shape": list(values.shape),
+             "python_type": "numpy.ndarray"},
+            {"function": "f", "parameter": "fail", "storage": "scalar", "rank": 0,
+             "dtype": "bool", "python_type": "builtins.bool"},
+        ],
+    })
+    module, outputs, (entry,) = lower_ast_source_to_ssa(
+        source, "f", name="numpy_hypot_starred", extraction_contract=contract,
+        progress=lambda _: None, progress_bars=False,
+    )
+    parameters = dict(module.functions[entry].metadata["parameter_names"])
+    output, = outputs[entry]
+    assert any(
+        record.callee_name == "hypot" and record.resolution == "native_call"
+        for record in module.call_table[entry]
+    )
+    _, execution = _run(
+        "llvm", module, entry,
+        {parameters["x"]: values, parameters["fail"]: np.asarray(False)}, tmp_path,
+    )
+    namespace = {}
+    exec(source, namespace)
+    np.testing.assert_array_equal(execution.buffers[output.id], namespace["f"](values, False))

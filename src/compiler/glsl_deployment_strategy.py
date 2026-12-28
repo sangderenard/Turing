@@ -24422,46 +24422,49 @@ def _optional_aggregate_call(graph: Any, value_id: int, function_table: Any):
     return None if optional is None else int(value_id)
 
 
+def _post_owned_projection_identity(graph, value_id, sources, *, stage, owner=None):
+    """Post a minted node's identity from its real sources and, when it
+    has an owner, bind its source activity to that owner's.
+
+    A merge member, presence value or inactive filler is DERIVED from
+    sources that run in different arms (different activity contracts), so
+    ``control_activity.binding`` could not infer one.  The node runs where
+    its owner runs: the owner's SOURCE_ACTIVITY_BINDING row is posted for
+    the node DERIVED from the owner's row and the node's own cell.
+    """
+    from ..common.tensors.topological_reducer import (
+        node_identity_cell, post_derived_node_identity as _post_derived_node_identity,
+    )
+    cell = _post_derived_node_identity(graph, value_id, sources, stage=stage)
+    if owner is None:
+        return cell
+    from .concordance_declarations import SOURCE_ACTIVITY_BINDING
+    from .control_activity import binding as _activity_binding
+    from .identity_concordance import (
+        Derived as _OwnerDerived, Mode as _OwnerMode,
+        current_identity_book as _owner_book,
+    )
+
+    points, owner_binding = _activity_binding(graph, int(owner))
+    if points is not None:
+        node_cell = node_identity_cell(graph, int(value_id))
+        _owner_book().post(
+            SOURCE_ACTIVITY_BINDING, (owner_binding.row[0], node_cell), points,
+            stage=stage,
+            provenance=_OwnerDerived((owner_binding, node_cell, *points)),
+            mode=_OwnerMode.CONCORD,
+        )
+    return cell
+
+
 def _publish_conditional_tuple_members(
     graph: Any, function_table: Any = None,
 ) -> bool:
     """Publish position-matched tuple members as control-owned merge values."""
     from ..common.tensors.topological_reducer import (
         node_identity_cell,
-        post_derived_node_identity as _post_derived_node_identity,
     )
     from .concordance_declarations import PLANNER_TENSOR_SPECIALIZATION
-
-    def post_derived_node_identity(graph, value_id, sources, *, stage, owner=None):
-        """Post a minted node's identity from its real sources and, when it
-        has an owner, bind its source activity to that owner's.
-
-        A merge member, presence value or inactive filler is DERIVED from
-        sources that run in different arms (different activity contracts), so
-        ``control_activity.binding`` could not infer one.  The node runs where
-        its owner runs: the owner's SOURCE_ACTIVITY_BINDING row is posted for
-        the node DERIVED from the owner's row and the node's own cell.
-        """
-        cell = _post_derived_node_identity(graph, value_id, sources, stage=stage)
-        if owner is None:
-            return cell
-        from .concordance_declarations import SOURCE_ACTIVITY_BINDING
-        from .control_activity import binding as _activity_binding
-        from .identity_concordance import (
-            Derived as _OwnerDerived, Mode as _OwnerMode,
-            current_identity_book as _owner_book,
-        )
-
-        points, owner_binding = _activity_binding(graph, int(owner))
-        if points is not None:
-            node_cell = node_identity_cell(graph, int(value_id))
-            _owner_book().post(
-                SOURCE_ACTIVITY_BINDING, (owner_binding.row[0], node_cell), points,
-                stage=stage,
-                provenance=_OwnerDerived((owner_binding, node_cell, *points)),
-                mode=_OwnerMode.CONCORD,
-            )
-        return cell
 
     changed = False
     memberships = _branch_compartments(graph)
@@ -24647,7 +24650,7 @@ def _publish_conditional_tuple_members(
                     tensor={"shape": (), "dtype": "bool"},
                     attributes={"call_presence_of": int(present_id)},
                 )
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, comparison,
                     (
                         node_identity_cell(graph, present_id),
@@ -24669,7 +24672,7 @@ def _publish_conditional_tuple_members(
                         "optional_inactive_presence": True,
                     },
                 )
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, absent_presence,
                     (
                         node_identity_cell(graph, int(node_id)),
@@ -24695,7 +24698,7 @@ def _publish_conditional_tuple_members(
                         "optional_presence_member": True,
                     },
                 )
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, presence_member,
                     tuple(
                         node_identity_cell(graph, int(source))
@@ -24738,7 +24741,7 @@ def _publish_conditional_tuple_members(
                                  }}),
                                  attributes={"value": 0, "conditional_result_of": int(node_id),
                                              "optional_inactive_payload": True})
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, value_id,
                     (
                         node_identity_cell(graph, int(node_id)),
@@ -24776,7 +24779,7 @@ def _publish_conditional_tuple_members(
                              **({} if descriptor is None
                                 else {"tensor": copy.deepcopy(descriptor)}),
                              attributes={"conditional_result_of": int(node_id)})
-            post_derived_node_identity(
+            _post_owned_projection_identity(
                 graph, member,
                 tuple(
                     node_identity_cell(graph, int(source))
@@ -24836,7 +24839,7 @@ def _publish_conditional_tuple_members(
                 **({"optional_inactive_payload": True} if inactive else {}),
             },
         )
-        post_derived_node_identity(
+        _post_owned_projection_identity(
             graph, node, tuple(cell for cell in cells if cell is not None),
             stage=PLANNER_TENSOR_SPECIALIZATION,
             owner=origin,
@@ -24856,7 +24859,7 @@ def _publish_conditional_tuple_members(
         )
         edges = [(int(body_id), "body"), (int(orelse_id), "orelse"),
                  (int(test_id), "test")]
-        post_derived_node_identity(
+        _post_owned_projection_identity(
             graph, member,
             tuple(node_identity_cell(graph, source) for source, _ in edges),
             stage=PLANNER_TENSOR_SPECIALIZATION,
@@ -24938,7 +24941,7 @@ def _publish_conditional_tuple_members(
                     tensor={"shape": (), "dtype": "bool"},
                     attributes={"call_presence_of": int(arm_id)},
                 )
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, comparison,
                     (arm_cell, node_identity_cell(graph, int(none_node))),
                     stage=PLANNER_TENSOR_SPECIALIZATION,
@@ -28052,6 +28055,199 @@ def _propagate_callsite_tensor_specializations(
         _publish_conditional_tuple_members(source, function_table)
         if _publish_conditional_call_aggregate_merges(source, function_table):
             _fold_callsite_structural_values(source)
+
+
+def _tensor_unpack_extent(graph: Any, value_id: int, rank: int) -> tuple | None:
+    """Prove one leading extent without treating a dynamic width as static."""
+    from ..common.tensors.topological_reducer import (
+        _source_numeric_scope, node_identity_cell,
+    )
+    from .concordance_declarations import SOURCE_FUNCTION_REACHABILITY
+    from .identity_concordance import (
+        current_identity_book, shape_scope_of, SHAPE_STATE_PAGE, PROVEN_SHAPE_PAGE,
+    )
+
+    def reshape_extent(owner, producer_id):
+        producer = owner.G.nodes[producer_id]
+        expression = producer.get("expr_obj")
+        if not (
+            producer.get("op") == "reshape"
+            and isinstance(expression, ast.Call)
+            and len(expression.args) == rank == 2
+            and not expression.keywords
+            and not any(isinstance(arg, ast.Starred) for arg in expression.args)
+            and isinstance(expression.args[0], ast.Constant)
+            and type(expression.args[0].value) is int
+            and 0 < expression.args[0].value < 2**31
+        ):
+            return None
+        return expression.args[0].value, (node_identity_cell(owner, producer_id),)
+
+    book = current_identity_book()
+
+    def prove(node_id, seen):
+        if node_id in seen or node_id not in graph.G:
+            return None
+        descriptor = _tensor_descriptor(graph, node_id)
+        if not descriptor or int(descriptor.get("rank", 0)) != rank:
+            return None
+        row = (shape_scope_of(graph), int(graph.G.nodes[node_id].get("value_id", node_id)))
+        static_shape = tuple(descriptor.get("shape") or ())
+        if len(static_shape) == rank:
+            cells = tuple(
+                cell for page in (SHAPE_STATE_PAGE, PROVEN_SHAPE_PAGE)
+                if (cell := book.latest_ref(page, row)) is not None
+            )
+            return (static_shape[0], cells) if cells else None
+        direct = reshape_extent(graph, node_id)
+        if direct is not None:
+            return direct
+        node = graph.G.nodes[node_id]
+        operation = str(node.get("op") or node.get("type") or "").casefold()
+        if operation in _ELEMENTWISE_BINARY_OPERATIONS:
+            for operand in _elementwise_operands(node):
+                proof = prove(operand, seen | {node_id})
+                if proof is not None and proof[0] > 1:
+                    # In a successful broadcast a non-unit extent of an
+                    # operand with the result's rank fixes that result axis.
+                    extent, cells = proof
+                    return extent, (*cells, node_identity_cell(graph, node_id))
+        if operation != "call":
+            return None
+        attributes = node.get("attributes") or {}
+        reference = attributes.get("callee_ref", attributes.get("method_ref"))
+        if reference is None:
+            return None
+        try:
+            callee = graph.function_table.entry(int(reference)).graph
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if callee is None:
+            return None
+        identities = callee.G.graph.get("identity_table") or {}
+        outputs = tuple(callee.G.graph.get("function_outputs") or ())
+        history = tuple(identities.get(outputs[0], ())) if len(outputs) == 1 else ()
+        if len(history) != 1 or history[0] not in callee.G:
+            return None
+        scopes = tuple(
+            owner.G.graph.get("authored_function_identity") or _source_numeric_scope(owner.G)
+            for owner in (graph, callee)
+        )
+        binding = _call_reachability_cell(graph, node_id, *scopes)
+        if binding is None or book.page(SOURCE_FUNCTION_REACHABILITY).cell(
+            binding.row, binding.column,
+        ) is not True:
+            return None
+        proof = reshape_extent(callee, int(history[0]))
+        if proof is not None:
+            extent, cells = proof
+            return extent, (*cells, binding, node_identity_cell(graph, node_id))
+        return None
+
+    return prove(value_id, frozenset())
+
+
+def _bind_starred_tensor_slices(graph, protected_values, remove_node) -> None:
+    """Publish the exact row projections consumed by the ordinary call binder."""
+    from ..common.tensors.topological_reducer import (
+        node_identity_cell,
+    )
+    from .concordance_declarations import PLANNER_TENSOR_SPECIALIZATION
+
+    for starred_id, starred in tuple(graph.G.nodes(data=True)):
+        if not isinstance(starred.get("expr_obj"), ast.Starred):
+            continue
+        parents = tuple(starred.get("parents") or ())
+        if len(parents) != 1 or parents[0][1] != "value":
+            continue
+        slice_id = int(parents[0][0])
+        sliced = graph.G.nodes.get(slice_id, {})
+        if sliced.get("type") != "Indexed":
+            continue
+        sources = {role: parent for parent, role in sliced.get("parents") or ()}
+        if sources.keys() != {"base", "index"}:
+            continue
+        base_id, index_id = int(sources["base"]), int(sources["index"])
+        try:
+            index = _constant_value(graph.G.nodes[index_id])
+        except KeyError:
+            continue
+        if not (
+            isinstance(index, slice) and index.step != 0
+            and all(part is None or type(part) is int
+                    for part in (index.start, index.stop, index.step))
+        ):
+            continue
+        calls = tuple(
+            int(call_id) for call_id in graph.G.successors(starred_id)
+            if isinstance(graph.G.nodes[call_id].get("expr_obj"), ast.Call)
+            and any(
+                parent == starred_id and _positional_argument_index(role) is not None
+                for parent, role in graph.G.nodes[call_id].get("parents") or ()
+            )
+            and sum(
+                isinstance(graph.G.nodes[parent].get("expr_obj"), ast.Starred)
+                for parent, role in graph.G.nodes[call_id].get("parents") or ()
+                if _positional_argument_index(role) is not None
+            ) == 1
+        )
+        if not calls:
+            continue
+        descriptor = _tensor_descriptor(graph, base_id)
+        rank = int((descriptor or {}).get("rank", 0))
+        if rank < 2:
+            continue
+        proof = _tensor_unpack_extent(graph, base_id, rank)
+        if proof is None:
+            continue
+        extent, cells = proof
+        indices = range(*index.indices(extent))
+        if not indices or len(indices) > MAX_UNROLL_LIMIT:
+            continue
+        attributes = starred.setdefault("attributes", {})
+        if not attributes.get("aggregate_leaf_value_ids"):
+            cells = (
+                *cells, node_identity_cell(graph, int(starred_id)),
+                node_identity_cell(graph, slice_id), node_identity_cell(graph, index_id),
+            )
+            leaves = []
+            for index_value in indices:
+                ordinal = next_process_value_id(graph)
+                graph.G.add_node(
+                    ordinal, type="Constant", op="const", value_id=ordinal,
+                    constant=index_value, attributes={"value": index_value},
+                    parents=[], children=[],
+                )
+                member = next_process_value_id(graph)
+                graph.G.add_node(
+                    member, type="Indexed", op="Indexed", value_id=member,
+                    parents=[], children=[], attributes={},
+                )
+                for value in (ordinal, member):
+                    _post_owned_projection_identity(
+                        graph, value, cells, stage=PLANNER_TENSOR_SPECIALIZATION,
+                        owner=slice_id,
+                    )
+                _set_operands(
+                    graph, member, [(base_id, "base"), (ordinal, "index")],
+                    cause=_AGGREGATE_MEMBER,
+                )
+                leaves.append(member)
+            attributes["aggregate_leaf_value_ids"] = tuple(leaves)
+        for call_id in calls:
+            call = graph.G.nodes[call_id]
+            dispatch = tuple(
+                (parent, role) for parent, role in call.get("parents") or ()
+                if role in {"callee", "func", "definition"}
+            )
+            _set_operands(
+                graph, call_id,
+                (*dispatch, *_expanded_callsite_argument_edges(graph, call_id)),
+                cause=_AGGREGATE_MEMBER,
+            )
+        for value in (starred_id, slice_id):
+            if value not in protected_values and graph.G.out_degree(value) == 0:
+                remove_node(value)
 
 
 def _repair_missing_aggregate_leaf_projections(graph: Any) -> int:
@@ -39693,6 +39889,7 @@ def _fold_callsite_structural_values(
         for value_id in slots
         if value_id is not None and int(value_id) in graph.G
     }
+    _bind_starred_tensor_slices(graph, protected_values, remove_node)
     _remove_dead_metadata_nodes(graph, protected_values, remove_node)
 
     # Program: ``def root(n, w): k = 0; while k < n: w = k + 10; k += 1;
