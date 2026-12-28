@@ -40,7 +40,6 @@ class Result:
     status: int | str
     body: bytes
     calls: tuple = field(default_factory=tuple)
-    headers: dict = field(default_factory=dict)
 
     def json(self):
         return json.loads(self.body)
@@ -162,10 +161,9 @@ class DispatchProbe:
             connection.request(method, path, body=body, headers=sent)
             response = connection.getresponse()
             raw, status = response.read(), response.status
-            received = dict(response.getheaders())
         except (OSError, http.client.HTTPException) as error:
-            raw, status, received = b"", type(error).__name__, {}
+            raw, status = b"", type(error).__name__
         finally:
             connection.close()
         self._done.wait(self.timeout)
-        return Result(status, raw, tuple(self._calls), received)
+        return Result(status, raw, tuple(self._calls))

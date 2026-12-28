@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-from meowdoku.own_nodus_graph import FEED, MAX_BYTES, REGISTER, SHARED_VIEW, _graph, instance_id
+from meowdoku.own_nodus_graph import FEED, MAX_BYTES, REGISTER, VIEW, _graph, instance_id
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -21,7 +21,7 @@ class NoRedirect(HTTPRedirectHandler):
 class Publisher:
     """One account-authenticated registration, with an idempotent client instance ID."""
 
-    def __init__(self, origin, session_file, label, *, instance=None, shared=None):
+    def __init__(self, origin, session_file, label, *, instance=None):
         target = urlsplit(origin)
         if (target.scheme != "https" or not target.hostname or target.username or target.password or
                 target.path not in ("", "/") or target.query or target.fragment):
@@ -33,9 +33,8 @@ class Publisher:
         self.origin = f"https://{target.netloc}"
         self.instance = instance_id(instance) if instance is not None else uuid4().hex
         self.label = label
-        self.shared = shared
         self.feed = f"{FEED}/{self.instance}"
-        self.view = f"{self.origin}{SHARED_VIEW}"
+        self.view = f"{self.origin}{VIEW}?instance={self.instance}"
         self._headers = {"Authorization": f"Bearer {credential}", "Content-Type": "application/json"}
         self._opener = build_opener(NoRedirect())
         self._graph_id = None
@@ -48,10 +47,7 @@ class Publisher:
                 raise ValueError("Meowdoku did not accept the graph request")
 
     def register(self):
-        registration = {"instance": self.instance, "label": self.label}
-        if self.shared is not None:
-            registration["shared"] = self.shared
-        self._post(REGISTER, registration, 201)
+        self._post(REGISTER, {"instance": self.instance, "label": self.label}, 201)
 
     def publish(self, local_port):
         if not 1024 <= local_port <= 65535:
@@ -75,8 +71,6 @@ def main():
     parser.add_argument("--session-file", required=True, type=Path, help="Existing authorized Play session endpoint credential")
     parser.add_argument("--label", help="Label to show on the owner's page")
     parser.add_argument("--instance", help="Keep this registration ID when restarting the publisher")
-    parser.add_argument("--shared", action=argparse.BooleanOptionalAction, default=None,
-                        help="Show this registration to everyone on the shared graph")
     parser.add_argument("--announce-registration", action="store_true", help="Print the view URL before waiting for a snapshot")
     parser.add_argument("--startup-timeout", type=float, default=90, help="Seconds to wait for the first graph reading")
     args = parser.parse_args()
@@ -86,7 +80,7 @@ def main():
         parser.error("Expected a startup timeout between 1 and 600 seconds")
     try:
         publisher = Publisher(args.origin, args.session_file, args.label or f"Nodus on port {args.port}",
-                              instance=args.instance, shared=args.shared)
+                              instance=args.instance)
         publisher.register()
     except HTTPError as error:
         print(f"Meowdoku registration refused (HTTP {error.code}).", flush=True)
