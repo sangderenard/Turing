@@ -452,7 +452,9 @@ def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path,
         assert options["env"]["HERMES_HOME"] == str(home)
         assert options["cwd"] == str(home)
         assert json.loads((home / "config.yaml").read_text())["platform_toolsets"]["cli"] == []
-        assert "You narrate" in (home / "SOUL.md").read_text()
+        soul = (home / "SOUL.md").read_text(encoding="utf-8")
+        assert soul == A.read_narrator_soul()
+        assert "the evening's host" in soul
         events.append("agent")
         return FakeAgent()
 

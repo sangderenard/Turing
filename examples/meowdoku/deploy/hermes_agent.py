@@ -528,14 +528,8 @@ def _serve_cycle(args, popen, sleep):
             gateway.wait()
 
 
-NARRATOR_SOUL = """# House narrator
-
-You narrate the supplied turn of the House text adventure. Nodus decides the
-state, what the player notices, and the available actions. Describe that turn
-in concrete present-tense prose. Keep the facts, the order of the paragraphs,
-and the turn's sentinel lines. You have no duty to watch, report on, or act in
-SpeakToMe. Your whole job is to return the narration for this request.
-"""
+def read_narrator_soul():
+    return Path(__file__).with_name("house_narrator_soul.md").read_text(encoding="utf-8")
 
 
 def narrator_profile(args, home):
@@ -556,7 +550,7 @@ def narrator_profile(args, home):
         "agent": {"max_turns": 1},
     }
     hermes_soul.write_atomic(home / "config.yaml", json.dumps(config, indent=2) + "\n")
-    hermes_soul.write_atomic(home / "SOUL.md", NARRATOR_SOUL)
+    hermes_soul.write_atomic(home / "SOUL.md", read_narrator_soul())
 
 
 def narrate(args, *, stdin=None, **hooks):
