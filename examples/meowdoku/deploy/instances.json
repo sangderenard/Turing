@@ -186,6 +186,10 @@
         "scope:scope:47669:C:/dev/Powershell/srv/state/secrets/nodus-links/scope.key",
         "--view-graph",
         "scope:2000:Oscilloscope",
+        "--open-link",
+        "true-blank:true-blank:47671:C:/dev/Powershell/srv/state/secrets/nodus-links/true-blank.key",
+        "--view-graph",
+        "true-blank:2000:True Blank",
         "--serve-graph",
         "47650"
       ],
