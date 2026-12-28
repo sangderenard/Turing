@@ -824,6 +824,11 @@ def _propagate_scalar_dtypes(functions) -> None:
                         inferred = "float64"
                     else:
                         inferred = None
+                elif instruction.op == "BitCast":
+                    # The bitcast's target is a declared representation.
+                    # Publish its width before the owner settles the region
+                    # result projection, which has no conversion of its own.
+                    inferred = instruction.attributes.get("target_dtype")
                 elif instruction.op == "Cast":
                     inferred = instruction.attributes.get("target_dtype")
                     # A latch conversion declared by the SSA builder
@@ -989,7 +994,7 @@ def _propagate_scalar_dtypes(functions) -> None:
                          or result_id in declared_load_ids
                          or declared_llvm_division == declared
                          or (
-                             instruction.op == "Cast"
+                             instruction.op in {"Cast", "BitCast"}
                              and instruction.attributes.get("target_dtype")
                              == declared
                          ))

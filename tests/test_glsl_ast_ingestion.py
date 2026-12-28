@@ -689,6 +689,90 @@ def test_declared_int_return_and_folded_constants_keep_glsl_widths_on_llvm():
         assert int(outs[0]) == expected
 
 
+def test_bitcast_helper_return_keeps_the_loop_seed_at_glsl_width(tmp_path):
+    from pathlib import Path
+
+    import numpy as np
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    source = """#version 430
+    layout(local_size_x = 1) in;
+    layout(std430, binding = 0) readonly buffer Bounds { float bounds[]; };
+    layout(std430, binding = 1) readonly buffer IDs { int ids[]; };
+    layout(std430, binding = 2) buffer Output { int result[]; };
+    int begin(int n) { return floatBitsToInt(bounds[n * 10 + 8]); }
+    int end(int n) { return floatBitsToInt(bounds[n * 10 + 9]); }
+    void main() {
+        int node = result[1];
+        int first = begin(node);
+        int last = end(node);
+        int total = 0;
+        for (int k = first; k < last; ++k) {
+            total += ids[k];
+        }
+        result[0] = total;
+    }
+    """
+    root = Path(__file__).resolve().parents[1]
+    span = {"function": "*", "storage": "span", "rank": 1,
+            "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_execution_file(
+        root / "extraction_contracts/vehicle_full_native_execution.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [
+        {**span, "parameter": name, "dtype": dtype}
+        for name, dtype in (("bounds", "float32"), ("ids", "int32"), ("result", "int32"))
+    ]})
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "main", source_language="glsl", extraction_contract=contract,
+        name=str(tmp_path / "bitcast_loop"), progress_bars=False,
+    )
+    instructions = [
+        ins for function in module.functions.values()
+        for block in function.blocks.values() for ins in block.instrs
+    ]
+    bitcasts = [ins for ins in instructions if ins.op == "BitCast"]
+    assert len(bitcasts) == 2
+    assert all(ins.args[0].dtype == "float32" and ins.res.dtype == "int32"
+               for ins in bitcasts)
+    linked_returns = [
+        ins.res for ins in instructions if ins.op == "Call"
+        and ins.attributes.get("source_linked")
+        and any(f"__{helper}__" in ins.attributes["callee"] for helper in ("begin", "end"))
+    ]
+    assert len(linked_returns) == 2
+    assert all(value.dtype == "int32" for value in linked_returns)
+    linked_ids = {value.id for value in linked_returns}
+    loop_seeds = [
+        ins for ins in instructions if ins.op == "Phi"
+        and ins.attributes.get("binding") == "loop_carried"
+        and ins.args[0].id in linked_ids
+    ]
+    assert len(loop_seeds) == 1
+    assert loop_seeds[0].res.dtype == "int32"
+    assert all(arg.dtype == "int32" for arg in loop_seeds[0].args)
+
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata["parameter_names"])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=str(tmp_path))
+    bounds = np.zeros(20, dtype=np.float32)
+    bounds.view(np.int32)[[8, 9, 18, 19]] = [1, 3, 2, 2]
+    ids = np.array([40, 7, -3], dtype=np.int32)
+    for node, expected in ((0, 4), (1, 0)):
+        result = np.array([-1, node], dtype=np.int32)
+        prepare_artifact_execution(artifact, {
+            names["bounds"]: bounds, names["ids"]: ids, names["result"]: result,
+        }).run()
+        assert result[0] == expected
+
+
 def test_mixed_width_atomics_fan_one_body_per_element_type_at_depth_zero():
     import tempfile
     from pathlib import Path
