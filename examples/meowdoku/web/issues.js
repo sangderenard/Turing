@@ -11,7 +11,7 @@ const userAgent = navigator.userAgent;
 const attachUA = byId("attach-ua");
 if (attachUA) attachUA.textContent = userAgent;
 
-async function request(path, body) {
+async function request(path, body, readRetry = "Refresh and try again.") {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store",
     ...(body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Issue": "1" }, body: JSON.stringify(body) }) });
   // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
@@ -19,7 +19,7 @@ async function request(path, body) {
   try { result = await response.json(); }
   catch {
     if (response.ok) {
-      if (body === undefined) throw new Error("The server sent an unreadable answer. Refresh and try again.");
+      if (body === undefined) throw new Error(`The server sent an unreadable answer. ${readRetry}`);
       if (path === "/api/issues") throw new Error("Could not read the submission result. Retry here without changing the report or reloading");
       throw new Error("Could not read the save result");
     }
@@ -58,7 +58,8 @@ async function load(append = false) {
   try {
     const offset = append ? nextOffset ?? 0 : 0;
     const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(offset) });
-    const result = await request(`/api/issues?${query}`);
+    const result = await request(`/api/issues?${query}`, undefined,
+      append ? "Select Load more to try again." : undefined);
     if (generation !== listGeneration) return;
     if (!Array.isArray(result?.tickets) ||
         result.tickets.some(ticket => typeof ticket?.id !== "string" || !/^[a-f0-9]{32}$/.test(ticket.id)) ||
