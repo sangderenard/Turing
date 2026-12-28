@@ -510,7 +510,13 @@ byId("create-form").onsubmit = async event => {
       throw new Error("The server did not confirm a ticket ID");
     }
     focusReceipt = byId("create-panel").contains(document.activeElement);
-    pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
+    pendingSubmission = null;
+    // Reset the report text without opting the visitor back into diagnostics.
+    const attachment = byId("attach-details");
+    const checked = attachment.checked;
+    byId("create-form").reset();
+    attachment.checked = checked;
+    byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
     addressWarning = consumeNewFlag();
   } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
