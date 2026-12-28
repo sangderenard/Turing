@@ -221,7 +221,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       save.setAttribute("aria-disabled", "true"); select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
-        if (generation === detailGeneration) await show(id, null, { saveButton: save, checkboxes, readTeamDraft: currentTeamDraft });
+        if (generation === detailGeneration) await show(id, null, { checkboxes, readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
       finally { updating = false; save.removeAttribute("aria-disabled"); select.disabled = false; note.disabled = false; syncLeaveWarning(); }
@@ -291,7 +291,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
               operator_ids: checkboxes.filter(item => item.checked).map(item => Number(item.value)),
               version: ticket.version,
             });
-            if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback, saveButton: saveTeam });
+            if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
             await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
           finally { assigning = false; saveTeam.removeAttribute("aria-disabled"); for (const checkbox of checkboxes) checkbox.disabled = false; syncLeaveWarning(); }
@@ -378,25 +378,24 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     };
     syncLeaveWarning();
     // Check after the ticket and roster reads so moving away during a save wins.
-    const saveButton = statusSave?.saveButton ?? statusDraft?.saveButton;
     const active = document.activeElement;
     const focusedBox = statusSave?.checkboxes.includes(active)
       ? checkboxes.find(box => box.value === active.value) : null;
     const selection = statusDraft && active === statusDraft.note
       ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
     const detail = byId("detail");
-    const replacingFocus = background && active !== detail && detail.contains(active);
+    const replacingFocus = active !== detail && detail.contains(active);
     detail.replaceChildren(heading, meta, latest, description, details, team, form, history);
-    if (replacingFocus || (saveButton && active === saveButton)) {
-      heading.tabIndex = -1;
-      heading.focus();
-    } else if (selection) {
+    if (selection) {
       note.focus();
       note.setSelectionRange(...selection);
     } else if (statusDraft && active === statusDraft.select) {
       select.focus();
-    } else {
-      focusedBox?.focus();
+    } else if (focusedBox) {
+      focusedBox.focus();
+    } else if (replacingFocus) {
+      heading.tabIndex = -1;
+      heading.focus();
     }
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
@@ -428,8 +427,9 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     syncLeaveWarning();
     if (statusSave) {
       const message = el("p", `Status and note saved, but the ticket could not reload. ${error.message}`);
-      const focusMessage = document.activeElement === statusSave.saveButton;
-      byId("detail").replaceChildren(message, latestTicketLink(id));
+      const detail = byId("detail"), active = document.activeElement;
+      const focusMessage = active !== detail && detail.contains(active);
+      detail.replaceChildren(message, latestTicketLink(id));
       if (focusMessage) {
         message.tabIndex = -1;
         message.focus();
