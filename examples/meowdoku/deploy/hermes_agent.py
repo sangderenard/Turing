@@ -594,7 +594,7 @@ def narrate(args, *, stdin=None, **hooks):
             with subprocess.Popen(command, env=environment, cwd=str(home), stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, text=True, encoding="utf-8", **spawn_kwargs()) as agent:
                 try:
-                    reply, _ = agent.communicate(timeout=args.timeout_seconds)
+                    reply, _ = agent.communicate(timeout=args.timeout_seconds or None)
                 except subprocess.TimeoutExpired:
                     kill_tree(agent)
                     agent.wait()
@@ -678,7 +678,7 @@ def build_parser():
     n.add_argument("--program-dir", type=Path, default=DEFAULT_PROGRAM)
     n.add_argument("--hermes-exe", type=Path, help="override the Hermes executable")
     n.add_argument("--timeout-seconds", type=float, default=600,
-                   help="Maximum inference time after model startup, in seconds (default: %(default)s)")
+                   help="Maximum inference time after model startup, in seconds. Zero waits for completion (default: %(default)s)")
     n.add_argument("--gemini-model", help="Use this remote Gemini model instead of loading llama.cpp")
     n.add_argument("--gemini-key-file", type=Path, help="Existing Gemini DPAPI key file for the running Windows user")
     local_model_arguments(n, port=11437, context=65536, health=90, required=False)
