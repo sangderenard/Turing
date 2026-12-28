@@ -19,7 +19,10 @@ async function request(path, body, readRetry = "Refresh and try again.") {
   try { result = await response.json(); }
   catch {
     if (response.ok) {
-      if (body === undefined) throw new Error(`The server sent an unreadable answer. ${readRetry}`);
+      if (body === undefined) {
+        const message = "The server sent an unreadable answer";
+        throw new Error(readRetry ? `${message}. ${readRetry}` : message);
+      }
       if (path === "/api/issues") throw new Error("Could not read the submission result. Retry here without changing the report or reloading");
       throw new Error("Could not read the save result");
     }
@@ -335,7 +338,8 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       if (older.hidden || older.getAttribute("aria-disabled") === "true") return;
       older.setAttribute("aria-disabled", "true"); historyFeedback.textContent = "Loading older history…";
       try {
-        const previous = (await request(`/api/issues/${id}?before_version=${before}`))?.ticket;
+        // The local catch supplies the retry action for every history error.
+        const previous = (await request(`/api/issues/${id}?before_version=${before}`, undefined, null))?.ticket;
         const next = previous?.next_before_version;
         if (previous?.id !== id || !Array.isArray(previous.events) || !previous.events.every(validHistoryEvent) ||
             (next !== null && (!validCursor(next) || next >= before))) {
