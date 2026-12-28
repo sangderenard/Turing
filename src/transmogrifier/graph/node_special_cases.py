@@ -26,6 +26,7 @@ from __future__ import annotations
 import ast
 import copy
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Any, Optional
 
 from ...common.tensors.operator_catalog import (
@@ -811,7 +812,9 @@ def expand_ellipsis_subscripts(tree: ast.AST) -> ast.AST:
     return tree
 
 
-def tensor_operation_name(node: Any) -> Optional[str]:
+def tensor_operation_name(
+    node: Any, *, frontend_aliases: frozenset[str] = frozenset(),
+) -> Optional[str]:
     """Canonical tensor-op name for a call node, else ``None``.
 
     Recognises ``x.op(...)`` (method) and ``op(...)`` (free function) against
@@ -841,9 +844,16 @@ def tensor_operation_name(node: Any) -> Optional[str]:
         frontend_qualified = (
             isinstance(func, ast.Attribute)
             and isinstance(frontend_root, ast.Name)
-            and frontend_root.id in {"torch", "numpy", "np"}
+            and (
+                frontend_root.id in {"torch", "numpy", "np"}
+                or frontend_root.id in frontend_aliases
+            )
         )
         if frontend_qualified:
+            if canonical == "hypot" and node.keywords:
+                # Ufunc output, masking and dtype options have a different
+                # contract from the two-operand tensor composition.
+                return None
             # Concrete frontend namespaces are syntax, not numerical
             # identity.  Strip torch/numpy (including nested namespaces such
             # as ``torch.linalg``) at ingestion so their operation is pursued
@@ -885,21 +895,27 @@ def tensor_annotation_identity(
 ) -> Optional[str]:
     """Return the abstract identity stated by a tensor annotation spelling.
 
-    This is deliberately syntax-only.  AST ingestion has no permission to
-    import, inspect, or preserve a frontend tensor class.  A terminal
-    ``Tensor`` annotation is the frontend spelling of ``AbstractTensor``.
+    AST ingestion does not load frontend classes. A NumPy module alias may
+    already be known from source binding resolution. Like Torch's Tensor,
+    the ndarray annotation states tensor storage but no dtype or extents.
     """
 
-    del bindings
-    name = (
-        annotation.id if isinstance(annotation, ast.Name)
-        else annotation.attr if isinstance(annotation, ast.Attribute)
-        else ""
-    )
-    return (
-        FRONTEND_TENSOR_IDENTITY
-        if name in {"Tensor", "AbstractTensor"} else None
-    )
+    if isinstance(annotation, ast.Name):
+        if annotation.id in {"Tensor", "AbstractTensor"}:
+            return FRONTEND_TENSOR_IDENTITY
+    if not isinstance(annotation, ast.Attribute):
+        return None
+    if annotation.attr in {"Tensor", "AbstractTensor"}:
+        return FRONTEND_TENSOR_IDENTITY
+    if annotation.attr != "ndarray" or not isinstance(annotation.value, ast.Name):
+        return None
+    qualifier = annotation.value.id
+    if bindings is not None and qualifier in bindings:
+        module = bindings[qualifier]
+        is_numpy = isinstance(module, ModuleType) and module.__name__ == "numpy"
+    else:
+        is_numpy = qualifier in {"numpy", "np"}
+    return FRONTEND_TENSOR_IDENTITY if is_numpy else None
 
 
 # The abstract identity a tensor annotation states (``tensor_annotation_

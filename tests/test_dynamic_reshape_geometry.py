@@ -10,6 +10,7 @@ from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.identity_concordance import CorrelationTable
 from src.compiler.concordance_declarations import (
+    AGGREGATE_PASSTHROUGH_REBINDING,
     TENSOR_ELEMENTWISE_EXTENT_BINDING,
     TENSOR_RUNTIME_RESHAPE_VALIDITY,
 )
@@ -84,11 +85,17 @@ def test_runtime_inferred_axis_keeps_distinct_view_and_returned_metadata():
         result_id
     )
     assert result_descriptor.metadata_state == "dynamic"
+    # The folded element count reuses an owner actual. The consumer keeps
+    # its own formal identity for that argument.
+    formal_for_actual = {
+        int(actual.id): int(formal.id)
+        for actual, formal in zip(consumer.args, consumer_callee.args, strict=True)
+    }
     assert (
         result_descriptor.shape_value_id,
         result_descriptor.rank_value_id,
         result_descriptor.element_count_value_id,
-    ) == tuple(int(value.id) for value in consumer.args[1:4])
+    ) == tuple(formal_for_actual[int(value.id)] for value in consumer.args[1:4])
     assert book.latest_ref(
         TENSOR_ELEMENTWISE_EXTENT_BINDING,
         (function_scope_of(consumer_callee), consumer_callee.name, result_id),
@@ -133,7 +140,7 @@ def test_left_scalar_subtraction_keeps_order_and_tensor_extent():
     ).args) == (binding[2], binding[1])
 
 
-def test_exact_static_reshape_keeps_view_and_downstream_tensor_shape():
+def test_exact_static_reshape_reuses_storage_and_keeps_downstream_shape():
     source = """def root(bits: AbstractTensor, width: int) -> AbstractTensor:
     shaped = bits.reshape((2, 2))
     return shaped + 1
@@ -141,14 +148,25 @@ def test_exact_static_reshape_keeps_view_and_downstream_tensor_shape():
     module, _outputs, exports = _lower(source, shape=[2, 2])
     assert not CorrelationTable.build(module).findings(module)
     root = module.functions[exports[0]]
-    regions = tuple(
-        function for function in module.functions.values()
-        if function.name.startswith(root.name + "__planned_region_")
-    )
-    view = next(
-        descriptor for function in regions
-        for descriptor in module.tensor_tables[function.name].tensors.values()
-        if descriptor.storage == "view"
-    )
-    assert view.shape == (2, 2)
-    assert view.alias_of is not None
+    source_id = int(root.args[0].id)
+    calls = [
+        call for block in root.blocks.values() for call in block.instrs
+        if call.op == "Call"
+    ]
+    consumer, = calls
+    actual, = consumer.args
+    assert (int(actual.id), tuple(actual.shape)) == (source_id, (2, 2))
+
+    # This exact same-shape view is folded to its backing input. Verify
+    # the receipt that connected the authored view to the consumer.
+    target = module.functions[consumer.attributes["callee"]]
+    formal, = target.args
+    assert tuple(formal.shape) == (2, 2)
+    book = identity_book(module)
+    rebindings = book.page(AGGREGATE_PASSTHROUGH_REBINDING)
+    rebinding = rebindings.latest((function_scope_of(root), int(formal.id)))
+    assert rebinding is not None
+    assert rebinding[0] == source_id
+    assert rebinding[1].startswith(root.name + "__planned_region_")
+    assert rebinding[1] != target.name
+    assert rebinding[2] == int(formal.id)

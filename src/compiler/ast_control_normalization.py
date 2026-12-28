@@ -501,11 +501,29 @@ def _filter_torch_device_placement(
     from ..transmogrifier.graph.node_special_cases import tensor_operation_name
 
     receipts: list[dict[str, Any]] = []
+    # Treat an unconditional frontend alias like its conventional spelling.
+    # Skip names rebound anywhere in this source so screening cannot replace
+    # an unrelated receiver that happens to use the same alias.
+    frontend_imports = frozenset(
+        alias
+        for statement in tree.body
+        if isinstance(statement, ast.Import)
+        for alias in statement.names
+        if alias.name in {"numpy", "torch"} and alias.asname
+    )
+    frontend_aliases: frozenset[str] = frozenset()
+    if frontend_imports:
+        rebound = _rebound_names(tree, except_imports=frontend_imports)
+        frontend_aliases = frozenset(
+            alias.asname for alias in frontend_imports if alias.asname not in rebound
+        )
 
     class Rewriter(ast.NodeTransformer):
         def visit_Call(self, call):  # noqa: N802
             call = self.generic_visit(call)
-            operation = tensor_operation_name(call)
+            operation = tensor_operation_name(
+                call, frontend_aliases=frontend_aliases,
+            )
             if operation is None:
                 return call
             dropped = [keyword for keyword in call.keywords if keyword.arg == "device"]
@@ -1083,7 +1101,9 @@ _PURE_CONVERSION_BUILTINS = frozenset({
 })
 
 
-def _rebound_names(tree: ast.AST) -> frozenset[str]:
+def _rebound_names(
+    tree: ast.AST, *, except_imports: frozenset[ast.alias] = frozenset(),
+) -> frozenset[str]:
     """Every name the module binds anywhere (assignment, deletion, ``def``,
     ``class``, parameter, import, ``global``/``nonlocal``).  A builtin
     whose name is here is not proven to be the builtin."""
@@ -1102,7 +1122,8 @@ def _rebound_names(tree: ast.AST) -> frozenset[str]:
             names.add(node.arg)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
-                names.add((alias.asname or alias.name).split(".")[0])
+                if alias not in except_imports:
+                    names.add((alias.asname or alias.name).split(".")[0])
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             names.update(node.names)
         elif isinstance(node, ast.ExceptHandler) and node.name:

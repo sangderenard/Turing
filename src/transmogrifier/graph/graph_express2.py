@@ -4340,6 +4340,48 @@ def _expand_unresolved_ast_parents(
             return referenced
 
         lexical_target = _resolve_ast_parent_reference(call.func, call_bindings)
+        if lexical_target is np.frombuffer and len(call.args) <= 4:
+            # The source binding identifies the real NumPy callable, even
+            # under an import alias. The dtype is representation metadata;
+            # only an exact little-endian binary64 declaration selects this
+            # tensor composition. Keep the authored buffer/count/offset.
+            parameter_names = ("buffer", "dtype", "count", "offset")
+            keywords = {item.arg: item.value for item in call.keywords}
+            if (
+                len(keywords) == len(call.keywords)
+                and keywords.keys() <= set(parameter_names[len(call.args):])
+                and (call.args or "buffer" in keywords)
+                and not any(isinstance(argument, ast.Starred) for argument in call.args)
+            ):
+                dtype_syntax = (
+                    call.args[1] if len(call.args) >= 2
+                    else keywords.get("dtype", ast.Constant(None))
+                )
+                from ...compiler.ast_control_normalization import _rebound_names
+
+                for symbol in (call.func, dtype_syntax):
+                    while isinstance(symbol, ast.Attribute):
+                        symbol = symbol.value
+                    if not isinstance(symbol, ast.Name):
+                        continue
+                    scope = call_owners.get(id(call))
+                    while scope is not None and scope is not module:
+                        if symbol.id in _rebound_names(scope):
+                            return lexical_target
+                        scope = lexical_parents.get(id(scope))
+                if isinstance(dtype_syntax, ast.Constant):
+                    dtype = dtype_syntax.value
+                    admitted = dtype is None or isinstance(dtype, str)
+                else:
+                    dtype = _resolve_ast_parent_reference(dtype_syntax, call_bindings)
+                    admitted = dtype is np.float64 or dtype is float
+                if admitted:
+                    try:
+                        format_code = np.dtype(dtype).str
+                    except (TypeError, ValueError):
+                        format_code = None
+                    if format_code == "<f8":
+                        call._turing_numpy_buffer_dtype = "float64"
         if (
             lexical_target is None
             and isinstance(call.func, ast.Attribute)

@@ -30,6 +30,8 @@ BIT_REINTERPRETATIONS = {
     "int_bits_to_float": ("int32", "float32"),
     "int_bits_to_uint": ("int32", "uint32"),
     "uint_bits_to_int": ("uint32", "int32"),
+    "int64_bits_to_float64": ("int64", "float64"),
+    "float64_bits_to_int64": ("float64", "int64"),
 }
 
 #: Each reinterpretation's exact inverse.
@@ -40,6 +42,8 @@ BIT_REINTERPRETATION_INVERSES = {
     "int_bits_to_float": "float_bits_to_int",
     "int_bits_to_uint": "uint_bits_to_int",
     "uint_bits_to_int": "int_bits_to_uint",
+    "int64_bits_to_float64": "float64_bits_to_int64",
+    "float64_bits_to_int64": "int64_bits_to_float64",
 }
 
 
@@ -85,9 +89,22 @@ def uint_bits_to_int(value):
     return _reinterpret(value, "uint32", "int32")
 
 
+def int64_bits_to_float64(value):
+    """The int64 value's bits read as float64."""
+
+    return _reinterpret(value, "int64", "float64")
+
+
+def float64_bits_to_int64(value):
+    """The float64 value's bits read as int64."""
+
+    return _reinterpret(value, "float64", "int64")
+
+
 __all__ = [
     "BIT_REINTERPRETATIONS", "BIT_REINTERPRETATION_INVERSES",
     "float_bits_to_int", "float_bits_to_uint",
     "int_bits_to_float", "int_bits_to_uint",
     "uint_bits_to_float", "uint_bits_to_int",
+    "int64_bits_to_float64", "float64_bits_to_int64",
 ]

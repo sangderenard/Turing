@@ -2935,8 +2935,38 @@ def _emit_repository_call_module(
     emitted_functions: list[str] = []
     emitted_names: list[str] = []
     from .ssa_storage_requirements import module_storage_requirements
+    from .concordance_declarations import (
+        TENSOR_METADATA_RESULT_BINDING, TENSOR_RUNTIME_RESHAPE_VALIDITY,
+    )
+    from .identity_concordance import identity_book
+    from .ssa_record_return_state import function_scope_of, metadata_result_caller_value
 
     frame_storage_requirements = module_storage_requirements(module)
+    tensor_book = identity_book(module)
+    reshape_page = tensor_book.page(TENSOR_RUNTIME_RESHAPE_VALIDITY)
+    returned_reshape_views = {}
+    for row in reshape_page.rows():
+        _scope, callee_name, view_id = row
+        if callee_name == function_name or callee_name not in function_outputs:
+            continue
+        callee = module.functions[callee_name]
+        fact = reshape_page.latest(row)
+        table = module.tensor_tables.get(callee_name)
+        view = None if table is None else table.by_id(view_id)
+        source_id = int(fact[0])
+        output_slots = tuple(
+            position for position, output in enumerate(function_outputs[callee_name])
+            if int(output.id) == source_id
+        )
+        if (
+            view is not None and view.storage == "view"
+            and view.alias_of == view.data_value_id == source_id
+            and len(output_slots) == 1
+            and any(int(value.id) == source_id for value in callee.args)
+        ):
+            returned_reshape_views.setdefault(callee_name, {})[output_slots[0]] = (
+                int(view_id), source_id,
+            )
     for name in reachable:
         function = module.functions[name]
         outputs = function_outputs[name]
@@ -3039,8 +3069,24 @@ def _emit_repository_call_module(
                     for binding in owned_tensor_data_bindings(module, callee_name_)
                     if not binding.inherited
                 }
-                for caller_id_, callee_id_ in zip(caller_ids_, callee_ids_):
-                    if callee_id_ in callee_carriers_:
+                for slot_, (caller_id_, callee_id_) in enumerate(zip(caller_ids_, callee_ids_)):
+                    reshape_ = returned_reshape_views.get(callee_name_, {}).get(slot_)
+                    if reshape_ is not None:
+                        view_id_, source_id_ = reshape_
+                        result_cell_ = tensor_book.latest_ref(TENSOR_METADATA_RESULT_BINDING, (
+                            function_scope_of(function), int(instruction_.res.id),
+                            callee_name_, view_id_,
+                        ))
+                        projected_ = metadata_result_caller_value(
+                            module, function, instruction_, result_cell_, book=tensor_book,
+                        )
+                        if (callee_id_ != source_id_ or projected_ is None
+                                or projected_[0] != caller_id_):
+                            shortfalls.append(LLVMEmissionShortfall(
+                                name, "Call", "reshape view has no exact caller storage binding",
+                            ))
+                            continue
+                    if callee_id_ in callee_carriers_ or reshape_ is not None:
                         caller_heap_cells[caller_id_] = f"%heapcell.{caller_id_}"
                         caller_heap_producers[caller_id_] = id(instruction_)
         heap_view_loads = [0]
@@ -3559,6 +3605,12 @@ def _emit_repository_call_module(
                             int(value.id) for value in returned_values
                         ])
                     ))
+                    continue
+                if output_index in returned_reshape_views.get(name, {}):
+                    # The checked view has its own geometry but its data is
+                    # the input's arena. Return that address through the same
+                    # pointer-cell convention as a computed owned carrier.
+                    body.append(f"  store ptr {source}, ptr {destination}, align 8")
                     continue
                 if source == destination:
                     continue

@@ -42,6 +42,7 @@ def test_frontend_qualified_tensor_call_is_abstracted_during_ast_ingestion():
         "torch.real(value)",
         "numpy.repeat(value, 2)",
         "np.linalg.solve(matrix, rhs)",
+        "np.hypot(x, y)",
     ):
         call = ast.parse(spelling, mode="eval").body
         expected = call.func.attr
@@ -51,6 +52,61 @@ def test_frontend_qualified_tensor_call_is_abstracted_during_ast_ingestion():
         # tensor proof. Only Tensor(...) itself is rewritten to tensor(...).
         assert isinstance(call.func, ast.Attribute)
         assert call._abstract_tensor_frontend_reference == expected
+
+
+def test_early_screening_recognizes_imported_frontend_aliases():
+    import ast
+
+    from src.compiler.ast_control_normalization import _filter_torch_device_placement
+
+    tree = ast.parse("""
+import numpy as arrays
+import torch as tensors
+import numpy as shadowed
+
+def root(values, shadowed):
+    left = arrays.asarray(values)
+    right = tensors.Tensor(values)
+    return shadowed.asarray(values)
+""")
+    _filter_torch_device_placement(tree)
+    left, right, user_call = (statement.value for statement in tree.body[-1].body)
+    for call in (left, right):
+        assert isinstance(call.func, ast.Name)
+        assert call.func.id == "tensor"
+        assert call._abstract_tensor_frontend_reference == "tensor"
+    assert isinstance(user_call.func, ast.Attribute)
+    assert not hasattr(user_call, "_abstract_tensor_frontend_reference")
+
+
+def test_numpy_ndarray_annotation_uses_the_abstract_tensor_parameter_abi():
+    from types import SimpleNamespace
+
+    from src.compiler.authored_parameter_abi import _authored_tensor_parameter_value_abi
+
+    graph = SimpleNamespace(
+        graph={"function_parameter_annotations": {
+            "numpy_array": "numpy.ndarray",
+            "import_alias": "arrays.ndarray",
+            "conventional_alias": "np.ndarray",
+            "torch_tensor": "torch.Tensor",
+            "unrelated": "other.ndarray",
+            "shadow": "shadowed.ndarray",
+        }},
+        python_bindings={"arrays": np, "shadowed": object()},
+    )
+    receipts = _authored_tensor_parameter_value_abi(graph)
+    assert set(receipts) == {
+        "numpy_array", "import_alias", "conventional_alias", "torch_tensor",
+    }
+    assert receipts["numpy_array"] == receipts["torch_tensor"] == {
+        "python_type": "AbstractTensor",
+        "storage": "span",
+        "rank": 1,
+        "mutable": False,
+    }
+    assert receipts["import_alias"] == receipts["numpy_array"]
+    assert receipts["conventional_alias"] == receipts["numpy_array"]
 
 
 def test_public_abstract_tensor_api_is_explicitly_classified():
@@ -102,3 +158,48 @@ def test_newly_catalogued_handlers_execute_through_abstract_tensor():
         np.asarray(transposed.tolist()),
         np.arange(6, dtype=np.float32).reshape(2, 3).T,
     )
+
+
+def test_hypot_scales_before_squaring_and_keeps_numpy_nonfinite_results(tmp_path):
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from tests.test_runtime_sized_spans import BASE_CONTRACT, _run
+
+    left = np.array([3.0, -0.0, 1e200, 1e-200, np.nan, np.inf, 1.0])
+    right = np.array([4.0, 0.0, 1e200, 1e-200, np.inf, np.nan, np.nan])
+    actual = AbstractTensor.hypot(
+        NumPyTensorOperations.tensor(left), NumPyTensorOperations.tensor(right),
+    ).data
+    expected = np.hypot(left, right)
+    np.testing.assert_allclose(actual, expected, rtol=4e-16, atol=0)
+    assert not np.signbit(actual[1])
+
+    source = """import numpy as arrays
+def f(x, y):
+    return arrays.hypot(x, y)
+"""
+    contract = ExtractionContract(BASE_CONTRACT).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "f", "parameter": name, "storage": "span",
+             "rank": 1, "dtype": "float64", "shape": list(left.shape),
+             "python_type": "numpy.ndarray"}
+            for name in ("x", "y")
+        ],
+    })
+    module, outputs, (entry,) = lower_ast_source_to_ssa(
+        source, "f", name="numpy_hypot", extraction_contract=contract,
+        progress=lambda _: None, progress_bars=False,
+    )
+    parameters = dict(module.functions[entry].metadata["parameter_names"])
+    output, = outputs[entry]
+    assert any(
+        record.callee_name == "hypot" and record.resolution == "native_call"
+        for record in module.call_table[entry]
+    )
+    _, execution = _run(
+        "llvm", module, entry, {parameters["x"]: left, parameters["y"]: right},
+        tmp_path,
+    )
+    native = execution.buffers[output.id]
+    np.testing.assert_allclose(native, expected, rtol=4e-16, atol=0)
+    assert not np.signbit(native[1])

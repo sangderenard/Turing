@@ -49,7 +49,7 @@ _C_BACKEND_PATH = Path(__file__).with_name("c_backend.py")
 # already been normalized.  It is intentionally not a public AbstractTensor
 # method name, but it still needs the same real C -> LLVM algorithm registry.
 PRECOMPILE_INTERNAL_OPERATORS = frozenset({
-    "slice", "index_set", "IndexedStore", "scatter_reduce",
+    "slice", "index_set", "IndexedStore", "scatter_reduce", "tensor_frombuffer",
 })
 
 # Explicit output-buffer positions in the authored low-level SSA signatures.
@@ -106,6 +106,7 @@ C_SSA_OUTPUT_ARGUMENTS = {
     "cast_double_to_bool_values": 1,
     "create_arange": 3,
     "create_arange_int64": 3,
+    "decode_octets_float64": 3,
     "topk_int64_dim": (("values", 6), ("indices", 5)),
 }
 
@@ -155,6 +156,7 @@ C_SSA_I64_POINTER_ARGUMENTS = {
     "index_select_int64_indices_int64": (0, 1, 5),
     "index_select_double_indices_int64": (5,),
     "create_arange_int64": (3,),
+    "decode_octets_float64": (0,),
     "scatter_sum_double": (5,),
     "scatter_reduce_double": (5,),
     "scatter_mean_double": (5,),
@@ -320,6 +322,7 @@ _C_FUNCTION_ROLES = {
     "sum_int64": "tensor_kernel",
     "create_arange": "tensor_kernel",
     "create_arange_int64": "tensor_kernel",
+    "decode_octets_float64": "tensor_kernel",
     "topk_double": "tensor_kernel",
     "topk_double_dim": "tensor_kernel",
     "topk_int64_dim": "tensor_kernel",
@@ -2826,6 +2829,49 @@ exit:
   ret void
 }
 
+define internal void @decode_octets_float64(ptr %octets, i64 %offset, i32 %count, ptr %out) {
+entry:
+  br label %element.header
+
+element.header:
+  %element = phi i32 [ 0, %entry ], [ %next.element, %element.store ]
+  %remaining = icmp slt i32 %element, %count
+  br i1 %remaining, label %element.body, label %exit
+
+element.body:
+  %element.i64 = sext i32 %element to i64
+  %displacement = mul i64 %element.i64, 8
+  %start = add i64 %offset, %displacement
+  br label %digit.header
+
+digit.header:
+  %digit = phi i64 [ 0, %element.body ], [ %next.digit, %digit.body ]
+  %word = phi i64 [ 0, %element.body ], [ %next.word, %digit.body ]
+  %needs.digit = icmp ult i64 %digit, 8
+  br i1 %needs.digit, label %digit.body, label %element.store
+
+digit.body:
+  %index = add i64 %start, %digit
+  %address = getelementptr inbounds i64, ptr %octets, i64 %index
+  %cell = load i64, ptr %address, align 8
+  %octet = and i64 %cell, 255
+  %shift = mul i64 %digit, 8
+  %contribution = shl i64 %octet, %shift
+  %next.word = or i64 %word, %contribution
+  %next.digit = add i64 %digit, 1
+  br label %digit.header
+
+element.store:
+  %value = bitcast i64 %word to double
+  %output = getelementptr inbounds double, ptr %out, i64 %element.i64
+  store double %value, ptr %output, align 8
+  %next.element = add i32 %element, 1
+  br label %element.header
+
+exit:
+  ret void
+}
+
 define internal void @topk_int64_dim(
     ptr %input, ptr %shape, i32 %ndim, i32 %dim, i32 %k,
     ptr %indices, ptr %values) {
@@ -3364,6 +3410,16 @@ dimensions.ready:
   %op.min = icmp eq i32 %op, 2
   %op.max = icmp eq i32 %op, 3
   %op.all = icmp eq i32 %op, 5
+  %op.extreme = or i1 %op.min, %op.max
+  %count.empty = icmp eq i32 %count, 0
+  %empty.extreme = and i1 %count.empty, %op.extreme
+  br i1 %empty.extreme, label %empty.error, label %initial.ready
+
+empty.error:
+  call void @turing_validation_error(i32 104)
+  ret void
+
+initial.ready:
   %initial.prod = select i1 %op.prod, double 1.000000e+00, double 0.000000e+00
   %initial.min = select i1 %op.min, double 0x7FF0000000000000, double %initial.prod
   %initial.max = select i1 %op.max, double 0xFFF0000000000000, double %initial.min
@@ -3371,7 +3427,7 @@ dimensions.ready:
   br label %b.header
 
 b.header:
-  %b = phi i32 [ 0, %dimensions.ready ], [ %b.next, %b.latch ]
+  %b = phi i32 [ 0, %initial.ready ], [ %b.next, %b.latch ]
   %b.continue = icmp slt i32 %b, %before
   br i1 %b.continue, label %tail.header, label %exit
 
@@ -3396,9 +3452,15 @@ d.body:
   %value = load double, ptr %input.ptr, align 8
   %sum.value = fadd double %accum, %value
   %product.value = fmul double %accum, %value
-  %min.bit = fcmp olt double %value, %accum
+  %previous.numeric = fcmp ord double %accum, %accum
+  %value.nan = fcmp uno double %value, %value
+  %min.ordered = fcmp ole double %value, %accum
+  %min.candidate = or i1 %min.ordered, %value.nan
+  %min.bit = and i1 %previous.numeric, %min.candidate
   %min.value = select i1 %min.bit, double %value, double %accum
-  %max.bit = fcmp ogt double %value, %accum
+  %max.ordered = fcmp oge double %value, %accum
+  %max.candidate = or i1 %max.ordered, %value.nan
+  %max.bit = and i1 %previous.numeric, %max.candidate
   %max.value = select i1 %max.bit, double %value, double %accum
   %truth = fcmp une double %value, 0.000000e+00
   %any.value = select i1 %truth, double 1.000000e+00, double %accum
@@ -4341,6 +4403,12 @@ TRANSLATIONS = (
         "create_arange_int64",
         ("arange",),
         "signed-int64 arithmetic sequence construction",
+    ),
+    CBackendLLVMSSA(
+        "decode_octets_float64",
+        "decode_octets_float64",
+        ("tensor_frombuffer",),
+        "assemble little-endian binary64 from an int64 octet span",
     ),
     CBackendLLVMSSA(
         "topk_int64_dim",

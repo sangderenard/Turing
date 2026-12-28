@@ -133,7 +133,7 @@ _declare("materialize",
          # a bit reinterpretation reads the logical value's stored bits
          "bitcast",
          "fptosi", "fptoui", "sitofp", "uitofp", "sext", "zext",
-         "int", "long", "long_cast", "bool", "nan_to_num",
+         "int", "long", "long_cast", "bool", "hypot", "nan_to_num",
          # results a scale cannot describe: (values, indices) and eigen pairs
          "eigh",
          # the host boundary and scalar readout

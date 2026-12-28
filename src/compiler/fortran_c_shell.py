@@ -25219,8 +25219,8 @@ def _owned_concat_return_proof(graph_obj, value_id, is_concat, book):
 
 
 def _immutable_bytes_result_source(graph_obj, node_id):
-    """Use a resident arena only when the return itself evaluates bytes()."""
-    from .concordance_declarations import CANONICAL_VALUE, RETURN_SITE_SLOT
+    """Resolve an authored bytes return to its proven resident storage."""
+    from .concordance_declarations import CANONICAL_VALUE, RETURN_SITE_SLOT, VALUE_TYPE_ABI
     from .concorded_literals import origin_cell
     from .identity_concordance import ConcordanceRefusal, current_identity_book
     from .ssa_record_return_state import return_site_cells
@@ -25253,11 +25253,21 @@ def _immutable_bytes_result_source(graph_obj, node_id):
         return None
     source = None if value is None else origin_cell(book, value)
     page = book.page(RETURN_SITE_SLOT)
+    operand_abi = book.page(VALUE_TYPE_ABI).latest((scope, sources[0]))
+    # bytes(exact_bytes) keeps its backing sequence even in a tuple return.
+    # The linked ABI can carry that proof from the caller into this copy.
+    immutable_operand = (
+        operand_abi is not None
+        and operand_abi.alternatives == ("builtins.bytes",)
+        and len(operand_abi.physical_alternatives) == 1
+        and operand_abi.physical_alternatives[0].storage == "span"
+        and operand_abi.physical_alternatives[0].rank == 1
+    )
     for site, index in slots:
         operand = page.latest((scope, site, index)) if site is not None else None
         if (site is None or getattr(operand, "page", None) != CANONICAL_VALUE
                 or origin_cell(book, operand) != source
-                or (site != source
+                or (site != source and not immutable_operand
                     and not _bytes_snapshot_is_last_write(graph_obj, int(node_id), sources[0]))):
             raise ConcordanceRefusal(
                 "bytes snapshot before its authored return requires independent storage"
@@ -28927,6 +28937,7 @@ def _class_surface_ssa_program(
     )
     linked_value_edges = []
     linked_argument_sites: set[tuple[int, int, int]] = set()
+    linked_formal_sources = {}
     from .hierarchical_plan import PlanCall as _ABIPlanCall
     for planned_shell in planned_shells:
         caller_graph = planned_graphs_by_shell.get(id(planned_shell))
@@ -28992,7 +29003,7 @@ def _class_surface_ssa_program(
                     str(caller_graph.graph.get("function_name")),
                     int(caller_id),
                 )
-                _frame_post(
+                edge = _frame_post(
                     _CALL_EDGE, edge_row, "argument",
                     stage=_LINKED_VALUE_ABI_SETTLEMENT,
                     cells=(
@@ -29000,6 +29011,10 @@ def _class_surface_ssa_program(
                         _frame_graph_cell(callee_graph, int(callee_id)),
                     ),
                 )
+                if callee_graph.nodes.get(int(callee_id), {}).get("type") == "Input":
+                    linked_formal_sources.setdefault((id(callee_graph), int(callee_id)), []).append(
+                        (caller_graph, int(caller_id), edge),
+                    )
             # An aggregate bound by its members (``_aggregate_binds_by_member``:
             # neither side mutates it) reaches the callee as values; the call
             # cannot grow it, so it is an exact, non-growing site as well.
@@ -29129,10 +29144,6 @@ def _class_surface_ssa_program(
                     for other in history
                 )
             )
-    _settle_linked_dynamic_sequences(
-        tuple(planned_graphs_by_shell.values()), tuple(linked_value_edges),
-        frozenset(linked_argument_sites),
-    )
     from .glsl_deployment_strategy import (
         _fold_callsite_structural_values,
         _tensor_descriptor,
@@ -31001,6 +31012,35 @@ def _class_surface_ssa_program(
                     mode=_ShapeMode.CONCORD,
                 )
 
+    # Exact span declarations survive their argument bindings. The graph's
+    # tensor descriptor supplies the native carrier for those declarations.
+    def declared_span_argument(owner, value_id, identity, seen=frozenset()):
+        key = (id(owner), value_id)
+        if key in seen:
+            return ()
+        node = owner.nodes.get(value_id, {})
+        name = (node.get("attributes") or {}).get("binding_name")
+        declaration = (owner.graph.get("parameter_value_abi") or {}).get(name)
+        if declaration is not None:
+            if (node.get("type") == "Input"
+                    and declaration.get("python_type") == identity
+                    and declaration.get("storage") == "span"
+                    and int(declaration.get("rank") or 0) > 0
+                    and not declaration.get("type_expectations")):
+                cell = _identity_cell(owner, value_id)
+                return (cell,) if cell is not None else ()
+            return ()
+        sources = linked_formal_sources.get(key, ())
+        proofs = tuple(
+            (edge, declared_span_argument(caller, actual, identity, seen | {key}))
+            for caller, actual, edge in sources
+        )
+        if not proofs or any(edge is None or not proof for edge, proof in proofs):
+            return ()
+        return tuple(dict.fromkeys(
+            cell for edge, proof in proofs for cell in (edge, *proof)
+        ))
+
     for planned_graph in planned_graphs_by_shell.values():
         contracts = linked_value_abi_by_graph.get(id(planned_graph), {})
         _post_loop_update_minimum_trips(planned_graph)
@@ -31098,12 +31138,24 @@ def _class_surface_ssa_program(
                 declared_exact_class = declared_exact_span_inputs.get(
                     int(value_id)
                 )
+                forwarded_span_proof = ()
+                carriers = {"AbstractTensor", "src.common.tensors.abstraction.AbstractTensor"}
+                source_classes = set(alternatives) - carriers
+                if (
+                    declared_exact_class is None
+                    and len(alternatives) == 2 and len(source_classes) == 1
+                    and (id(planned_graph), int(value_id)) in linked_formal_sources
+                ):
+                    source_class, = source_classes
+                    if source_class in {"builtins.bytes", "numpy.ndarray"}:
+                        forwarded_span_proof = declared_span_argument(
+                            planned_graph, int(value_id), source_class,
+                        )
+                        if forwarded_span_proof:
+                            declared_exact_class = source_class
                 if (
                     declared_exact_class is not None
-                    and alternatives == tuple(sorted((
-                        declared_exact_class,
-                        "src.common.tensors.abstraction.AbstractTensor",
-                    )))
+                    and len(alternatives) == 2 and source_classes == {declared_exact_class}
                     and shape_identity_book.latest_ref(
                         _SOURCE_VALUE_CLASS,
                         (_source_numeric_scope(planned_graph), int(value_id)),
@@ -31324,6 +31376,7 @@ def _class_surface_ssa_program(
                     provenance=_ShapeDerived(tuple(dict.fromkeys((
                         *((incumbent,) if incumbent is not None else ()),
                         source_cell,
+                        *forwarded_span_proof,
                         *((current_class,) if current_class is not None else ()),
                         *(
                             cell
@@ -31340,6 +31393,12 @@ def _class_surface_ssa_program(
                 int(value_id): dict(contract)
                 for value_id, contract in contracts.items()
             }
+    # Sequence aliases need the settled operand type to distinguish an
+    # immutable bytes result from a snapshot of mutable storage.
+    _settle_linked_dynamic_sequences(
+        tuple(planned_graphs_by_shell.values()), tuple(linked_value_edges),
+        frozenset(linked_argument_sites),
+    )
     # Program: `total = 0; for token in xs: total += token` with a possibly
     # empty float list. The exact loop binding has int64 seed and float64
     # update ABI rows. A single int64 header/exit Phi cannot transport both
@@ -72120,6 +72179,18 @@ def _lower_ast_source_to_ssa_impl(
         ),
         progress=report,
     )
+    if tensor_ssa_reference is None and any(
+        (data.get("attributes") or {}).get("numpy_buffer_dtype") is not None
+        or getattr(data.get("expr_obj"), "_tensor_code_reference", None) == "hypot"
+        for _, data in graph.G.nodes(data=True)
+    ):
+        # These NumPy transformations compose the existing counted tensor
+        # kernels. Select the repository reference for ordinary source calls.
+        from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+            c_backend_repository_ssa_reference,
+        )
+
+        tensor_ssa_reference = c_backend_repository_ssa_reference()
     # Program: the pursued repository compressor's ``lz_encode`` destructures
     # ``length, distance = _longest_matches(...)``.  Dependency normalization
     # retains the exact generated ``length = __turing_assignment_value_N[0]``

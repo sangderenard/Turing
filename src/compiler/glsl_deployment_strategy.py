@@ -13532,6 +13532,12 @@ def _dispatch_metadata_rule(graph: Any, node_id: int) -> Any:
         (data.get("attributes") or {}).get("python_scalar_intrinsic")
     ):
         return Rule.SCALAR_INTRINSIC
+    if (
+        attributes.get("extraction_identity") == "numpy.frombuffer"
+        and attributes.get("numpy_buffer_dtype") == "float64"
+        and node_type not in {"Input", "input"}
+    ):
+        return Rule.CATALOGUED_BUILTIN_CALL
     # The disjuncts of the former single ``return``, in their order: the
     # first that holds names the rule.
     if bool(
@@ -14027,11 +14033,11 @@ def _dispatch_subgraph(
         # ``literal.unsqueeze(1).unsqueeze(2)``) loses the first view's shape
         # exactly at the region seam.
         descriptor = graph_index.boundary_descriptor(int(node_id))
-        if descriptor_states_a_shape(descriptor):
+        if descriptor_states_a_shape(descriptor) or _runtime_sized_descriptor(descriptor):
             tensor = dict(data.get("tensor") or {})
             tensor.update({
                 key: copy.deepcopy(descriptor[key])
-                for key in ("shape", "dtype", "device", "rank")
+                for key in ("shape", "dtype", "device", "rank", "metadata_state")
                 if descriptor.get(key) is not None
             })
             data["tensor"] = tensor
@@ -30029,6 +30035,14 @@ def _tensor_descriptor_rule(
     tensor = dict(data.get("tensor") or {})
     attributes = data.get("attributes") or {}
     reference = attributes.get("callee_ref", attributes.get("method_ref"))
+    if (
+        attributes.get("extraction_identity") == "numpy.frombuffer"
+        and attributes.get("numpy_buffer_dtype") == "float64"
+    ):
+        return {
+            "shape": (), "dtype": "float64", "rank": 1,
+            "metadata_state": "dynamic",
+        }
     scalar_cast_identity = str(
         attributes.get("extraction_identity")
         or attributes.get("static_python_reference")
@@ -31683,6 +31697,24 @@ def _tensor_descriptor_rule(
                 _tensor_descriptor(graph, source_id, seen)
                 if source_id is not None else None
             )
+            if (
+                operation == "reshape"
+                and _runtime_sized_descriptor(source)
+                and isinstance(expression, ast.Call)
+                and len(expression.args) == 2
+                and not expression.keywords
+                and not any(isinstance(arg, ast.Starred) for arg in expression.args)
+                and isinstance(expression.args[0], ast.Constant)
+                and type(expression.args[0].value) is int
+                and 0 < expression.args[0].value < 2**31
+            ):
+                # Two individually authored dimensions fix the rank. The
+                # target shape is usable only after the source count check,
+                # including when both dimensions are literals.
+                return {
+                    "shape": (), "dtype": source["dtype"], "rank": 2,
+                    "metadata_state": "dynamic",
+                }
             shape_receiver = next((
                 int(shape_receiver)
                 for shape_parent, role in parents
