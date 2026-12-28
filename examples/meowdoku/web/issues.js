@@ -593,7 +593,7 @@ byId("more").onclick = event => {
   if (!event.currentTarget.hasAttribute("aria-disabled")) return load(true);
 };
 try {
-  const who = await request("/api/whoami");
+  const who = await request("/api/whoami", undefined, "Select Reload to check your account again.");
   if (typeof who?.signed_in !== "boolean") {
     throw new Error("Could not confirm your sign-in status. Reload the page to try again.");
   }
