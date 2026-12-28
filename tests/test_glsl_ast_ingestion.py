@@ -204,6 +204,24 @@ def test_ast_reader_local_scalar_array_is_a_typed_list():
     assert ns['main']()==1.5
 
 
+def test_large_private_array_keeps_its_initializer_through_span_ingestion():
+    from src.transmogrifier.graph.node_special_cases import dissolve_spans
+
+    lowered = lower_glsl_source_to_ast(
+        "out int answer; void main() { int stack[64]; stack[63] = 9; answer = stack[63]; }"
+    )
+    assert lowered.complete, lowered.shortfall_report()
+    tree = dissolve_spans(lowered.module)
+    declaration = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "stack"
+    )
+    assert ast.unparse(declaration.annotation) == "list['i32']"
+    assert ast.unparse(declaration.value) == "[0] * 64"
+    ordinary_fill = dissolve_spans(ast.parse("feed = [0] * 64"))
+    assert ordinary_fill.body[0].value._special_case.type == "fill"
+
+
 def test_ast_reader_vector_compare_reflect_refract_and_increments():
     import math
     result=lower_glsl_source_to_ast("""uniform float eta; out float answer;

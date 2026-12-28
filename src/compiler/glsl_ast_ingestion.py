@@ -1531,6 +1531,7 @@ class _ASTStatementReader(_ASTExpressionParser):
                 # declared list annotation carries the element width.
                 value.right._glsl_raw_literal = True
                 value.left.elts[0]._glsl_raw_literal = True
+                value._turing_resident_sequence = True
             elif len(declarator) == 1:
                 value, prelude = _zero_value(self.context, declared, name), []
             elif declarator[1].text == "=" and len(declarator) > 2:

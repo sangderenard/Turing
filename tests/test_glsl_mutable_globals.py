@@ -68,6 +68,21 @@ _PROGRAMS = {
     # A local array written and read in place.
     "local_float_array": (
         "void main(){ float a[4]; a[1] = 2.5; o[0] = a[1] + a[3]; }\n", 2.5),
+    "local_int_stack_loop": ("""
+        void main() {
+            int stack[64];
+            int sp = 0;
+            int total = 0;
+            stack[sp++] = int(o[0]) + 7;
+            while (sp > 0) {
+                int node = stack[--sp];
+                total += node;
+                if (node > 1 && sp < 63) stack[sp++] = node - 2;
+                if (node > 2 && sp < 63) stack[sp++] = node - 3;
+            }
+            o[0] = float(total);
+        }
+        """, 25.0),
 }
 
 
