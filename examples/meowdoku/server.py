@@ -1034,6 +1034,9 @@ def make_handler(sessions: Sessions):
             the sockets access.GUEST_SOCKETS and access.CREDENTIAL_SOCKETS declare.
             Every other method and path is refused before any handler runs, including handlers that ask for no capability;
             without the catalog nothing but the pages is answered."""
+            # The shared graph's native reading was already public at the Apache front.
+            if method == "GET" and path == "/api/nodus/shared-graph":
+                return False
             if self._kiosk():
                 match = getattr(shared_catalog, "kiosk_endpoint", None)
             elif self._guest_gated():
@@ -3092,36 +3095,24 @@ def make_handler(sessions: Sessions):
             path_db = sessions.state.sql_dir / "own_nodus_graph.sqlite"
             owner = str(principal.user_id)
             if path == own.VIEW:
+                query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+                selection = query.get("instance")
+                if selection is not None and len(selection) != 1:
+                    return self._json({"error": "Expected one instance"}, HTTPStatus.BAD_REQUEST)
                 try:
-                    query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
-                    selection = query.get("instance")
-                    if selection is not None and len(selection) != 1:
-                        return self._json({"error": "Expected one instance"}, HTTPStatus.BAD_REQUEST)
-                    instance = own.instance_id(selection[0]) if selection and selection[0] else None
-                    registrations = own.instances(path_db, owner)
-                    if instance is not None:
-                        own.reading(path_db, owner, instance)
-                    elif registrations and own.reading(path_db, owner) is None:
-                        instance = next((row["instance"] for row in registrations if row["ready"]),
-                                        registrations[0]["instance"])
+                    if selection and selection[0]:
+                        own.reading(path_db, owner, own.instance_id(selection[0]))
                 except own.RegistrationMissing:
                     return self._json({"error": "Graph registration not found"}, HTTPStatus.NOT_FOUND)
                 except ValueError:
                     return self._json({"error": "Invalid instance ID"}, HTTPStatus.BAD_REQUEST)
                 except sqlite3.Error:
                     return self._json({"error": "Graph storage is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
-                try:
-                    page = own.viewer(sessions.nodus_graph_page_port, instance, registrations)
-                except (ValueError, OSError):
-                    return self._json({"error": "Graph viewer is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_response(HTTPStatus.SEE_OTHER)
+                self.send_header("Location", own.SHARED_VIEW)
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(page)))
-                self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; "
-                                 "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
-                self.wfile.write(page)
                 return
             try:
                 if path == own.INSTANCES:
@@ -3145,26 +3136,74 @@ def make_handler(sessions: Sessions):
                 if not isinstance(body, dict):
                     raise ValueError("Expected a graph object")
                 if path == own.REGISTER:
-                    if set(body) != {"instance", "label"}:
-                        raise ValueError("Expected instance and label")
+                    if set(body) not in ({"instance", "label"}, {"instance", "label", "shared"}):
+                        raise ValueError("Expected instance, label and optional shared visibility")
                     instance = own.instance_id(body["instance"])
-                    own.register(path_db, owner, instance, body["label"])
+                    own.register(path_db, owner, instance, body["label"], body.get("shared"))
                     return self._json({"instance": instance, "feed": f"{own.FEED}/{instance}",
-                                       "view": f"{own.VIEW}?instance={instance}"}, HTTPStatus.CREATED)
+                                       "view": own.SHARED_VIEW}, HTTPStatus.CREATED)
                 published = (own.publish(path_db, owner, body) if instance is None
                              else own.publish_instance(path_db, owner, instance, body))
                 if not published:
                     return self._json({"error": "Publish at most once a second"}, HTTPStatus.TOO_MANY_REQUESTS)
-                return self._json({"view": own.VIEW if instance is None else f"{own.VIEW}?instance={instance}"},
+                return self._json({"view": own.SHARED_VIEW},
                                   HTTPStatus.ACCEPTED)
             except own.RegistrationMissing:
                 return self._json({"error": "Graph registration not found"}, HTTPStatus.NOT_FOUND)
-            except own.RegistrationLimit:
-                return self._json({"error": "Too many active graph instances"}, HTTPStatus.TOO_MANY_REQUESTS)
+            except own.RegistrationLimit as error:
+                return self._json({"error": str(error)}, HTTPStatus.TOO_MANY_REQUESTS)
             except (ValueError, TypeError):
                 return self._json({"error": "Invalid local graph snapshot"}, HTTPStatus.BAD_REQUEST)
             except sqlite3.Error:
                 return self._json({"error": "Graph storage is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+
+        def _shared_nodus_graph(self) -> None:
+            from urllib.parse import parse_qs, urlencode
+            from meowdoku import own_nodus_graph as own
+
+            query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+            if any(len(values) != 1 for values in query.values()) or set(query) - {"every", "have", "look"}:
+                return self._json({"error": "Invalid graph query"}, HTTPStatus.BAD_REQUEST)
+            offered_version = query.pop("have", [""])[0]
+            target = "/api/graph"
+            if query:
+                target += "?" + urlencode(query, doseq=True)
+            ports = tuple(dict.fromkeys((sessions.nodus_graph_page_port, 47651)))
+            try:
+                native = own.native_reading(ports, target)
+            except (ValueError, OSError):
+                self._set_cookie = []
+                return self._json({"error": "Native graph service unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+
+            peers = []
+            if native[0] == 200:
+                principal = self._principal()
+                if (principal.user_id is not None and principal.role not in ("guest", "trial")
+                        and not self._is_viewer() and not self._kiosk() and "view_site" in self._caps()):
+                    owner = str(principal.user_id)
+                else:
+                    owner = None
+                path_db = sessions.state.sql_dir / "own_nodus_graph.sqlite"
+                try:
+                    peers = list(own.published_peers(path_db, owner))
+                except (sqlite3.Error, ValueError):
+                    # A publication storage failure must leave the native link view usable.
+                    pass
+            try:
+                status, body, headers = own.compose(native, peers, offered_version)
+            except ValueError:
+                self._set_cookie = []
+                return self._json({"error": "Invalid native graph reading"}, HTTPStatus.BAD_GATEWAY)
+            self._set_cookie = []
+            self.send_response(status)
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Vary", "Cookie, Authorization")
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
 
         def _nodus_get(self, path: str, instance_override=None) -> None:
             from urllib.parse import parse_qs, quote
@@ -4185,6 +4224,8 @@ def make_handler(sessions: Sessions):
                 return self._profile_route(path, "GET")
             if path.startswith("/api/worldmap/"):                 # [WORLDMAP]
                 return self._worldmap_get(path)
+            if path == "/api/nodus/shared-graph":
+                return self._shared_nodus_graph()
             if (path in ("/api/nodus/own-graph", "/api/nodus/own-graph/view", "/api/nodus/own-graph/instances")
                     or re.fullmatch(r"/api/nodus/own-graph/[0-9a-f]{32}", path)):
                 return self._own_nodus_graph(path, "GET")

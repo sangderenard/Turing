@@ -1,7 +1,7 @@
 """Latest topology published by each signed-in account, for its own graph view."""
 
 import http.client
-from html import escape
+from hashlib import sha256
 import json
 import math
 import re
@@ -12,16 +12,20 @@ from contextlib import closing
 
 FEED = "/api/nodus/own-graph"
 VIEW = FEED + "/view"
+SHARED_VIEW = "/marble-studio/graph"
+SHARED_FEED = "/api/nodus/shared-graph"
 REGISTER = FEED + "/register"
 INSTANCES = FEED + "/instances"
 MAX_BYTES = 1024 * 1024
+MAX_NATIVE_BYTES = 64 * 1024 * 1024
 MAX_TABLES = 1800
 MAX_INSTANCES = 16
+MAX_SHARED_INSTANCES = 32
 LIVE_SECONDS = 120
 MIN_INTERVAL = 1.0
 _REGISTRATIONS = """CREATE TABLE IF NOT EXISTS graph_instances (
     owner TEXT NOT NULL, instance TEXT NOT NULL, label TEXT NOT NULL,
-    seen REAL NOT NULL, published REAL, snapshot TEXT,
+    seen REAL NOT NULL, published REAL, snapshot TEXT, shared INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (owner, instance)
 )"""
 
@@ -40,28 +44,39 @@ def instance_id(value):
     return value
 
 
-def register(path, owner, instance, label):
+def register(path, owner, instance, label, shared=None):
     instance = instance_id(instance)
     label = _label(label).strip()
     if not label:
         raise ValueError("An instance label is required")
+    if shared is not None and type(shared) is not bool:
+        raise ValueError("Shared visibility must be true or false")
     now = time.time()
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute(_REGISTRATIONS)
+        if "shared" not in {column[1] for column in db.execute("PRAGMA table_info(graph_instances)")}:
+            db.execute("ALTER TABLE graph_instances ADD COLUMN shared INTEGER NOT NULL DEFAULT 0")
         db.execute("DELETE FROM graph_instances WHERE seen < ?", (now - LIVE_SECONDS,))
-        existing = db.execute("SELECT label FROM graph_instances WHERE owner=? AND instance=?",
+        existing = db.execute("SELECT label, shared FROM graph_instances WHERE owner=? AND instance=?",
                               (owner, instance)).fetchone()
+        if existing is not None and existing[0] != label:
+            raise ValueError("Registration ID already has a different label")
+        advertise = existing[1] if shared is None and existing is not None else int(bool(shared))
+        if advertise and (existing is None or not existing[1]):
+            count, = db.execute("SELECT COUNT(*) FROM graph_instances WHERE shared=1").fetchone()
+            if count >= MAX_SHARED_INSTANCES:
+                raise RegistrationLimit("The shared graph is at capacity")
         if existing is not None:
-            if existing[0] != label:
-                raise ValueError("Registration ID already has a different label")
-            db.execute("UPDATE graph_instances SET seen=? WHERE owner=? AND instance=?", (now, owner, instance))
+            db.execute("UPDATE graph_instances SET seen=?, shared=? WHERE owner=? AND instance=?",
+                       (now, advertise, owner, instance))
             return
         count, = db.execute("SELECT COUNT(*) FROM graph_instances WHERE owner=?", (owner,)).fetchone()
         if count >= MAX_INSTANCES:
-            raise RegistrationLimit
-        db.execute("INSERT INTO graph_instances (owner, instance, label, seen) VALUES (?, ?, ?, ?)",
-                   (owner, instance, label, now))
+            raise RegistrationLimit("Too many active graph instances for this account")
+        db.execute("INSERT INTO graph_instances (owner, instance, label, seen, shared) VALUES (?, ?, ?, ?, ?)",
+                   (owner, instance, label, now, advertise))
+
 
 
 def instances(path, owner):
@@ -73,7 +88,7 @@ def instances(path, owner):
         cutoff = time.time() - LIVE_SECONDS
         rows = db.execute("SELECT instance, label, published>=? FROM graph_instances "
                           "WHERE owner=? AND seen>=? ORDER BY seen DESC, instance", (cutoff, owner, cutoff))
-        return [{"instance": key, "label": label, "ready": bool(ready), "view": f"{VIEW}?instance={key}"}
+        return [{"instance": key, "label": label, "ready": bool(ready), "view": SHARED_VIEW}
                 for key, label, ready in rows]
 
 
@@ -227,37 +242,59 @@ def reading(path, owner, instance=None):
     return json.loads(row[0]) if row is not None and row[0] is not None else None
 
 
-def viewer(port, instance=None, registrations=()):
-    """Reuse the native viewer's static shell with its input bound to the owner feed."""
-    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=3)
-    try:
-        conn.request("GET", "/graph")
-        response = conn.getresponse()
-        page = response.read(MAX_BYTES + 1)
-        if response.status != 200 or len(page) > MAX_BYTES:
-            raise ValueError("Graph viewer is unavailable")
-    except http.client.HTTPException as error:
-        raise ValueError("Graph viewer is unavailable") from error
-    finally:
-        conn.close()
-    feed = FEED if instance is None else f"{FEED}/{instance_id(instance)}"
-    page, replaced = re.subn(rb"const LIVE='api/graph', SHELL='[0-9a-f]+';",
-                             b"const LIVE='" + feed.encode() + b"';", page)
-    start = page.find(b"\nconst REAL={on:false")
-    end = page.rfind(b"</script>")
-    if replaced != 1 or not 0 <= start < end:
-        raise ValueError("Graph viewer template is incompatible")
-    page = page[:start].replace(b"title:'All live feeds'", b"title:reading.label || 'My graph'") + page[end:]
-    if registrations:
-        choices = ['<option value="">Default</option>']
-        for entry in registrations:
-            key = instance_id(entry["instance"])
-            label = escape(entry["label"])
-            selected = " selected" if key == instance else ""
-            choices.append(f'<option value="{key}"{selected}>{label}</option>')
-        menu = (f'<form action="{VIEW}" method="get"><label>Instance '
-                f'<select name="instance">{"".join(choices)}</select></label> '
-                '<button type="submit">Open</button></form>').encode()
-        bar = b'<div id="bar">'
-        page = page.replace(bar, bar + menu, 1)
-    return page
+def published_peers(path, owner=None):
+    """Yield public registrations and this viewer's private registrations."""
+    if not path.is_file():
+        return
+    cutoff = time.time() - LIVE_SECONDS
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        columns = {column[1] for column in db.execute("PRAGMA table_info(graph_instances)")}
+        if not columns:
+            return
+        visibility = "(shared=1 OR owner=?)" if "shared" in columns else "owner=?"
+        rows = db.execute("SELECT owner, instance, label, snapshot FROM graph_instances WHERE " + visibility +
+                          " AND seen>=? AND published>=? AND snapshot IS NOT NULL ORDER BY owner, instance",
+                          (owner, cutoff, cutoff)).fetchall()
+    for author, instance, name, snapshot in rows:
+        peer = json.loads(snapshot)
+        identity = sha256(f"{author}:{instance}".encode()).hexdigest()
+        peer.update(name=name, publication=identity, link=[])
+        yield peer
+
+
+def native_reading(ports, target):
+    """Read the existing Nodus graph service, with the graph front's normal standby."""
+    for port in ports:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=3)
+        try:
+            conn.request("GET", target)
+            response = conn.getresponse()
+            if response.status >= 500:
+                continue
+            body = response.read(MAX_NATIVE_BYTES + 1)
+            if len(body) > MAX_NATIVE_BYTES:
+                raise ValueError("The native graph reading exceeds its response limit")
+            headers = {name: value for name in ("Content-Type", "X-Graph-Down", "X-Graph-Shell",
+                                                 "X-Graph-Edit", "X-Graph-Version")
+                       if (value := response.getheader(name)) is not None}
+            return response.status, body, headers
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            conn.close()
+    raise OSError("The native graph service is unavailable")
+
+
+def compose(native, peers, offered_version):
+    """Attach HTTP publications without pretending their transport is a native FIFO."""
+    status, body, headers = native
+    if status != 200:
+        return native
+    if peers:
+        reading = json.loads(body)
+        reading["peers"] = [*reading.get("peers", ()), *peers]
+        body = json.dumps(reading, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
+    # Include the selected account's feeds in the version, even when the native graph has not advanced.
+    version = sha256(body).hexdigest() if peers or not headers.get("X-Graph-Version") else headers["X-Graph-Version"]
+    headers = {**headers, "X-Graph-Version": version, "X-Graph-Edit": "0"}
+    return (204, b"", headers) if version == offered_version else (200, body, headers)

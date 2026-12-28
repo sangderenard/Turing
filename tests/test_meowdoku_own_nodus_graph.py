@@ -1,7 +1,7 @@
+import json
 import sqlite3
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -27,7 +27,7 @@ def test_signed_in_publisher_gets_only_its_own_snapshot(monkeypatch):
         assert probe.request("GET", own.FEED, signed_in=False).status in (401, 403)
         assert probe.request("POST", own.FEED, snapshot("anonymous"), signed_in=False).status in (401, 403)
         assert probe.request("POST", own.FEED, snapshot("cross-site"), headers={"Sec-Fetch-Site": "cross-site"}).status == 403
-        assert probe.request("POST", own.FEED, snapshot("rack")).json() == {"view": own.VIEW}
+        assert probe.request("POST", own.FEED, snapshot("rack")).json() == {"view": own.SHARED_VIEW}
         assert probe.request("POST", own.FEED, snapshot("too fast")).status == 429
         assert probe.request("GET", own.FEED + "?owner=graph-owner", signed_in=False,
                              headers=other_headers).status == 202
@@ -45,46 +45,76 @@ def test_signed_in_publisher_gets_only_its_own_snapshot(monkeypatch):
         assert probe.request("GET", own.FEED).status == 202
 
 
-def test_read_only_view_uses_the_owner_endpoint(monkeypatch):
-    class Reply:
-        status = 200
-
-        def read(self, _):
-            return (b'<!doctype html><div id="bar"></div><script>' b"const LIVE='api/graph', SHELL='abc';"
-                    b"let core = true;\nconst REAL={on:false};fetch('/api/nodus/edge-samples');</script>")
-
-    class Connection:
-        def __init__(self, address, port, timeout):
-            assert address == "127.0.0.1"
-
-        def request(self, method, path):
-            assert (method, path) == ("GET", "/graph")
-
-        def getresponse(self):
-            return Reply()
-
-        def close(self):
-            pass
-
+def test_old_view_opens_the_shared_graph():
     with DispatchProbe(role="member", username="graph-viewer") as probe:
         assert probe.request("GET", own.VIEW, signed_in=False).status in (401, 403)
-        with monkeypatch.context() as patch:
-            patch.setattr(own, "http", SimpleNamespace(client=SimpleNamespace(
-                HTTPConnection=Connection, HTTPException=Exception)))
-            response = probe.request("GET", own.VIEW)
-        assert response.status == 200
-        assert b"const LIVE='/api/nodus/own-graph';" in response.body
-        assert b"let core = true;" in response.body
-        assert b"edge-samples" not in response.body
-        instance = "e" * 32
-        assert probe.request("POST", own.REGISTER, {"instance": instance, "label": "Walker <proof>"}).status == 201
-        with monkeypatch.context() as patch:
-            patch.setattr(own, "http", SimpleNamespace(client=SimpleNamespace(
-                HTTPConnection=Connection, HTTPException=Exception)))
-            view = probe.request("GET", own.VIEW)
-        assert f"const LIVE='{own.FEED}/{instance}';".encode() in view.body
-        assert b"Walker &lt;proof&gt;" in view.body
-        assert b"Walker <proof>" not in view.body
+        identifier = "e" * 32
+        assert probe.request("POST", own.REGISTER, {"instance": identifier, "label": "Walker"}).status == 201
+        response = probe.request("GET", own.VIEW + f"?instance={identifier}")
+        assert response.status == 303 and response.headers["Location"] == own.SHARED_VIEW
+
+
+def test_shared_graph_shows_live_publications_beside_native_peers(monkeypatch):
+    native = snapshot("Meowdoku")
+    native["peers"] = [{"name": "Oscilloscope", "link": [1, 2]}]
+    calls = []
+
+    def reading(_ports, target):
+        calls.append(target)
+        if "look=" in target:
+            return 204, b"", {}
+        return 200, json.dumps(native).encode(), {"X-Graph-Version": "1", "X-Graph-Shell": "native"}
+
+    monkeypatch.setattr(own, "native_reading", reading)
+    with DispatchProbe(role="member", username="graph-owner") as probe:
+        instance = "a" * 32
+        registration = probe.request("POST", own.REGISTER, {"instance": instance, "label": "True Blank"})
+        assert registration.json()["view"] == own.SHARED_VIEW
+        assert probe.request("POST", registration.json()["feed"], snapshot("Local name")).status == 202
+
+        view = probe.request("GET", own.SHARED_FEED + "?every=2")
+        assert view.status == 200 and view.headers["Cache-Control"] == "private, no-store"
+        assert view.headers["X-Graph-Shell"] == "native"
+        native_peer, publication = view.json()["peers"]
+        assert native_peer == native["peers"][0]
+        assert publication["name"] == "True Blank"
+        assert publication["publication"] and publication["link"] == []
+        assert publication["canvases"][0]["tables"][0]["name"] == "Worker"
+        version = view.headers["X-Graph-Version"]
+        assert probe.request("GET", own.SHARED_FEED + "?have=" + version).status == 204
+        assert probe.request("GET", own.SHARED_FEED + "?look=all").status == 204
+        assert calls == ["/api/graph?every=2", "/api/graph", "/api/graph?look=all"]
+
+        other = probe.sessions.accounts.signup("other-viewer", "fixture-password")
+        cookie = server.ACCOUNT_COOKIE + "=" + probe.sessions.accounts.create_session(other["id"])
+        assert probe.request("GET", own.SHARED_FEED, signed_in=False,
+                             headers={"Cookie": cookie}).json() == native
+        assert probe.request("GET", own.SHARED_FEED, signed_in=False).json() == native
+
+        share = {"instance": instance, "label": "True Blank", "shared": True}
+        assert probe.request("POST", own.REGISTER, share).status == 201
+        visible = probe.request("GET", own.SHARED_FEED, signed_in=False)
+        assert [peer["name"] for peer in visible.json()["peers"]] == ["Oscilloscope", "True Blank"]
+        assert probe.request("GET", own.SHARED_FEED, signed_in=False,
+                             headers={"Cookie": cookie}).json()["peers"] == visible.json()["peers"]
+
+        # A second account may choose its own name even with the same client-generated ID.
+        remote = probe.request("POST", own.REGISTER, {"instance": instance, "label": "Remote Bench", "shared": True},
+                               signed_in=False, headers={"Cookie": cookie})
+        assert remote.status == 201
+        assert probe.request("POST", remote.json()["feed"], snapshot("bench"), signed_in=False,
+                             headers={"Cookie": cookie}).status == 202
+        peers = probe.request("GET", own.SHARED_FEED, signed_in=False).json()["peers"]
+        assert {peer["name"] for peer in peers} == {"Oscilloscope", "True Blank", "Remote Bench"}
+        assert len({peer.get("publication") for peer in peers}) == 3
+        assert probe.request("POST", own.REGISTER, {**share, "shared": False}).status == 201
+        assert [peer["name"] for peer in probe.request("GET", own.SHARED_FEED, signed_in=False).json()["peers"]] == [
+            "Oscilloscope", "Remote Bench"]
+
+        with sqlite3.connect(probe.sessions.state.sql_dir / "own_nodus_graph.sqlite") as db:
+            db.execute("UPDATE graph_instances SET published=0")
+        expired = probe.request("GET", own.SHARED_FEED + "?have=" + version)
+        assert expired.status == 200 and expired.json()["peers"] == native["peers"]
 
 
 def test_topology_cannot_refer_to_submitted_peers():
@@ -198,3 +228,16 @@ def test_graph_controls_require_meowdoku_admin_role(monkeypatch):
         assert probe.request("POST", "/api/nodus/action", command).status == 403
     with DispatchProbe(role="admin", username="graph-admin") as probe:
         assert probe.request("POST", "/api/nodus/action", command).json() == {"accepted": True}
+
+
+def test_existing_registration_stays_private_until_explicitly_shared(tmp_path):
+    path = tmp_path / "registrations.db"
+    with sqlite3.connect(path) as db:
+        db.execute(own._REGISTRATIONS.replace(", shared INTEGER NOT NULL DEFAULT 0", ""))
+    identifier = "f" * 32
+    own.register(path, "owner", identifier, "Existing")
+    assert own.publish_instance(path, "owner", identifier, snapshot("old"))
+    assert not list(own.published_peers(path))
+    assert [peer["name"] for peer in own.published_peers(path, "owner")] == ["Existing"]
+    own.register(path, "owner", identifier, "Existing", shared=True)
+    assert [peer["name"] for peer in own.published_peers(path)] == ["Existing"]
