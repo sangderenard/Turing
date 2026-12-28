@@ -326,7 +326,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     for (const event of events) entries.append(historyEntry(event));
     older.onclick = async () => {
       if (older.hidden || older.getAttribute("aria-disabled") === "true") return;
-      older.setAttribute("aria-disabled", "true"); historyFeedback.textContent = "";
+      older.setAttribute("aria-disabled", "true"); historyFeedback.textContent = "Loading older history…";
       try {
         const previous = (await request(`/api/issues/${id}?before_version=${before}`))?.ticket;
         const next = previous?.next_before_version;
@@ -337,6 +337,9 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         // Render the whole page before changing the history or its retry cursor.
         const page = previous.events.map(historyEntry);
         entries.prepend(...page);
+        const count = page.length === 1 ? "1 older entry" : `${page.length} older entries`;
+        historyFeedback.textContent = `Loaded ${count}. ` +
+          (next === null ? "End of history." : "More history is available.");
         if (next === null && document.activeElement === older) {
           const target = page[0] ?? historyHeading;
           target.tabIndex = -1;
