@@ -33545,6 +33545,30 @@ def _class_surface_ssa_program(
             snapshot_source_declaration_cells[source_id] = (
                 snapshot_cell, layout_cell,
             )
+        # An unrolled generator feeding a native sequence mutation has the
+        # same private row birth as a materialized comprehension. Install
+        # that birth before the consumer reads its buffer. Its ordered
+        # operands come from the loop composer in this exact read scope.
+        from .resident_sequence_materialization import unrolled_generator_rows
+
+        materialized_source_cells = {}
+        for mutation in control_mutations:
+            if mutation.operator != "extend" or len(mutation.argument_value_ids) != 1:
+                continue
+            source_id = int(mutation.argument_value_ids[0])
+            layout = unrolled_generator_rows(graph_obj, source_id)
+            if layout is None:
+                continue
+            materialized_source_cells[source_id] = (
+                layout[1], _frame_graph_cell(graph_obj, int(mutation.effect_node_id)),
+            )
+        if materialized_source_cells:
+            sequence_declarations = (
+                *(declaration for declaration in sequence_declarations
+                  if int(declaration[0]) not in materialized_source_cells),
+                *((source_id, "duplicates", 1, True) for source_id in materialized_source_cells),
+            )
+            declared_sequence_ids.update(materialized_source_cells)
         literal_mutations = (*joined_literal_mutations, *_list_literal_mutations(
             graph_obj,
             declared_sequence_ids - set(joined_sequence_ids) - native_handle_ids
@@ -35176,6 +35200,8 @@ def _class_surface_ssa_program(
             for sequence_id, cells in glyph_sequence_declaration_cells.items()
         }
         for source_id, cells in snapshot_source_declaration_cells.items():
+            authored_declaration_cells.setdefault(source_id, []).extend(cells)
+        for source_id, cells in materialized_source_cells.items():
             authored_declaration_cells.setdefault(source_id, []).extend(cells)
         for mutation in (*glyph_sequence_mutations, *token_glyph_mutations):
             for cell in (

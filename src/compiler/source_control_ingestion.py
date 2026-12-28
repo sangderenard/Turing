@@ -79,7 +79,7 @@ def ingest_control_activity(graph, definition, scope):
             edge(tail, after, relation)
 
     def comprehension_clause(clause, owners, continuation):
-        """Evaluate one eager display clause before its nested body work.
+        """Describe one comprehension clause and its nested iteration work.
 
         In `canonical_codes_from_lengths`, the ListComp's `width in
         range(...)` clause is a process loop.  Its source activity previously
@@ -124,7 +124,7 @@ def ingest_control_activity(graph, definition, scope):
             book.post(SOURCE_ACTIVITY_CALL, (scope, occurrence),
                       (len(node.args), tuple(keyword.arg for keyword in node.keywords)), stage=REDUCTION,
                       provenance=Derived((enter, leave)), mode=Mode.CONCORD)
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             if any(clause.is_async for clause in node.generators):
                 raise UnadmittedSourceControlTopology(
                     type(node).__name__, 'async_comprehension_activity',

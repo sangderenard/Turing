@@ -1474,7 +1474,7 @@ def loops_never_iterate(graph: Any, plans: Iterable[LoopPlan]) -> bool:
 def _loop_activity_layout(
     graph: Any, loop_id: int, *, never_iterates: bool = False,
 ) -> tuple | None:
-    """``(scope, loop occurrence, body rows)`` when a ``for`` loop's ingested
+    """``(scope, loop occurrence, body rows)`` when ingested iteration
     activity can be unrolled per iteration; ``None`` otherwise.
 
     The ingested layout (``source_control_ingestion.visit``) is ``enter ->
@@ -1495,7 +1495,7 @@ def _loop_activity_layout(
     from .identity_concordance import current_identity_book
 
     if int(loop_id) not in graph.G or not isinstance(
-        graph.G.nodes[int(loop_id)].get("expr_obj"), ast.For,
+        graph.G.nodes[int(loop_id)].get("expr_obj"), (ast.For, ast.comprehension),
     ):
         return None
     book = current_identity_book()
@@ -1508,7 +1508,7 @@ def _loop_activity_layout(
         return None
     node_page = book.page(_NODE)
     enter = points[0]
-    if node_page.cell(enter.row, enter.column)[0] != "For":
+    if node_page.cell(enter.row, enter.column)[0] not in {"For", "comprehension"}:
         return None
     occurrence = enter.row[1]
     body = frozenset(
@@ -1553,7 +1553,7 @@ def _unroll_loop_activity(
     layout: tuple,
     iteration_mappings: tuple[dict[int, int], ...],
 ) -> Any:
-    """Give an evaporated ``for`` loop's copy its own unrolled activity graph.
+    """Give an evaporated loop's copy its own unrolled activity graph.
 
     Program: ``for x in range(6): if x * 2 > n: total += x`` (corpus c65),
     and the AbstractTensor YoungMan's ``for map_name in map_names:
@@ -2764,7 +2764,7 @@ def evaporate_unrolled_loops(
         last_mapping: dict[int, int] = {}
         iteration_lane_nodes: list[tuple[int, ...]] = []
 
-        # A single ``for`` loop whose ingested activity has the admitted
+        # A single loop whose ingested activity has the admitted
         # layout gets its own unrolled activity graph; its clones are bound
         # there (``_unroll_loop_activity``), not to the authored body points.
         activity_layout = (

@@ -3733,6 +3733,7 @@ def _planned_scalar_dtypes_from_graph(
         REGION_MATH_FLOAT_FUNCTIONS, REGION_PREDICATE_OPS,
         REGION_SCALAR_CAST_DTYPES,
     )
+    from .resident_sequence_materialization import unrolled_generator_rows
 
     G = graph.G
     classes = {"int": "int64", "float": "float64", "bool": "bool"}
@@ -3935,7 +3936,7 @@ def _planned_scalar_dtypes_from_graph(
     grown_receivers = {
         int(record.get("sequence_value_id", -1))
         for record in (G.graph.get("source_sequence_mutation_records") or {}).values()
-        if str(record.get("operator")) in {"append", "add", "insert"}
+        if str(record.get("operator")) in {"append", "add", "insert", "extend"}
     }
 
     def is_collection(node_id):
@@ -4007,6 +4008,11 @@ def _planned_scalar_dtypes_from_graph(
             scalar.setdefault(int(node_id), str(width))
 
     records = G.graph.get("source_sequence_mutation_records") or {}
+    generator_rows = {
+        int(node): layout[0] for node, data in G.nodes(data=True)
+        if isinstance(data.get("expr_obj"), ast.GeneratorExp)
+        and (layout := unrolled_generator_rows(G, int(node))) is not None
+    }
     # Program: ``xs = collect(n); return sum(xs)`` (corpus c152).  Wrong
     # record: the call result's element type was unread, so ``sum`` fell to
     # the float64 domain default though the linked callee's return contract
@@ -4353,9 +4359,9 @@ def _planned_scalar_dtypes_from_graph(
                     for reader in G.successors(node_id)
                 )
             ):
-                elts = parents(data, "elt")
-                if len(elts) == 1:
-                    settle(element, node_id, scalar.get(elts[0]))
+                rows = generator_rows.get(node_id)
+                members = parents(data, "elt") if rows is None else rows
+                settle(element, node_id, join([scalar.get(member) for member in members]))
                 if op == "generatorexp":
                     continue
             if op == "input":
@@ -5212,14 +5218,18 @@ def _planned_scalar_dtypes_from_graph(
                 ):
                     writers.append(str(attributes["sequence_column_dtypes"][0]))
                 for record in records.values():
-                    if int(record.get("sequence_value_id", -1)) == int(
-                        data.get("value_id", node_id)
-                    ) and str(record.get("operator")) in {
-                        "append", "add", "insert",
-                    }:
-                        arguments = tuple(record.get("argument_value_ids") or ())
-                        if arguments:
-                            writers.append(scalar.get(int(arguments[-1])))
+                    if int(record.get("sequence_value_id", -1)) != int(data.get("value_id", node_id)):
+                        continue
+                    mutation = str(record.get("operator"))
+                    arguments = tuple(record.get("argument_value_ids") or ())
+                    if mutation in {"append", "add", "insert"} and arguments:
+                        writers.append(scalar.get(int(arguments[-1])))
+                    elif mutation == "extend" and len(arguments) == 1:
+                        iterable = int(arguments[0])
+                        source_kind = (G.nodes.get(iterable, {}).get("attributes") or {}).get("aggregate_kind")
+                        # Iterating a mapping yields keys. Its value column
+                        # cannot type the rows added by this writer.
+                        writers.append(None if source_kind == "dict" else element.get(iterable))
                 for child in G.successors(node_id):
                     child_data = G.nodes[child]
                     if operation(child_data) in {"indexedstore", "setitem"}:
