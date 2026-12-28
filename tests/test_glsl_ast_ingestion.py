@@ -689,6 +689,71 @@ def test_declared_int_return_and_folded_constants_keep_glsl_widths_on_llvm():
         assert int(outs[0]) == expected
 
 
+def test_compute_invocation_components_are_named_launcher_inputs(tmp_path):
+    from pathlib import Path
+
+    import numpy as np
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    source = """#version 430
+    layout(local_size_x = 64) in;
+    layout(std430, binding = 0) buffer Results { uint output_values[]; };
+    uint read_x() { return gl_GlobalInvocationID.x; }
+    uint forward_x() { return read_x(); }
+    void main() { output_values[0] = forward_x() + gl_GlobalInvocationID.y; }
+    """
+    root = Path(__file__).resolve().parents[1]
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_execution_file(
+        root / "extraction_contracts/vehicle_full_native_execution.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [{
+        "function": "main", "parameter": "output_values", "storage": "span",
+        "rank": 1, "dtype": "uint32",
+        "python_type": "src.common.tensors.abstraction.AbstractTensor",
+    }]})
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "main", source_language="glsl", extraction_contract=contract,
+        name=str(tmp_path / "invocation_components"), progress_bars=False,
+    )
+    builtin_inputs = module.metadata["glsl_source_ingestion"]["builtin_inputs"]
+    assert tuple(row[1:] for row in builtin_inputs) == (
+        ("global_invocation_id", "x", "uint32"),
+        ("global_invocation_id", "y", "uint32"),
+    )
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata["parameter_names"])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=str(tmp_path))
+    output = np.zeros(1, dtype=np.uint32)
+    launcher_values = {
+        names[name]: np.array([value], dtype=np.uint32)
+        for (name, *_), value in zip(builtin_inputs, (4000000000, 39), strict=True)
+    }
+    prepare_artifact_execution(artifact, {
+        **launcher_values, names["output_values"]: output,
+    }).run()
+    assert output[0] == 4000000039
+
+
+@pytest.mark.parametrize("invalid", (
+    "gl_GlobalInvocationID.x = 3u;",
+    "++gl_GlobalInvocationID.y;",
+    "write(gl_GlobalInvocationID.z);",
+))
+def test_compute_invocation_components_refuse_writes(invalid):
+    source = ("layout(local_size_x = 1) in; void write(out uint n) { n = 1u; } "
+              f"void main() {{ {invalid} }}")
+    result = lower_glsl_source_to_ast(source)
+    assert not result.complete
+    assert "compute invocation inputs are read-only" in result.shortfall_report()
+
+
 def test_bitcast_helper_return_keeps_the_loop_seed_at_glsl_width(tmp_path):
     from pathlib import Path
 

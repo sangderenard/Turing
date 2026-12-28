@@ -70285,6 +70285,7 @@ def _lower_ast_source_to_ssa_impl(
         glsl_source_receipt = {
             "source_sha256": authored_source_sha256,
             "normalized_ast_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+            "builtin_inputs": glsl_result.builtin_inputs,
         }
     compile_substage("source normalisation: loop interchange and AST parsing")
     interchange = interchange_reduction_loops(

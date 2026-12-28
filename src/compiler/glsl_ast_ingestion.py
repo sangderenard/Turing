@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import re
 from typing import Any, Mapping, Sequence
 
+from .shader_stages import COMPUTE
 from .glsl_source_ingestion import (
     GLSLSourceShortfall,
     glsl_number_literal,
@@ -64,6 +65,9 @@ class GLSLASTLoweringResult:
     #: takes: a caller-owned one-channel texture, a rank-``dims`` tensor in
     #: ``[z, y, x]`` order (``_source_textures``).
     textures: tuple[tuple[str, str, int], ...] = ()
+    #: (parameter, shader-stage builtin, component, SSA dtype).
+    #: The launcher supplies these independently of the resource bindings.
+    builtin_inputs: tuple[tuple[str, str, str, str], ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -108,6 +112,10 @@ _PRECEDENCE = {
 _VECTOR_COMPONENT = {"vec": "float", "ivec": "int", "uvec": "uint", "bvec": "bool"}
 _VECTOR_PREFIX = {component: prefix for prefix, component in _VECTOR_COMPONENT.items()}
 _COMPONENTS = "xyzw"
+_GLSL_GLOBAL_INVOCATION_ID = "gl_GlobalInvocationID"
+_COMPUTE_INVOCATION_ARGUMENTS = {
+    axis: f"__glsl_{COMPUTE.builtin_input}_{axis}" for axis in "xyz"
+}
 _SWIZZLE = {letter: index for names in ("xyzw", "rgba", "stpq")
             for index, letter in enumerate(names)}
 # Built-ins that GLSL applies per component to vector operands.  Each is
@@ -336,6 +344,7 @@ class _ReaderContext:
         self.imports: set[str] = set()
         self.math_imports: set[str] = set()
         self.input_bindings: dict[str, str] = {}
+        self.compute_invocation_inputs: dict[str, str] = {}
         # Local ``const int K = 8;`` integral constants, by source name: a
         # GLSL constant expression, so it may size a local array.
         self.constants: dict[str, int] = {}
@@ -631,6 +640,8 @@ class _ASTExpressionParser:
     def _increment(self, operand: ast.expr, token: _Token) -> ast.stmt:
         if not isinstance(operand, (ast.Name, ast.Attribute, ast.Subscript)):
             raise _ExpressionError(token, f"{token.text} requires an assignable operand")
+        if getattr(operand, "_glsl_readonly_builtin", False):
+            raise _ExpressionError(token, "compute invocation inputs are read-only")
         target = copy.deepcopy(operand)
         target.ctx = ast.Store()
         one = _typed(ast.Constant(value=1), "int")
@@ -828,6 +839,20 @@ class _ASTExpressionParser:
         if self._peek("(") is None:
             if self.context is None:
                 return _name(token.text)
+            if token.text == _GLSL_GLOBAL_INVOCATION_ID:
+                if self._peek(".") is None:
+                    raise _ExpressionError(token, "expected one compute invocation component")
+                self._take(".")
+                component = self._take()
+                parameter = self.context.compute_invocation_inputs.get(component.text)
+                if parameter is None:
+                    raise _ExpressionError(
+                        component, "expected a declared compute invocation component x, y or z")
+                name = self.context.resolve(parameter)
+                value = _typed(_name(name), "uint")
+                value._glsl_source_location = (token.line, token.column, token.text)
+                value._glsl_readonly_builtin = True
+                return value
             name = self.context.resolve(token.text)
             if name in self.context.buffer_scalars:
                 # A scalar buffer member is element 0 of its one-element span.
@@ -1007,6 +1032,8 @@ class _ASTExpressionParser:
             targets.append(ast.Name(id=name, ctx=ast.Store()))
             result = _typed(_name(name), signature.result_type)
         for position in outputs:
+            if getattr(args[position], "_glsl_readonly_builtin", False):
+                raise _ExpressionError(token, "compute invocation inputs are read-only")
             target = copy.deepcopy(args[position])
             if not isinstance(target, (ast.Name, ast.Attribute, ast.Subscript)):
                 raise _ExpressionError(token, "an out argument must be assignable")
@@ -1651,6 +1678,8 @@ class _ASTStatementReader(_ASTExpressionParser):
         return statements
 
     def _assignment_store(self, target, value, token):
+        if getattr(target, "_glsl_readonly_builtin", False):
+            raise _ExpressionError(token, "compute invocation inputs are read-only")
         op = token.text
         lanes_row = getattr(target, "_glsl_buffer_lanes", None)
         if lanes_row is not None:
@@ -2500,13 +2529,37 @@ def lower_glsl_source_to_ast(
                 written.add(spelling)
         return written
 
+    def invocation_references(text):
+        tokens = tuple(token.text for token in _tokenize(text, start_line=1))
+        return {
+            context.compute_invocation_inputs[component]
+            for base, dot, component in zip(tokens, tokens[1:], tokens[2:])
+            if base == _GLSL_GLOBAL_INVOCATION_ID and dot == "."
+            and component in context.compute_invocation_inputs
+        }
+
+    if re.search(r"\blayout\s*\([^)]*\blocal_size_[xyz]\s*=[^)]*\)\s*in\s*;", cleaned):
+        context.compute_invocation_inputs = _COMPUTE_INVOCATION_ARGUMENTS
+    builtin_uses = invocation_references(body)
+    for helper_body, _line, _column in source_functions.values():
+        builtin_uses.update(invocation_references(helper_body))
+    builtin_parameters = tuple(
+        name for name in context.compute_invocation_inputs.values() if name in builtin_uses
+    )
+    collisions = {spelling for name in builtin_parameters
+                  for spelling in (name, f"__glsl_input_{name}") if spelling in used_names}
+    if collisions:
+        shortfalls.append(GLSLSourceShortfall(
+            "GLSL_BUILTIN", 1, 1, f"compute builtin input name collision: {sorted(collisions)!r}"))
+
     global_uses, global_written, input_uses = {}, {}, {}
     input_types = {name: argument_types[name] for name in arguments}
+    input_types.update(dict.fromkeys(builtin_parameters, "uint"))
     for helper, (text, _line, _column) in source_functions.items():
         shadowed = {name for _, _, name in helpers[helper].parameters}
         referenced = identifiers(text) - shadowed
         global_uses[helper] = referenced & set(mutable_global_types)
-        input_uses[helper] = referenced & set(input_types)
+        input_uses[helper] = (referenced & set(input_types)) | invocation_references(text)
         global_written[helper] = global_writes(text) - shadowed
     changed = True
     while changed:
@@ -2529,6 +2582,22 @@ def lower_glsl_source_to_ast(
             (name, kind) for name, kind in input_types.items()
             if name in input_uses[helper])
     main_names = identifiers(body)
+    main_builtins = set(invocation_references(body))
+    for helper in main_names & source_functions.keys():
+        main_builtins.update(input_uses[helper] & set(builtin_parameters))
+    # Initializers run in main's scope, including any invocation components
+    # used by an initializer or by a helper it calls.
+    for text, _line, _column, _names in mutable_globals:
+        main_builtins.update(invocation_references(text))
+        for helper in identifiers(text) & source_functions.keys():
+            main_builtins.update(input_uses[helper] & set(builtin_parameters))
+    builtin_inputs = tuple(
+        (name, COMPUTE.builtin_input, component, "uint32")
+        for component, name in context.compute_invocation_inputs.items()
+        if name in main_builtins
+    )
+    arguments.extend(name for name, *_ in builtin_inputs)
+    argument_types.update(dict.fromkeys(builtin_parameters, "uint"))
     main_buffers = tuple(b for b in resources if b in main_names or any(
         b in buffer_uses[helper] for helper in main_names & set(source_functions)))
 
@@ -2671,7 +2740,8 @@ def lower_glsl_source_to_ast(
         tuple(buffer_abi(name) for name in main_buffers if name in buffers),
         tuple((_python_identifier(name), _BUFFER_ELEMENT_DTYPES[textures[name][1]],
                textures[name][2])
-              for name in main_buffers if name in textures))
+              for name in main_buffers if name in textures),
+        builtin_inputs)
 
 
 def _python_identifier(name):
