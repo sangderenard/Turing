@@ -850,6 +850,10 @@ def tensor_operation_name(
             )
         )
         if frontend_qualified:
+            if canonical == "hypot" and node.keywords:
+                # Ufunc output, masking and dtype options have a different
+                # contract from the two-operand tensor composition.
+                return None
             # Concrete frontend namespaces are syntax, not numerical
             # identity.  Strip torch/numpy (including nested namespaces such
             # as ``torch.linalg``) at ingestion so their operation is pursued

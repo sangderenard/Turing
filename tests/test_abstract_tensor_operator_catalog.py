@@ -42,6 +42,7 @@ def test_frontend_qualified_tensor_call_is_abstracted_during_ast_ingestion():
         "torch.real(value)",
         "numpy.repeat(value, 2)",
         "np.linalg.solve(matrix, rhs)",
+        "np.hypot(x, y)",
     ):
         call = ast.parse(spelling, mode="eval").body
         expected = call.func.attr
@@ -157,3 +158,48 @@ def test_newly_catalogued_handlers_execute_through_abstract_tensor():
         np.asarray(transposed.tolist()),
         np.arange(6, dtype=np.float32).reshape(2, 3).T,
     )
+
+
+def test_hypot_scales_before_squaring_and_keeps_numpy_nonfinite_results(tmp_path):
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from tests.test_runtime_sized_spans import BASE_CONTRACT, _run
+
+    left = np.array([3.0, -0.0, 1e200, 1e-200, np.nan, np.inf, 1.0])
+    right = np.array([4.0, 0.0, 1e200, 1e-200, np.inf, np.nan, np.nan])
+    actual = AbstractTensor.hypot(
+        NumPyTensorOperations.tensor(left), NumPyTensorOperations.tensor(right),
+    ).data
+    expected = np.hypot(left, right)
+    np.testing.assert_allclose(actual, expected, rtol=4e-16, atol=0)
+    assert not np.signbit(actual[1])
+
+    source = """import numpy as arrays
+def f(x, y):
+    return arrays.hypot(x, y)
+"""
+    contract = ExtractionContract(BASE_CONTRACT).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "f", "parameter": name, "storage": "span",
+             "rank": 1, "dtype": "float64", "shape": list(left.shape),
+             "python_type": "numpy.ndarray"}
+            for name in ("x", "y")
+        ],
+    })
+    module, outputs, (entry,) = lower_ast_source_to_ssa(
+        source, "f", name="numpy_hypot", extraction_contract=contract,
+        progress=lambda _: None, progress_bars=False,
+    )
+    parameters = dict(module.functions[entry].metadata["parameter_names"])
+    output, = outputs[entry]
+    assert any(
+        record.callee_name == "hypot" and record.resolution == "native_call"
+        for record in module.call_table[entry]
+    )
+    _, execution = _run(
+        "llvm", module, entry, {parameters["x"]: left, parameters["y"]: right},
+        tmp_path,
+    )
+    native = execution.buffers[output.id]
+    np.testing.assert_allclose(native, expected, rtol=4e-16, atol=0)
+    assert not np.signbit(native[1])

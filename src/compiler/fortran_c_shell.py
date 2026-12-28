@@ -31012,10 +31012,9 @@ def _class_surface_ssa_program(
                     mode=_ShapeMode.CONCORD,
                 )
 
-    # A planned formal backed entirely by declared bytes arguments has
-    # the same exact source class as those arguments. The graph's tensor
-    # descriptor is their native carrier and cannot supply a second class.
-    def declared_bytes_argument(owner, value_id, seen=frozenset()):
+    # Exact span declarations survive their argument bindings. The graph's
+    # tensor descriptor supplies the native carrier for those declarations.
+    def declared_span_argument(owner, value_id, identity, seen=frozenset()):
         key = (id(owner), value_id)
         if key in seen:
             return ()
@@ -31024,16 +31023,16 @@ def _class_surface_ssa_program(
         declaration = (owner.graph.get("parameter_value_abi") or {}).get(name)
         if declaration is not None:
             if (node.get("type") == "Input"
-                    and declaration.get("python_type") == "builtins.bytes"
+                    and declaration.get("python_type") == identity
                     and declaration.get("storage") == "span"
-                    and declaration.get("rank") == 1
+                    and int(declaration.get("rank") or 0) > 0
                     and not declaration.get("type_expectations")):
                 cell = _identity_cell(owner, value_id)
                 return (cell,) if cell is not None else ()
             return ()
         sources = linked_formal_sources.get(key, ())
         proofs = tuple(
-            (edge, declared_bytes_argument(caller, actual, seen | {key}))
+            (edge, declared_span_argument(caller, actual, identity, seen | {key}))
             for caller, actual, edge in sources
         )
         if not proofs or any(edge is None or not proof for edge, proof in proofs):
@@ -31139,23 +31138,24 @@ def _class_surface_ssa_program(
                 declared_exact_class = declared_exact_span_inputs.get(
                     int(value_id)
                 )
-                forwarded_bytes_proof = ()
+                forwarded_span_proof = ()
+                carriers = {"AbstractTensor", "src.common.tensors.abstraction.AbstractTensor"}
+                source_classes = set(alternatives) - carriers
                 if (
                     declared_exact_class is None
+                    and len(alternatives) == 2 and len(source_classes) == 1
                     and (id(planned_graph), int(value_id)) in linked_formal_sources
-                    and alternatives == (
-                        "builtins.bytes", "src.common.tensors.abstraction.AbstractTensor",
-                    )
                 ):
-                    forwarded_bytes_proof = declared_bytes_argument(planned_graph, int(value_id))
-                    if forwarded_bytes_proof:
-                        declared_exact_class = "builtins.bytes"
+                    source_class, = source_classes
+                    if source_class in {"builtins.bytes", "numpy.ndarray"}:
+                        forwarded_span_proof = declared_span_argument(
+                            planned_graph, int(value_id), source_class,
+                        )
+                        if forwarded_span_proof:
+                            declared_exact_class = source_class
                 if (
                     declared_exact_class is not None
-                    and alternatives == tuple(sorted((
-                        declared_exact_class,
-                        "src.common.tensors.abstraction.AbstractTensor",
-                    )))
+                    and len(alternatives) == 2 and source_classes == {declared_exact_class}
                     and shape_identity_book.latest_ref(
                         _SOURCE_VALUE_CLASS,
                         (_source_numeric_scope(planned_graph), int(value_id)),
@@ -31376,7 +31376,7 @@ def _class_surface_ssa_program(
                     provenance=_ShapeDerived(tuple(dict.fromkeys((
                         *((incumbent,) if incumbent is not None else ()),
                         source_cell,
-                        *forwarded_bytes_proof,
+                        *forwarded_span_proof,
                         *((current_class,) if current_class is not None else ()),
                         *(
                             cell
@@ -72155,11 +72155,11 @@ def _lower_ast_source_to_ssa_impl(
     )
     if tensor_ssa_reference is None and any(
         (data.get("attributes") or {}).get("numpy_buffer_dtype") is not None
+        or getattr(data.get("expr_obj"), "_tensor_code_reference", None) == "hypot"
         for _, data in graph.G.nodes(data=True)
     ):
-        # A bytes buffer construction needs the repository's counted tensor
-        # kernels as well as its shape plan. The ordinary source entry picks
-        # that incumbent reference when the caller did not supply one.
+        # These NumPy transformations compose the existing counted tensor
+        # kernels. Select the repository reference for ordinary source calls.
         from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import (
             c_backend_repository_ssa_reference,
         )

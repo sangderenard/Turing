@@ -147,6 +147,7 @@ COMPOSITE_MATH_OPERATORS = frozenset(
         "emax",
         "emin",
         "erf",
+        "hypot",
         "imag",
         "invert",
         "isinf",
@@ -435,11 +436,15 @@ def compositional_tensor_source_references():
     replacing a working primitive lowering.
     """
 
+    from .abstraction import AbstractTensor
     from .abstraction_methods.comparison import nonzero
     from .abstraction_methods.elementwise import emax, emin
     from .linalg import solve
 
-    return {"emax": emax, "emin": emin, "solve": solve, "nonzero": nonzero}
+    return {
+        "emax": emax, "emin": emin, "hypot": AbstractTensor.hypot,
+        "solve": solve, "nonzero": nonzero,
+    }
 
 
 def include_ast_parent_outside_abstract_tensor(value) -> bool:

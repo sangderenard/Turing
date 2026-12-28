@@ -364,6 +364,11 @@ rules:
       include_classes: true
       include_nested_methods: reachable
 
+  - id: abstract-tensor-hypot-is-compositional
+    match: {identity: src.common.tensors.abstraction.AbstractTensor.hypot}
+    action: ingest_python
+    parameters: {follow_reachable_calls: true}
+
   - id: abstract-tensor-vocabulary-is-intrinsic
     match:
       identity:
