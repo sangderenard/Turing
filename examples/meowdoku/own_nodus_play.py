@@ -16,6 +16,7 @@ from meowdoku import instance_control, own_nodus_graph as graph, profile_dashboa
 
 PATH = "/api/nodus/own-graph/play"
 NEW = PATH + "/new"
+PROFILES = PATH + "/profiles"
 TURN_SECONDS = 780
 QUEUE_SECONDS = 15
 RETAIN_SECONDS = 120

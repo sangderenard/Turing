@@ -63,7 +63,7 @@ def _read(port, path, cookie=None):
             raise Refused(403, "This player does not own that seat")
         if response.status != 200:
             raise Refused(503, "The player gateway is unavailable")
-        limit = 16 * 1024 * 1024 if port == GRAPH_PORT else 16384
+        limit = 16 * 1024 * 1024 if port == GRAPH_PORT or path == "/api/play/offers" else 16384
         raw = response.read(limit + 1)
         if len(raw) > limit:
             raise Refused(503, "Oversized player gateway reply")
@@ -86,10 +86,25 @@ def _credentials(handler, sessions):
             yield False, "meowdoku_account=" + values[0]
 
 
+def _gateway(graph, cookie=None):
+    local = _read(PLAYER_PORT, "/api/play", cookie)
+    if local.get("graph") == graph:
+        return "", local
+    directory = _read(PLAYER_PORT, "/api/play/offers", cookie)
+    matches = [entry for entry in directory.get("offers", [])
+               if isinstance(entry, dict) and entry.get("graph") == graph]
+    if len(matches) != 1 or not isinstance(key := matches[0].get("gateway"), str) or not re.fullmatch(
+        r"[a-z0-9][a-z0-9-]{0,63}", key
+    ):
+        raise Refused(403, "No player gateway serves the requested graph")
+    return "/instances/" + key, matches[0]
+
+
 def _owner(handler, sessions, body):
     for guest, cookie in _credentials(handler, sessions):
         try:
-            seat = _read(PLAYER_PORT, "/api/live/seat/" + body["session"], cookie)
+            route, _ = _gateway(body["graph"], cookie)
+            seat = _read(PLAYER_PORT, route + "/api/live/seat/" + body["session"], cookie)
         except Refused as error:
             if error.status != 403:
                 raise
@@ -104,8 +119,8 @@ def _owner(handler, sessions, body):
 
 
 def _require_connected(graph):
-    offer = _read(PLAYER_PORT, "/api/play")
-    if offer.get("graph") != graph or offer.get("portal") is not True:
+    _, offer = _gateway(graph)
+    if offer.get("portal") is not True:
         raise Refused(409, "The player graph changed")
     root = _read(GRAPH_PORT, "/api/graph")
     if root.get("id") == graph:

@@ -3089,6 +3089,14 @@ def make_handler(sessions: Sessions):
             parts = path.removeprefix(play.PATH + "/").split("/")
             instance, tail = parts[0], parts[1:]
             try:
+                if method == "GET" and path == play.PROFILES:
+                    if not self._caps().intersection({"account_manage", "lifecycle_admin"}):
+                        return self._json({"profiles": []})
+                    from contextlib import closing
+                    with closing(self._nodus_db()) as db:
+                        profiles = play.launch_profiles(db, HERE / "deploy" / "instances.json",
+                                                        self._principal().username)
+                    return self._json({"profiles": profiles})
                 launch = path == play.NEW
                 if not launch:
                     instance_id(instance)
@@ -3154,7 +3162,7 @@ def make_handler(sessions: Sessions):
                 return self._json({"error": str(error)}, error.status)
             except ValueError:
                 return self._json({"error": "Invalid play request"}, HTTPStatus.BAD_REQUEST)
-            except sqlite3.Error:
+            except (OSError, sqlite3.Error):
                 return self._json({"error": "Play storage is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
 
         def _own_nodus_graph(self, path: str, method: str) -> None:
