@@ -24123,17 +24123,28 @@ def invalidate_shape_transformation(
             _shape_key(scope if source_scope is None else source_scope),
             source_id,
         ))
+        cells = tuple(dict.fromkeys((
+            *source_cells,
+            *(() if source_ref is None else (source_ref,)),
+        )))
         try:
             return _post_or_unsourced(
                 book, SHAPE_STATE_PAGE, row, fact,
                 book.registry.declare_stage(str(reason)),
-                tuple(dict.fromkeys((
-                    *source_cells,
-                    *(() if source_ref is None else (source_ref,)),
-                ))),
+                cells,
                 SHAPE_SOURCE_NOT_ON_BOOK,
             )
         except ConcordanceRefusal:
+            # Parallel regions can visit the same downstream shape cone.
+            # Reuse an identical withdrawal published after our first read
+            # only when the new cell cites the exact same upstream cells.
+            latest = book.latest_ref(SHAPE_STATE_PAGE, row)
+            if (
+                latest is not None
+                and page.cell(latest.row, latest.column) == fact
+                and {source for source, _stage in book.edges_into(latest)} == set(cells)
+            ):
+                return latest
             # Program: ``s = f"a@{n}"; return len(s)`` (corpus c57; also
             # c02, c58, c62).  Lane D, D3a.  The descriptor invalidation
             # cone withdrew the glyph helpers' rows a third time, under a

@@ -5864,10 +5864,26 @@ class _ControlSSABuilder(TiledObject):
         code 71, as ``pop`` reports).
         """
 
-        index = (
-            self.external_value(int(index_id), dtype="int64")
-            if literal is None else self.constant_value(int(literal))
-        )
+        if literal is None:
+            index = self.external_value(int(index_id))
+            if index.dtype in {None, "", "unknown"}:
+                index = self.external_value(int(index_id), dtype="int64")
+            elif index.dtype != "int64":
+                # A bounds check uses its own index width. Refining the
+                # authored index would retype a loop header Phi while its
+                # seed, update and declared physical layout stay unchanged.
+                from .ssa_call_input_adapters import _numeric_conversion_attributes
+
+                widened = self.fresh_value(
+                    dtype="int64", transform=CONTROL_CAST, operands=(index,),
+                )
+                self.emit(Handler.Cast, [index], widened, attributes={
+                    **_numeric_conversion_attributes(index.dtype, "int64"),
+                    "target_dtype": "int64",
+                })
+                index = widened
+        else:
+            index = self.constant_value(int(literal))
         descriptor = self.sequence_descriptors.get(int(sequence_id))
         if descriptor is None:
             if literal is not None and int(literal) < 0:
@@ -12256,8 +12272,9 @@ class _ControlSSABuilder(TiledObject):
         Rule: the update enters the header through an explicit integer
         conversion in the latch, under the numeric contract's
         ``integer_narrowing`` (``trap`` reports ``INT_OVERFLOW`` for a value
-        the header's width does not hold).  Same width, a non-integer or a
-        shaped value is returned as is.
+        the header's width does not hold). A narrow header keeps the explicit
+        conversion even when its update currently agrees. A planned region
+        result can acquire a wider implementation dtype after call linking.
 
         The conversion's target is the header's width, not a width of its
         own: ``carried_header_id`` declares that the Cast follows its header,
@@ -12275,15 +12292,16 @@ class _ControlSSABuilder(TiledObject):
         bounds = self._INTEGER_WIDTH_BOUNDS
         if (
             source not in bounds or target not in bounds
-            or bounds[source] == bounds[target]
             or "bool" in {source, target}
             or tuple(update.shape or ()) or tuple(header.shape or ())
         ):
             return update
+        if bounds[source] == bounds[target] and bounds[target][1] >= bounds["int64"][1]:
+            return update
         from .ssa_call_input_adapters import _numeric_conversion_attributes
 
         narrowed = self.fresh_value(
-            dtype=target, transform=CONTROL_CAST, operands=(update,),
+            dtype=target, transform=CONTROL_CAST, operands=(update, header),
         )
         self.emit(
             Handler.Cast, [update], narrowed,
@@ -22358,9 +22376,25 @@ class _ControlSSABuilder(TiledObject):
             # numeric join promotes (``_numeric_join``) and converts the
             # narrower arm on its own edge; ``ssa_numeric_joins`` refuses
             # the join where Python could tell the classes apart.
-            join_dtype = self._numeric_join((true_value, false_value))
             join_arms = (true_value, false_value)
-            if join_dtype is not None:
+            abi = self.native_value_type_abi.get(int(merged_value_id))
+            physical_arms = tuple(getattr(abi, "physical_alternatives", ()))
+            declared_join = None
+            if len(physical_arms) == 1:
+                from .concordance_declarations import ANNOTATION_DECLARATION
+
+                arm, = physical_arms
+                if arm.storage == "scalar" and arm.rank == 0 and any(
+                    cell.page == ANNOTATION_DECLARATION for cell in arm.source_cells
+                ):
+                    declared_join = arm.dtype
+            join_dtype = declared_join or self._numeric_join(join_arms)
+            if declared_join is not None:
+                current = self.current
+                true_value = self._cast_on_edge(true_exit, true_value, declared_join)
+                false_value = self._cast_on_edge(false_exit, false_value, declared_join)
+                self.current = current
+            elif join_dtype is not None:
                 true_value, false_value = self._numeric_join_arms(
                     join_dtype,
                     ((true_exit, true_value), (false_exit, false_value)),

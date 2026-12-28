@@ -3835,6 +3835,22 @@ def _planned_scalar_dtypes_from_graph(
         return int(interval[0]), int(interval[1])
 
     scalar: dict[int, str] = {}
+    from .concordance_declarations import CLASS_FIELD_DECLARATION
+    from ..transmogrifier.dtype_layout import (
+        source_annotation_dtype, source_annotation_states_width,
+    )
+
+    field_page = _range_book().page(CLASS_FIELD_DECLARATION)
+    for node_id, data in G.nodes(data=True):
+        attributes = data.get("attributes") or {}
+        declaration = attributes.get("field_declaration_cell")
+        if (operation(data) != "getattr" or attributes.get("value_kind") != "scalar"
+                or declaration is None or declaration.page != CLASS_FIELD_DECLARATION):
+            continue
+        field = field_page.cell(declaration.row, declaration.column)
+        if field is not None and source_annotation_states_width(field.annotation):
+            scalar[int(node_id)] = source_annotation_dtype(field.annotation)
+
     element: dict[int, str] = dict(assumed_elements or {})
     # A list of lists holds one element class per row: ``row_element`` is
     # the class every row of a collection-of-collections shares.
@@ -4099,6 +4115,13 @@ def _planned_scalar_dtypes_from_graph(
             node_id = int(node_id)
             op = operation(data)
             attributes = data.get("attributes") or {}
+            declared_columns = tuple(attributes.get("sequence_element_dtypes") or ())
+            if (
+                attributes.get("aggregate_kind") == "list"
+                and attributes.get("sequence_element_annotation_cell") is not None
+                and len(declared_columns) == 1
+            ):
+                settle(element, node_id, declared_columns[0])
             if op == "bitcast":
                 # A bit reinterpretation is its declared type; its operand's
                 # class says nothing about it (``bit_reinterpretation``).
@@ -6397,6 +6420,25 @@ def _dtype_producer_cells(graph: Any, value_id: int, *extra: Any) -> tuple:
         )
         if canonical is not None:
             cells.append(book.latest_ref(VALUE_TYPE_ABI, canonical.row))
+    node = graph.G.nodes.get(int(value_id), {})
+    operation = str(node.get("op") or node.get("type") or "").casefold()
+    if operation == "getattr":
+        field = (node.get("attributes") or {}).get("field_declaration_cell")
+        if field is not None:
+            cells.append(field)
+    if operation in {"indexed", "indexedstore", "phi", "loopresult"} or (
+        node.get("attributes") or {}
+    ).get("sequence_element_annotation_cell") is not None:
+        bases = tuple(int(parent) for parent, role in node.get("parents") or ()
+                      if role == "base" and parent in graph.G)
+        candidate = bases[0] if operation == "indexed" and len(bases) == 1 else int(value_id)
+        root, path = _indexed_store_source(graph.G, candidate, with_path=True)
+        root_attributes = graph.G.nodes.get(root, {}).get("attributes") or {}
+        annotation = root_attributes.get("sequence_element_annotation_cell")
+        if annotation is not None and root_attributes.get("sequence_element_dtypes"):
+            cells.append(annotation)
+            cells.append(node_identity_cell(graph, root))
+            cells.extend(node_identity_cell(graph, member) for member, _, _ in path)
     cells.extend(extra)
     return tuple(dict.fromkeys(
         cell for cell in cells if isinstance(cell, Ref)

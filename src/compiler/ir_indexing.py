@@ -462,7 +462,7 @@ def _propagate_scalar_dtypes(functions) -> None:
     }
 
     from .concordance_declarations import (
-        BindingKind, CONTROL_VALUE_BINDING, REGION_VALUE_DTYPE,
+        BindingKind, ControlBinding, CONTROL_VALUE_BINDING, REGION_VALUE_DTYPE,
         INFERRED_INTEGER_WIDEN,
         IntegerWidthDecision, IntegerWidthFact, SCALAR_DTYPE_SETTLEMENT,
         SCALAR_INTEGER_WIDTH, SSA_VALUE, SSAValueFact,
@@ -723,7 +723,8 @@ def _propagate_scalar_dtypes(functions) -> None:
             kept = book.page(SCALAR_INTEGER_WIDTH).cell(width.row, width.column)
             region = book.page(REGION_VALUE_DTYPE).cell(region_dtype.row, region_dtype.column)
             value_ref, _fact = value_cell(value_id)
-            if (bound.kind is BindingKind.REGION_RESULT and bound.ssa_value == value_ref
+            if (isinstance(bound, ControlBinding)
+                    and bound.kind is BindingKind.REGION_RESULT and bound.ssa_value == value_ref
                     and kept == IntegerWidthFact(IntegerWidthDecision.KEPT_DECLARED, region, region)
                     and region == dtype_of.get(value_id)):
                 return binding, region_dtype
@@ -823,6 +824,11 @@ def _propagate_scalar_dtypes(functions) -> None:
                         inferred = "float64"
                     else:
                         inferred = None
+                elif instruction.op == "BitCast":
+                    # The bitcast's target is a declared representation.
+                    # Publish its width before the owner settles the region
+                    # result projection, which has no conversion of its own.
+                    inferred = instruction.attributes.get("target_dtype")
                 elif instruction.op == "Cast":
                     inferred = instruction.attributes.get("target_dtype")
                     # A latch conversion declared by the SSA builder
@@ -988,7 +994,7 @@ def _propagate_scalar_dtypes(functions) -> None:
                          or result_id in declared_load_ids
                          or declared_llvm_division == declared
                          or (
-                             instruction.op == "Cast"
+                             instruction.op in {"Cast", "BitCast"}
                              and instruction.attributes.get("target_dtype")
                              == declared
                          ))

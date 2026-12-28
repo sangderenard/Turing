@@ -21,10 +21,12 @@ from __future__ import annotations
 import ast
 import copy
 import keyword
+from bisect import bisect_right
 from dataclasses import dataclass
 import re
 from typing import Any, Mapping, Sequence
 
+from .shader_stages import COMPUTE
 from .glsl_source_ingestion import (
     GLSLSourceShortfall,
     glsl_number_literal,
@@ -63,6 +65,9 @@ class GLSLASTLoweringResult:
     #: takes: a caller-owned one-channel texture, a rank-``dims`` tensor in
     #: ``[z, y, x]`` order (``_source_textures``).
     textures: tuple[tuple[str, str, int], ...] = ()
+    #: (parameter, shader-stage builtin, component, SSA dtype).
+    #: The launcher supplies these independently of the resource bindings.
+    builtin_inputs: tuple[tuple[str, str, str, str], ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -107,6 +112,10 @@ _PRECEDENCE = {
 _VECTOR_COMPONENT = {"vec": "float", "ivec": "int", "uvec": "uint", "bvec": "bool"}
 _VECTOR_PREFIX = {component: prefix for prefix, component in _VECTOR_COMPONENT.items()}
 _COMPONENTS = "xyzw"
+_GLSL_GLOBAL_INVOCATION_ID = "gl_GlobalInvocationID"
+_COMPUTE_INVOCATION_ARGUMENTS = {
+    axis: f"__glsl_{COMPUTE.builtin_input}_{axis}" for axis in "xyz"
+}
 _SWIZZLE = {letter: index for names in ("xyzw", "rgba", "stpq")
             for index, letter in enumerate(names)}
 # Built-ins that GLSL applies per component to vector operands.  Each is
@@ -290,12 +299,16 @@ class _HelperSignature:
     # vector or struct is ``inout`` (returned), an array is passed as its
     # list and written in place (``_source_mutable_globals``).
     globals: tuple[tuple[str, str, bool], ...] = ()
+    # Read-only document inputs have reserved carried names so a helper
+    # parameter or local can shadow the original source spelling.
+    inputs: tuple[tuple[str, str], ...] = ()
 
     @property
     def carried_parameters(self) -> list[tuple[str, str, str]]:
         return [*self.parameters, *(
             ("inout" if written and not _array_type(kind) else "in", kind, name)
-            for name, kind, written in self.globals)]
+            for name, kind, written in self.globals), *(
+            ("in", kind, f"__glsl_input_{name}") for name, kind in self.inputs)]
 
     @property
     def outputs(self) -> list[int]:
@@ -329,6 +342,9 @@ class _ReaderContext:
         self.buffer_layouts: dict[str, tuple] = {}
         # ``bit_reinterpretation`` functions the document calls.
         self.imports: set[str] = set()
+        self.math_imports: set[str] = set()
+        self.input_bindings: dict[str, str] = {}
+        self.compute_invocation_inputs: dict[str, str] = {}
         # Local ``const int K = 8;`` integral constants, by source name: a
         # GLSL constant expression, so it may size a local array.
         self.constants: dict[str, int] = {}
@@ -417,6 +433,9 @@ class _ASTExpressionParser:
             probe = probe.value
         if isinstance(probe, ast.Name):
             return value
+        return self._hold(value, token)
+
+    def _hold(self, value: ast.expr, token: _Token) -> ast.expr:
         glsl_type = _type_of(value)
         if self.context is None or not self.context.types.known(glsl_type):
             raise _ExpressionError(
@@ -495,6 +514,11 @@ class _ASTExpressionParser:
                     operation.text, _type_of(left), _type_of(right))
                 left = _typed(_binary(left, operation.text, right), result_type)
             left._glsl_source_location = (operation.line,operation.column,operation.text)
+            if (self.context is not None and _type_of(left) == "uint"
+                    and operation.text in {"<<", ">>", "&", "|", "^"}):
+                # Give the width to the expression itself before a nested
+                # shift reaches a mask, bitcast, or constant-folding pass.
+                left = self._hold(left, operation)
         if minimum == 0 and self._peek("?") is not None:
             question = self._take("?")
             if_true, true_branch = self._branch(lambda: self._expression(0))
@@ -621,6 +645,8 @@ class _ASTExpressionParser:
     def _increment(self, operand: ast.expr, token: _Token) -> ast.stmt:
         if not isinstance(operand, (ast.Name, ast.Attribute, ast.Subscript)):
             raise _ExpressionError(token, f"{token.text} requires an assignable operand")
+        if getattr(operand, "_glsl_readonly_builtin", False):
+            raise _ExpressionError(token, "compute invocation inputs are read-only")
         target = copy.deepcopy(operand)
         target.ctx = ast.Store()
         one = _typed(ast.Constant(value=1), "int")
@@ -818,6 +844,20 @@ class _ASTExpressionParser:
         if self._peek("(") is None:
             if self.context is None:
                 return _name(token.text)
+            if token.text == _GLSL_GLOBAL_INVOCATION_ID:
+                if self._peek(".") is None:
+                    raise _ExpressionError(token, "expected one compute invocation component")
+                self._take(".")
+                component = self._take()
+                parameter = self.context.compute_invocation_inputs.get(component.text)
+                if parameter is None:
+                    raise _ExpressionError(
+                        component, "expected a declared compute invocation component x, y or z")
+                name = self.context.resolve(parameter)
+                value = _typed(_name(name), "uint")
+                value._glsl_source_location = (token.line, token.column, token.text)
+                value._glsl_readonly_builtin = True
+                return value
             name = self.context.resolve(token.text)
             if name in self.context.buffer_scalars:
                 # A scalar buffer member is element 0 of its one-element span.
@@ -982,7 +1022,9 @@ class _ASTExpressionParser:
         # neither handed in nor written back (``outputs`` below).
         args = [*args, *(
             _typed(_name(name), kind)
-            for name, kind, _written in signature.globals)]
+            for name, kind, _written in signature.globals), *(
+            _typed(_name(self.context.input_bindings.get(name, name)), kind)
+            for name, kind in signature.inputs)]
         call = _call(token.text, [*args, *map(_name, signature.buffers)])
         outputs = signature.outputs
         if not outputs:
@@ -995,6 +1037,8 @@ class _ASTExpressionParser:
             targets.append(ast.Name(id=name, ctx=ast.Store()))
             result = _typed(_name(name), signature.result_type)
         for position in outputs:
+            if getattr(args[position], "_glsl_readonly_builtin", False):
+                raise _ExpressionError(token, "compute invocation inputs are read-only")
             target = copy.deepcopy(args[position])
             if not isinstance(target, (ast.Name, ast.Attribute, ast.Subscript)):
                 raise _ExpressionError(token, "an out argument must be assignable")
@@ -1025,6 +1069,13 @@ class _ASTExpressionParser:
                  else _typed(_call(component, [part]), component) for part in parts]
         return self._construct(token.text, parts)
 
+    def _math_call(self, name: str, value: ast.expr) -> ast.expr:
+        # A lexical math binding resolves to the existing scalar operation.
+        # A bare name could be captured as a shader input.
+        self.context.math_imports.add(name)
+        callee = "__glsl_sqrt" if name == "sqrt" else name
+        return _typed(_call(callee, [value]), _type_of(value))
+
     def _vector_call(self, token: _Token, args: Sequence[ast.expr],
                      vector: tuple[str, int]) -> ast.expr:
         name = token.text
@@ -1041,7 +1092,8 @@ class _ASTExpressionParser:
                 rights = self._components(args[1], width, token)
             else:
                 self._arity(token, args, 1)
-                lefts = self._components(args[0], width, token)
+                vector_input = self._stable(args[0], token)
+                lefts = self._components(vector_input, width, token)
                 rights = [self._reuse(part) for part in lefts]
             total = _typed(_binary(lefts[0], "*", rights[0]), component)
             for a, b in zip(lefts[1:], rights[1:]):
@@ -1049,7 +1101,7 @@ class _ASTExpressionParser:
                                component)
             if name == "dot":
                 return total
-            magnitude = _typed(_call("sqrt", [total]), component)
+            magnitude = self._math_call("sqrt", total)
             if name == "length":
                 return magnitude
             # GLSL defines normalize(v) as v / length(v): divide each
@@ -1057,7 +1109,7 @@ class _ASTExpressionParser:
             divisor = self._stable(magnitude, token)
             return self._construct(_vector_type(component, width), [
                 _typed(_binary(self._reuse(part), "/", self._reuse(divisor)), component)
-                for part in self._components(args[0], width, token)])
+                for part in self._components(vector_input, width, token)])
         comparisons = {"lessThan": "<", "lessThanEqual": "<=", "greaterThan": ">",
                        "greaterThanEqual": ">=", "equal": "==", "notEqual": "!="}
         if name in comparisons:
@@ -1103,7 +1155,7 @@ class _ASTExpressionParser:
                 # where GLSL evaluates it (k >= 0).
                 factor = _typed(_binary(
                     _typed(_binary(self._reuse(eta), "*", self._reuse(cosine)), component),
-                    "+", _typed(_call("sqrt", [self._reuse(k)]), component)), component)
+                    "+", self._math_call("sqrt", self._reuse(k))), component)
                 refracted = _typed(_binary(
                     _typed(_binary(self._reuse(eta), "*", i), component), "-",
                     _typed(_binary(factor, "*", n), component)), component)
@@ -1226,12 +1278,15 @@ class _ASTExpressionParser:
             return _typed(ast.BinOp(left=args[0], op=ast.Mod(), right=args[1]), result_type)
         if name in {"min", "max"}:
             self._arity(token, args, 2)
+            # Each argument is evaluated once, but its comparison and
+            # selected read are distinct source-control occurrences.
+            left, right = (arg if isinstance(arg, ast.Constant) else self._stable(arg, token)
+                           for arg in args)
             comparison = ast.Lt() if name == "min" else ast.Gt()
             condition = ast.Compare(
-                left=args[0], ops=[comparison], comparators=[args[1]]
+                left=self._reuse(left), ops=[comparison], comparators=[self._reuse(right)]
             )
-            return _typed(ast.IfExp(test=condition, body=args[0], orelse=args[1]),
-                          result_type)
+            return _typed(ast.IfExp(test=condition, body=left, orelse=right), result_type)
         if name == "clamp":
             self._arity(token, args, 3)
             lower = self._lower_call(_Token("max", token.line, token.column), args[:2])
@@ -1240,11 +1295,12 @@ class _ASTExpressionParser:
             )
         if name == "mix":
             self._arity(token, args, 3)
+            start = self._stable(args[0], token)
             return _typed(ast.BinOp(
-                left=args[0],
+                left=self._reuse(start),
                 op=ast.Add(),
                 right=ast.BinOp(
-                    left=ast.BinOp(left=args[1], op=ast.Sub(), right=args[0]),
+                    left=ast.BinOp(left=args[1], op=ast.Sub(), right=start),
                     op=ast.Mult(),
                     right=args[2],
                 ),
@@ -1261,11 +1317,11 @@ class _ASTExpressionParser:
             ), "float")
         if name == "smoothstep":
             self._arity(token, args, 3)
-            ratio = ast.BinOp(
+            ratio = _typed(ast.BinOp(
                 left=ast.BinOp(left=args[2], op=ast.Sub(), right=args[0]),
                 op=ast.Div(),
                 right=ast.BinOp(left=args[1], op=ast.Sub(), right=args[0]),
-            )
+            ), result_type)
             t = self._lower_call(
                 _Token("clamp", token.line, token.column),
                 [ratio, ast.Constant(value=0.0), ast.Constant(value=1.0)],
@@ -1281,18 +1337,23 @@ class _ASTExpressionParser:
                     ),
                 ),
             ), "float")
+        if name in {"sqrt", "exp", "sin", "cos"}:
+            self._arity(token, args, 1)
+            return self._math_call(name, args[0])
         if name == "inversesqrt":
             self._arity(token, args, 1)
             return _typed(ast.BinOp(
                 left=ast.Constant(value=1.0),
                 op=ast.Div(),
-                right=_call("sqrt", args),
+                right=self._math_call("sqrt", args[0]),
             ), result_type)
         if name == "length":
             self._arity(token, args, 1)
-            return _typed(_call("sqrt", [
-                ast.BinOp(left=args[0], op=ast.Mult(), right=args[0])
-            ]), result_type)
+            value = self._stable(args[0], token)
+            return self._math_call(
+                "sqrt",
+                _typed(_binary(self._reuse(value), "*", value), result_type)
+            )
         if name == "distance":
             self._arity(token, args, 2)
             return self._lower_call(
@@ -1388,6 +1449,25 @@ class _ASTStatementReader(_ASTExpressionParser):
             if token.text == "if" and self._peek("else"):
                 self._take()
                 otherwise = self.statement()
+            # A single vector reassignment is a selection between values
+            # of the same vector type. Use the existing conditional
+            # expression lowering so the record's fields cross the merge
+            # through their typed projections instead of a runtime handle.
+            if token.text == "if" and not otherwise and len(body) == 1:
+                assignment = body[0]
+                if isinstance(assignment, ast.Assign) and len(assignment.targets) == 1:
+                    target, = assignment.targets
+                    vector_type = _type_of(target)
+                    if (
+                        isinstance(target, ast.Name)
+                        and _vector_shape(vector_type) is not None
+                        and _type_of(assignment.value) == vector_type
+                    ):
+                        entered = _typed(ast.Name(id=target.id, ctx=ast.Load()), vector_type)
+                        assignment.value = _typed(ast.IfExp(
+                            test=test, body=assignment.value, orelse=entered,
+                        ), vector_type)
+                        return prelude + [assignment]
             node = (ast.If if token.text == "if" else ast.While)(
                 test=test, body=body, orelse=otherwise)
             return prelude + [node]
@@ -1502,6 +1582,7 @@ class _ASTStatementReader(_ASTExpressionParser):
                 # declared list annotation carries the element width.
                 value.right._glsl_raw_literal = True
                 value.left.elts[0]._glsl_raw_literal = True
+                value._turing_resident_sequence = True
             elif len(declarator) == 1:
                 value, prelude = _zero_value(self.context, declared, name), []
             elif declarator[1].text == "=" and len(declarator) > 2:
@@ -1548,13 +1629,12 @@ class _ASTStatementReader(_ASTExpressionParser):
             return [ast.AugAssign(target=ast.Name(id=local, ctx=ast.Store()),
                 op=ast.Add() if op.text=="++" else ast.Sub(), value=ast.Constant(1))]
         depth = 0
-        assignment = None
+        assignments = []
         for i, t in enumerate(tokens):
             depth += (t.text in "([") - (t.text in ")]")
             if depth == 0 and t.text in _ASSIGNMENTS:
-                assignment = i
-                break
-        if assignment is None:
+                assignments.append(i)
+        if not assignments:
             # An expression statement: a void call, or a call whose result is
             # discarded.  Anything else has no effect GLSL can observe.
             value, prelude = self.expression(tokens)
@@ -1563,40 +1643,77 @@ class _ASTStatementReader(_ASTExpressionParser):
             if not isinstance(value, ast.Call):
                 raise _ExpressionError(token, "Expected assignment or supported statement")
             return prelude + [ast.Expr(value=value)]
+        if len(assignments) > 1:
+            return self._chained_assignment(tokens, assignments)
+        assignment = assignments[0]
         target, target_prelude = self.expression(tokens[:assignment])
         value, prelude = self.expression(tokens[assignment+1:])
-        op = tokens[assignment].text
+        return (target_prelude + prelude
+                + self._assignment_store(target, value, tokens[assignment]))
+
+    def _chained_assignment(self, tokens, assignments):
+        operators = [tokens[index] for index in assignments]
+        for operator in operators:
+            if operator.text != "=":
+                raise _ExpressionError(operator, "Chained compound assignment is unsupported")
+
+        value, statements = self.expression(tokens[assignments[-1]+1:])
+        parser = _ASTExpressionParser((), source_calls=self.source_calls,
+                                      context=self.context)
+        value = parser._hold(_copied_read(self.context, value, operators[-1]),
+                             operators[-1])
+        statements.extend(parser.prelude)
+        starts = [0, *(index + 1 for index in assignments[:-1])]
+        for start, end, operator in reversed(list(zip(starts, assignments, operators))):
+            target, target_prelude = self.expression(tokens[start:end])
+            statements.extend(target_prelude)
+            target_type = _type_of(target)
+            if target_type != _type_of(value):
+                parser.prelude = []
+                if target_type == "double" and _type_of(value) in {"int", "uint", "float"}:
+                    value = parser._lower_call(_Token("double", operator.line, operator.column),
+                                               [value])
+                else:
+                    value = parser._implicit_argument(operator, target_type, value)
+                if target_type != _type_of(value):
+                    raise _ExpressionError(operator, "Incompatible types in chained assignment")
+                value = parser._stable(value, operator)
+                statements.extend(parser.prelude)
+            statements.extend(self._assignment_store(target, self._reuse(value), operator))
+        return statements
+
+    def _assignment_store(self, target, value, token):
+        if getattr(target, "_glsl_readonly_builtin", False):
+            raise _ExpressionError(token, "compute invocation inputs are read-only")
+        op = token.text
         lanes_row = getattr(target, "_glsl_buffer_lanes", None)
         if lanes_row is not None:
-            return target_prelude + prelude + self._buffer_store(
-                target, lanes_row, op, value, tokens[assignment])
+            return self._buffer_store(target, lanes_row, op, value, token)
         if getattr(target, "_glsl_buffer_struct", None) is not None:
             raise _ExpressionError(
                 token, "a whole struct buffer element is stored field by field")
         component_select = getattr(target, "_glsl_component_select", None)
         if component_select is not None:
-            return target_prelude + prelude + self._component_select_store(
-                target, component_select, op, value, tokens[assignment])
+            return self._component_select_store(target, component_select, op, value, token)
         swizzle = getattr(target, "_glsl_swizzle", None)
         if swizzle is not None:
-            return target_prelude + prelude + self._swizzle_store(
-                target, swizzle, op, value, tokens[assignment])
+            return self._swizzle_store(target, swizzle, op, value, token)
         if not isinstance(target,(ast.Name,ast.Subscript,ast.Attribute)):
             raise _ExpressionError(token,"Invalid assignment target")
+        prelude = []
         if op != "=" and _vector_shape(_type_of(target)) and self.context is not None:
             parser = _ASTExpressionParser((), source_calls=self.source_calls,
                                           context=self.context)
             value = parser._vector_binary(
-                _Token(op[:-1], tokens[assignment].line, tokens[assignment].column),
-                self._reuse(target), value)
-            prelude = prelude + parser.prelude
+                _Token(op[:-1], token.line, token.column), self._reuse(target), value)
+            prelude = parser.prelude
             op = "="
         target.ctx=ast.Store()
         if op=="=":
             # GLSL assignment copies a vector, struct or array (_value_copy).
             value = _copied_read(self.context, value, token)
-            return target_prelude + prelude + [ast.Assign(targets=[target],value=value)]
-        return target_prelude + prelude + [ast.AugAssign(target=target,op=_BINARY_AST[op[:-1]](),value=value)]
+            return prelude + [ast.Assign(targets=[target],value=value)]
+        return prelude + [ast.AugAssign(target=target,op=_BINARY_AST[op[:-1]](),value=value)]
 
     def _component_select_store(self, target, component_select, op, value, token):
         """``q[k] = v`` with a runtime ``k``: store the selected component.
@@ -1817,7 +1934,48 @@ def _source_structs(cleaned, shortfalls):
     return structs
 
 
-def _expand_object_macros(cleaned, shortfalls):
+def _substitute_source_tokens(text, origins, pattern, replacement):
+    """Keep the exact authored use-site span of each expanded character."""
+    pieces, mapped = [], []
+    end = 0
+    for match in pattern.finditer(text):
+        start = match.start()
+        value = replacement(match)
+        pieces.extend((text[end:start], value))
+        mapped.extend(origins[end:start])
+        first, last = origins[start], origins[match.end() - 1]
+        mapped.extend([(first[0], last[1])] * len(value))
+        end = match.end()
+    pieces.append(text[end:])
+    mapped.extend(origins[end:])
+    return "".join(pieces), mapped
+
+
+def _restore_source_locations(module, source, expanded, origins):
+    """Anchor expanded tokens to authored spans before evidence is retained."""
+    source_lines = [0, *(match.end() for match in re.finditer("\n", source))]
+    expanded_lines = [0, *(match.end() for match in re.finditer("\n", expanded))]
+    for node in ast.walk(module):
+        location = getattr(node, "_glsl_source_location", None)
+        if location is None:
+            continue
+        line, column, spelling = location
+        if not 1 <= line <= len(expanded_lines):
+            continue
+        start = expanded_lines[line - 1] + column - 1
+        end = start + len(spelling)
+        if expanded[start:end] != spelling:
+            continue
+        authored_start = origins[start][0]
+        authored_end = origins[end - 1][1]
+        authored_line = bisect_right(source_lines, authored_start)
+        node._glsl_source_location = (
+            authored_line, authored_start - source_lines[authored_line - 1] + 1,
+            source[authored_start:authored_end],
+        )
+
+
+def _expand_object_macros(cleaned, origins, shortfalls):
     """Apply ``#define NAME body`` the way the GLSL preprocessor does.
 
     An object-like macro is textual replacement of the identifier token
@@ -1842,23 +2000,25 @@ def _expand_object_macros(cleaned, shortfalls):
                     "only object-like #define macros are expanded: " + text.strip()))
             else:
                 macros[definition.group(1)] = definition.group(3).strip()
-            lines[index] = ""
+            lines[index] = " " * len(text)
         elif keyword not in {"version", "extension"}:
             shortfalls.append(GLSLSourceShortfall(
                 "GLSL_PREPROCESSOR", index + 1, 1,
                 f"#{keyword} is not expanded"))
     text = "\n".join(lines)
     if not macros:
-        return text
+        return text, origins
     pattern = re.compile(r"\b(" + "|".join(map(re.escape, macros)) + r")\b")
     for _ in range(32):
-        expanded = pattern.sub(lambda match: macros[match.group(1)], text)
+        expanded, mapped = _substitute_source_tokens(
+            text, origins, pattern, lambda match: macros[match.group(1)],
+        )
         if expanded == text:
-            return text
-        text = expanded
+            return text, origins
+        text, origins = expanded, mapped
     shortfalls.append(GLSLSourceShortfall(
         "GLSL_PREPROCESSOR", 1, 1, "#define expansion did not settle (a macro names itself)"))
-    return text
+    return text, origins
 
 
 def _std430_element(glsl_type, types):
@@ -1954,7 +2114,7 @@ def _source_constant_arrays(cleaned, shortfalls):
     return "".join(pieces), arrays
 
 
-def _inline_global_scalar_constants(cleaned):
+def _inline_global_scalar_constants(cleaned, origins):
     """Replace each global ``const`` scalar with its literal initializer.
 
     ``const int N = 12;`` at document scope is a GLSL constant expression:
@@ -1974,20 +2134,22 @@ def _inline_global_scalar_constants(cleaned):
         pieces.append(cleaned[position:match.start()])
         if depth == 0:
             constants[match.group(1)] = match.group(2)
-            pieces.append(" " * (match.end() - match.start()))
+            pieces.append(re.sub(r"[^\n]", " ", match.group(0)))
         else:
             pieces.append(match.group(0))
         position = match.end()
     pieces.append(cleaned[position:])
     text = "".join(pieces)
     if not constants:
-        return text
+        return text, origins
     pattern = re.compile(r"\b(" + "|".join(map(re.escape, constants)) + r")\b")
-    # A negative literal is parenthesized so ``x-N`` stays a subtraction.
-    return pattern.sub(
-        lambda match: (f"({constants[match.group(1)]})"
-                       if constants[match.group(1)][:1] in "+-"
-                       else constants[match.group(1)]), text)
+
+    def initializer(match):
+        value = constants[match.group(1)]
+        # A negative literal is parenthesized so x-N stays a subtraction.
+        return f"({value})" if value[:1] in "+-" else value
+
+    return _substitute_source_tokens(text, origins, pattern, initializer)
 
 
 _TEXTURE = re.compile(
@@ -2210,8 +2372,12 @@ def lower_glsl_source_to_ast(
     """
 
     shortfalls: list[GLSLSourceShortfall] = []
-    cleaned = _inline_global_scalar_constants(_without_comments(_expand_object_macros(
-        _without_comments(str(source), keep_directives=True), shortfalls)))
+    source = str(source)
+    origins = [(index, index + 1) for index in range(len(source))]
+    expanded, origins = _expand_object_macros(
+        _without_comments(source, keep_directives=True), origins, shortfalls,
+    )
+    cleaned, origins = _inline_global_scalar_constants(_without_comments(expanded), origins)
     cleaned, constant_arrays = _source_constant_arrays(cleaned, shortfalls)
     try:
         body, body_line, entry_name = _main_body(cleaned)
@@ -2257,7 +2423,12 @@ def lower_glsl_source_to_ast(
         if depth:
             shortfalls.append(GLSLSourceShortfall("GLSL_FUNCTION",line,1,"Unclosed helper body"));continue
         helpers[helper_name] = _HelperSignature(signature, result_type)
-        source_functions[helper_name]=(cleaned[match.end():end-1],line,match.end()-cleaned.rfind("\n",0,match.end()))
+        body_start = match.end()
+        helper_body_line = cleaned.count("\n", 0, body_start) + 1
+        helper_body_column = body_start - cleaned.rfind("\n", 0, body_start)
+        source_functions[helper_name] = (
+            cleaned[body_start:end - 1], helper_body_line, helper_body_column,
+        )
 
     prefix = cleaned[:cleaned.find(body)]
     arguments: list[str] = []
@@ -2363,10 +2534,37 @@ def lower_glsl_source_to_ast(
                 written.add(spelling)
         return written
 
-    global_uses, global_written = {}, {}
+    def invocation_references(text):
+        tokens = tuple(token.text for token in _tokenize(text, start_line=1))
+        return {
+            context.compute_invocation_inputs[component]
+            for base, dot, component in zip(tokens, tokens[1:], tokens[2:])
+            if base == _GLSL_GLOBAL_INVOCATION_ID and dot == "."
+            and component in context.compute_invocation_inputs
+        }
+
+    if re.search(r"\blayout\s*\([^)]*\blocal_size_[xyz]\s*=[^)]*\)\s*in\s*;", cleaned):
+        context.compute_invocation_inputs = _COMPUTE_INVOCATION_ARGUMENTS
+    builtin_uses = invocation_references(body)
+    for helper_body, _line, _column in source_functions.values():
+        builtin_uses.update(invocation_references(helper_body))
+    builtin_parameters = tuple(
+        name for name in context.compute_invocation_inputs.values() if name in builtin_uses
+    )
+    collisions = {spelling for name in builtin_parameters
+                  for spelling in (name, f"__glsl_input_{name}") if spelling in used_names}
+    if collisions:
+        shortfalls.append(GLSLSourceShortfall(
+            "GLSL_BUILTIN", 1, 1, f"compute builtin input name collision: {sorted(collisions)!r}"))
+
+    global_uses, global_written, input_uses = {}, {}, {}
+    input_types = {name: argument_types[name] for name in arguments}
+    input_types.update(dict.fromkeys(builtin_parameters, "uint"))
     for helper, (text, _line, _column) in source_functions.items():
         shadowed = {name for _, _, name in helpers[helper].parameters}
-        global_uses[helper] = (identifiers(text) & set(mutable_global_types)) - shadowed
+        referenced = identifiers(text) - shadowed
+        global_uses[helper] = referenced & set(mutable_global_types)
+        input_uses[helper] = (referenced & set(input_types)) | invocation_references(text)
         global_written[helper] = global_writes(text) - shadowed
     changed = True
     while changed:
@@ -2374,15 +2572,37 @@ def lower_glsl_source_to_ast(
         for helper, callees in helper_calls.items():
             uses = global_uses[helper].union(*(global_uses[c] for c in callees))
             writes = global_written[helper].union(*(global_written[c] for c in callees))
-            if uses != global_uses[helper] or writes != global_written[helper]:
+            inputs = input_uses[helper].union(*(input_uses[c] for c in callees))
+            if (uses != global_uses[helper] or writes != global_written[helper]
+                    or inputs != input_uses[helper]):
                 global_uses[helper], global_written[helper] = uses, writes
+                input_uses[helper] = inputs
                 changed = True
     for helper in source_functions:
         helpers[helper].globals = tuple(
             (name, kind, name in global_written[helper])
             for name, kind in mutable_global_types.items()
             if name in global_uses[helper])
+        helpers[helper].inputs = tuple(
+            (name, kind) for name, kind in input_types.items()
+            if name in input_uses[helper])
     main_names = identifiers(body)
+    main_builtins = set(invocation_references(body))
+    for helper in main_names & source_functions.keys():
+        main_builtins.update(input_uses[helper] & set(builtin_parameters))
+    # Initializers run in main's scope, including any invocation components
+    # used by an initializer or by a helper it calls.
+    for text, _line, _column, _names in mutable_globals:
+        main_builtins.update(invocation_references(text))
+        for helper in identifiers(text) & source_functions.keys():
+            main_builtins.update(input_uses[helper] & set(builtin_parameters))
+    builtin_inputs = tuple(
+        (name, COMPUTE.builtin_input, component, "uint32")
+        for component, name in context.compute_invocation_inputs.items()
+        if name in main_builtins
+    )
+    arguments.extend(name for name, *_ in builtin_inputs)
+    argument_types.update(dict.fromkeys(builtin_parameters, "uint"))
     main_buffers = tuple(b for b in resources if b in main_names or any(
         b in buffer_uses[helper] for helper in main_names & set(source_functions)))
 
@@ -2457,7 +2677,11 @@ def lower_glsl_source_to_ast(
             # Document globals are visible in every helper; parameters shadow.
             context.scope = dict(global_types)
             context.scope.update({name: kind for _, kind, name in signature.carried_parameters})
-            context.lexical = [{}]
+            context.input_bindings = {
+                name: f"__glsl_input_{name}" for name, _kind in signature.inputs
+            }
+            context.lexical = [dict(context.input_bindings)]
+            context.lexical.append({name: name for _, _, name in signature.parameters})
             helper_reader=_ASTStatementReader(_source_tokens(helper_body,helper_line,helper_column),
                 reserved_names=[*(name for _, _, name in signature.carried_parameters),
                                 *signature.buffers],context=context)
@@ -2492,6 +2716,13 @@ def lower_glsl_source_to_ast(
         # the tensor state library can route to any device.
         prelude.append(ast.ImportFrom(module="src.common.tensors.abstraction",
                                       names=[ast.alias(name="AbstractTensor")], level=0))
+    if context.math_imports:
+        prelude.append(ast.ImportFrom(
+            module="math",
+            names=[ast.alias(name=name, asname="__glsl_sqrt" if name == "sqrt" else None)
+                   for name in sorted(context.math_imports)],
+            level=0,
+        ))
     if context.imports:
         prelude.append(ast.ImportFrom(
             module="src.common.tensors.abstraction_methods.bit_reinterpretation",
@@ -2500,6 +2731,8 @@ def lower_glsl_source_to_ast(
         body=prelude + records + [_retain_literal_widths(fn) for fn in helper_definitions+[function]],
         type_ignores=[]
     )))
+    _restore_source_locations(module, source, cleaned, origins)
+
     def buffer_abi(name):
         element, extent, _scalar, layout = buffers[name]
         if layout is None:
@@ -2512,7 +2745,8 @@ def lower_glsl_source_to_ast(
         tuple(buffer_abi(name) for name in main_buffers if name in buffers),
         tuple((_python_identifier(name), _BUFFER_ELEMENT_DTYPES[textures[name][1]],
                textures[name][2])
-              for name in main_buffers if name in textures))
+              for name in main_buffers if name in textures),
+        builtin_inputs)
 
 
 def _python_identifier(name):

@@ -269,6 +269,15 @@ _C_MATH_INTRINSICS.update({
 #: form; these are the same correction in C, kept as named helpers because
 #: the fix needs each operand twice and a macro would evaluate side
 #: effects twice with it.
+_FLOAT_FLOORED_HELPERS = (
+    "static double turing_fmod(double a, double b) {",
+    "    double r = fmod(a, b);",
+    "    return (r != 0.0 && ((r < 0.0) != (b < 0.0))) ? r + b : r;",
+    "}",
+    "static double turing_ffloordiv(double a, double b) {",
+    "    return floor(a / b);",
+    "}",
+)
 _FLOORED_HELPERS = (
     "static long long turing_imod(long long a, long long b) {",
     "    long long r = a % b;",
@@ -288,13 +297,7 @@ _FLOORED_HELPERS = (
     "    __int128 q = a / b, r = a % b;",
     "    return (r != 0 && ((r ^ b) < 0)) ? q - 1 : q;",
     "}",
-    "static double turing_fmod(double a, double b) {",
-    "    double r = fmod(a, b);",
-    "    return (r != 0.0 && ((r < 0.0) != (b < 0.0))) ? r + b : r;",
-    "}",
-    "static double turing_ffloordiv(double a, double b) {",
-    "    return floor(a / b);",
-    "}",
+    *_FLOAT_FLOORED_HELPERS,
     # Python's int.bit_length: the bits of |v| (0 for 0, 64 for INT64_MIN),
     # the C spelling of the Fortran lane's turing_python_bit_length.
     "static long long turing_bit_length(long long v) {",
@@ -703,6 +706,7 @@ def emit_ssa_function_to_c(
     outputs: tuple[int, ...] = ()
     shortfalls: list[CEmissionShortfall] = list(precision_refusals)
     emitted_tables: dict[str, str] = {}
+    uses_floored_helpers = False
     precision_present = any(
         instruction.attributes.get("precision_section")
         for block in function.blocks.values()
@@ -817,6 +821,7 @@ def emit_ssa_function_to_c(
         elif op.casefold() in _BINARY_MATH and len(args) == 2:
             rendered = f"{_BINARY_MATH[op.casefold()]}({args[0]}, {args[1]})"
         elif op in _FLOORED and len(args) == 2:
+            uses_floored_helpers = True
             # This lane is all-double, so only the floating spelling can
             # apply; the floored correction is the same one either way.
             rendered = f"{_FLOORED[op][1]}({args[0]}, {args[1]})"
@@ -936,12 +941,14 @@ def emit_ssa_function_to_c(
         # `zig cc` is, honours it. And -ffast-math overrides everything
         # here, so a precision section must never be built under it.
         "#pragma STDC FP_CONTRACT OFF",
+        "#ifndef TURING_EXPORT",
         "#if defined(_WIN32)",
         "#define TURING_EXPORT __declspec(dllexport)",
         "#else",
         "#define TURING_EXPORT __attribute__((visibility(\"default\")))",
         "#endif",
-        *_FLOORED_HELPERS,
+        "#endif",
+        *(_FLOAT_FLOORED_HELPERS if uses_floored_helpers else ()),
         header,
         *emitted_tables.values(),
         *lines,
@@ -2490,6 +2497,7 @@ def emit_ssa_module_to_c(
     batch: int | None = None,
     native_sections: Mapping[str, Any] | None = None,
     deployment_cores: int | None = None,
+    cuda_device: bool = False,
 ) -> CModuleArtifact:
     """Emit ``function_name`` and its call closure as one C module.
 
@@ -2502,6 +2510,10 @@ def emit_ssa_module_to_c(
     needed or wanted. A Phi becomes one mutable local assigned on every
     predecessor edge before the jump, which is the textbook out-of-SSA
     translation and preserves evaluation order exactly.
+
+    The CUDA target emits the same bodies with device linkage and fixed
+    activation storage. The compute launcher supplies its resource slots and
+    invocation inputs outside this emitter.
     """
 
     from .ir_identities import precision_backend_shortfalls
@@ -2541,6 +2553,13 @@ def emit_ssa_module_to_c(
 
     name = str(entry_name or function_name)
     reachable = _module_call_closure(module, function_name)
+    function_qualifier = "static __device__" if cuda_device else "static"
+    if cuda_device:
+        from .ssa_cuda_compute_backend import (
+            _shader_float_division, _validate_cuda_device_closure,
+        )
+        _validate_cuda_device_closure(module, reachable, trace=trace,
+                                      native_sections=native_sections)
     from .c_synchronization import NATIVE_PRIMITIVES
     thread_runtime_required = any(
         str(i.op).startswith("Thread") or i.op in NATIVE_PRIMITIVES for fn in reachable
@@ -3340,6 +3359,8 @@ def emit_ssa_module_to_c(
         def runtime_activation_array(element_type: str, count: str) -> str:
             """Owned C storage whose element count is read at run time."""
 
+            if cuda_device:
+                raise ValueError(f"CUDA device frame requires fixed storage in {fn}")
             name = f"frame_storage_{len(frame_allocations)}"
             frame_allocations.append((
                 element_type, name,
@@ -3444,7 +3465,7 @@ def emit_ssa_module_to_c(
         if fn in extent_users:
             parameters.append("long long *extents")
         header = (
-            f"static {function_return_type} {_c_symbol(fn)}("
+            f"{function_qualifier} {function_return_type} {_c_symbol(fn)}("
             + ", ".join(parameters) + ") {"
         )
         recorder = recorders[fn] = recorder_for(fn)
@@ -3518,7 +3539,7 @@ def emit_ssa_module_to_c(
                 *call_lines,
             ]
             prototypes.append(
-                f"static {function_return_type} {_c_symbol(fn)}("
+                f"{function_qualifier} {function_return_type} {_c_symbol(fn)}("
                 + ", ".join(parameters) + ");"
             )
             recorder.unit(
@@ -5640,6 +5661,11 @@ def emit_ssa_module_to_c(
                 f"        turing_trace_event({_trace_text(fn)}, \"entry\", "
                 f"{_trace_text('ENTER ' + fn)});"
             )
+        if cuda_device:
+            from .ssa_cuda_compute_backend import _concorded_device_atomics
+            device_atomics, staged_atomic_members = _concorded_device_atomics(
+                module, function,
+            )
         for block_name in block_names:
             block = function.blocks[block_name]
             flush_trace()
@@ -5665,6 +5691,25 @@ def emit_ssa_module_to_c(
                 emission_context["instruction"] = instruction
                 if trace_this_function:
                     pending_trace.append((instruction, block_name))
+                if cuda_device and id(instruction) in staged_atomic_members:
+                    if atomic := device_atomics.get(id(instruction)):
+                        method, delta = atomic
+                        destination = address_operand(instruction.args[0])
+                        value = scalar_operand(delta)
+                        if destination is None or value is None:
+                            continue
+                        result_id = int(instruction.res.id)
+                        ctype = buffer_type(instruction.res)
+                        body.append(
+                            f"        {ctype} t{result_id} = "
+                            f"cuda::atomic_ref<{ctype}, cuda::thread_scope_device>("
+                            f"*(({ctype} *)({destination}))).{method}("
+                            f"{value}, cuda::memory_order_seq_cst);"
+                        )
+                        expressions[result_id] = f"t{result_id}"
+                        addresses[result_id] = f"&t{result_id}"
+                        address_buffer_types[result_id] = ctype
+                    continue
                 if block_is_guarded and position == len(block.instrs) - 1:
                     body.append("        turing_pool_effect_unlock();")
                 # Repository tensor intrinsics deliberately retain the generic
@@ -8419,7 +8464,7 @@ def emit_ssa_module_to_c(
                         if prototype not in prototypes:
                             prototypes.append(prototype)
                         needs_validation_runtime = True
-                        declared = f"{narrowing} {declared}"
+                        body.append(f"        {narrowing}")
                 elif (
                     op.casefold() == "item"
                     and len(args) == 1
@@ -8629,7 +8674,9 @@ def emit_ssa_module_to_c(
                         )
                         + ";"
                     )
-                elif op in {"Div", "FloorDiv", "Mod"} and instruction.failure_arms_for(emission):
+                elif (op in {"Div", "FloorDiv", "Mod"}
+                      and instruction.failure_arms_for(emission)
+                      and not (cuda_device and _shader_float_division(module, function, instruction))):
                     prototype = "void turing_validation_error(uint32_t error_code);"
                     if prototype not in prototypes:
                         prototypes.append(prototype)
@@ -8995,10 +9042,13 @@ def emit_ssa_module_to_c(
                             op, f"no integer-result C spelling in {fn}",
                         ))
                         continue
-                    declared_storage_type = "double"
+                    declared_storage_type = _scalar_c_type(instruction.res.dtype)
+                    function_name_in_c = _UNARY_FOLDED[op.casefold()]
+                    if declared_storage_type == "float":
+                        function_name_in_c += "f"
                     declared = (
-                        f"const double t{result_id} = "
-                        f"{_UNARY_FOLDED[op.casefold()]}({args[0]});"
+                        f"const {declared_storage_type} t{result_id} = "
+                        f"{function_name_in_c}({args[0]});"
                     )
                 if declared is None:
                     shortfalls.append(CEmissionShortfall(
@@ -9086,8 +9136,9 @@ def emit_ssa_module_to_c(
         if owns_threads or owns_sync:
             declarations.append("    turing_thread_scope source_threads = {0};")
         declarations.extend(
-            f"    {element_type} *{storage_name} = NULL;"
-            for element_type, storage_name, _count in frame_allocations
+            f"    {element_type} {storage_name}[{count}] = {{0}};"
+            if cuda_device else f"    {element_type} *{storage_name} = NULL;"
+            for element_type, storage_name, count in frame_allocations
         )
         # Tensor temporaries and frame storage: declared storage, no value
         # of their own in the line (derived from the function cell only).
@@ -9097,6 +9148,7 @@ def emit_ssa_module_to_c(
         allocation_setup = [
             line
             for element_type, storage_name, count in frame_allocations
+            if not cuda_device
             for line in (
                 f"    {storage_name} = calloc({count}, "
                 f"sizeof(*{storage_name}));",
@@ -9111,6 +9163,7 @@ def emit_ssa_module_to_c(
                 f"    free({storage_name});"
                 for _element_type, storage_name, _count
                 in reversed(frame_allocations)
+                if not cuda_device
             ),
             "    return;",
         ]
@@ -9119,7 +9172,7 @@ def emit_ssa_module_to_c(
                           extra_cells=tuple(tensor_storage_cells))
         recorder.unit(UnitKind.RETURN, "\n".join((*cleanup, "}")))
         prototypes.append(
-            f"static {function_return_type} {_c_symbol(fn)}("
+            f"{function_qualifier} {function_return_type} {_c_symbol(fn)}("
             + ", ".join(parameters) + ");"
         )
         recorder.unit(
@@ -9712,12 +9765,14 @@ def emit_ssa_module_to_c(
     wrapper_body_count = len(entry_lines)
     entry_lines = [
         *(
-            f"    {element_type} *{storage_name} = NULL;"
-            for element_type, storage_name, _count in root_allocations
+            f"    {element_type} {storage_name}[{count}] = {{0}};"
+            if cuda_device else f"    {element_type} *{storage_name} = NULL;"
+            for element_type, storage_name, count in root_allocations
         ),
         *(
             line
             for _element_type, storage_name, count in root_allocations
+            if not cuda_device
             for line in (
                 f"    {storage_name} = calloc({count}, "
                 f"sizeof(*{storage_name}));",
@@ -9726,17 +9781,19 @@ def emit_ssa_module_to_c(
             )
         ),
         *entry_lines,
-        f"cleanup_{_c_symbol(name)}:",
+        f"cleanup_{_c_symbol(name)}:" + (" (void)0;" if cuda_device else ""),
         *(
             f"    free({storage_name});"
             for _element_type, storage_name, _count
             in reversed(root_allocations)
+            if not cuda_device
         ),
     ]
     # The reassembled wrapper: its allocation prologue and cleanup lines
     # surround the lines already posted above.
-    wrapper_header = f"TURING_EXPORT void {name}(void **buffers, long long *extents) {{"
-    wrapper_tail = 1 + len(root_allocations)
+    wrapper_qualifier = function_qualifier if cuda_device else "TURING_EXPORT"
+    wrapper_header = f"{wrapper_qualifier} void {name}(void **buffers, long long *extents) {{"
+    wrapper_tail = 1 if cuda_device else 1 + len(root_allocations)
     wrapper_prefix = len(entry_lines) - wrapper_body_count - wrapper_tail
     wrapper_header_unit = wrapper.unit(
         UnitKind.FUNCTION_HEADER, wrapper_header, spelling=name,
@@ -9790,12 +9847,23 @@ def emit_ssa_module_to_c(
         *release_lines,
     )))
 
+    if cuda_device:
+        from .ssa_cuda_compute_backend import _cuda_device_module_prelude
+        non_device_prototypes = [line for line in prototypes
+                                 if not line.startswith(function_qualifier + " ")
+                                 and line != "void turing_validation_error(uint32_t error_code);"]
+        if non_device_prototypes:
+            shortfalls.append(CEmissionShortfall(
+                "cuda_device", f"host prototypes in device closure: {non_device_prototypes!r}",
+            ))
+        prototypes = [line for line in prototypes if line.startswith(function_qualifier + " ")]
     source = "\n".join((
         "#include <math.h>",
         "#include <limits.h>",
         "#include <stddef.h>",
         "#include <stdint.h>",
-        "#include <stdatomic.h>",
+        *(_cuda_device_module_prelude(_FLOORED_HELPERS, _HEAP_HELPERS)
+          if cuda_device else ("#include <stdatomic.h>",)),
         "#include <stdlib.h>",
         "#include <string.h>",
         # Same rationale as the scalar lane: C grants no reassociation
@@ -9808,8 +9876,7 @@ def emit_ssa_module_to_c(
         "#define TURING_EXPORT __attribute__((visibility(\"default\")))",
         "#endif",
         "",
-        *_FLOORED_HELPERS,
-        *_HEAP_HELPERS,
+        *(() if cuda_device else (*_FLOORED_HELPERS, *_HEAP_HELPERS)),
         *(("#include \"turing_validation_runtime.h\"",) if exception_runtime_required and not thread_runtime_required else ()),
         *(("#include \"turing_thread_table.h\"",
            "extern void turing_validation_error(uint32_t);",

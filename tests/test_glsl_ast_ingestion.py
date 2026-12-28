@@ -47,7 +47,68 @@ def test_ast_path_uses_canonical_existing_call_names():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     ]
     assert result.complete, result.shortfall_report()
-    assert sorted(calls) == ["sin", "sqrt"]
+    assert sorted(calls) == ["__glsl_sqrt", "sin"]
+    assert any(node.module == "math" and {item.name for item in node.names} == {"sin", "sqrt"}
+               for node in result.module.body if isinstance(node, ast.ImportFrom))
+
+
+@pytest.mark.parametrize("expression", ["length(vec3(x, 3.0, 4.0))",
+                                        "normalize(vec3(x, 3.0, 4.0)).x"])
+def test_glsl_vector_square_root_emits_float32_ssa(expression):
+    from pathlib import Path
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    root = Path(__file__).resolve().parents[1]
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [{
+        "function": "main", "parameter": "x", "storage": "scalar",
+        "dtype": "float32", "rank": 0, "shape": [], "python_type": "float",
+    }]}).with_execution_file(root / "extraction_contracts/vehicle_full_native_execution.yaml")
+    source = "uniform float x; out float answer; void main(){ answer = " + expression + "; }"
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "main", source_language="glsl", extraction_contract=contract,
+        progress_bars=False,
+    )
+    assert exports
+    roots = [instruction for fn in module.functions.values() for block in fn.blocks.values()
+             for instruction in block.instrs if str(instruction.op) == "Sqrt"]
+    assert len(roots) == 1
+    assert roots[0].args[0].dtype == roots[0].res.dtype == "float32"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_ops"),
+    [
+        ("answer = exp(-x) + cos(x) + sin(x);", {"exp", "cos", "sin"}),
+        ("vec3 up = x < 0.0 ? vec3(0.0, 1.0, 2.0) : vec3(1.0, 2.0, 3.0);"
+         "answer = normalize(cross(vec3(0.0, 0.0, x), up)).y;", {"sqrt"}),
+    ],
+)
+def test_glsl_phase_and_conditional_record_fields_keep_float32(body, expected_ops):
+    from pathlib import Path
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+
+    root = Path(__file__).resolve().parents[1]
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [{
+        "function": "main", "parameter": "x", "storage": "scalar",
+        "dtype": "float32", "rank": 0, "shape": [], "python_type": "float",
+    }]}).with_execution_file(root / "extraction_contracts/vehicle_full_native_execution.yaml")
+    module, _, exports = lower_ast_source_to_ssa(
+        "uniform float x; out float answer; void main(){" + body + "}",
+        "main", source_language="glsl", extraction_contract=contract, progress_bars=False,
+    )
+    assert exports
+    matching = [instruction for fn in module.functions.values() for block in fn.blocks.values()
+                for instruction in block.instrs
+                if str(instruction.op).casefold() in expected_ops]
+    assert {str(instruction.op).casefold() for instruction in matching} == expected_ops
+    assert all(instruction.args[0].dtype == instruction.res.dtype == "float32"
+               for instruction in matching)
 
 
 def test_ast_path_reports_webgl_only_calls_without_placeholder_nodes():
@@ -143,6 +204,24 @@ def test_ast_reader_local_scalar_array_is_a_typed_list():
     assert ns['main']()==1.5
 
 
+def test_large_private_array_keeps_its_initializer_through_span_ingestion():
+    from src.transmogrifier.graph.node_special_cases import dissolve_spans
+
+    lowered = lower_glsl_source_to_ast(
+        "out int answer; void main() { int stack[64]; stack[63] = 9; answer = stack[63]; }"
+    )
+    assert lowered.complete, lowered.shortfall_report()
+    tree = dissolve_spans(lowered.module)
+    declaration = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "stack"
+    )
+    assert ast.unparse(declaration.annotation) == "list['i32']"
+    assert ast.unparse(declaration.value) == "[0] * 64"
+    ordinary_fill = dissolve_spans(ast.parse("feed = [0] * 64"))
+    assert ordinary_fill.body[0].value._special_case.type == "fill"
+
+
 def test_ast_reader_vector_compare_reflect_refract_and_increments():
     import math
     result=lower_glsl_source_to_ast("""uniform float eta; out float answer;
@@ -186,6 +265,25 @@ def test_ast_reader_keeps_source_helpers_as_normal_calls():
     assert ns['main'](4)==14
 
 
+def test_ast_reader_threads_uniforms_through_helpers_without_changing_entry_abi():
+    result = lower_glsl_source_to_ast("""
+      uniform int n_mats;
+      out int answer;
+      int leaf(int mat) { return mat < n_mats ? mat : -1; }
+      int wrapper(int n_mats) { return leaf(3) + n_mats; }
+      void main() { answer = wrapper(2); }
+    """)
+    assert result.complete, result.shortfall_report()
+    functions = {node.name: node for node in result.module.body if isinstance(node, ast.FunctionDef)}
+    assert [arg.arg for arg in functions["main"].args.args] == ["n_mats"]
+    assert [arg.arg for arg in functions["leaf"].args.args] == ["mat", "__glsl_input_n_mats"]
+    assert [arg.arg for arg in functions["wrapper"].args.args] == ["n_mats", "__glsl_input_n_mats"]
+    namespace = {}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert namespace["main"](4) == 5
+    assert namespace["main"](3) == 1
+
+
 def test_ast_reader_inout_helper_copies_out_to_the_caller():
     # GLSL copies inout/out parameters back on return.  The helper returns
     # (result, outs...) and the call site unpacks them before the consumer.
@@ -198,6 +296,107 @@ def test_ast_reader_inout_helper_copies_out_to_the_caller():
     assert result.complete,result.shortfall_report()
     ns={};exec(compile(result.module,'<source>','exec'),ns)
     assert ns['main']()==6.0
+
+
+def test_chained_assignment_runs_rhs_once_and_stores_right_to_left():
+    result = lower_glsl_source_to_ast('''
+      int next_value(inout int calls) { calls += 1; return 2; }
+      out float answer;
+      void main() {
+        int calls = 0;
+        int index = 1;
+        int values[3];
+        float converted;
+        converted = index = values[index] = next_value(calls);
+        answer = converted + float(index * 10 + values[1] * 100
+                                   + values[2] * 1000 + calls * 10000);
+      }
+    ''')
+    assert result.complete, result.shortfall_report()
+    namespace = {}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert namespace["main"]() == 10222.0
+
+
+def test_chained_assignment_copies_both_float_out_parameters():
+    result = lower_glsl_source_to_ast('''
+      float intersect(float determinant, out float u, out float v) {
+        if (abs(determinant) < 1e-9) { u = v = 0.0; return -1.0; }
+        u = 2.0;
+        v = 3.0;
+        return 4.0;
+      }
+      uniform float determinant;
+      out float answer;
+      void main() {
+        float u = 8.0;
+        float v = 9.0;
+        float distance = intersect(determinant, u, v);
+        answer = distance + 10.0 * u + 100.0 * v;
+      }
+    ''')
+    assert result.complete, result.shortfall_report()
+    helper = next(node for node in result.module.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "intersect")
+    annotations = [node.annotation.value for node in ast.walk(helper)
+                   if isinstance(node, ast.AnnAssign)
+                   and isinstance(node.annotation, ast.Constant)]
+    assert annotations and set(annotations) == {"float32"}
+    namespace = {}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert namespace["main"](0.0) == -1.0
+    assert namespace["main"](1.0) == 324.0
+
+
+def test_min_max_have_distinct_comparison_and_branch_occurrences():
+    result = lower_glsl_source_to_ast('''
+      float twice(float x) { return x * 2.0; }
+      uniform float x;
+      out float answer;
+      void main() { answer = min(max(twice(x), 1.0), 4.0); }
+    ''')
+    assert result.complete, result.shortfall_report()
+    main = result.module.body[-1]
+    selects = [node for node in ast.walk(main) if isinstance(node, ast.IfExp)]
+    assert len(selects) == 2
+    for select in selects:
+        assert select.test.left is not select.body
+        assert select.test.comparators[0] is not select.orelse
+    calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "twice"]
+    assert len(calls) == 1
+    namespace = {}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert [namespace["main"](x) for x in (0.0, 1.0, 3.0)] == [1.0, 2.0, 4.0]
+
+
+def test_glsl_normalize_mix_and_chained_stores_use_distinct_ast_occurrences():
+    import math
+
+    result = lower_glsl_source_to_ast('''
+      vec3 make_vec(float x) { return vec3(x, x, 0.0); }
+      float make_value(float x) { return x * 2.0; }
+      uniform float x;
+      out float answer;
+      void main() {
+        vec3 direction = normalize(make_vec(x));
+        float a;
+        float b;
+        a = b = mix(make_value(x), 4.0, 0.5);
+        answer = direction.x + a + b;
+      }
+    ''')
+    assert result.complete, result.shortfall_report()
+    main = result.module.body[-1]
+    nodes = [node for node in ast.walk(main) if isinstance(node, (ast.expr, ast.stmt))]
+    assert len({id(node) for node in nodes}) == len(nodes)
+    for function in ("make_vec", "make_value"):
+        calls = [node for node in nodes if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == function]
+        assert len(calls) == 1
+    namespace = {"__name__": __name__, "sqrt": math.sqrt}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert math.isclose(namespace["main"](1.0), 6.0 + math.sqrt(0.5))
 
 
 def test_ast_reader_vectors_and_structs_are_dataclass_records():
@@ -330,6 +529,45 @@ def test_glsl_source_evidence_keeps_token_declarations_after_comments():
     assert constants[0]._turing_source_cells[-1].fact.kind=='GLSLToken'
 
 
+def test_glsl_source_evidence_keeps_multiline_helper_body_coordinates():
+    from src.compiler.glsl_ast_ingestion import retain_glsl_source_evidence
+
+    source = """float helper(
+    float x)
+{float offset = 2.0;
+return x + offset + 3.0;}
+out float answer;
+void main(){answer = helper(1.0);}
+"""
+    result = lower_glsl_source_to_ast(source)
+    assert result.complete, result.shortfall_report()
+    retain_glsl_source_evidence(result.module, source)
+    literals = {node.value: node._glsl_source_location for node in ast.walk(result.module)
+                if isinstance(node, ast.Constant) and type(node.value) is float}
+    assert literals[2.0] == (3, 17, "2.0")
+    assert literals[3.0] == (4, 21, "3.0")
+
+
+def test_glsl_source_evidence_keeps_macro_use_sites_and_following_tokens():
+    from src.compiler.glsl_ast_ingestion import retain_glsl_source_evidence
+
+    source = """#define BASE 2.0
+#define SCALE (BASE * 3.0)
+const float OFFSET =
+    7.0;
+out float answer;
+void main(){answer = SCALE + OFFSET + 11.0;}
+"""
+    result = lower_glsl_source_to_ast(source)
+    assert result.complete, result.shortfall_report()
+    retain_glsl_source_evidence(result.module, source)
+    locations = {node.value: node._glsl_source_location for node in ast.walk(result.module)
+                 if isinstance(node, ast.Constant) and type(node.value) is float}
+    assert locations[2.0] == locations[3.0] == (6, 22, "SCALE")
+    assert locations[7.0] == (6, 30, "OFFSET")
+    assert locations[11.0] == (6, 39, "11.0")
+
+
 def test_glsl_source_correspondence_rejects_changed_literal_location():
     import pytest
     from src.compiler.glsl_ast_ingestion import retain_glsl_source_evidence
@@ -449,6 +687,208 @@ def test_declared_int_return_and_folded_constants_keep_glsl_widths_on_llvm():
         prepare_artifact_execution(
             artifact, {names['vals']: vals, names['outs']: outs}).run()
         assert int(outs[0]) == expected
+
+
+def test_unsigned_glsl_bit_operations_keep_shift_and_bitcast_widths(tmp_path):
+    from pathlib import Path
+
+    import numpy as np
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_c_backend import emit_ssa_module_to_c
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    source = """#version 430
+    layout(local_size_x = 1) in;
+    layout(std430, binding = 0) readonly buffer Flags { uint flags[]; };
+    layout(std430, binding = 1) buffer Output { float out_values[]; };
+    void main() {
+        uint flag = flags[0];
+        out_values[0] = float((flag >> 8u) & 0xffu);
+        out_values[1] = uintBitsToFloat(flag | (1u << 1u));
+    }
+    """
+    root = Path(__file__).resolve().parents[1]
+    span = {"function": "main", "storage": "span", "rank": 1,
+            "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_execution_file(
+        root / "extraction_contracts/vehicle_full_native_execution.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [
+        {**span, "parameter": "flags", "dtype": "uint32"},
+        {**span, "parameter": "out_values", "dtype": "float32"},
+    ]})
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "main", source_language="glsl", extraction_contract=contract,
+        name=str(tmp_path / "glsl_word"), progress_bars=False,
+    )
+    entry = exports[0]
+    assert not emit_ssa_module_to_c(module, entry).shortfalls
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=str(tmp_path))
+    names = dict(module.functions[entry].metadata["parameter_names"])
+    output = np.zeros(2, dtype=np.float32)
+    prepare_artifact_execution(artifact, {
+        names["flags"]: np.array([0xC0000100], dtype=np.uint32),
+        names["out_values"]: output,
+    }).run()
+    assert output[0] == 1.0
+    assert output.view(np.uint32)[1] == 0xC0000102
+
+
+def test_compute_invocation_components_are_named_launcher_inputs(tmp_path):
+    from pathlib import Path
+
+    import numpy as np
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_c_backend import emit_ssa_module_to_c
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    source = """#version 430
+    layout(local_size_x = 64) in;
+    layout(std430, binding = 0) buffer Results { uint output_values[]; };
+    uint read_x() { return gl_GlobalInvocationID.x; }
+    uint forward_x() { return read_x(); }
+    void main() { output_values[0] = forward_x() + gl_GlobalInvocationID.y; }
+    """
+    root = Path(__file__).resolve().parents[1]
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_execution_file(
+        root / "extraction_contracts/vehicle_full_native_execution.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [{
+        "function": "main", "parameter": "output_values", "storage": "span",
+        "rank": 1, "dtype": "uint32",
+        "python_type": "src.common.tensors.abstraction.AbstractTensor",
+    }]})
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "main", source_language="glsl", extraction_contract=contract,
+        name=str(tmp_path / "invocation_components"), progress_bars=False,
+    )
+    builtin_inputs = module.metadata["glsl_source_ingestion"]["builtin_inputs"]
+    assert tuple(row[1:] for row in builtin_inputs) == (
+        ("global_invocation_id", "x", "uint32"),
+        ("global_invocation_id", "y", "uint32"),
+    )
+    entry = exports[0]
+    assert not emit_ssa_module_to_c(module, entry).shortfalls
+    names = dict(module.functions[entry].metadata["parameter_names"])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=str(tmp_path))
+    output = np.zeros(1, dtype=np.uint32)
+    launcher_values = {
+        names[name]: np.array([value], dtype=np.uint32)
+        for (name, *_), value in zip(builtin_inputs, (4000000000, 39), strict=True)
+    }
+    prepare_artifact_execution(artifact, {
+        **launcher_values, names["output_values"]: output,
+    }).run()
+    assert output[0] == 4000000039
+
+
+@pytest.mark.parametrize("invalid", (
+    "gl_GlobalInvocationID.x = 3u;",
+    "++gl_GlobalInvocationID.y;",
+    "write(gl_GlobalInvocationID.z);",
+))
+def test_compute_invocation_components_refuse_writes(invalid):
+    source = ("layout(local_size_x = 1) in; void write(out uint n) { n = 1u; } "
+              f"void main() {{ {invalid} }}")
+    result = lower_glsl_source_to_ast(source)
+    assert not result.complete
+    assert "compute invocation inputs are read-only" in result.shortfall_report()
+
+
+def test_bitcast_helper_return_keeps_the_loop_seed_at_glsl_width(tmp_path):
+    from pathlib import Path
+
+    import numpy as np
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    source = """#version 430
+    layout(local_size_x = 1) in;
+    layout(std430, binding = 0) readonly buffer Bounds { float bounds[]; };
+    layout(std430, binding = 1) readonly buffer IDs { int ids[]; };
+    layout(std430, binding = 2) buffer Output { int result[]; };
+    int begin(int n) { return floatBitsToInt(bounds[n * 10 + 8]); }
+    int end(int n) { return floatBitsToInt(bounds[n * 10 + 9]); }
+    void main() {
+        int node = result[1];
+        int first = begin(node);
+        int last = end(node);
+        int total = 0;
+        for (int k = first; k < last; ++k) {
+            total += ids[k];
+        }
+        result[0] = total;
+    }
+    """
+    root = Path(__file__).resolve().parents[1]
+    span = {"function": "*", "storage": "span", "rank": 1,
+            "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_execution_file(
+        root / "extraction_contracts/vehicle_full_native_execution.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [
+        {**span, "parameter": name, "dtype": dtype}
+        for name, dtype in (("bounds", "float32"), ("ids", "int32"), ("result", "int32"))
+    ]})
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "main", source_language="glsl", extraction_contract=contract,
+        name=str(tmp_path / "bitcast_loop"), progress_bars=False,
+    )
+    instructions = [
+        ins for function in module.functions.values()
+        for block in function.blocks.values() for ins in block.instrs
+    ]
+    bitcasts = [ins for ins in instructions if ins.op == "BitCast"]
+    assert len(bitcasts) == 2
+    assert all(ins.args[0].dtype == "float32" and ins.res.dtype == "int32"
+               for ins in bitcasts)
+    linked_returns = [
+        ins.res for ins in instructions if ins.op == "Call"
+        and ins.attributes.get("source_linked")
+        and any(f"__{helper}__" in ins.attributes["callee"] for helper in ("begin", "end"))
+    ]
+    assert len(linked_returns) == 2
+    assert all(value.dtype == "int32" for value in linked_returns)
+    linked_ids = {value.id for value in linked_returns}
+    loop_seeds = [
+        ins for ins in instructions if ins.op == "Phi"
+        and ins.attributes.get("binding") == "loop_carried"
+        and ins.args[0].id in linked_ids
+    ]
+    assert len(loop_seeds) == 1
+    assert loop_seeds[0].res.dtype == "int32"
+    assert all(arg.dtype == "int32" for arg in loop_seeds[0].args)
+
+    entry = exports[0]
+    names = dict(module.functions[entry].metadata["parameter_names"])
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=str(tmp_path))
+    bounds = np.zeros(20, dtype=np.float32)
+    bounds.view(np.int32)[[8, 9, 18, 19]] = [1, 3, 2, 2]
+    ids = np.array([40, 7, -3], dtype=np.int32)
+    for node, expected in ((0, 4), (1, 0)):
+        result = np.array([-1, node], dtype=np.int32)
+        prepare_artifact_execution(artifact, {
+            names["bounds"]: bounds, names["ids"]: ids, names["result"]: result,
+        }).run()
+        assert result[0] == expected
 
 
 def test_mixed_width_atomics_fan_one_body_per_element_type_at_depth_zero():

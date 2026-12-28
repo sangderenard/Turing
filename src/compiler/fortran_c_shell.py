@@ -37158,6 +37158,26 @@ def _class_surface_ssa_program(
                         )
                         and _frame_cells(*_edge_sources)
                     ):
+                        if (_edge_physical == {"storage": "scalar", "rank": 0}
+                                and _edge_fact.physical_dtype is None):
+                            from .concordance_declarations import PARAMETER_ANNOTATION
+                            from ..transmogrifier.dtype_layout import source_annotation_dtype
+
+                            _annotation_book = _formal_current_book()
+                            for _annotation_source in _edge_sources:
+                                if _annotation_source.page != PARAMETER_ANNOTATION:
+                                    continue
+                                _annotation_spelling = _annotation_book.page(
+                                    PARAMETER_ANNOTATION,
+                                ).cell(_annotation_source.row, _annotation_source.column)
+                                if (str(_annotation_spelling).strip("'\"")
+                                        not in {"bool", "int", "float"}
+                                        and source_annotation_dtype(_annotation_spelling)
+                                        == _edge_fact.dtype):
+                                    # An authored fixed-width formal declares
+                                    # its layout even before an actual arrives.
+                                    _edge_physical["physical_dtype"] = _edge_fact.dtype
+                                    break
                         _revise_ssa_value(
                             lowered_control, int(formal.id),
                             dtype=_edge_fact.dtype, shape=_edge_fact.shape,
@@ -48401,22 +48421,27 @@ def _class_surface_ssa_program(
                     # the accounting below is set FROM that posted fact (the
                     # declared literals stand only for a value no pass posted
                     # a row for).
+                    field_cell = field_declaration_cell(record, field_name)
+                    field_physical = {
+                        "storage": field_storage or None,
+                        "rank": int(field.get("rank", 0)),
+                        "arena": bool((value.accounting or {}).get("sequence_arena")),
+                        "device": value.device,
+                    }
+                    from .ssa_record_return_state import _NATIVE_SCALAR_FIELD_DTYPES
+
+                    if (field_cell is not None and field_storage == "scalar"
+                            and field_physical["rank"] == 0 and not value.shape
+                            and dtype in _NATIVE_SCALAR_FIELD_DTYPES and value.dtype == dtype
+                            and getattr(_posted_ssa_value_fact(function, int(value.id)),
+                                        "physical_dtype", None) is None):
+                        field_physical["physical_dtype"] = dtype
                     _revise_ssa_value(
                         function, int(value.id), dtype=value.dtype,
                         shape=value.shape,
                         stage=RECORD_LITERAL_MATERIALIZATION,
-                        sources=(
-                            field_declaration_cell(record, field_name),
-                            _frame_graph_cell(graph, int(physical_value_id)),
-                        ),
-                        physical={
-                            "storage": str(field.get("storage") or "") or None,
-                            "rank": int(field.get("rank", 0)),
-                            "arena": bool(
-                                (value.accounting or {}).get("sequence_arena")
-                            ),
-                            "device": value.device,
-                        },
+                        sources=(field_cell, _frame_graph_cell(graph, int(physical_value_id))),
+                        physical=field_physical,
                     )
                     value.accounting = _frame_accounting_from_posted({
                         **dict(value.accounting or {}),
@@ -70370,6 +70395,7 @@ def _lower_ast_source_to_ssa_impl(
         glsl_source_receipt = {
             "source_sha256": authored_source_sha256,
             "normalized_ast_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+            "builtin_inputs": glsl_result.builtin_inputs,
         }
     compile_substage("source normalisation: loop interchange and AST parsing")
     interchange = interchange_reduction_loops(

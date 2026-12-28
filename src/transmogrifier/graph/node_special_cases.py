@@ -174,6 +174,10 @@ def interpret_special_case(node: Any) -> Optional[SpecialCase]:
     # The un-expanded form of the same span; dissolved in O(1) so it never
     # becomes a literal aggregate in the first place.
     if kind == "BinOp":
+        # A private source-language array owns storage even when its
+        # initializer has the same syntax as an immutable span fill.
+        if getattr(node, "_turing_resident_sequence", False):
+            return None
         return _broadcast_literal(node)
 
     # ── (future cases go here) ───────────────────────────────────────────

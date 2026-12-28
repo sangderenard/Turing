@@ -10266,6 +10266,7 @@ def _normalize_lexical_values(
     # the class of every value the local binds.
     local_optional_class_declarations: set[str] = set()
     local_sequence_element_declarations: dict[str, tuple[str, Any]] = {}
+    local_sequence_width_declarations: dict[str, tuple[str, Any]] = {}
     source_identity = getattr(statement, "_python_source_identity", None)
     function_identity = (
         str(source_identity[1])
@@ -10342,6 +10343,14 @@ def _normalize_lexical_values(
                     local_sequence_element_declarations[name] = (
                         str(element_class), annotation_cell,
                     )
+                if aggregate_name in {"list", "List"} and annotation_cell is not None:
+                    element_width = source_annotation_dtype(ast.unparse(element))
+                    if element_width is not None and str(element_name) not in {
+                        "int", "float", "bool",
+                    }:
+                        local_sequence_width_declarations[name] = (
+                            element_width, annotation_cell,
+                        )
             annotation_members = [annotation_expression]
             class_identities = []
             valid_class_annotation = True
@@ -19622,6 +19631,13 @@ def _normalize_lexical_values(
                 element_declaration = local_sequence_element_declarations.get(
                     target.id
                 )
+                width_declaration = local_sequence_width_declarations.get(target.id)
+                if width_declaration is not None:
+                    element_width, annotation_cell = width_declaration
+                    aggregate_attributes.update({
+                        "sequence_element_dtypes": (element_width,),
+                        "sequence_element_annotation_cell": annotation_cell,
+                    })
                 if element_declaration is not None:
                     element_class, element_annotation_cell = (
                         element_declaration
@@ -21623,6 +21639,12 @@ def _normalize_lexical_values(
                         else_attributes = (
                             graph.G.nodes[else_value].get("attributes") or {}
                         )
+                        scalar_declaration = local_scalar_declarations.get(name)
+                        if scalar_declaration is not None and all(
+                            arm.get("local_scalar_annotation") == scalar_declaration
+                            for arm in (body_attributes, else_attributes)
+                        ):
+                            merged_attributes["local_scalar_annotation"] = scalar_declaration
                         body_kind = body_attributes.get("aggregate_kind")
                         if (
                             body_kind is not None
@@ -23065,10 +23087,13 @@ def _normalize_lexical_values(
                     # output pointer to the last stored scalar.  Read the
                     # incumbent exact base-edge resolver, keep the effects,
                     # and record the full path that proved one storage.
-                    source, path = _indexed_store_source(
+                    initial_source, initial_path = _indexed_store_source(
+                        graph, int(initial), with_path=True,
+                    )
+                    source, updated_path = _indexed_store_source(
                         graph, int(updated), with_path=True,
                     )
-                    if source != int(initial) or not path:
+                    if source != initial_source or not updated_path:
                         return False
                     from ...compiler.concordance_declarations import (
                         LOOP_STORAGE_VERSION, REDUCER_LOOP_STORAGE_VERSION,
@@ -23083,7 +23108,7 @@ def _normalize_lexical_values(
                             tuple((role, node_identity_cell(graph, child_id))
                                   for role, child_id in edges),
                         )
-                        for node_id, kind, edges in path
+                        for node_id, kind, edges in (*initial_path, *updated_path)
                     ))
                     causes = tuple(dict.fromkeys((
                         loop_cell, initial_cell, updated_cell,
