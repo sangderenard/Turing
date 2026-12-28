@@ -55,7 +55,7 @@ from .loop_ir import (
 )
 from .hierarchical_plan import PlanClosure, PlanLine
 from .process_graph_value_ids import next_process_value_id
-from .ssa_record_return_state import return_site_cell_for, return_site_span
+from .ssa_record_return_state import return_site_cell_for, return_site_span, return_slots_at
 # Step 9 (plan 100, 1.2): the causes this module's operand rewrites record
 # on ``identity_transition`` through ``_set_operands`` (imported where used:
 # ``topological_reducer`` is imported lazily in this module).
@@ -1474,7 +1474,7 @@ def loops_never_iterate(graph: Any, plans: Iterable[LoopPlan]) -> bool:
 def _loop_activity_layout(
     graph: Any, loop_id: int, *, never_iterates: bool = False,
 ) -> tuple | None:
-    """``(scope, loop occurrence, body rows)`` when a ``for`` loop's ingested
+    """``(scope, loop occurrence, body rows)`` when ingested iteration
     activity can be unrolled per iteration; ``None`` otherwise.
 
     The ingested layout (``source_control_ingestion.visit``) is ``enter ->
@@ -1495,7 +1495,7 @@ def _loop_activity_layout(
     from .identity_concordance import current_identity_book
 
     if int(loop_id) not in graph.G or not isinstance(
-        graph.G.nodes[int(loop_id)].get("expr_obj"), ast.For,
+        graph.G.nodes[int(loop_id)].get("expr_obj"), (ast.For, ast.comprehension),
     ):
         return None
     book = current_identity_book()
@@ -1508,7 +1508,7 @@ def _loop_activity_layout(
         return None
     node_page = book.page(_NODE)
     enter = points[0]
-    if node_page.cell(enter.row, enter.column)[0] != "For":
+    if node_page.cell(enter.row, enter.column)[0] not in {"For", "comprehension"}:
         return None
     occurrence = enter.row[1]
     body = frozenset(
@@ -1552,8 +1552,8 @@ def _unroll_loop_activity(
     loop_id: int,
     layout: tuple,
     iteration_mappings: tuple[dict[int, int], ...],
-) -> Any:
-    """Give an evaporated ``for`` loop's copy its own unrolled activity graph.
+) -> frozenset[int]:
+    """Give an evaporated loop's copy its own unrolled activity graph.
 
     Program: ``for x in range(6): if x * 2 > n: total += x`` (corpus c65),
     and the AbstractTensor YoungMan's ``for map_name in map_names:
@@ -1595,6 +1595,14 @@ def _unroll_loop_activity(
     span_page = book.page(SOURCE_SPAN)
     body_occurrences = frozenset(row[1] for row in body)
     loop_path = str(occurrence.row[2])
+    # The fold may already have removed a guard from the process graph.
+    # Its retained control record still belongs to the original activity
+    # body and must retire with that body, just like a resident guard.
+    retired_controls = set()
+    for node_id in graph.G.graph.get("source_control_records") or {}:
+        old_points, _ = binding(graph, int(node_id), book=book, scope=scope)
+        if old_points is not None and any(point.row in body for point in old_points):
+            retired_controls.add(int(node_id))
 
     def unique(cells):
         return tuple(dict.fromkeys(cell for cell in cells if cell is not None))
@@ -1782,11 +1790,12 @@ def _unroll_loop_activity(
                 ))),
                 mode=Mode.CONCORD,
             )
-    return book.post(
+    book.post(
         SOURCE_ACTIVITY_SCOPE, (read_scope,), unrolled, stage=LOOP_COMPOSER,
         provenance=Derived(unique((scope_cell, occurrence))),
         mode=Mode.REVISE,
     )
+    return frozenset(retired_controls)
 
 
 def _failure_site_loops() -> frozenset[Any]:
@@ -2764,7 +2773,7 @@ def evaporate_unrolled_loops(
         last_mapping: dict[int, int] = {}
         iteration_lane_nodes: list[tuple[int, ...]] = []
 
-        # A single ``for`` loop whose ingested activity has the admitted
+        # A single loop whose ingested activity has the admitted
         # layout gets its own unrolled activity graph; its clones are bound
         # there (``_unroll_loop_activity``), not to the authored body points.
         activity_layout = (
@@ -3022,7 +3031,7 @@ def evaporate_unrolled_loops(
             )))
 
         if activity_layout is not None:
-            _unroll_loop_activity(
+            retired_controls = _unroll_loop_activity(
                 graph, int(loop.node_id), activity_layout,
                 tuple(iteration_mappings),
             )
@@ -3040,7 +3049,7 @@ def evaporate_unrolled_loops(
                 for node_id, record in (
                     graph.G.graph.get("source_control_records") or {}
                 ).items()
-                if int(node_id) not in body_ids
+                if int(node_id) not in retired_controls and int(node_id) not in body_ids
             }
         clone_activity_owned[0] = False
         for _name, _initial, updated in carried_bindings:
@@ -5039,10 +5048,6 @@ class LoopComposer:
             int | None, tuple[tuple[int, bool], ...], tuple[int | None, ...],
             tuple[Any, tuple[int, int, int, int] | None],
         ]] = []
-        return_slot_values = dict(
-            graph.G.graph.get("return_slot_values") or {}
-        )
-
         def return_site_is_unreachable(site_cell: Any) -> bool:
             if site_cell is None:
                 return False
@@ -5175,12 +5180,7 @@ class LoopComposer:
                     if return_site_is_unreachable(site_cell):
                         continue
                     return_value_id = graph_node_for_ast(statement.value)
-                    slot_values = return_slot_values.get((
-                        int(getattr(returned, "lineno", -1)),
-                        int(getattr(returned, "col_offset", -1)),
-                        int(getattr(returned, "end_lineno", -1)),
-                        int(getattr(returned, "end_col_offset", -1)),
-                    ))
+                    slot_values = return_slots_at(graph, returned)
                     if return_value_id is None and slot_values is not None:
                         # Tuple containers can disappear during structural
                         # reduction while their exact return-slot receipt and
@@ -6848,6 +6848,20 @@ def analyze_shader_loop_reductions(
     plans_by_loop_id = {
         int(plan.loop.node_id): plan for plan in plans
     }
+    cloned_body_nodes: dict[int, list[int]] = {}
+    cloned_nodes = {
+        int(node) for node, data in graph.G.nodes(data=True)
+        if (data.get("attributes") or {}).get("unrolled_from") is not None
+    }
+    if plans_by_loop_id and cloned_nodes:
+        from .control_activity import memberships
+
+        for node, guards in memberships(graph).items():
+            if node not in cloned_nodes:
+                continue
+            for owner, arm in guards:
+                if owner in plans_by_loop_id and arm == "body":
+                    cloned_body_nodes.setdefault(owner, []).append(node)
 
     def expanded_loop_body_nodes(
         loop: LoopDescriptor,
@@ -6882,6 +6896,10 @@ def analyze_shader_loop_reductions(
                 expanded.extend(expanded_loop_body_nodes(
                     child.loop, visiting | {loop_id},
                 ))
+        # Discovery precedes evaporation. A retained outer loop owns the
+        # live copies of its unrolled inner body through their activity
+        # guards, even after the inner loop and its original nodes leave.
+        expanded.extend(cloned_body_nodes.get(loop_id, ()))
         return tuple(dict.fromkeys(expanded))
 
     routed_generator_mutations: dict[
@@ -7068,6 +7086,7 @@ def analyze_shader_loop_reductions(
             }.get(str(
                 iterable_data.get("type") or iterable_data.get("op") or ""
             ).casefold())
+            iterable_attributes = iterable_data.get("attributes") or {}
             if mapping_columns is not None:
                 mapping_sources = tuple(
                     int(parent)
@@ -7077,6 +7096,10 @@ def analyze_shader_loop_reductions(
                 if len(mapping_sources) == 1:
                     iterable_source_id = mapping_sources[0]
                     mapping_projection_columns = mapping_columns
+            elif iterable_attributes.get("aggregate_kind") == "dict":
+                # Direct iteration selects the key column, with the same
+                # resident mapping and length as the explicit keys() path.
+                mapping_projection_columns = (0,)
         # A range loop's lexical target is the induction value itself.  Record
         # that identity through the existing projected-iterable binding table
         # so region calls consuming the source target ID receive the loop
@@ -7976,28 +7999,25 @@ def analyze_shader_loop_reductions(
             ):
                 policy = "unique"
             argument_kind = effect.argument_kind
-            if (
-                effect.operator == "extend"
-                and effect.argument_value_ids
-                and argument_kind == "value"
-            ):
+            if effect.operator == "extend" and len(effect.argument_value_ids) == 1:
+                from .resident_sequence_materialization import unrolled_generator_rows
+
+                argument_id = int(effect.argument_value_ids[0])
                 argument_node = graph.G.nodes.get(
-                    int(effect.argument_value_ids[0]), {}
+                    argument_id, {}
                 )
                 argument_expression = argument_node.get("expr_obj")
-                argument_kind = (
-                    "generator"
-                    if isinstance(argument_expression, ast.GeneratorExp)
-                    else (
-                        "filtered_sequence"
-                        if isinstance(argument_expression, ast.ListComp)
-                        and any(
-                            generator.ifs
-                            for generator in argument_expression.generators
-                        )
-                        else "sequence"
-                    )
-                )
+                if unrolled_generator_rows(graph.G, argument_id) is not None:
+                    argument_kind = "sequence"
+                elif argument_kind == "value":
+                    if isinstance(argument_expression, ast.GeneratorExp):
+                        argument_kind = "generator"
+                    elif isinstance(argument_expression, ast.ListComp) and any(
+                        clause.ifs for clause in argument_expression.generators
+                    ):
+                        argument_kind = "filtered_sequence"
+                    else:
+                        argument_kind = "sequence"
             mutation_arguments = expanded_row_arguments(
                 effect.argument_value_ids
             )

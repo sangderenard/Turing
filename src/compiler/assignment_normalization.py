@@ -11,6 +11,170 @@ from dataclasses import dataclass
 from typing import Iterator
 
 
+def normalize_optional_tuple_fields(tree, member_annotations, python_types):
+    """Lower a closed scalar tuple field to its ordered record slots and presence bit.
+
+    Every occurrence must be a direct receiver access. Each write is a tuple
+    display or None, possibly selected by an expression. Physical fields cite
+    the original declaration and the ordinary record compiler owns their state.
+    """
+    from ..transmogrifier.graph.graph_express2 import (
+        _annotate_visual_source_owners, _class_schema_from_ast, method_receiver_formal,
+    )
+    from .concordance_declarations import CLASS_FIELD_DECLARATION, FieldFact, INGESTION
+    from .identity_concordance import Derived, Mode, current_identity_book
+
+    def is_none(value):
+        return isinstance(value, ast.Constant) and value.value is None
+
+    def supported_write(value, width):
+        if isinstance(value, ast.IfExp):
+            return supported_write(value.body, width) and supported_write(value.orelse, width)
+        return is_none(value) or (
+            isinstance(value, ast.Tuple) and len(value.elts) == width
+            and not any(isinstance(member, ast.Starred) for member in value.elts)
+        )
+
+    book = current_identity_book()
+    scalar_zeros = {"float": 0.0, "int": 0, "bool": False}
+    for definition in tuple(node for node in tree.body if isinstance(node, ast.ClassDef)):
+        methods = {method: method_receiver_formal(method) for method in definition.body
+                   if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        owners = {node: method for method in methods for node in ast.walk(method)}
+        parents = {child: node for node in owners for child in ast.iter_child_nodes(node)}
+        carried = dict(getattr(definition, "_turing_initializer_declarations", ()))
+        declarations = tuple(
+            node for node in owners
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute)
+            and isinstance(node.target.value, ast.Name)
+            and node.target.value.id == methods[owners[node]]
+        ) + tuple(carried)
+        declarations = tuple(node for node in declarations
+                             if set(python_types(node.annotation)) == {"builtins.NoneType", "builtins.tuple"})
+        if not declarations:
+            continue
+        _annotate_visual_source_owners(tree)
+        class_row = _class_schema_from_ast(definition)["class_node_id"]
+        if class_row is None:
+            continue
+        for declaration in declarations:
+            field = declaration.target.attr
+            declaration_owner = owners.get(declaration)
+            if declaration_owner is not None and declaration_owner.name not in {"__init__", "__post_init__"}:
+                continue
+            members = member_annotations(declaration.annotation)
+            if not members or not all(isinstance(member, ast.Name) and member.id in scalar_zeros for member in members):
+                continue
+            uses = tuple(node for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == field)
+            if not uses or any(node not in owners or not isinstance(node.value, ast.Name)
+                   or node.value.id != methods[owners[node]] or isinstance(node.ctx, ast.Del) for node in uses):
+                continue
+            writes = {parents[node] for node in uses if isinstance(node.ctx, ast.Store)}
+            if any(not isinstance(write, (ast.Assign, ast.AnnAssign))
+                   or (isinstance(write, ast.Assign) and len(write.targets) != 1)
+                   or not supported_write(write.value, len(members)) for write in writes):
+                continue
+            row = (*class_row[:2], field)
+            if carried.get(declaration) is not None:
+                incumbent = book.page(CLASS_FIELD_DECLARATION).latest(row)
+                mode = Mode.REVISE if isinstance(incumbent, FieldFact) and not incumbent.annotation else Mode.CONCORD
+                book.post(
+                    CLASS_FIELD_DECLARATION, row,
+                    FieldFact("instance", ast.unparse(declaration.annotation), ()),
+                    stage=INGESTION, provenance=Derived((carried[declaration],)), mode=mode,
+                )
+            cell = book.latest_ref(CLASS_FIELD_DECLARATION, row)
+            if cell is None:
+                continue
+            slots = tuple(f"_turing_tuple_{field}_{index}" for index in range(len(members)))
+            presence = f"_turing_tuple_{field}_present"
+            occupied = {node.attr for node in ast.walk(definition) if isinstance(node, ast.Attribute)}
+            if occupied.intersection((*slots, presence)):
+                continue
+            occupied_names = {node.id for node in owners if isinstance(node, ast.Name)}
+            temporaries = tuple(f"_turing_tuple_input_{field}_{index}" for index in range(len(members)))
+            if occupied_names.intersection(temporaries):
+                continue
+            if declaration_owner is None:
+                # The original initializer is outside the executable slice.
+                # Keep its proven None default on the native instance slots,
+                # so a newly materialized receiver starts absent.
+                for slot, annotation, value in (
+                    *((slot, member.id, scalar_zeros[member.id])
+                      for slot, member in zip(slots, members, strict=True)),
+                    (presence, "bool", False),
+                ):
+                    statement = ast.copy_location(ast.AnnAssign(
+                        target=ast.Name(id=slot, ctx=ast.Store()),
+                        annotation=ast.Name(id=annotation, ctx=ast.Load()),
+                        value=ast.Constant(value), simple=1,
+                    ), declaration)
+                    statement._turing_tuple_field_declaration = cell
+                    definition.body.append(statement)
+
+            class Lower(ast.NodeTransformer):
+                def visit_Attribute(self, node):
+                    if node not in uses or not isinstance(node.ctx, ast.Load):
+                        return self.generic_visit(node)
+                    def read_slot(slot):
+                        return ast.Attribute(value=ast.Name(id=node.value.id, ctx=ast.Load()),
+                                             attr=slot, ctx=ast.Load())
+
+                    payload = ast.Tuple(elts=[read_slot(slot) for slot in slots], ctx=ast.Load())
+                    return ast.copy_location(ast.IfExp(
+                        test=read_slot(presence),
+                        body=payload, orelse=ast.Constant(None),
+                    ), node)
+
+                def visit_Assign(self, node):
+                    if node not in writes:
+                        return self.generic_visit(node)
+                    return self.store(node, node.targets[0].value, self.visit(node.value))
+
+                def visit_AnnAssign(self, node):
+                    if node not in writes:
+                        return self.generic_visit(node)
+                    return self.store(node, node.target.value, self.visit(node.value))
+
+                def store(self, origin, receiver, value):
+                    if isinstance(value, ast.IfExp):
+                        return [ast.copy_location(ast.If(
+                            test=value.test, body=self.store(origin, receiver, value.body),
+                            orelse=self.store(origin, receiver, value.orelse),
+                        ), origin)]
+                    present = not is_none(value)
+                    statements = []
+                    if present:
+                        for name, item in zip(temporaries, value.elts, strict=True):
+                            statements.append(ast.copy_location(ast.Assign(
+                                targets=[ast.Name(id=name, ctx=ast.Store())], value=item,
+                            ), origin))
+                    if present or origin is declaration:
+                        for index, (slot, member) in enumerate(zip(slots, members, strict=True)):
+                            field_value = (ast.Name(id=temporaries[index], ctx=ast.Load()) if present
+                                           else ast.Constant(scalar_zeros[member.id]))
+                            statements.append(self.field_write(origin, receiver, slot, member.id, field_value))
+                    statements.append(self.field_write(origin, receiver, presence, "bool", ast.Constant(present)))
+                    return statements
+
+                @staticmethod
+                def field_write(origin, receiver, slot, annotation, value):
+                    target = ast.Attribute(value=ast.Name(id=receiver.id, ctx=ast.Load()),
+                                           attr=slot, ctx=ast.Store())
+                    if origin is declaration:
+                        statement = ast.AnnAssign(
+                            target=target, annotation=ast.Name(id=annotation, ctx=ast.Load()),
+                            value=value, simple=0,
+                        )
+                        statement._turing_tuple_field_declaration = cell
+                    else:
+                        statement = ast.Assign(targets=[target], value=value)
+                    return ast.copy_location(statement, origin)
+
+            Lower().visit(definition)
+    ast.fix_missing_locations(tree)
+
+
 @dataclass(frozen=True, slots=True)
 class AssignmentNormalizationReceipt:
     line: int

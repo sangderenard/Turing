@@ -39,8 +39,8 @@ def test_explicit_call_feed_width_uses_abi_backed_ssa_evidence(monkeypatch):
     source_observed = []
     formal_observed = []
 
-    def read(scope, value_id, *, book=None):
-        answer = original(scope, value_id, book=book)
+    def read(scope, value_id, *, book=None, function_block=None):
+        answer = original(scope, value_id, book=book, function_block=function_block)
         if str(scope).endswith('__root@control:0') and int(value_id) == 0:
             source_observed.append(answer)
         if str(scope).endswith('__helper@control:0') and int(value_id) == 0:
@@ -60,13 +60,13 @@ def test_explicit_call_feed_width_uses_abi_backed_ssa_evidence(monkeypatch):
 def test_explicit_call_feed_refuses_missing_physical_proof(monkeypatch):
     original = source_evidence_resolver.require_physical_layout
 
-    def read(scope, value_id, *, book=None):
+    def read(scope, value_id, *, book=None, function_block=None):
         if str(scope).endswith('__root@control:0') and int(value_id) == 0:
             return UnresolvedSourceDemand(
                 scope, int(value_id), 'physical_layout',
                 'missing_physical_dtype',
             )
-        return original(scope, value_id, book=book)
+        return original(scope, value_id, book=book, function_block=function_block)
 
     monkeypatch.setattr(source_evidence_resolver, 'require_physical_layout', read)
     with pytest.raises(
@@ -79,13 +79,13 @@ def test_explicit_call_feed_refuses_missing_physical_proof(monkeypatch):
 def test_explicit_formal_refuses_missing_target_physical_proof(monkeypatch):
     original = source_evidence_resolver.require_physical_layout
 
-    def read(scope, value_id, *, book=None):
+    def read(scope, value_id, *, book=None, function_block=None):
         if str(scope).endswith('__helper@control:0') and int(value_id) == 0:
             return UnresolvedSourceDemand(
                 scope, int(value_id), 'physical_layout',
                 'missing_physical_dtype',
             )
-        return original(scope, value_id, book=book)
+        return original(scope, value_id, book=book, function_block=function_block)
 
     monkeypatch.setattr(source_evidence_resolver, 'require_physical_layout', read)
     with pytest.raises(

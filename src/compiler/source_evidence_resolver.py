@@ -401,6 +401,29 @@ def require_physical_layout(scope: Any, value_id: int, *, book: Any = None,
                 descriptor_proof, scope,
             )
     if not abi_cells:
+        from .concordance_declarations import SequenceLifetimeKind
+        from .source_sequence_lifetime import _validate as validate_sequence_lifetime
+
+        borrowed_columns = []
+        for row in book.page(SEQUENCE_STORAGE_LIFETIME).scope_rows(scope):
+            lifetime = book.latest_ref(SEQUENCE_STORAGE_LIFETIME, row)
+            owner = book.page(SEQUENCE_STORAGE_LIFETIME).cell(lifetime.row, lifetime.column)
+            if owner.kind is not SequenceLifetimeKind.BORROWED:
+                continue
+            for column in owner.column_cells:
+                if column.row != subject.row:
+                    continue
+                declared = book.page(SSA_VALUE).cell(column.row, column.column)
+                layout = lambda value: (value.physical_dtype, value.storage, value.rank, tuple(value.shape))
+                if layout(fact) == layout(declared):
+                    validate_sequence_lifetime(book, lifetime)
+                    borrowed_columns.append((lifetime, owner.contract_cell, column))
+        if len(borrowed_columns) == 1:
+            return PhysicalLayoutEvidence(
+                scope, value_id, fact.physical_dtype, fact.storage, fact.rank,
+                tuple(fact.shape), fact.arena, fact.device, subject, borrowed_columns[0], scope,
+            )
+    if not abi_cells:
         bound = _bound_formal_span_layout(book, subject, fact, _seen, function_block)
         if bound is not None:
             return bound

@@ -685,6 +685,9 @@ def live_return_slot_values(graph):
 def return_site_cell_for(graph, expression):
     """The return-site cell of the return whose returned expression is
     ``expression`` in ``graph`` (a ProcessGraph or its networkx graph)."""
+    cell = getattr(expression, "_turing_return_site_cell", None)
+    if cell is not None:
+        return cell
     span = return_site_span(expression)
     if span is None:
         return None
@@ -701,6 +704,27 @@ def return_site_cell_for(graph, expression):
             if return_site_span(item) == span:
                 return cell
     return None
+
+
+def return_slots_at(graph, expression):
+    """Read one return's slots by occurrence, including copied source spans."""
+    from .concordance_declarations import RETURN_SITE_CONTAINER, RETURN_SITE_SLOT, RETURN_SITE_UNREACHABLE
+    from .identity_concordance import Unresolved, current_identity_book
+    from ..common.tensors.topological_reducer import _cell_node_id, _operand_position_scope
+
+    site = return_site_cell_for(graph, expression)
+    book = current_identity_book()
+    scope = _operand_position_scope(graph)
+    if site is not None and scope is not None and book.latest_ref(RETURN_SITE_CONTAINER, (scope, site)) is not None:
+        page = book.page(RETURN_SITE_SLOT)
+        values = []
+        while (fact := page.latest((scope, site, len(values)))) is not None:
+            values.append(fact)
+        if values and all(isinstance(value, Unresolved) and value.reason == RETURN_SITE_UNREACHABLE for value in values):
+            return None
+        return tuple(_cell_node_id(value) for value in values)
+    data = getattr(graph, "G", graph).graph
+    return (data.get("return_slot_values") or {}).get(return_site_span(expression))
 
 
 def mint_ssa_value(function, transform, operands, *, dtype=None, shape=(), stage,
@@ -903,7 +927,62 @@ def record_return_layouts(function, *, book=None):
     return result
 
 
-def post_record_return_layout(function, table, record_id, layout, *, stage):
+def record_return_members(record, sequence_table):
+    """Read a keyed field's physical return members from its sequence cell.
+
+    The sequence id is bookkeeping. If it is also a column id, it appears
+    once as that physical column. The mutable descriptor cells and arenas
+    travel as references, including the heap owner and nested table parts.
+    """
+    from ..transmogrifier.ssa import sequence_member_roles
+    from .concordance_declarations import SEQUENCE_DESCRIPTOR
+
+    members = []
+    sources = []
+    for field in record.fields:
+        members.extend(map(int, field.value_ids))
+        if field.sequence_id is None or sequence_table is None:
+            continue
+        book = sequence_table.book
+        cell = book.latest_ref(
+            SEQUENCE_DESCRIPTOR, (sequence_table.owner, int(field.sequence_id)),
+        )
+        descriptor = (
+            None if cell is None
+            else book.page(SEQUENCE_DESCRIPTOR).cell(cell.row, cell.column)
+        )
+        if descriptor is None or not descriptor.key_columns:
+            continue
+        roles = sorted(
+            (role, int(member))
+            for member, claims in sequence_member_roles(descriptor).items()
+            for _sequence, role in claims
+            if role != ("handle",) and member not in field.value_ids
+        )
+        members.extend(dict.fromkeys(member for _role, member in roles))
+        sources.append(cell)
+    return tuple(members), tuple(dict.fromkeys(sources))
+
+
+def returned_record_sequence_pairs(callee_table, caller_table, result_bindings):
+    """Match sequence fields on the records named by exact call results."""
+    if callee_table is None or caller_table is None:
+        return
+    for callee_id, caller_id in result_bindings:
+        callee = callee_table.records.get(int(callee_id))
+        caller = caller_table.records.get(int(caller_id))
+        if callee is None or caller is None or callee.identity != caller.identity:
+            continue
+        caller_fields = {
+            (field.name, field.storage_identity): field for field in caller.fields
+        }
+        for field in callee.fields:
+            other = caller_fields.get((field.name, field.storage_identity))
+            if field.sequence_id is not None and other is not None and other.sequence_id is not None:
+                yield (int(field.sequence_id), int(other.sequence_id), int(callee_id), int(caller_id))
+
+
+def post_record_return_layout(function, table, record_id, layout, *, stage, sources=()):
     """Post ``record_return_layout`` row ``(function scope, record)`` =
     the layout tuple, REVISE, DERIVED(the record's descriptor cell, each
     layout id's identity cell).  A changed layout none of whose members has
@@ -923,7 +1002,7 @@ def post_record_return_layout(function, table, record_id, layout, *, stage):
     if stored is not None and stored.latest(row) == fact:
         return book.latest_ref(RECORD_RETURN_LAYOUT, row)
     cells = identity_cells(
-        function, record_descriptor_cell(table, record_id), *fact,
+        function, record_descriptor_cell(table, record_id), *sources, *fact,
     )
     return _post_or_unsourced(
         book, RECORD_RETURN_LAYOUT, row, fact, stage, cells,
@@ -996,9 +1075,11 @@ def normalize_declared_scalar_record_shapes(module):
                     ))
         for value_id, owners in fields_by_value.items():
             values = tuple(occurrences.get(value_id, {}).values())
-            value = next((value for value in values if value.shape), None)
+            value = next((value for value in values if value.shape or any(
+                (value.accounting or {}).get(key) for key in ("program_abi_rank", "ssa_call_rank")
+            )), None)
             prior_shape = () if value is None else tuple(value.shape or ())
-            if value is None or not prior_shape:
+            if value is None:
                 continue
             book = table.book
             cells = tuple(dict.fromkeys(
@@ -1022,9 +1103,8 @@ def normalize_declared_scalar_record_shapes(module):
             # spelling.  The semantic dtype never fills it.
             declared = {_dtype for _r, _n, _i, _dtype in owners}
             physical = KEEP_PHYSICAL
-            if (getattr(recorded, "physical_dtype", None) is None
-                    and len(declared) == 1
-                    and next(iter(declared)) in _NATIVE_SCALAR_FIELD_DTYPES):
+            if (len(declared) == 1 and next(iter(declared)) in _NATIVE_SCALAR_FIELD_DTYPES
+                    and recorded.physical_dtype in {None, next(iter(declared))}):
                 physical = {
                     "physical_dtype": next(iter(declared)),
                     "storage": "scalar", "rank": 0,
@@ -1035,6 +1115,13 @@ def normalize_declared_scalar_record_shapes(module):
                     sources=(scalar_cell,), stage=RECORD_RETURN_REPAIR, book=book,
                     physical=physical,
                 )
+                # A preceding call may have described the field slot as a
+                # one-element span. Its record declaration owns the physical
+                # rank even when the static shape was already empty.
+                if (occurrence.accounting or {}).get("ssa_call_rank"):
+                    occurrence.accounting = {**occurrence.accounting, "ssa_call_rank": 0}
+                if physical is not KEEP_PHYSICAL and (occurrence.accounting or {}).get("program_abi_rank"):
+                    occurrence.accounting = {**occurrence.accounting, "program_abi_rank": 0}
             value.accounting = {
                 **dict(value.accounting or {}),
                 "record_scalar_shape_normalization": True,

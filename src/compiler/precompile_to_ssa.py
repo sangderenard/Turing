@@ -2641,6 +2641,14 @@ class _ControlSSABuilder(TiledObject):
             int(value_id): dict(description)
             for value_id, description in (source_value_descriptions or {}).items()
         }
+        self.keyed_call_field_view_ids = set()
+        self.keyed_call_field_views = {}
+        for value_id, description in self.source_value_descriptions.items():
+            view = description.get("keyed_call_field_view")
+            if view is not None:
+                call_id, mapping_id, cell = view
+                self.keyed_call_field_view_ids.add(value_id)
+                self.keyed_call_field_views.setdefault(call_id, []).append((value_id, mapping_id, cell))
         self.source_execution_receipts: dict[int, dict[str, Any]] = {}
         #: The shape scope of the graph COPY this function is lowered from
         #: (``identity_concordance.shape_scope_of``): the key every proven
@@ -3018,6 +3026,7 @@ class _ControlSSABuilder(TiledObject):
         self.child_table_selections: dict[
             int, tuple[SSAChildTablePoolDescriptor, SSAValue]
         ] = {}
+        self.keyed_record_pools = {}
         self.selected_child_extent_values: dict[int, SSAValue] = {}
         self.empty_default_child_ids: set[int] = set()
         self.child_selection_validity: dict[int, SSAValue] = {}
@@ -3867,7 +3876,8 @@ class _ControlSSABuilder(TiledObject):
                 ),
                 stage=self._stage(),
             )
-            if int(sequence_id) in handle_merge_ids or int(sequence_id) in selected_string_rows:
+            if (int(sequence_id) in handle_merge_ids or int(sequence_id) in selected_string_rows
+                    or int(sequence_id) in self.keyed_call_field_view_ids):
                 continue
             authored_column_dtypes = tuple(
                 (sequence_column_dtypes or {}).get(int(sequence_id), ())
@@ -5208,6 +5218,61 @@ class _ControlSSABuilder(TiledObject):
             ))
             return
         query_values = self._table_query_values(key_id, descriptor)
+        birth = self.source_value_descriptions.get(int(value_id), {}).get("keyed_record_birth")
+        if birth is not None:
+            from .concordance_declarations import SOURCE_KEYED_RECORD_BIRTH
+            from .ir_sequence_tables import lower_keyed_record_setdefault_with_child_copy
+
+            book = self._book()
+            allocation = book.page(SOURCE_KEYED_RECORD_BIRTH).cell(birth.row, birth.column)
+            if allocation.store == int(_effect_id):
+                source_id = allocation.payload
+                source = self.sequence_descriptors.get(int(source_id))
+                if source is None or descriptor.child_table_pool is None:
+                    self.shortfalls.append(SSALoweringShortfall(
+                        "ssa-table", "keyed-record-birth", self.function_name,
+                        "the fresh record needs its source dictionary and the owner's child pool",
+                    ))
+                    return
+                lowering = lower_keyed_record_setdefault_with_child_copy(
+                    descriptor, source,
+                    function_name=self._sequence_helper_name(int(sequence_id), "keyed_record_setdefault", int(source_id)),
+                    first_value_id=GLOBAL_MONOTONIC_IDS.peek(),
+                )
+                if not lowering.complete:
+                    self.shortfalls.extend(SSALoweringShortfall(
+                        "ssa-table", shortfall.code.value, self.function_name, shortfall.reason,
+                    ) for shortfall in lowering.shortfalls)
+                    return
+                self._register_sequence_lowering(lowering)
+                arguments = [self.ssa_value_objects[int(formal.id)]
+                             for formal in lowering.entry.args[:-len(query_values)]]
+                result = self.produced_value(
+                    int(value_id), dtype="int64", claim_provisional_definition=True,
+                    cause=(birth, *query_values),
+                )
+                self.emit(Handler.Call, [*arguments, *query_values], result, attributes={
+                    "callee": lowering.entry.name, "source_linked": True,
+                    "ssa_sequence_operation": "keyed_record_setdefault", "sequence_id": int(sequence_id),
+                })
+                valid = self.fresh_value(dtype="bool", transform=CONTROL_PREDICATE, operands=(result,))
+                self.emit(Handler.Ge, [result, self.constant_value(0, result)], valid)
+                passing = self.new_block("validation_pass")
+                failing = self.new_block("validation_fail")
+                self.conditional_branch(valid, passing, failing)
+                self.current = failing
+                self.emit(Handler.Call, [], attributes={
+                    "callee": "turing_validation_error", "error_code": 75,
+                    "failure": "keyed_record_allocation_failed", "source_effect_node_id": allocation.store,
+                })
+                self.branch(passing)
+                self.current = passing
+                self._bind(int(value_id), result, BindingKind.SEQUENCE_RESULT, birth, *query_values)
+                self.child_table_selections[int(value_id)] = (descriptor.child_table_pool, result)
+                self.keyed_record_pools[descriptor.child_table_pool] = (
+                    int(sequence_id), allocation.record_identity, allocation.field_name,
+                )
+                return
         stored_value = self.external_value(int(value_id))
         tag_columns = self.sequence_native_type_tag_columns(int(sequence_id))
         value_columns = tuple(
@@ -6008,6 +6073,11 @@ class _ControlSSABuilder(TiledObject):
                 f"sequence {sequence_id} has no column {column}",
             ))
             return
+        borrowed = self.source_value_descriptions.get(int(result_id), {}).get("borrowed_row_field_read")
+        if selected_index is None and borrowed is not None:
+            selected_index = self.external_value(int(index_id))
+            if not self._value_dominates_current_edge(selected_index):
+                raise ValueError("borrowed record row is read before its call returns")
         index = selected_index if selected_index is not None else self._sequence_row_index(
             int(sequence_id), int(index_id), index_literal
         )
@@ -9275,7 +9345,21 @@ class _ControlSSABuilder(TiledObject):
         )
         if result is not None:
             self._promote_union_call_result(primary, result)
+            self._materialize_keyed_call_field_views(primary, result, location)
         self.emitted_plan_callsites.add(int(callsite_id))
+
+    def _materialize_keyed_call_field_views(self, call_id: int, result: SSAValue, location: str) -> None:
+        for read_id, mapping_id, source in self.keyed_call_field_views.get(call_id, ()):
+            mapping = self.sequence_descriptors.get(mapping_id)
+            if mapping is None or mapping.child_table_pool is None:
+                raise ValueError(f"{location}: returned keyed record has no owner pool at sequence {mapping_id}")
+            self.child_table_selections[read_id] = (mapping.child_table_pool, result)
+            view = self._sequence_descriptor(read_id, policy="unique", writable=mapping.child_table_pool.writable,
+                                             location=location)
+            if view is None:
+                raise ValueError(f"{location}: cannot select the returned dictionary from sequence {mapping_id}")
+            self._bind(read_id, self.ssa_value_objects[view.column_value_ids[0]],
+                       BindingKind.SEQUENCE_RESULT, source, result, self._sequence_contract_cell(mapping_id))
 
     _NUMERIC_RANK = {"builtins.bool": 0, "builtins.int": 1, "builtins.float": 2}
 
@@ -14263,7 +14347,24 @@ class _ControlSSABuilder(TiledObject):
             return
         if isinstance(block, ScalarFieldWriteBlock):
             value = self.lower_control_expression(block.value_expression)
-            if block.field_value_id is not None:
+            borrowed = self.source_value_descriptions.get(int(block.effect_node_id), {}).get("borrowed_row_field_write")
+            if borrowed is not None:
+                collection_id, row_id, column, dtype, guard, source = borrowed
+                descriptor = self.sequence_descriptors.get(collection_id)
+                if descriptor is None or not descriptor.writable or descriptor.column_dtypes[column] != dtype:
+                    raise ValueError(f"{path}: borrowed record field has no mutable resident column")
+                row = self.external_value(row_id)
+                if not self._value_dominates_current_edge(row):
+                    raise ValueError(f"{path}: borrowed record row is read before its call returns")
+                arena = self.external_value(descriptor.column_value_ids[column])
+                pointer = self.fresh_value(dtype="ptr", transform=ADDRESS, operands=(arena, row, guard, source))
+                self.emit(Handler.GetElementPtr, [arena, row], pointer,
+                          attributes={"binding": "borrowed_record_row_field", "source_effect_node_id": block.effect_node_id})
+                self.emit(Handler.Store, [value, pointer], attributes={
+                    "binding": "scalar_record_field_assignment", "source_effect_node_id": block.effect_node_id,
+                    "field_state_cell": block.field_state_cell,
+                })
+            elif block.field_value_id is not None:
                 # A slot placeholder's destination is never read: the slot
                 # injection replaces the whole Store.  Naming the value itself
                 # keeps the field's id from becoming a free input of the
@@ -18433,6 +18534,7 @@ class _ControlSSABuilder(TiledObject):
             from .concordance_declarations import (
                 SOURCE_GLYPH_SEQUENCE,
                 SOURCE_OPTIONAL_GLYPH_CARRY,
+                SOURCE_SEQUENCE_MUTATION,
                 SOURCE_SORT_CONTRACT,
                 SourceGlyphSequence,
                 SourceOptionalGlyphCarry,
@@ -18450,14 +18552,22 @@ class _ControlSSABuilder(TiledObject):
                 SOURCE_SORT_CONTRACT.name
             )
             if getattr(cell, "page", None) not in {
-                glyph_page, optional_page, sort_page,
+                glyph_page, optional_page, sort_page, SOURCE_SEQUENCE_MUTATION,
             }:
                 raise ValueError(
                     f"{location}: sequence source cell is not a resident "
                     "sequence contract"
                 )
             fact = self._book().page(cell.page).cell(cell.row, cell.column)
-            if isinstance(fact, SourceSortContract):
+            if cell.page == SOURCE_SEQUENCE_MUTATION:
+                admitted = (
+                    operation == "update"
+                    and mutation.argument_kind == "mapping_items"
+                    and int(cell.row[1]) == int(mutation.effect_node_id)
+                    and fact == (int(mutation.sequence_value_id), "setitem", "unique",
+                                 tuple(map(int, mutation.argument_value_ids)), "mapping")
+                )
+            elif isinstance(fact, SourceSortContract):
                 expected_arguments = tuple(map(int, fact.argument_value_ids))
                 expected_kind = str(fact.argument_kind)
                 authored_operation = str(fact.operation)
@@ -26025,6 +26135,25 @@ class _ControlSSABuilder(TiledObject):
         returned = []
         named_returns = []
         returned_ids = set()
+
+        def record_returned_pool_fields(values):
+            from ..transmogrifier.ssa import SSARecordFieldDescriptor, SSARecordFieldStorage
+
+            for value in values:
+                selection = self.child_table_selections.get(int(value.id))
+                if selection is None or selection[0] not in self.keyed_record_pools:
+                    continue
+                source_id, identity, name = self.keyed_record_pools[selection[0]]
+                sequence = self._sequence_descriptor(int(value.id), policy="unique", writable=True,
+                                                     location="returned keyed record field")
+                if sequence is None:
+                    continue
+                rows = self.__dict__.setdefault("borrowed_record_rows", {})
+                field_identity = f"{identity}.{name}"
+                rows.setdefault((int(value.id), identity, source_id), {})[field_identity] = SSARecordFieldDescriptor(
+                    name, SSARecordFieldStorage.SEQUENCE, storage_identity=field_identity,
+                    sequence_id=int(sequence.sequence_id), writable=sequence.writable,
+                )
         # Every identity a RESOLVED named return has ever worn. An output
         # id that is an earlier binding of such a name is the same authored
         # output seen through a stale identity -- a while loop rebinding
@@ -27051,9 +27180,11 @@ class _ControlSSABuilder(TiledObject):
                     )
                     continue
                 self._revise_semantic_output(name, int(merged_id))
+            record_returned_pool_fields(returned)
             self.emit(Handler.Ret, returned)
             self._finish_fault_exits(returned)
         elif fallthrough_open:
+            record_returned_pool_fields(returned)
             self.emit(Handler.Ret, returned)
             self._finish_fault_exits(returned)
 
@@ -29161,12 +29292,15 @@ def _inject_field_slot_access(
     # field by its read value, which injection turns into a Load -- data, not
     # an address, so that Store does nothing and is replaced by the real one).
     arm_owned: dict[int, tuple[int, Any]] = {}
+    write_cells: dict[int, Ref] = {}
     placeholder_positions: set[int] = set()
     claimed_positions: set[int] = set()
     for op_index, (kind, value_id, _slot) in enumerate(field_ops):
         if kind != "write":
             continue
         cell = next(_write_cells, None)
+        if isinstance(cell, Ref):
+            write_cells[op_index] = cell
         position = arm_stores.get(cell)
         if position is None or position in claimed_positions:
             continue
@@ -29341,6 +29475,7 @@ def _inject_field_slot_access(
             group += [*prelude, Instr(
                 "Store", [source, address], None,
                 attributes={
+                    "field_state_cell": write_cell,
                     **({
                         "opaque_reference_storage": True,
                         "field_slot": int(slot),
@@ -29675,9 +29810,11 @@ def _inject_field_slot_access(
                     [stored_source, address],
                     None,
                     attributes={
-                        "opaque_reference_storage": True,
-                        "field_slot": int(slot),
-                    } if source_dtype == "opaque_ref" else {},
+                        **({"field_state_cell": write_cells[schedule_index]}
+                           if schedule_index in write_cells else {}),
+                        **({"opaque_reference_storage": True, "field_slot": int(slot)}
+                           if source_dtype == "opaque_ref" else {}),
+                    },
                 ),
             ]
             producer = producer_position.get(int(stored_source.id))

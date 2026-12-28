@@ -22,6 +22,8 @@ Nothing here compiles: the views are posted as the source compiler posts them.
 from __future__ import annotations
 
 import ast
+import importlib.util
+import sys
 
 import pytest
 
@@ -29,9 +31,12 @@ from src.compiler import identity_concordance as concordance
 from src.compiler.assignment_normalization import (
     normalize_destructuring_assignments,
 )
-from src.compiler.concordance_declarations import CLASS_FIELD_DECLARATION
+from src.compiler.concordance_declarations import (
+    CLASS_FIELD_DECLARATION, SOURCE_FIELD_FACTORY_RESULT, source_field_annotation,
+)
 from src.compiler.fortran_c_shell import _authored_dataclass_record_views
 from src.compiler.project_compilation_product import partition_authored_source
+from src.transmogrifier.graph.graph_express2 import _source_ast_definition
 
 
 SOURCE = '''
@@ -93,6 +98,40 @@ def _annotation(book):
     return book.page(CLASS_FIELD_DECLARATION).latest(ROW).annotation
 
 
+@pytest.mark.parametrize("second_write, expected", [
+    ("self.component = self.first()", "Component"),
+    ("self.component = self.second()", ""),
+    ("self.component = replacement", ""),
+    ("del self.component", ""),
+])
+def test_factory_field_type_requires_agreement_across_writers(book, second_write, expected):
+    _authored(f'''
+class Component:
+    value: float
+
+class Replacement:
+    value: int
+
+class Container:
+    def __init__(self):
+        self.component = self.first()
+
+    def replace(self, replacement):
+        {second_write}
+
+    def first(self) -> Component:
+        return Component()
+
+    def second(self) -> Replacement:
+        return Replacement()
+''')
+    row = (ROW[0], "Container", "component")
+    declaration = book.latest_ref(CLASS_FIELD_DECLARATION, row)
+    annotation, proof = source_field_annotation(book, declaration)
+    assert annotation == expected
+    assert proof.page == (SOURCE_FIELD_FACTORY_RESULT if expected else CLASS_FIELD_DECLARATION)
+
+
 def _declaring_methods(book):
     cell = book.latest_ref(CLASS_FIELD_DECLARATION, ROW)
     return {
@@ -132,6 +171,29 @@ def test_the_authored_class_then_a_split_tuple_assignment(book):
     _authored(SOURCE)
     _unit("assess")
     assert _annotation(book) == "dict"
+
+
+def test_pursued_class_keeps_the_authored_field_declaration(book, tmp_path, monkeypatch):
+    source = "\n" * 14 + SOURCE
+    path = tmp_path / f"{ROW[0]}.py"
+    path.write_text(source, encoding="utf-8")
+    _authored(source)
+
+    spec = importlib.util.spec_from_file_location(ROW[0], path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, ROW[0], module)
+    spec.loader.exec_module(module)
+    definition = _source_ast_definition(module.Rec)
+    definition.body = [
+        member for member in definition.body
+        if not isinstance(member, ast.FunctionDef) or member.name == "assess"
+    ]
+    tree = ast.Module(body=[definition], type_ignores=[])
+    normalize_destructuring_assignments(tree)
+    _authored_dataclass_record_views(tree, source_module=ROW[0])
+
+    assert _annotation(book) == "dict"
+    assert _declaring_methods(book) == {"__post_init__", "assess", "reset"}
 
 
 

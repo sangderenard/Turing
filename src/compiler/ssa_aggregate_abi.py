@@ -854,16 +854,18 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
     changed = False
     from .concordance_declarations import (
         CALL_RECORD, ARGUMENT_BINDING, RESULT_STORAGE_BINDING,
-        SEQUENCE_DESCRIPTOR, AGGREGATE_ABI_LEGALIZATION,
+        RECORD_DESCRIPTOR, RECORD_RETURN_LAYOUT, SEQUENCE_DESCRIPTOR,
+        AGGREGATE_ABI_LEGALIZATION,
         TENSOR_RUNTIME_RESHAPE_VALIDITY, TENSOR_RUNTIME_VIEW_GEOMETRY,
         TENSOR_RUNTIME_PREFIX_SLICE_GEOMETRY,
         TENSOR_METADATA_RESULT_BINDING, AGGREGATE_PASSTHROUGH_REBINDING,
         TENSOR_METADATA_CALL_BINDING, REGION_SIGNATURE, NATIVE_TENSOR_WRAP,
     )
+    from .frame_identity_book import _frame_register_sequence, _frame_table_cell
     from .identity_concordance import Derived, Mode, current_identity_book
     from .ssa_record_return_state import (
         function_scope_of, metadata_result_caller_value,
-        ssa_value_identity_cell,
+        returned_record_sequence_pairs, ssa_value_identity_cell,
     )
 
     book = current_identity_book()
@@ -1225,7 +1227,7 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
         ))
         return tuple(dict.fromkeys(cell for cell in cells if cell is not None))
 
-    def transport_returned_sequence(function, call, callee_id, caller_id, cells):
+    def transport_returned_sequence(function, call, callee_id, caller_id, cells, *, record_field=False):
         """Project the whole returned frame through its existing call record.
 
         A sequence's column alias alone is not its storage identity. Length,
@@ -1234,7 +1236,6 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
         """
         nonlocal changed
         from .ssa_record_return_state import map_sequence_descriptor, map_child_pool
-        from .frame_identity_book import _frame_register_sequence, _frame_table_cell
         from ..transmogrifier.ssa import sequence_member_roles
 
         callee_name = str(call.attributes.get("callee") or "")
@@ -1273,8 +1274,28 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
             old = frame.setdefault(int(row[2]), int(ref.row[1]))
             if old != int(ref.row[1]):
                 return False
-        if not set(sequence_member_roles(source)).issubset(frame):
+        physical = {
+            member for member, claims in sequence_member_roles(source).items()
+            if any(role != ("handle",) for _sequence, role in claims)
+        }
+        if not physical.issubset(frame):
             return False
+        if record_field:
+            layout = next(
+                book.page(RECORD_RETURN_LAYOUT).cell(cell.row, cell.column)
+                for cell in cells if cell.page == RECORD_RETURN_LAYOUT
+            )
+            if not physical.issubset(layout):
+                return False
+            native_inputs = dict(zip(
+                map(int, call.attributes.get("callee_input_ids", ())),
+                (int(argument.id) for argument in call.args),
+            ))
+            if any(frame[member] != native_inputs.get(member) for member in physical):
+                # An authored callee may return a newly allocated sequence
+                # or select between several sequences. Only exact forwarded
+                # input storage is interchangeable with the result here.
+                return False
         mapped = map_sequence_descriptor(
             source, frame, sequence_id=int(caller_id),
             child_table_pool=map_child_pool(source.child_table_pool, frame),
@@ -1295,9 +1316,14 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
         if not set(old_roles).issubset(new_roles):
             return False
         resident = _function_values(function)
+        replacements = {}
         for role, old_id in old_roles.items():
             new_id = new_roles[role]
-            if old_id == new_id or old_id == caller_id:
+            if replacements.setdefault(old_id, new_id) != new_id:
+                # Two incumbent roles may share a cell. Rebinding that cell
+                # to two different addresses would require role-tagged uses.
+                return False
+            if old_id == new_id or (old_id == caller_id and not record_field):
                 continue
             original, replacement = resident.get(old_id), resident.get(new_id)
             if original is None or replacement is None:
@@ -1308,25 +1334,69 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                 stage=AGGREGATE_ABI_LEGALIZATION, revise=True,
             )
             changed = True
-        for role, old_id in old_roles.items():
-            new_id = new_roles[role]
-            if old_id != new_id and old_id != caller_id:
+        for old_id, new_id in replacements.items():
+            if old_id != new_id and (old_id != caller_id or record_field):
                 _replace_exact_uses(
                     function, resident[old_id], resident[new_id],
                     via=(callee_name, old_id), sources=proof,
                 )
         return True
+
+    def transport_returned_record_fields(function, call, record, call_cell):
+        callee_name = record.callee_symbol
+        callee = module.functions.get(callee_name)
+        source_table = module.sequence_tables.get(callee_name)
+        callee_records = module.record_tables.get(callee_name)
+        caller_records = module.record_tables.get(function.name)
+        if callee is None or source_table is None or callee_records is None or caller_records is None:
+            return
+        for source, result, callee_id, caller_id in returned_record_sequence_pairs(
+            callee_records, caller_records, record.result_bindings,
+        ):
+            descriptor = source_table.by_id(source)
+            layout_cell = book.latest_ref(RECORD_RETURN_LAYOUT, (function_scope_of(callee), callee_id))
+            if descriptor is None or not descriptor.key_columns or layout_cell is None:
+                continue
+            cells = (
+                call_cell, layout_cell,
+                _frame_table_cell(callee_records, callee_id, RECORD_DESCRIPTOR, function=callee),
+                _frame_table_cell(caller_records, caller_id, RECORD_DESCRIPTOR),
+            )
+            if all(cell is not None for cell in cells):
+                transport_returned_sequence(
+                    function, call, source, result, cells, record_field=True,
+                )
+
     for function in module.functions.values():
         from .ssa_record_return_state import accepted_ssa_component
         if accepted_ssa_component(function):
             # An accepted body and its descriptor proof remain on their
             # verified owner book. Only the enclosing caller's views link.
             continue
+        call_page = book.page(CALL_RECORD)
+        return_records = {}
+        for row in call_page.rows():
+            if row[1] != function.name:
+                continue
+            cell = book.latest_ref(CALL_RECORD, row)
+            for record in call_page.latest(row) or ():
+                if record.caller != function.name:
+                    continue
+                return_records.setdefault(
+                    (record.callee_symbol, record.callsite_id), [],
+                ).append((record, cell))
         for block in function.blocks.values():
             for call in block.instrs:
+                if call.op not in {"Call", "call"}:
+                    continue
+                callee_name = str(call.attributes.get("callee") or "")
+                callsite_id = call.attributes.get("plan_callsite_id")
+                records = return_records.get((callee_name, callsite_id), ())
+                if len(records) == 1:
+                    record, cell = records[0]
+                    transport_returned_record_fields(function, call, record, cell)
                 if (
-                    call.op not in {"Call", "call"}
-                    or call.res is None
+                    call.res is None
                     or call.attributes.get("result_convention") != "ssa.aggregate"
                 ):
                     continue
@@ -1351,7 +1421,6 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                         f"attributes={dict(call.attributes)!r}",
                         file=sys.stderr,
                     )
-                callee_name = str(call.attributes.get("callee") or "")
                 table = module.tensor_tables.get(callee_name)
                 # Native output ports may already have folded their column
                 # projections. The complete semantic return relation remains
@@ -1361,18 +1430,12 @@ def legalize_aggregate_output_views(module: IRModule) -> bool:
                     map(int, call.attributes.get("callee_input_ids", ())),
                     call.args,
                 ))
-                for row in book.page(CALL_RECORD).rows():
-                    if len(row) != 2 or row[1] != function.name:
-                        continue
-                    for record in book.page(CALL_RECORD).latest(row) or ():
-                        if (record.caller != function.name or record.callee_symbol != callee_name
-                                or int(record.callsite_id) != int(call.attributes.get("plan_callsite_id", -1))):
-                            continue
-                        for callee_id, caller_id in record.result_bindings:
-                            actual = native_inputs.get(int(callee_id))
-                            if actual is not None:
-                                cells = returned_formal_cells(function, call, callee_id, caller_id, actual)
-                                transport_returned_sequence(function, call, callee_id, caller_id, cells)
+                for record, _cell in records:
+                    for callee_id, caller_id in record.result_bindings:
+                        actual = native_inputs.get(int(callee_id))
+                        if actual is not None:
+                            cells = returned_formal_cells(function, call, callee_id, caller_id, actual)
+                            transport_returned_sequence(function, call, callee_id, caller_id, cells)
                 authored = tuple(map(
                     int,
                     call.attributes.get("callee_output_ids", caller_ids),

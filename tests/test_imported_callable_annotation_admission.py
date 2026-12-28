@@ -8,8 +8,9 @@ from src.compiler.identity_concordance import begin_identity_book, end_identity_
 from src.compiler.concordance_declarations import (
     CLASS_DECLARATION, CLASS_FIELD_DECLARATION, PARAMETER_ANNOTATION,
     FUNCTION_RETURN_ANNOTATION, SOURCE_RECORD_VIEW_SCHEMA,
-    STATIC_SYMBOL_DEFINITION, INGESTION,
+    SOURCE_FIELD_UNRESOLVED, STATIC_SYMBOL_DEFINITION, INGESTION,
 )
+from src.transmogrifier.graph import graph_express2
 from src.transmogrifier.graph.graph_express2 import (
     _source_ast_definition, _annotate_visual_source_owners,
     _source_owner_annotation_declaration_shells,
@@ -27,6 +28,11 @@ class Factory:
     @classmethod
     def result(cls) -> "Record":
         return Record()
+class Mutable:
+    def __init__(self):
+        self.value = 0.0
+    def update(self):
+        self.value = Factory.result()
 def read(record: "Record"):
     return record.optional_value
 def result() -> "Record":
@@ -49,6 +55,25 @@ def _admit(module, function, identities):
     return _source_owner_annotation_declaration_shells(
         target, source_definition=definition, record_identities=identities,
     )
+
+
+def test_literal_field_writer_settles_constructor_identity_without_pursuing_other_writers(tmp_path, monkeypatch):
+    module = _module(tmp_path, monkeypatch, "scalar_field_writer")
+    book, token = begin_identity_book()
+    try:
+        def unexpected(*args, **kwargs):
+            pytest.fail("Other writers of a field with a literal scalar assignment need no recovery")
+
+        monkeypatch.setattr(graph_express2, "_ast_local_constructor_bindings", unexpected)
+        assert graph_express2._class_field_reference(module.Mutable, "value", frozenset()) is None
+        receipt = book.latest_ref(SOURCE_FIELD_UNRESOLVED, ("scalar_field_writer.Mutable", "value"))
+        assert receipt is not None
+        (writer, _stage), = book.edges_into(receipt)
+        assert writer.row[:2] == ("scalar_field_writer", "Mutable.__init__")
+        monkeypatch.setattr(graph_express2, "_source_ast_definition", unexpected)
+        assert graph_express2._class_field_reference(module.Mutable, "value", frozenset()) is None
+    finally:
+        end_identity_book(token)
 
 
 def test_quoted_parameter_and_return_keep_exact_callable_class_field_causes(tmp_path, monkeypatch):

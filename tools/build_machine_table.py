@@ -280,15 +280,13 @@ def build(origin: str | Path, kind: str, directory: str | Path, *, rate: float =
             per_sample.add(column)
         for column, argument in receipt["passthrough"].items():
             alias[column] = argument
-        for column, nxt in own_state.items():
-            next_field[column] = nxt
         for column, physical in receipt["output_aliases"].items():
             alias[column] = physical
-    # A state column no law reads still takes its next state after every sample (the web's store): read as an output,
-    # it is its next-state field.
-    for column, nxt in state.items():
-        if column not in next_field and nxt in storage:
-            next_field[column] = nxt
+        next_field.update(own_state)
+        # Write-only state outputs also feed later stages at the same sample.
+        for column, nxt in state.items():
+            if nxt in storage:
+                next_field[column] = nxt
     for column, of in previous.items():
         need(column, S + 1, storage.get(field_of(of), "float64"))
     # A lookup reads its medium, loaded whole into a tensor whose handle is the medium's field, at the start of every

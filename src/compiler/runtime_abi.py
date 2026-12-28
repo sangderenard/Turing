@@ -419,16 +419,22 @@ def public_buffer_contract(
 ) -> tuple[tuple[int, ...], tuple[str, ...]]:
     """``(ranks, roles)`` of the public buffers, from the root's own values.
 
-    A buffer that is both a root argument and a result is ``inout``; one that
-    is neither (compiler-owned storage the wrapper exposes) is ``other``.
+    A root argument returned or written through a declared mapping field is
+    ``inout``. Compiler-owned storage exposed by the wrapper is ``other``.
     """
 
     by_id: dict[int, Any] = {}
     input_ids = set()
     output_ids = set()
+    written_mapping_parts = set()
     for value in inputs:
         by_id.setdefault(int(value.id), value)
         input_ids.add(int(value.id))
+        accounting = getattr(value, "accounting", None) or {}
+        if (accounting.get("program_abi_keyed_part") in {"keys", "values", "length"}
+                and accounting.get("program_abi_mutable")
+                and accounting.get("program_abi_field_written")):
+            written_mapping_parts.add(int(value.id))
     for value in outputs:
         by_id.setdefault(int(value.id), value)
         output_ids.add(int(value.id))
@@ -439,7 +445,7 @@ def public_buffer_contract(
         value = by_id.get(value_id)
         ranks.append(0 if value is None else int(rank_of(value)))
         roles.append(
-            "inout" if value_id in input_ids and value_id in output_ids
+            "inout" if value_id in input_ids and value_id in output_ids | written_mapping_parts
             else "input" if value_id in input_ids
             else "output" if value_id in output_ids
             else "other"

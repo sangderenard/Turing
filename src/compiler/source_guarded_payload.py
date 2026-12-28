@@ -4,10 +4,130 @@ from .concordance_declarations import (
     CANONICAL_VALUE, INGESTION_VALUE, NAME_BINDING, PROCESS_GRAPH_OPERANDS,
     REDUCTION, SOURCE_ACTIVITY_BINDING, SOURCE_ACTIVITY_EDGE,
     SOURCE_ACTIVITY_NODE, SOURCE_GUARDED_MAPPING_PAYLOAD,
+    SOURCE_BORROWED_ROW_FIELD_READ, SOURCE_BORROWED_ROW_FIELD_WRITE,
+    SOURCE_CALL_BORROWED_ROW_RETURN,
+    SOURCE_CALL_KEYED_FIELD_VIEW,
+    SOURCE_KEYED_RECORD_LOOKUP, SourceKeyedRecordLookup,
     SOURCE_LITERAL_VALUE, SOURCE_MAPPING_GET_READ, SOURCE_OPERATOR_KIND,
     SOURCE_RESOURCE_ADMISSION_DEMAND, SOURCE_SPAN, SOURCE_TERMINAL_RETURN,
 )
 from .identity_concordance import Derived, Mode
+
+
+def keyed_record_lookup_fact(node, book=None):
+    """Read a lookup's posted optional-record contract."""
+    from .identity_concordance import Ref, current_identity_book
+
+    cell = (node.get("attributes") or {}).get("source_keyed_record_lookup")
+    if not isinstance(cell, Ref) or cell.page != SOURCE_KEYED_RECORD_LOOKUP:
+        return None, None
+    book = current_identity_book() if book is None else book
+    if book.latest_ref(cell.page, cell.row) != cell:
+        return None, None
+    fact = book.page(cell.page).cell(cell.row, cell.column)
+    return (fact, cell) if isinstance(fact, SourceKeyedRecordLookup) else (None, None)
+
+
+def keyed_call_field_view_cell(node, book=None):
+    """Read a source receipt for a returned record's dictionary or its pool."""
+    from .identity_concordance import Ref, current_identity_book
+
+    attrs = node.get("attributes") or {}
+    cell = attrs.get("source_call_keyed_field_view") or attrs.get("source_keyed_field_backing")
+    if not isinstance(cell, Ref) or cell.page != SOURCE_CALL_KEYED_FIELD_VIEW:
+        return None
+    book = current_identity_book() if book is None else book
+    return cell if book.latest_ref(cell.page, cell.row) == cell else None
+
+
+def borrowed_row_return_operands(graph, data, receipt, *, row_role, collection_role):
+    """Map the shared return proof to this copy's row and collection operands."""
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concorded_literals import origin_cell
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    if receipt.page != SOURCE_CALL_BORROWED_ROW_RETURN or book.latest_ref(receipt.page, receipt.row) != receipt:
+        raise ValueError("borrowed row return lost its source receipt")
+    fact = book.page(receipt.page).cell(receipt.row, receipt.column)
+    parents = {role: int(parent) for parent, role in data.get("parents", ())}
+    row, collection = parents.get(row_role), parents.get(collection_role)
+    for actual, origin in ((row, fact.row), (collection, fact.collection)):
+        if actual is None or origin_cell(book, node_identity_cell(graph, actual)) != origin_cell(book, origin):
+            raise ValueError("borrowed row return lost its row or owning collection")
+    return fact, row, collection
+
+
+def borrowed_row_return_cell(node, book=None):
+    from .identity_concordance import Ref, current_identity_book
+
+    cell = (node.get("attributes") or {}).get("source_call_borrowed_row_return")
+    if not isinstance(cell, Ref) or cell.page != SOURCE_CALL_BORROWED_ROW_RETURN:
+        return None
+    book = current_identity_book() if book is None else book
+    return cell if book.latest_ref(cell.page, cell.row) == cell else None
+
+
+def _borrowed_row_field_accesses(graph, page, attribute, row_role):
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    accesses = {}
+    for node_id, data in graph.nodes(data=True):
+        cell = (data.get("attributes") or {}).get(attribute)
+        if cell is None:
+            continue
+        if cell.page != page or book.latest_ref(cell.page, cell.row) != cell:
+            raise ValueError("borrowed row access lost its source receipt")
+        receipt, declaration, guard = book.page(cell.page).cell(cell.row, cell.column)
+        fact, row, collection = borrowed_row_return_operands(
+            graph, data, receipt, row_role=row_role, collection_role="borrowed_row_collection",
+        )
+        accesses[int(node_id)] = (fact, row, collection, str(declaration.row[2]), guard, cell)
+    return accesses
+
+
+def borrowed_row_field_writes(graph):
+    return _borrowed_row_field_accesses(
+        graph, SOURCE_BORROWED_ROW_FIELD_WRITE, "source_borrowed_row_field_write", "object",
+    )
+
+
+def borrowed_row_field_reads(graph):
+    return _borrowed_row_field_accesses(
+        graph, SOURCE_BORROWED_ROW_FIELD_READ, "source_borrowed_row_field_read", "value",
+    )
+
+
+def borrowed_row_read_dtype(book, cell):
+    from ..transmogrifier.dtype_layout import source_annotation_dtype
+
+    _, declaration, _ = book.page(cell.page).cell(cell.row, cell.column)
+    fact = book.page(declaration.page).cell(declaration.row, declaration.column)
+    return source_annotation_dtype(fact.annotation)
+
+
+def keyed_call_field_views(graph):
+    """Resolve backed field views to the corresponding ids in this graph copy."""
+    from .identity_concordance import current_identity_book
+
+    book = current_identity_book()
+    views = {}
+    for node_id, data in graph.nodes(data=True):
+        if not (data.get("attributes") or {}).get("source_call_keyed_field_view"):
+            continue
+        cell = keyed_call_field_view_cell(data, book)
+        if cell is None:
+            raise ValueError("keyed call field view lost its source receipt")
+        receipt, = (source for source, _stage in book.edges_into(cell)
+                    if source.page == SOURCE_CALL_BORROWED_ROW_RETURN)
+        fact, row_value, pool_value = borrowed_row_return_operands(
+            graph, data, receipt, row_role="value", collection_role="keyed_return_owner",
+        )
+        if fact.optional:
+            raise ValueError("keyed call field view needs a present returned row")
+        views[int(node_id)] = (row_value, pool_value, cell)
+    return views
 
 
 def _fact(book, cell):

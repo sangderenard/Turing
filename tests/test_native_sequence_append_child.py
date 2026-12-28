@@ -90,3 +90,56 @@ assert b[status].item() == 2 and b[84].item() == 3
 np.testing.assert_array_equal(b[90], snapshot)
 ''', str(saved)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_keyed_record_birth_returns_the_same_slot_on_a_later_hit(tmp_path):
+    import numpy as np
+
+    from src.compiler.ir_sequence_tables import lower_keyed_record_setdefault_with_child_copy
+    from src.compiler.ssa_llvm_backend import compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution
+
+    pool = SSAChildTablePoolDescriptor(
+        handle_column=1, column_value_ids=(90, 91), length_value_id=92,
+        capacity_value_id=93, row_stride_value_id=94,
+        column_dtypes=("int64", "float64"), key_columns=(0,),
+    )
+    owner = SSASequenceDescriptor(
+        80, (81, 82), 83, 84, status_address_id=85,
+        column_dtypes=("int64", "int64"), key_columns=(0,), child_table_pool=pool,
+    )
+    default = SSASequenceDescriptor(
+        100, (101, 102), 103, 104,
+        column_dtypes=("int64", "float64"), key_columns=(0,),
+    )
+    lowering = lower_keyed_record_setdefault_with_child_copy(owner, default)
+    assert lowering.complete, lowering.shortfalls
+    entry = lowering.entry
+    module = IRModule({function.name: function for function in lowering.functions})
+    artifact = emit_ssa_function_to_llvm(module, entry.name)
+    assert artifact.complete, artifact.shortfalls
+    native = compile_artifact(artifact, directory=tmp_path)
+    key = entry.args[-1].id
+    slot = dict(entry.metadata["named_outputs"])["slot"]
+    feeds = {
+        81: np.zeros(2, dtype=np.int64), 82: np.zeros(2, dtype=np.int64),
+        83: np.zeros(1, dtype=np.int64), 84: np.array([2], dtype=np.int64),
+        85: np.zeros(1, dtype=np.int32), 90: np.zeros(4, dtype=np.int64),
+        91: np.zeros(4), 92: np.zeros(2, dtype=np.int64),
+        93: np.array([4], dtype=np.int64), 94: np.array([2], dtype=np.int64),
+        101: np.array([11], dtype=np.int64), 102: np.array([1.75]),
+        103: np.ones(1, dtype=np.int64), 104: np.ones(1, dtype=np.int64),
+        key: np.array([14], dtype=np.int64),
+    }
+    execution = prepare_artifact_execution(native, feeds)
+    assert execution.run().buffers[slot].item() == 0
+    feeds[91][0] = 2.25
+    feeds[102][0] = 5.5
+    assert execution.run().buffers[slot].item() == 0
+    assert feeds[83].item() == 1 and feeds[91][0] == 2.25
+    feeds[key][0] = 21
+    assert execution.run().buffers[slot].item() == 1
+    assert list(feeds[81]) == [14, 21] and list(feeds[82]) == [0, 1]
+    assert list(feeds[91][::2]) == [2.25, 5.5]
+    feeds[key][0] = 55
+    assert execution.run().buffers[slot].item() == -1
+    assert feeds[83].item() == 2 and list(feeds[91][::2]) == [2.25, 5.5]

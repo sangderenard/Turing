@@ -209,6 +209,65 @@ assert np.array_equal(actual, expected), (actual, expected)
     assert probe.returncode == 0, probe.stdout + probe.stderr
 
 
+@pytest.mark.parametrize("member_count", [7, 8])
+def test_tensor_span_inference_distinguishes_a_descriptor_from_nested_results(member_count):
+    scalar = ((), "float64", 0, None, None, None, None)
+    tensor = ((2, 3), "float64", 2, "static", None, None, None)
+    readings = (scalar,) * member_count
+
+    assert planner._descriptor_from_callsite_receipt(readings) is None
+    assert planner._single_callsite_tensor_span_shape(((readings, scalar),)) is None
+    assert planner._single_callsite_tensor_span_shape(((readings,),)) is None
+    assert planner._single_callsite_tensor_span_shape(((tensor,), (None,))) == (2, 3)
+    assert planner._single_callsite_tensor_span_shape(((tensor,), (readings, scalar))) is None
+
+
+@pytest.mark.parametrize("unpack_readings", [False, True], ids=["scalar_sibling", "all_readings"])
+def test_nested_call_result_keeps_its_native_outputs(tmp_path, unpack_readings):
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    source = '''
+def readings(sample: float, running: bool):
+    return ((sample * 1.5, sample + 1.0, int(running), sample + 3.0,
+             sample + 4.0, sample + 5.0, sample + 6.0, sample + 7.0), sample * 2.0)
+
+def root(sample: float, running: bool):
+    readings_group, reactive = readings(sample, running)
+'''
+    if unpack_readings:
+        source += '''
+    speed, angle, active, phase, line, frequency, power, fuel = readings_group
+    return speed, angle, active, phase, line, frequency, power, fuel, reactive
+'''
+    else:
+        source += '    return reactive\n'
+    module, _, (symbol,) = lower_ast_source_to_ssa(
+        source, "root", name="nested_return", runtime_closure_only=True,
+        extraction_contract=ExtractionContract(CONTRACTS / "program_extraction.yaml"),
+        progress=lambda _: None, progress_bars=False,
+    )
+    artifact = emit_ssa_function_to_llvm(module, symbol)
+    assert artifact.complete, artifact.shortfalls
+    native = compile_artifact(artifact, directory=tmp_path)
+    parameters = dict(module.functions[symbol].metadata["parameter_names"])
+    samples = np.array([2.5], dtype=np.float64)
+    running = np.array([True], dtype=np.bool_)
+    execution = prepare_artifact_execution(native, {
+        parameters["sample"]: samples,
+        parameters["running"]: running,
+    })
+    results = [slot for slot, role in zip(artifact.buffer_order, artifact.buffer_roles) if role == "output"]
+    for sample, contact, expected in (
+        (2.5, True, [3.75, 3.5, 1, 5.5, 6.5, 7.5, 8.5, 9.5, 5.0]),
+        (-3.5, False, [-5.25, -2.5, 0, -0.5, 0.5, 1.5, 2.5, 3.5, -7.0]),
+    ):
+        samples[0], running[0] = sample, contact
+        buffers = execution.run().buffers
+        assert [buffers[slot].item() for slot in results] == (expected if unpack_readings else expected[-1:])
+
+
 def _capture_plans(monkeypatch):
     captured = []
     original = planner._build_shell_hierarchy_plan

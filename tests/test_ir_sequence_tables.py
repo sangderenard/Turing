@@ -1505,6 +1505,80 @@ def test_retained_loop_set_add_keeps_unique_scan_and_extend_inherits_it(
     _assert_native_matches_python(extend_source, 3, tmp_path / "extend")
 
 
+@pytest.mark.parametrize("construction", [
+    "    values = [10 + i if i < n else 30 + i for i in (1, 2, 3)]\n",
+    "    values: list[int] = []\n"
+    "    values.extend(10 + i if i < n else 30 + i for i in (1, 2, 3))\n",
+])
+def test_unrolled_comprehension_evaluates_each_conditional_natively(tmp_path, construction):
+    source = (
+        "def root(n: int) -> int:\n"
+        + construction
+        + "    return values[0] * 10000 + values[1] * 100 + values[2]\n"
+    )
+    _assert_native_matches_python(source, 2, tmp_path)
+
+
+def test_generator_extend_carries_row_type_through_an_unannotated_return(tmp_path):
+    source = (
+        "def collect(n: int):\n"
+        "    values = []\n"
+        "    values.extend(float(10 + i) if i < n else float(30 + i) for i in (1, 2, 3))\n"
+        "    return values\n"
+        "def root(n: int) -> float:\n"
+        "    values = collect(n)\n"
+        "    return values[0] * 10000 + values[1] * 100 + values[2]\n"
+    )
+    _assert_native_matches_python(source, 2, tmp_path)
+
+
+def test_retained_loop_owns_each_unrolled_generator_arm(tmp_path):
+    source = (
+        "def root(n: int) -> int:\n"
+        "    values: list[int] = []\n"
+        "    for base in (0, 50):\n"
+        "        values.extend(base + (10 + i if i < n else 30 + i) for i in (1, 2))\n"
+        "    return values[0] * 1000000 + values[1] * 10000 + values[2] * 100 + values[3]\n"
+    )
+    _assert_native_matches_python(source, 2, tmp_path)
+
+
+@pytest.mark.parametrize("fallback", [0.0, 2.0])
+def test_unrolling_retires_previously_folded_comprehension_guard(tmp_path, fallback):
+    source = (
+        "FIELDS = ('missing_a', 'missing_b', 'missing_c')\n"
+        "class Stack:\n"
+        "    value: float\n"
+        "    def __init__(self, value: float) -> None:\n"
+        "        self.value = value\n"
+        "def make_stack(x: float):\n"
+        "    return Stack(x)\n"
+        "def root(x: float) -> float:\n"
+        "    stack = make_stack(x)\n"
+        f"    values = [float(getattr(stack, name, {fallback}) or 0.0) for name in FIELDS]\n"
+        "    return x + len(values) * 1000.0 + values[0] * 100.0 + values[1] * 10.0 + values[2]\n"
+    )
+    _assert_native_matches_python(source, -3.0, tmp_path)
+
+
+@pytest.mark.parametrize("value", [-3.0, 0.0])
+def test_unrolled_attribute_names_choose_present_field_or_fallback(tmp_path, value):
+    source = (
+        "FIELDS = ('value', 'missing')\n"
+        "class Stack:\n"
+        "    value: float\n"
+        "    def __init__(self, value: float) -> None:\n"
+        "        self.value = value\n"
+        "def make_stack(x: float):\n"
+        "    return Stack(x)\n"
+        "def root(x: float) -> float:\n"
+        "    stack = make_stack(x)\n"
+        "    values = [float(getattr(stack, name, 2.0) or 7.0) for name in FIELDS]\n"
+        "    return values[0] * 100.0 + values[1]\n"
+    )
+    _assert_native_matches_python(source, value, tmp_path)
+
+
 def test_retained_generator_extend_is_typed_shortfall_not_opaque_or_fallback():
     program = _loop_with_mutation(ControlSequenceMutation(
         sequence_value_id=40,

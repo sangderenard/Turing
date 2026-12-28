@@ -169,6 +169,116 @@ def test_returned_sequence_missing_capacity_binding_keeps_entire_view_unresolved
         end_identity_book(token)
 
 
+def test_returned_record_dictionary_uses_the_same_native_storage(tmp_path):
+    from dataclasses import replace
+    from src.compiler.concordance_declarations import RECORD_RETURN_LAYOUT, SEQUENCE_DESCRIPTOR
+    from src.compiler.identity_concordance import CorrelationTable
+    from src.compiler.precompile_to_ssa import _post_built_function_rows
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+    from src.compiler.ssa_record_return_state import post_record_return_layout, record_return_members
+    from src.transmogrifier.ssa import (
+        SSARecordDescriptor, SSARecordFieldDescriptor, SSARecordFieldStorage, SSARecordTable,
+    )
+
+    book, token = begin_identity_book()
+    try:
+        module, call, _use, _member_uses = _sequence_fixture(book)
+        caller, callee = module.functions["caller"], module.functions["callee"]
+        actual = SSAValue(9, "int64", (2,))
+        formal = SSAValue(14, "int64", (2,))
+        projected = SSAValue(34, "int64", (2,), accounting={"compiler_frame_storage": "caller"})
+        caller.args.extend((actual, projected))
+        callee.args.append(formal)
+        call.args.append(actual)
+        call.attributes["callee_input_ids"] = (*call.attributes["callee_input_ids"], formal.id)
+        entry = caller.blocks["entry"]
+        zero = next(item.res for item in entry.instrs if item.res is not None and item.res.id == 200)
+        value, address, original_address = SSAValue(401, "int64"), SSAValue(402, "ptr"), SSAValue(403, "ptr")
+        retained = SSAValue(404, "int64")
+        entry.instrs[-1:] = [
+            Instr("Const", [], value, attributes={"value": 73}),
+            Instr("GetElementPtr", [projected, zero], address),
+            Instr("Store", [value, address], None),
+            Instr("GetElementPtr", [actual, zero], original_address),
+            Instr("Load", [original_address], retained),
+            Instr("Ret", [retained], None),
+        ]
+        _post_built_function_rows(caller)
+        _post_built_function_rows(callee)
+        for symbol, old, seq, rec, column in (
+            ("callee", 10, 80, 110, formal), ("caller", 30, 81, 111, projected),
+        ):
+            sequence_table = module.sequence_tables[symbol]
+            previous = sequence_table.by_id(old)
+            cell = book.latest_ref(SEQUENCE_DESCRIPTOR, (sequence_table.owner, old))
+            sequence_table.sequences.remove(old, sources=(cell,), stage=INGESTION)
+            descriptor = replace(
+                previous, sequence_id=seq,
+                column_value_ids=(*previous.column_value_ids, column.id),
+                column_dtypes=("int64", "int64"), column_shapes=((), ()), key_columns=(0,),
+            )
+            sequence_table.register(descriptor, sources=(cell,), stage=INGESTION)
+            record_table = module.record_tables[symbol] = SSARecordTable(owner=symbol, book=book)
+            record = SSARecordDescriptor(rec, "Mix", (SSARecordFieldDescriptor(
+                "kg", SSARecordFieldStorage.SEQUENCE, storage_identity="Mix.kg",
+                sequence_id=seq,
+            ),))
+            source_cell = book.latest_ref(SEQUENCE_DESCRIPTOR, (sequence_table.owner, seq))
+            record_table.register(record, sources=(source_cell,), stage=INGESTION)
+            layout, sources = record_return_members(record, sequence_table)
+            assert set(layout) == {old, column.id, previous.length_address_id,
+                                   previous.capacity_value_id, previous.status_address_id}
+            assert sources == (source_cell,)
+            if symbol == "callee":
+                layout_cell = post_record_return_layout(
+                    callee, record_table, rec, layout, stage=INGESTION, sources=sources,
+                )
+                assert layout_cell.page == RECORD_RETURN_LAYOUT
+                assert source_cell in {source for source, _stage in book.edges_into(layout_cell)}
+
+        row = (("calls", 0), "caller")
+        prior = book.latest_ref(CALL_RECORD, row)
+        record, = book.page(CALL_RECORD).latest(row)
+        book.post(CALL_RECORD, row, (replace(
+            record, frame_bindings=(*record.frame_bindings, (formal.id, "caller_value", actual.id)),
+            result_bindings=(*record.result_bindings, (110, 111)),
+        ),), stage=INGESTION, provenance=Derived((prior,)), mode=Mode.REVISE)
+        module.metadata["identity_book"] = book
+        assert legalize_aggregate_output_views(module)
+        view = module.sequence_tables["caller"].by_id(81)
+        assert (view.column_value_ids, view.length_address_id, view.capacity_value_id) == ((5, 9), 6, 7)
+        assert CorrelationTable._sequence_descriptor_findings(module) == []
+        module.metadata.pop("identity_book")
+
+        artifact = emit_ssa_function_to_llvm(module, "caller")
+        assert artifact.complete, artifact.shortfalls
+        native = compile_artifact(artifact, directory=tmp_path)
+        feeds = {
+            5: np.array([1, 2], dtype=np.int64),
+            6: np.array([2], dtype=np.int64),
+            7: np.array([2], dtype=np.int64),
+            8: np.array([0], dtype=np.int32),
+            9: np.array([12, 34], dtype=np.int64),
+        }
+        execution = prepare_artifact_execution(native, feeds).run()
+        assert execution.buffers[retained.id].item() == 73
+        assert execution.buffers[actual.id].tolist() == [73, 34]
+
+        module.metadata["identity_book"] = book
+        table = module.sequence_tables["caller"]
+        incumbent = book.latest_ref(SEQUENCE_DESCRIPTOR, (table.owner, 81))
+        table.sequences.assign(
+            81, replace(view, capacity_value_id=view.length_address_id),
+            sources=(incumbent,), stage=INGESTION,
+        )
+        disagreement, = CorrelationTable._sequence_descriptor_findings(module)
+        assert disagreement.kind == "returned-sequence-frame-disagreement"
+    finally:
+        end_identity_book(token)
+
+
 def test_returned_sequence_audit_rejects_capacity_from_another_activation():
     from dataclasses import replace
     from src.compiler.concordance_declarations import SEQUENCE_DESCRIPTOR

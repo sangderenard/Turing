@@ -331,9 +331,10 @@ def _linked_list_parameter_contracts(graph_obj: Any) -> dict[str, tuple]:
 def _authored_text_parameter_transforms(
     graph_obj: Any,
 ) -> tuple[tuple[int, int, str, str], ...]:
-    """Represent each runtime ``str`` formal by its exact UTF-8 sequence."""
+    """Give string formals a UTF-8 view when no scalar token ABI is declared."""
 
     identity = graph_obj.graph.get("identity_table") or {}
+    declared_values = graph_obj.graph.get("parameter_value_abi") or {}
     transforms = []
     for parameter_name, annotation in (
         _current_authored_parameter_annotations(graph_obj).items()
@@ -351,6 +352,9 @@ def _authored_text_parameter_transforms(
         )
         history = tuple(map(int, identity.get(str(parameter_name), ())))
         if spelling != "str" or not history:
+            continue
+        declared = declared_values.get(str(parameter_name)) or {}
+        if declared.get("storage") == "scalar" and declared.get("dtype") == "int64":
             continue
         source_id = int(history[0])
         transforms.append((

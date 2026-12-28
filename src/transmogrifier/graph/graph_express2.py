@@ -4,6 +4,7 @@ import numpy as np
 import ast
 import builtins
 import copy
+import dis
 import hashlib
 from fnmatch import fnmatchcase
 import importlib
@@ -42,7 +43,7 @@ from .python_special_cases import (
     python_dispatch_entry_expressions,
 )
 from .python_identity_programs import resolve_python_identity
-from .closure_values import lower_returned_closures
+from .closure_values import lower_returned_closures, lower_static_callable_rows
 from ...common.tensors.operator_catalog import (
     include_ast_parent_outside_abstract_tensor,
 )
@@ -50,6 +51,7 @@ import colorsys
 import random
 import sys
 import time
+import tokenize
 from src.compiled_regions import compiled_region
 import threading
 from collections import deque
@@ -207,6 +209,22 @@ def _property_accessor_name(definition):
     return None
 
 
+def _class_member_source_target(owner, definition):
+    descriptor = inspect.getattr_static(owner, definition.name, None)
+    if type(descriptor) is property:
+        if _property_accessor_name(definition) is not None:
+            return None
+        getter = descriptor.fget
+        if (
+            inspect.isfunction(getter)
+            and getter.__qualname__ == f"{owner.__qualname__}.{definition.name}"
+        ):
+            return getter
+        return None
+    target = getattr(owner, definition.name, None)
+    return target.__func__ if inspect.ismethod(target) else target
+
+
 def _annotate_visual_source_owners(tree: ast.AST, *, module_name=None):
     """Attach lexical provenance used by observers, diagnostics and the book.
 
@@ -241,6 +259,7 @@ def _annotate_visual_source_owners(tree: ast.AST, *, module_name=None):
             self.module_name = str(module_name)
             self.qualname = ""
             self.path: list = []
+            self.static_closure = None
 
         def _stamp(self, node):
             node._turing_source_scope = tuple(self.scope)
@@ -258,8 +277,12 @@ def _annotate_visual_source_owners(tree: ast.AST, *, module_name=None):
             conversion = (getattr(node, "_turing_ingestion_conversion_cell", None)
                           or (getattr(node, '_turing_resource_conversion', None)
                               if isinstance(node, (ast.expr, ast.stmt)) else None))
+            conversion = conversion or getattr(node, "_turing_property_read_cell", None)
+            conversion = conversion or getattr(node, "_turing_callable_row_cell", None)
             if conversion is not None:
                 node._turing_source_cells = (conversion,)
+            elif self.static_closure is not None:
+                node._turing_source_cells = (self.static_closure,)
             elif isinstance(node, (ast.expr, ast.stmt)) and getattr(node, "_turing_source_definition", None) is not None:
                 # A language reader can retain a finer authored declaration
                 # than its generated function root. This is source provenance,
@@ -308,20 +331,24 @@ def _annotate_visual_source_owners(tree: ast.AST, *, module_name=None):
                     identity = (identity[0], f"{identity[1]}.{accessor}")
             node._turing_source_module, node._turing_source_qualname = identity
             node._turing_source_span_row = (*identity, ())
-            if cells_by_name:
+            closure = getattr(node, "_turing_static_closure_cell", None) or self.static_closure
+            if closure is not None:
+                node._turing_source_cells = (closure,)
+            elif cells_by_name:
                 cell = cells_by_name.get(str(identity[1]).split(".")[0])
                 if cell is not None:
                     node._turing_source_cells = (cell,)
             else:
                 node._turing_source_cells = ()
             owners[identity] = node
-            saved = (self.module_name, self.qualname, self.path)
+            saved = (self.module_name, self.qualname, self.path, self.static_closure)
             self.module_name, self.qualname = identity
             self.path = []
+            self.static_closure = closure
             return saved
 
         def _leave_definition(self, saved):
-            self.module_name, self.qualname, self.path = saved
+            self.module_name, self.qualname, self.path, self.static_closure = saved
 
         def visit_Module(self, node):
             owners[(self.module_name, "")] = node
@@ -550,9 +577,22 @@ def _resolve_class_body_field(
     values = []
     unresolved = False
     declaring_statements = []
-    for expression, is_annotation, scope, statement in _class_body_field_values(
-        definition, attribute
-    ):
+    declarations = tuple(_class_body_field_values(definition, attribute))
+    # A literal scalar assignment disproves constructor identity for the
+    # field regardless of its other writers. There is no need to pursue
+    # those writers' local dependencies before recording that source fact.
+    scalar = next(
+        (entry for entry in declarations
+         if not entry[1] and isinstance(entry[0], ast.Constant)
+         and type(entry[0].value) in {bool, int, float, complex, str, bytes}),
+        None,
+    )
+    if scalar is not None:
+        _, _, scope, statement = scalar
+        declaring_statements.append((definition if scope is None else scope, statement))
+        declarations = ()
+        unresolved = True
+    for expression, is_annotation, scope, statement in declarations:
         declaring_statements.append(
             (definition if scope is None else scope, statement)
         )
@@ -662,9 +702,32 @@ def _class_field_reference(owner, attribute, seen):
     if key in seen:
         _FIELD_CYCLE_CUTS[0] += 1
         return None
-    definition = _source_ast_definition(owner)
+    from ...compiler.concordance_declarations import (
+        SOURCE_FIELD_IDENTITY, SOURCE_FIELD_UNRESOLVED,
+    )
+    from ...compiler.identity_concordance import current_identity_book
+
+    owner_identity = (
+        f"{getattr(owner, '__module__', '')}."
+        f"{getattr(owner, '__qualname__', getattr(owner, '__name__', ''))}"
+    ).strip(".")
+    # Reuse settled source evidence before copying the owner's entire AST.
+    row = (owner_identity, str(attribute))
+    book = current_identity_book()
+    incumbent = book.page(SOURCE_FIELD_IDENTITY).latest(row)
+    if incumbent is not None:
+        return incumbent
+    if book.page(SOURCE_FIELD_UNRESOLVED).latest(row):
+        return None
+    definition = _source_ast_definition(owner, share_body=True)
     if not isinstance(definition, ast.ClassDef):
         return None
+    # This lookup reads statements and stamps only the class and its methods.
+    # Keep those headers private while sharing the cached source statements.
+    definition.body = [
+        copy.copy(member) if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) else member
+        for member in definition.body
+    ]
     # The decompiled body's span rows live in the class's own module under
     # its live qualified name (plan 60, section 1.1); the definition is not
     # part of the submitted program, so it carries no
@@ -679,10 +742,7 @@ def _class_field_reference(owner, attribute, seen):
     field_bindings.setdefault("cls", owner)
     return _resolve_class_body_field(
         definition, attribute, field_bindings, {*seen, key},
-        owner_identity=(
-            f"{getattr(owner, '__module__', '')}."
-            f"{getattr(owner, '__qualname__', getattr(owner, '__name__', ''))}"
-        ).strip("."),
+        owner_identity=owner_identity,
     )
 
 
@@ -982,8 +1042,42 @@ def _resolve_ast_parent_reference(expression, bindings, seen=frozenset()):
 _SOURCE_AST_TEMPLATE_CACHE = {}
 
 
-def _source_ast_definition(value):
-    """Return a fresh AST definition without retaining the Python callable."""
+def _lift_static_lambda(value, source_file):
+    """Read the exact authored lambda selected by a static closure binding."""
+    try:
+        with tokenize.open(source_file) as source:
+            tree = ast.parse(source.read(), filename=source_file)
+    except (OSError, SyntaxError, UnicodeError):
+        return None
+    candidates = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Lambda) and node.lineno == value.__code__.co_firstlineno
+    ]
+    if len(candidates) != 1:
+        position = next((
+            item.positions for item in dis.get_instructions(value)
+            if item.opname not in {"RESUME", "COPY_FREE_VARS", "MAKE_CELL", "RETURN_GENERATOR", "POP_TOP"}
+            and item.positions is not None and item.positions.col_offset is not None
+        ), None)
+        if position is None:
+            return None
+        candidates = [
+            node for node in candidates
+            if (node.body.lineno, node.body.col_offset) <= (position.lineno, position.col_offset)
+            and (position.end_lineno, position.end_col_offset) <= (node.body.end_lineno, node.body.end_col_offset)
+        ]
+        if len(candidates) != 1:
+            return None
+    expression, = candidates
+    return ast.copy_location(ast.FunctionDef(
+        name=f"__turing_lambda_{expression.lineno}_{expression.col_offset}", args=expression.args,
+        body=[ast.copy_location(ast.Return(value=expression.body), expression.body)],
+        decorator_list=[], returns=None, type_params=[],
+    ), expression)
+
+
+def _source_ast_definition(value, *, share_body=False, lift_lambda=False):
+    """Return a fresh AST definition, optionally sharing its read-only body."""
 
     if inspect.ismethod(value):
         value = value.__func__
@@ -1002,10 +1096,18 @@ def _source_ast_definition(value):
         id(code) if code is not None else id(value),
     )
     cached = _SOURCE_AST_TEMPLATE_CACHE.get(cache_key)
+    copy_definition = copy.copy if share_body else copy.deepcopy
     if cached is not None:
-        return copy.deepcopy(cached)
+        return copy_definition(cached)
+    if lift_lambda and getattr(value, "__name__", None) == "<lambda>":
+        definition = _lift_static_lambda(value, source_file)
+        if definition is not None:
+            _SOURCE_AST_TEMPLATE_CACHE[cache_key] = definition
+            return copy_definition(definition)
+        return None
     try:
-        source = textwrap.dedent(inspect.getsource(value))
+        lines, first_line = inspect.getsourcelines(value)
+        source = textwrap.dedent("".join(lines))
     except (OSError, TypeError):
         return None
     try:
@@ -1031,8 +1133,17 @@ def _source_ast_definition(value):
         None,
     )
     if definition is not None:
+        # A source-pursued definition and the declaration read from its full
+        # module cite the same authored line, including when decorators are
+        # part of the snippet returned by inspect.
+        ast.increment_lineno(definition, first_line - 1)
+        if isinstance(definition, ast.ClassDef):
+            definition._turing_source_loaded_names = frozenset(
+                member.id for member in ast.walk(definition)
+                if isinstance(member, ast.Name) and isinstance(member.ctx, ast.Load)
+            )
         _SOURCE_AST_TEMPLATE_CACHE[cache_key] = definition
-        return copy.deepcopy(definition)
+        return copy_definition(definition)
     return None
 
 
@@ -1154,6 +1265,19 @@ def _filter_discovered_definition(definition, module):
         type_params=list(getattr(definition, "type_params", ())),
     )
     _carry_declared_decorators(filtered, definition)
+    # The compiler may retain a constructor's field declarations without
+    # retaining the method as an executable dependency. Preserve the authored
+    # optional-field initialization statements as declaration data.
+    filtered._turing_initializer_declarations = tuple(
+        (statement, post_source_span(method, statement)) for name, method in methods.items()
+        if name in {"__init__", "__post_init__"} and name not in retained_methods
+        for statement in method.body
+        if isinstance(statement, ast.AnnAssign)
+        and isinstance(statement.target, ast.Attribute)
+        and isinstance(statement.target.value, ast.Name)
+        and statement.target.value.id == method_receiver_formal(method)
+        and isinstance(statement.value, ast.Constant) and statement.value.value is None
+    )
     return ast.copy_location(filtered, definition)
 
 
@@ -1204,7 +1328,9 @@ def _source_owner_declaration_shell(value):
             return None
     if not inspect.isclass(owner):
         return None
-    definition = _source_ast_definition(owner)
+    # This shell copies only the declarations it retains. The cached method
+    # bodies are read-only here and need no copy for a field-only projection.
+    definition = _source_ast_definition(owner, share_body=True)
     if not isinstance(definition, ast.ClassDef):
         return None
     declarations = [
@@ -1220,7 +1346,7 @@ def _source_owner_declaration_shell(value):
         keywords=copy.deepcopy(definition.keywords),
         body=declarations,
         decorator_list=[],
-        type_params=list(getattr(definition, "type_params", ())),
+        type_params=copy.deepcopy(list(getattr(definition, "type_params", ()))),
     )
     shell = ast.copy_location(shell, definition)
     _carry_declared_decorators(shell, definition)
@@ -2049,8 +2175,10 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
     """
 
     from ...compiler.concordance_declarations import (
+        ANNOTATION_DECLARATION, AnnotationFact,
         CLASS_DECLARATION, CLASS_FIELD_DECLARATION, CLASS_METHOD_DECLARATION,
-        SOURCE_ENUM_GLYPH_TABLE, SOURCE_SPAN, ClassFact, FieldFact, INGESTION,
+        SOURCE_ENUM_GLYPH_TABLE, SOURCE_FIELD_FACTORY_RESULT, SOURCE_SPAN,
+        ClassFact, FieldFact, INGESTION,
         MethodFact, SourceEnumGlyphTable, SourceEnumMember,
     )
     from ...compiler.identity_concordance import (
@@ -2060,6 +2188,7 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
     attributes = []
     seen_attributes = set()
     declaring_statements: dict[str, list] = {}
+    other_writes = set()
 
     def add_attribute(name, annotation, storage, statement, owner):
         declaring_statements.setdefault(name, []).append((owner, statement))
@@ -2111,7 +2240,8 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
         if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
             add_attribute(
                 member.target.id, member.annotation,
-                "instance" if member.target.id in initialized_names
+                "instance" if (member.target.id in initialized_names
+                               or getattr(member, "_turing_tuple_field_declaration", None) is not None)
                 else "class",
                 member, definition,
             )
@@ -2122,6 +2252,13 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
     for method in methods:
         receiver = method_receiver_formal(method)
         for statement in ast.walk(method):
+            if (
+                isinstance(statement, ast.Attribute)
+                and isinstance(statement.ctx, (ast.Store, ast.Del))
+                and isinstance(statement.value, ast.Name)
+                and statement.value.id == receiver
+            ):
+                other_writes.add(statement)
             if isinstance(statement, ast.Assign):
                 for target in statement.targets:
                     if (
@@ -2146,6 +2283,12 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
                         statement,
                         method,
                     )
+    for writes in declaring_statements.values():
+        for _, statement in writes:
+            if isinstance(statement, ast.Assign):
+                other_writes.difference_update(statement.targets)
+            elif isinstance(statement, ast.AnnAssign):
+                other_writes.discard(statement.target)
     class_identity = class_schema_identity(definition)
     schema = {
         "class_name": definition.name,
@@ -2223,6 +2366,11 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
         )
         if not cells:
             continue
+        cells = tuple(dict.fromkeys((
+            *cells,
+            *(cell for _owner, statement in declaring_statements[name]
+              if (cell := getattr(statement, "_turing_tuple_field_declaration", None)) is not None),
+        )))
         field_row = (*declaration_row, str(name))
         field_fact = FieldFact(
             str(attribute["storage"]),
@@ -2302,12 +2450,21 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
                 and (same_authored_class or view_sources < incumbent_sources)
             ):
                 field_fact = incumbent_fact
-        declaration_cells.append(book.post(
+        field_declaration = book.post(
             CLASS_FIELD_DECLARATION,
             field_row,
             field_fact,
             stage=INGESTION, provenance=Derived(cells), mode=mode,
-        ))
+        )
+        declaration_cells.append(field_declaration)
+        for _owner, statement in declaring_statements[name]:
+            if (getattr(statement, "_turing_tuple_field_declaration", None) is not None
+                    and isinstance(statement.target, ast.Name)):
+                book.post(
+                    ANNOTATION_DECLARATION, field_row,
+                    AnnotationFact(field_fact.annotation, ast.unparse(statement.value)),
+                    stage=INGESTION, provenance=Derived((field_declaration,)), mode=Mode.CONCORD,
+                )
     for method, entry in zip(methods, schema["methods"]):
         method_span = post_source_span(definition, method)
         if method_span is None:
@@ -2349,6 +2506,44 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
             stage=INGESTION, provenance=Derived(method_cells),
             mode=Mode.CONCORD,
         ))
+    if not carried_declarations and not schema["declaration_fragment"]:
+        for attribute in attributes:
+            name = attribute["name"]
+            if (attribute["annotation"] or attribute["storage"] != "instance"
+                    or any(target.attr == name for target in other_writes)):
+                continue
+            field_row = (*declaration_row, name)
+            field_cell = book.latest_ref(CLASS_FIELD_DECLARATION, field_row)
+            if field_cell is None:
+                continue
+            result_types = set()
+            sources = [field_cell]
+            for owner, statement in declaring_statements[name]:
+                call = getattr(statement, "value", None)
+                if not (isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name)
+                        and call.func.value.id == method_receiver_formal(owner)):
+                    break
+                method = methods_by_name.get(call.func.attr)
+                if (method is None or not isinstance(method, ast.FunctionDef)
+                        or method.decorator_list or method.returns is None):
+                    break
+                method_cell = book.latest_ref(
+                    CLASS_METHOD_DECLARATION, (*declaration_row, method.name),
+                )
+                if method_cell is None:
+                    break
+                result = book.page(method_cell.page).cell(method_cell.row, method_cell.column)
+                result_types.add(result.return_annotation)
+                sources.append(method_cell)
+            else:
+                if len(result_types) == 1:
+                    declaration_cells.append(book.post(
+                        SOURCE_FIELD_FACTORY_RESULT, field_row, next(iter(result_types)),
+                        stage=INGESTION, provenance=Derived(tuple(dict.fromkeys(sources))),
+                        mode=Mode.CONCORD,
+                    ))
     enum_declaration = _source_enum_declaration(definition)
     if enum_declaration is not None:
         enum_base, authored_members = enum_declaration
@@ -2892,17 +3087,12 @@ def _ast_definition_bindings(value, definition=None):
                 if parameters:
                     bindings[parameters[0].arg] = owner
     elif inspect.isclass(value) and module is not None:
-        definition = _source_ast_definition(value)
-        referenced_names = (
-            {
-                member.id
-                for member in ast.walk(definition)
-                if isinstance(member, ast.Name)
-                and isinstance(member.ctx, ast.Load)
-            }
-            if definition is not None
-            else set()
-        )
+        # Ignore a filtered view: all authored methods contribute lexical
+        # names. Read the immutable template's name set without copying its
+        # statements again for every field lookup. Re-read module values so
+        # the cache cannot fix a binding that subsequently changes.
+        definition = _source_ast_definition(value, share_body=True)
+        referenced_names = () if definition is None else definition._turing_source_loaded_names
         module_bindings = vars(module)
         bindings.update(
             {
@@ -4235,6 +4425,73 @@ class _HeldDefinitions:
         return True
 
 
+def _lower_declared_property_reads(definition, bindings):
+    """Expose a statically bound Python property read as its getter call."""
+    if not isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return
+    from ...compiler.concordance_declarations import (
+        CLASS_METHOD_DECLARATION, PURSUIT, SOURCE_PROPERTY_READ,
+    )
+    from ...compiler.identity_concordance import Derived, Mode, current_identity_book
+
+    formals = {
+        parameter.arg: parameter.annotation
+        for parameter in (*definition.args.posonlyargs, *definition.args.args, *definition.args.kwonlyargs)
+        if parameter.annotation is not None and inspect.isclass(bindings.get(parameter.arg))
+    }
+    if not formals:
+        return
+    rebound = {
+        item.id for statement in definition.body for item in ast.walk(statement)
+        if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del))
+    }
+    book = current_identity_book()
+
+    class Reads(ast.NodeTransformer):
+        def visit_FunctionDef(self, node):
+            return node
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+        visit_ClassDef = visit_FunctionDef
+        visit_Lambda = visit_FunctionDef
+
+        def visit_Call(self, node):
+            return node if hasattr(node, "_turing_property_read_cell") else self.generic_visit(node)
+
+        def visit_Attribute(self, node):
+            node = self.generic_visit(node)
+            if not isinstance(node.ctx, ast.Load) or not isinstance(node.value, ast.Name):
+                return node
+            receiver = node.value.id
+            if receiver not in formals or receiver in rebound:
+                return node
+            owner = bindings[receiver]
+            descriptor = inspect.getattr_static(owner, node.attr, None)
+            if type(descriptor) is not property or not inspect.isfunction(descriptor.fget):
+                return node
+            if descriptor.fget.__qualname__ != f"{owner.__qualname__}.{node.attr}":
+                return node
+            method_row = (str(owner.__module__), str(owner.__qualname__), node.attr)
+            method = book.latest_ref(CLASS_METHOD_DECLARATION, method_row)
+            if method is None:
+                ingest_class_declaration_by_reference(owner)
+                method = book.latest_ref(CLASS_METHOD_DECLARATION, method_row)
+            occurrence = post_source_span(definition, node, stage=PURSUIT)
+            annotation = post_source_span(definition, formals[receiver], stage=PURSUIT)
+            if method is None or occurrence is None or annotation is None:
+                return node
+            receipt = book.post(
+                SOURCE_PROPERTY_READ, (occurrence,), method, stage=PURSUIT,
+                provenance=Derived((occurrence, annotation, method)), mode=Mode.CONCORD,
+            )
+            call = ast.copy_location(ast.Call(func=node, args=[], keywords=[]), node)
+            call._turing_property_read_cell = receipt
+            return call
+
+    lowerer = Reads()
+    definition.body = [lowerer.visit(statement) for statement in definition.body]
+
+
 def _expand_unresolved_ast_parents(
     tree,
     bindings,
@@ -4323,6 +4580,36 @@ def _expand_unresolved_ast_parents(
         after ingestion.
         """
 
+        row_read = getattr(call, "_turing_callable_row_cell", None)
+        if row_read is not None:
+            from ...compiler.concordance_declarations import SOURCE_CALLABLE_ROW_DISPATCH
+            from ...compiler.identity_concordance import current_identity_book
+
+            _, key, ordinal, declaration = current_identity_book().page(
+                SOURCE_CALLABLE_ROW_DISPATCH,
+            ).cell(row_read.row, row_read.column)
+            target = call_bindings.get(call.func.id)
+            if not inspect.isfunction(target) or admit_static_callable(target) != declaration:
+                raise ValueError(f"static mapping call changed target at key {key!r}, member {ordinal}")
+            return target
+        property_read = getattr(call, "_turing_property_read_cell", None)
+        if property_read is not None:
+            from ...compiler.concordance_declarations import SOURCE_PROPERTY_READ
+            from ...compiler.identity_concordance import current_identity_book
+
+            method = current_identity_book().page(SOURCE_PROPERTY_READ).cell(
+                property_read.row, property_read.column,
+            )
+            owner = _resolve_ast_parent_reference(call.func.value, call_bindings)
+            descriptor = inspect.getattr_static(owner, call.func.attr, None)
+            if (
+                type(descriptor) is not property
+                or not inspect.isfunction(descriptor.fget)
+                or (descriptor.fget.__module__, descriptor.fget.__qualname__)
+                != (method.row[0], f"{method.row[1]}.{method.row[2]}")
+            ):
+                raise ValueError(f"property read changed getter after source admission: {method.row!r}")
+            return descriptor.fget
         tensor_name = tensor_operation_name(call)
         if (
             tensor_name is not None
@@ -4469,6 +4756,77 @@ def _expand_unresolved_ast_parents(
     }
     target_definitions = _HeldDefinitions()
     target_bindings = {}
+
+    from ...compiler.concordance_declarations import SOURCE_STATIC_CLOSURE_ENVIRONMENT
+    from ...common.tensors.topological_reducer import _static_symbol_definition_cell
+
+    static_closures = {}
+
+    def admits_static_callable(target):
+        if include is None:
+            return True
+        return include.decide(target).ingest_parent if hasattr(include, "decide") else include(target)
+
+    def value_identity(value, active):
+        if type(value) in {type(None), bool, int, float, str, bytes}:
+            return type(value).__name__, repr(value)
+        if type(value) is tuple:
+            members = tuple(value_identity(item, active) for item in value)
+            if all(item is not None for item in members):
+                return "tuple", members
+        if inspect.isfunction(value):
+            declaration = admit_static_callable(value, active)
+            if declaration is not None:
+                return "function", declaration
+        return None
+
+    def original_callable_identity(target):
+        return (
+            str(getattr(target, "__module__", "")),
+            str(getattr(target, "__qualname__", getattr(target, "__name__", ""))),
+        )
+
+    def admit_static_callable(target, active=frozenset()):
+        from ...compiler.concordance_declarations import PURSUIT
+        from ...compiler.identity_concordance import Derived, Mode, current_identity_book
+
+        if target in active or not admits_static_callable(target):
+            return None
+        if target in static_closures:
+            return static_closures[target][1]
+        declaration = _static_symbol_definition_cell(target)
+        if not target.__closure__ and target.__name__ != "<lambda>":
+            return declaration
+        if target.__defaults__ or target.__kwdefaults__ or any(
+            instruction.opname in {"STORE_DEREF", "DELETE_DEREF"}
+            and instruction.argval in target.__code__.co_freevars
+            for instruction in dis.get_instructions(target)
+        ):
+            return None
+        bindings = tuple(
+            (name, value_identity(value, active | {target}))
+            for name, value in inspect.getclosurevars(target).nonlocals.items()
+        )
+        if any(value is None for _, value in bindings):
+            return None
+        body = _source_ast_definition(target, share_body=True, lift_lambda=True)
+        if body is None:
+            return None
+        module_name, qualname = original_callable_identity(target)
+        digest = hashlib.sha256(repr((qualname, body.lineno, body.col_offset, bindings)).encode()).hexdigest()
+        identity = (module_name, f"{qualname.replace('<lambda>', body.name)}__capture_{digest[:20]}")
+        receipt = current_identity_book().post(
+            SOURCE_STATIC_CLOSURE_ENVIRONMENT, identity, (declaration, bindings), stage=PURSUIT,
+            provenance=Derived((declaration, *(value[1] for _, value in bindings if value[0] == "function"))),
+            mode=Mode.CONCORD,
+        )
+        static_closures[target] = (identity, receipt)
+        return receipt
+
+    def pursued_callable_identity(target):
+        specialized = static_closures.get(target) if inspect.isfunction(target) else None
+        return specialized[0] if specialized is not None else original_callable_identity(target)
+
     for definition in definitions:
         seed = dict(
             getattr(definition, "_python_bindings", None)
@@ -4492,6 +4850,8 @@ def _expand_unresolved_ast_parents(
             definition,
             seed,
         )
+        _lower_declared_property_reads(definition, definition_bindings)
+        lower_static_callable_rows(definition, definition_bindings, admit_static_callable)
         definition._python_bindings = _reducer_facing_bindings(
             definition_bindings
         )
@@ -4887,6 +5247,8 @@ def _expand_unresolved_ast_parents(
         # definition's calls are collected for pursuit, so the C builtin is
         # never enqueued and never becomes a native-extension boundary.
         reduce_fold_lowerer.lower_definition(definition, definition_bindings)
+        _lower_declared_property_reads(definition, definition_bindings)
+        lower_static_callable_rows(definition, definition_bindings, admit_static_callable)
         definition._python_bindings = _reducer_facing_bindings(
             definition_bindings
         )
@@ -5008,9 +5370,7 @@ def _expand_unresolved_ast_parents(
         for member in definition.body:
             if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            member_target = getattr(owner, member.name, None)
-            if inspect.ismethod(member_target):
-                member_target = member_target.__func__
+            member_target = _class_member_source_target(owner, member)
             if not callable(member_target):
                 continue
             member_identity = (
@@ -5181,14 +5541,7 @@ def _expand_unresolved_ast_parents(
             )
             if resolve_host_code_identity(identity_target) is None:
                 continue
-        identity = (
-            str(getattr(identity_target, "__module__", "")),
-            str(getattr(
-                identity_target,
-                "__qualname__",
-                getattr(identity_target, "__name__", ""),
-            )),
-        )
+        identity = pursued_callable_identity(identity_target)
         argument_bindings = _ast_call_argument_bindings(
             node,
             identity_target,
@@ -5267,6 +5620,10 @@ def _expand_unresolved_ast_parents(
             f"source={_safe_repr(getattr(node.func, 'id', None) or getattr(node.func, 'attr', None) or getattr(node.func, 'name', None))}"
         )
         source_definition = _source_ast_definition(source_target)
+        specialization = static_closures.get(source_target) if inspect.isfunction(source_target) else None
+        if source_definition is not None and specialization is not None:
+            source_definition._turing_static_closure_cell = specialization[1]
+            source_definition.name = specialization[0][1].rsplit(".", 1)[-1]
         if source_definition is None:
             # Readable source is only the first implementation source.  A
             # source-less host callable may still have a complete binary body
@@ -5387,6 +5744,9 @@ def _expand_unresolved_ast_parents(
                 source_definition._process_graph_boundary_callable = (
                     source_target
                 )
+        if isinstance(source_definition, ast.ClassDef):
+            _stamp_reference_class_identity(source_target, source_definition)
+            _annotate_visual_source_owners(source_definition)
         source_definition = _filter_discovered_definition(source_definition, module)
         # The source normalizers read declaration markers by what the
         # defining module binds their names to (``_read_compiled_region_
@@ -5425,9 +5785,7 @@ def _expand_unresolved_ast_parents(
             for index, member in enumerate(source_definition.body):
                 if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
-                member_target = getattr(source_target, member.name, None)
-                if inspect.ismethod(member_target):
-                    member_target = member_target.__func__
+                member_target = _class_member_source_target(source_target, member)
                 if not callable(member_target):
                     continue
                 member_identity = (
@@ -5633,13 +5991,7 @@ def _expand_unresolved_ast_parents(
                     ast.AsyncFunctionDef,
                 )):
                     continue
-                member_target = getattr(
-                    source_target,
-                    member_definition.name,
-                    None,
-                )
-                if inspect.ismethod(member_target):
-                    member_target = member_target.__func__
+                member_target = _class_member_source_target(source_target, member_definition)
                 if not callable(member_target):
                     continue
                 member_identity = (
@@ -5726,16 +6078,7 @@ def _expand_unresolved_ast_parents(
             continue
         definition = None
         if callable(target):
-            identity = (
-                str(getattr(target, "__module__", "")),
-                str(
-                    getattr(
-                        target,
-                        "__qualname__",
-                        getattr(target, "__name__", ""),
-                    )
-                ),
-            )
+            identity = pursued_callable_identity(target)
             definition = target_definitions.get(identity)
             if definition is None:
                 # Binding revisions can refine a call's receiver after its
@@ -6489,8 +6832,11 @@ class ProcessGraph(TiledObject):
             INGESTION_VALUE, (scope, int(nid)),
             NodeFact(str(semantic_type), str(op), str(label)),
             stage=INGESTION,
-            provenance=Derived((span, *(() if getattr(node, "_turing_ingestion_conversion_cell", None) is None
-                                         else (node._turing_ingestion_conversion_cell,)))), mode=Mode.CONCORD,
+            provenance=Derived(tuple(cell for cell in (
+                span, getattr(node, "_turing_ingestion_conversion_cell", None),
+                getattr(node, "_turing_property_read_cell", None),
+                getattr(node, "_turing_callable_row_cell", None),
+            ) if cell is not None)), mode=Mode.CONCORD,
         )
         # External callable classification is an ingestion fact. Downstream
         # dual-IR projections must not reclassify a same-spelled method from

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import inspect
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -551,6 +552,138 @@ def _copy_location(new: ast.AST, old: ast.AST) -> ast.AST:
     return new
 
 
+def _dispatch_branches(selector, branches, origin, fallback=None):
+    """Lower a tagged call selection through ordinary control."""
+    dispatch = branches[-1][1] if fallback is None else fallback
+    tested = branches[:-1] if fallback is None else branches
+    for tag, body in reversed(tested):
+        dispatch = [_copy_location(ast.If(
+            test=ast.Compare(
+                left=copy.deepcopy(selector), ops=[ast.Eq()],
+                comparators=[ast.Constant(tag)],
+            ),
+            body=body, orelse=dispatch,
+        ), origin)]
+    return dispatch
+
+
+def lower_static_callable_rows(definition, bindings, admit):
+    """Use tagged call dispatch for a guarded lookup in a static source table.
+
+    The row can only be observed by the missing-key guard and the call of
+    its fixed positional member. The source key is the discriminator and
+    is evaluated once, before selecting either a call or the authored
+    missing-key path. Every selected call uses ordinary source pursuit.
+    """
+    if not isinstance(definition, ast.FunctionDef):
+        return
+    from .graph_express2 import post_source_span
+    from ...compiler.concordance_declarations import PURSUIT, SOURCE_CALLABLE_ROW_DISPATCH
+    from ...compiler.identity_concordance import Derived, Mode, current_identity_book
+
+    book = current_identity_book()
+    local_names = _bound_names(definition)
+    names = local_names | set(bindings)
+    references = {}
+    for node in ast.walk(definition):
+        if isinstance(node, ast.Name):
+            references.setdefault(node.id, set()).add(node)
+
+    def name_for(stem):
+        name = stem
+        suffix = 0
+        while name in names:
+            suffix += 1
+            name = f"{stem}_{suffix}"
+        names.add(name)
+        return name
+
+    def convert(binding, guard, consumer):
+        if not (isinstance(binding, ast.Assign) and len(binding.targets) == 1
+                and isinstance(binding.targets[0], ast.Name)
+                and isinstance(binding.value, ast.Call)):
+            return None
+        row, lookup = binding.targets[0], binding.value
+        if not (isinstance(lookup.func, ast.Attribute) and lookup.func.attr == "get"
+                and isinstance(lookup.func.value, ast.Name)
+                and len(lookup.args) == 1 and not lookup.keywords
+                and not isinstance(lookup.args[0], ast.Starred)
+                and isinstance(guard, ast.If) and not guard.orelse
+                and isinstance(guard.body[-1], (ast.Return, ast.Continue, ast.Break, ast.Raise))
+                and isinstance(guard.test, ast.Compare)):
+            return None
+        table_name, test = lookup.func.value.id, guard.test
+        table = bindings.get(table_name)
+        if not (type(table) is dict and table and references[table_name] == {lookup.func.value}
+                and table_name not in local_names
+                and isinstance(test.left, ast.Name) and test.left.id == row.id
+                and len(test.ops) == 1 and isinstance(test.ops[0], ast.Is)
+                and isinstance(test.comparators[0], ast.Constant)
+                and test.comparators[0].value is None):
+            return None
+        call = getattr(consumer, "value", None)
+        if not (isinstance(consumer, (ast.Expr, ast.Return, ast.Assign, ast.AnnAssign))
+                and isinstance(call, ast.Call) and isinstance(call.func, ast.Subscript)
+                and isinstance(call.func.value, ast.Name) and call.func.value.id == row.id
+                and isinstance(call.func.slice, ast.Constant) and type(call.func.slice.value) is int
+                and references[row.id] == {row, test.left, call.func.value}):
+            return None
+        ordinal = call.func.slice.value
+        targets = []
+        for key, members in table.items():
+            if type(key) not in (int, str) or type(members) is not tuple or not -len(members) <= ordinal < len(members):
+                return None
+            target = members[ordinal]
+            target_cell = admit(target) if inspect.isfunction(target) else None
+            if target_cell is None:
+                return None
+            targets.append((key, target, target_cell))
+        lookup_cell = post_source_span(definition, lookup, stage=PURSUIT)
+        projection = post_source_span(definition, call.func, stage=PURSUIT)
+        missing = post_source_span(definition, guard, stage=PURSUIT)
+        if lookup_cell is None or projection is None or missing is None:
+            return None
+        key_name = name_for(f"__turing_row_key_{lookup.lineno}_{lookup.col_offset}")
+        key_binding = _copy_location(ast.Assign(
+            targets=[ast.Name(id=key_name, ctx=ast.Store())], value=lookup.args[0],
+        ), binding)
+        branches = []
+        for tag, (key, target, target_cell) in enumerate(targets):
+            receipt = book.post(
+                SOURCE_CALLABLE_ROW_DISPATCH, (projection, tag),
+                (table_name, key, ordinal, target_cell), stage=PURSUIT,
+                provenance=Derived((lookup_cell, projection, missing, target_cell)), mode=Mode.CONCORD,
+            )
+            name = name_for(f"{key_name}_{tag}")
+            bindings[name] = target
+            selected = copy.deepcopy(consumer)
+            selected.value.func = _copy_location(ast.Name(id=name, ctx=ast.Load()), call.func)
+            selected.value._turing_callable_row_cell = receipt
+            branches.append((key, [selected]))
+        return [key_binding, *_dispatch_branches(
+            ast.Name(id=key_name, ctx=ast.Load()), branches, call, fallback=guard.body,
+        )]
+
+    def visit_block(body):
+        result = []
+        index = 0
+        while index < len(body):
+            node = body[index]
+            lowered = convert(*body[index:index + 3]) if index + 2 < len(body) else None
+            if lowered is not None:
+                result.extend(lowered)
+                index += 3
+                continue
+            if isinstance(node, (ast.For, ast.While, ast.If)):
+                node.body = visit_block(node.body)
+                node.orelse = visit_block(node.orelse)
+            result.append(node)
+            index += 1
+        return result
+
+    definition.body = visit_block(definition.body)
+
+
 def _apply(plan: _ClosurePlan) -> None:
     definition = plan.definition
     bound_at = _definitely_bound_before(definition)
@@ -631,24 +764,11 @@ def _apply(plan: _ClosurePlan) -> None:
         else:
             body.extend(copy.deepcopy(variant.node.body))
         branches.append((variant, body))
-    if len(branches) == 1:
-        dispatch = branches[0][1]
-    else:
-        dispatch = branches[-1][1]
-        for variant, body in reversed(branches[:-1]):
-            dispatch = [ast.If(
-                test=ast.Compare(
-                    left=ast.Subscript(
-                        value=ast.Name(id=record, ctx=ast.Load()),
-                        slice=ast.Constant(0),
-                        ctx=ast.Load(),
-                    ),
-                    ops=[ast.Eq()],
-                    comparators=[ast.Constant(variant.tag)],
-                ),
-                body=body,
-                orelse=dispatch,
-            )]
+    dispatch = _dispatch_branches(
+        ast.Subscript(value=ast.Name(id=record, ctx=ast.Load()),
+                      slice=ast.Constant(0), ctx=ast.Load()),
+        [(variant.tag, body) for variant, body in branches], definition,
+    )
     annotations: list[ast.expr | None] = []
     for position in range(len(parameters)):
         annotation = next((

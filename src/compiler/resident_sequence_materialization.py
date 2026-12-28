@@ -1832,6 +1832,8 @@ def _source_sequence_slices(graph_obj: Any):
 def _source_mapping_mutations(graph_obj: Any):
     """Retain copies and writes to graph-owned dictionary materializers."""
     from .control_source import ControlSequenceMutation
+    from .concordance_declarations import SOURCE_SEQUENCE_MUTATION
+    from .identity_concordance import current_identity_book
 
     aliases = _loop_carried_storage_aliases(graph_obj)
     # The recursive metadata copier writes a caller-owned memo before its
@@ -1843,6 +1845,9 @@ def _source_mapping_mutations(graph_obj: Any):
         if str(data.get('type') or data.get('op') or '').casefold() == 'input'
         and (graph_obj.graph.get('linked_value_abi') or {}).get(
             int(data.get('value_id', node_id)), {}).get('storage') == 'keyed'}
+    book = current_identity_book()
+    source_stores = book.page(SOURCE_SEQUENCE_MUTATION)
+    source_scope = graph_obj.graph.get("authored_function_identity")
     materializers = {}
     for node_id, data in graph_obj.nodes(data=True):
         attrs = data.get("attributes") or {}
@@ -1873,16 +1878,136 @@ def _source_mapping_mutations(graph_obj: Any):
         if str(data.get("type") or data.get("op")).lower() != "indexedstore":
             continue
         roles = {str(role): int(parent) for parent, role in data.get("parents") or ()}
-        base = roles.get("base")
-        base = aliases.get(base, base)
-        if base not in (materializers.keys() | keyed_inputs) or "index" not in roles or "value" not in roles:
+        if not {"base", "index", "value"} <= roles.keys():
+            continue
+        base = aliases.get(roles["base"], roles["base"])
+        effect = int(data.get("value_id", node_id))
+        args = (roles["index"], roles["value"])
+        storage = int(graph_obj.nodes[base].get("value_id", base))
+        proven_store = None
+        if base not in (materializers.keys() | keyed_inputs):
+            attributes = graph_obj.nodes[base].get("attributes") or {}
+            if not (
+                attributes.get("field_declaration_cell")
+                and attributes.get("aggregate_kind") == "dict"
+                and (attributes.get("mapping_value_record") or (
+                    attributes.get("mapping_key_dtype") not in {None, "unknown"}
+                    and attributes.get("mapping_value_dtype") not in {None, "unknown"}
+                ))
+            ):
+                continue
+            # Classify the authored mutation before the physical ABI is
+            # attached. Late recognition leaves the write in a region
+            # that expects it to produce a numerical result.
+            row = (source_scope, effect)
+            if source_scope is None or source_stores.latest(row) != (
+                storage, "setitem", "unique", args, "mapping",
+            ):
+                continue
+            proven_store = book.latest_ref(SOURCE_SEQUENCE_MUTATION, row)
+        if sum(role == "index" for _, role in data.get("parents") or ()) != 1:
             continue
         mutations.append(ControlSequenceMutation(
-            int(graph_obj.nodes[base].get("value_id", base)), "update",
-            (roles["index"], roles["value"]), int(data.get("value_id", node_id)),
+            storage, "update", args, effect,
             policy="unique", argument_kind="mapping_items",
+            source_contract_cell=proven_store,
         ))
     return tuple(mutations)
+
+
+def _keyed_record_births(graph_obj: Any) -> dict[int, Any]:
+    """Correlate an absent-arm constructor with its keyed store and fresh field."""
+    from types import SimpleNamespace
+
+    from .concordance_declarations import (
+        CLASS_DECLARATION, REDUCTION, SOURCE_KEYED_RECORD_BIRTH, SOURCE_KEYED_RECORD_PRESENCE_TEST,
+        SourceKeyedRecordBirth,
+    )
+    from .control_activity import conditional_memberships
+    from .glsl_deployment_strategy import _source_control_records
+    from .identity_concordance import Derived, Mode, current_identity_book
+    from .process_graph_facts import operands
+    from .source_guarded_payload import keyed_record_lookup_fact
+    from ..common.tensors.topological_reducer import node_identity_cell
+
+    stores = tuple(mutation for mutation in _source_mapping_mutations(graph_obj)
+                   if mutation.source_contract_cell is not None)
+    if not stores:
+        return {}
+    graph = SimpleNamespace(G=graph_obj)
+    book = current_identity_book()
+    guards = conditional_memberships(graph, book=book)
+    controls = _source_control_records(graph_obj)
+    presence_page = book.page(SOURCE_KEYED_RECORD_PRESENCE_TEST)
+    lookups = {cell: int(node) for node, data in graph_obj.nodes(data=True)
+               for _fact, cell in (keyed_record_lookup_fact(data, book),) if cell is not None}
+
+    def parents(value_id):
+        return {str(role): int(parent) for parent, role in graph_obj.nodes[value_id].get("parents", ())}
+
+    births = {}
+    for store in stores:
+        mapping, effect = int(store.sequence_value_id), int(store.effect_node_id)
+        key, constructor = map(int, store.argument_value_ids)
+        if constructor not in graph_obj or mapping not in graph_obj:
+            continue
+        constructor_data = graph_obj.nodes[constructor]
+        constructed_class = (constructor_data.get("attributes") or {}).get("class_ref")
+        attributes = graph_obj.nodes[mapping].get("attributes") or {}
+        class_name = str(constructed_class or "").rsplit(".", 1)[-1]
+        if not class_name or class_name != str(attributes.get("mapping_value_record")).rsplit(".", 1)[-1]:
+            continue
+        class_table = graph_obj.graph.get("class_table") or {}
+        record_schema = class_table.get(class_name) or {}
+        if not record_schema.get("plain_dataclass_field_constructor"):
+            continue
+        field_name, = record_schema["fields"]
+        class_rows = tuple(row for row in book.page(CLASS_DECLARATION).rows() if row[-1] == class_name)
+        if len(class_rows) != 1:
+            continue
+        class_cell = book.latest_ref(CLASS_DECLARATION, class_rows[0])
+        call = constructor_data.get("expr_obj")
+        if not isinstance(call, ast.Call) or len(call.args) != 1 or call.keywords:
+            continue
+        payload = parents(constructor).get("arg:0")
+        if payload is None or not isinstance(graph_obj.nodes[payload].get("expr_obj"), ast.Dict):
+            continue
+        if set(graph_obj.successors(payload)) != {constructor}:
+            continue
+        record_uses = set(graph_obj.successors(constructor)) - {effect}
+        if any(str(graph_obj.nodes[use].get("type") or "").casefold() not in {"phi", "return"}
+               for use in record_uses):
+            continue
+        for owner, arm in guards.get(effect, frozenset()) & guards.get(constructor, frozenset()):
+            control = controls.get(owner, {})
+            if arm != "body" or not isinstance(control.get("expression"), ast.If):
+                continue
+            predicate = graph_obj.nodes.get(control.get("predicate_id"), {})
+            presence = (predicate.get("attributes") or {}).get("source_keyed_record_presence_test")
+            if presence is None or presence.page != SOURCE_KEYED_RECORD_PRESENCE_TEST:
+                continue
+            lookup, true_on_miss = presence_page.cell(presence.row, presence.column)
+            if not true_on_miss or lookup not in lookups:
+                continue
+            read = parents(lookups[lookup])
+            lookup_mapping = read.get("operand")
+            if lookup_mapping is None or read.get("arg:0") != key:
+                continue
+            lookup_attributes = graph_obj.nodes[lookup_mapping].get("attributes") or {}
+            if (lookup_attributes.get("field_declaration_cell") != attributes.get("field_declaration_cell")
+                    or parents(lookup_mapping).get("value") != parents(mapping).get("value")):
+                continue
+            _call_operands, call_cell = operands(graph, constructor)
+            payload_cell = node_identity_cell(graph, payload, book=book)
+            row = (store.source_contract_cell.row[0], constructor)
+            book.post(
+                SOURCE_KEYED_RECORD_BIRTH, row,
+                SourceKeyedRecordBirth(effect, mapping, payload, ".".join(map(str, class_cell.row)), field_name),
+                stage=REDUCTION, mode=Mode.CONCORD,
+                provenance=Derived((lookup, presence, store.source_contract_cell, class_cell, call_cell, payload_cell)),
+            )
+            births[constructor] = book.latest_ref(SOURCE_KEYED_RECORD_BIRTH, row)
+    return births
 
 
 def _identity_return_aliases(
@@ -2779,6 +2904,27 @@ def _method_mutation_edges(graph_obj: Any) -> frozenset[tuple[int, int]]:
     return frozenset(mutated)
 
 
+def unrolled_generator_rows(graph_obj, value_id):
+    """The ordered rows and operand proof of a finite generator buffer."""
+    from types import SimpleNamespace
+
+    from .process_graph_facts import local_operands
+
+    data = graph_obj.nodes.get(int(value_id), {})
+    attributes = data.get("attributes") or {}
+    if (not isinstance(data.get("expr_obj"), ast.GeneratorExp)
+            or attributes.get("materialization_kind") != "unrolled_loop"):
+        return None
+    operands, cell = local_operands(SimpleNamespace(G=graph_obj), int(value_id))
+    rows_by_position = {
+        int(role[3:]): operand for operand, role in operands
+        if role.startswith("arg") and role[3:].isdigit()
+    }
+    if set(rows_by_position) != set(range(len(attributes["materialized_value_ids"]))):
+        raise ValueError(f"unrolled generator {value_id} has an incomplete ordered row layout")
+    return tuple(rows_by_position[index] for index in range(len(rows_by_position))), cell
+
+
 def _static_sequence_capacity_bounds(
     graph_obj: Any,
     *,
@@ -2829,6 +2975,13 @@ def _static_sequence_capacity_survey(
         for attributes in ((data.get("attributes") or {}),)
         if attributes.get("materialization_kind") == "unrolled_loop"
         and attributes.get("aggregate_kind") in {"list", "set"}
+    })
+    # An evaporated generator feeds its native consumer from a fixed
+    # compiler-owned sequence. The loop materializer has one ordered
+    # operand for each emitted row, which also bounds that sequence.
+    bounds.update({
+        int(node_id): len(layout[0]) for node_id in graph_obj.nodes
+        if (layout := unrolled_generator_rows(graph_obj, node_id)) is not None
     })
     # Program: ``xs = [1, 5, 9]; for x in xs: ...`` (c156).  Wrong record:
     # the structural fold turns an unchanged list display into a Constant
@@ -5046,13 +5199,15 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
                 )
         if (sequence_id in accepted
                 and attributes.get("materialization_kind") == "unrolled_loop"
-                and attributes.get("aggregate_kind") in {"list", "set"}):
+                and (attributes.get("aggregate_kind") in {"list", "set"}
+                     or isinstance(expression, ast.GeneratorExp))):
             is_set = attributes.get("aggregate_kind") == "set"
             call_rows = _unrolled_call_tuple_rows(graph_obj, attributes)
             rows = []
-            for ordinal, row_id in enumerate(
-                attributes.get("materialized_value_ids", ())
-            ):
+            row_ids = (unrolled_generator_rows(graph_obj, node_id)[0]
+                       if isinstance(expression, ast.GeneratorExp)
+                       else attributes["materialized_value_ids"])
+            for ordinal, row_id in enumerate(row_ids):
                 producers = nodes_by_value.get(int(row_id), ())
                 if len(producers) != 1:
                     raise ValueError(

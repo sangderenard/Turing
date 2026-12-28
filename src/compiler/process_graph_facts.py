@@ -114,27 +114,43 @@ def local_operands(graph, node):
 
 def captured_input_contract(graph, node):
     """Find a capture's type proof through its exact formal binding."""
+    return captured_input_contracts(graph, (node,)).get(int(node), (None, None))
+
+
+def captured_input_contracts(graph, nodes):
+    """Resolve the requested inputs against one pass over capture evidence."""
     from .concordance_declarations import SOURCE_CLOSURE_CAPTURE, NAME_BINDING, THREAD_CAPTURE_CONTRACT, CANONICAL_VALUE
     from .identity_concordance import _canonical_identity_base
     from ..common.tensors.topological_reducer import node_identity_cell
     book = current_identity_book()
-    identity = _canonical_identity_base(book, node_identity_cell(graph, int(node)))
-    contracts = []
+    node_identities = {
+        int(node): _canonical_identity_base(book, node_identity_cell(graph, int(node)))
+        for node in nodes
+    }
+    identities = set(node_identities.values())
+    if not identities:
+        return {}
+
+    contracts = {}
     for row in book.page(SOURCE_CLOSURE_CAPTURE).rows():
         capture = book.latest_ref(SOURCE_CLOSURE_CAPTURE, row)
         binding = book.page(SOURCE_CLOSURE_CAPTURE).cell(capture.row, capture.column)[2]
         value = book.page(NAME_BINDING).cell(binding.row, binding.column).value_id
         formal = book.latest_ref(CANONICAL_VALUE, (binding.row[0], int(value)))
-        if formal is not None and _canonical_identity_base(book, formal) == identity:
-            contract = book.latest_ref(THREAD_CAPTURE_CONTRACT, (capture,))
-            if contract is not None:
-                contracts.append(contract)
-    if len(set(contracts)) > 1:
-        raise ValueError('captured input has ambiguous type contracts')
-    if not contracts:
-        return None, None
-    cell = contracts[0]
-    return book.page(THREAD_CAPTURE_CONTRACT).cell(cell.row, cell.column), cell
+        if formal is None:
+            continue
+        identity = _canonical_identity_base(book, formal)
+        if identity not in identities:
+            continue
+        contract = book.latest_ref(THREAD_CAPTURE_CONTRACT, (capture,))
+        if contract is not None and contracts.setdefault(identity, contract) != contract:
+            raise ValueError('captured input has ambiguous type contracts')
+    contract_page = book.page(THREAD_CAPTURE_CONTRACT)
+    return {
+        node: (contract_page.cell(cell.row, cell.column), cell)
+        for node, identity in node_identities.items()
+        if (cell := contracts.get(identity)) is not None
+    }
 
 
 def indexed_write_bases(graph):

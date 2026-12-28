@@ -211,6 +211,36 @@ class SourceClosedClassAlternatives:
 
 
 @dataclass(frozen=True)
+class SourceKeyedRecordLookup:
+    """An exact dictionary lookup with a record payload or Python None."""
+
+    alternatives: tuple[str, str]
+    mapping: Ref
+    key: Ref
+    declaration: Ref
+    absent_handle: int
+
+
+@dataclass(frozen=True)
+class SourceKeyedRecordBirth:
+    store: int
+    mapping: int
+    payload: int
+    record_identity: str
+    field_name: str
+
+
+@dataclass(frozen=True)
+class SourceBorrowedRowReturn:
+    """One returned row borrows a collection already resident in the caller."""
+
+    collection: Ref
+    row: Ref
+    optional: bool
+    record: str
+
+
+@dataclass(frozen=True)
 class SourceClassUnionNativeGap:
     """An exact authored two-class merge with no physical constructor arms."""
 
@@ -821,6 +851,27 @@ CLASS_FIELD_DECLARATION = declare_page("class_field_declaration", (
     RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
     RowField("field", K.NAME),
 ), FieldFact)
+SOURCE_FIELD_FACTORY_RESULT = declare_page("source_field_factory_result", (
+    RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
+    RowField("field", K.NAME),
+), str)
+SOURCE_FIELD_ANNOTATION_CLASS = declare_page("source_field_annotation_class", (
+    RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
+    RowField("field", K.NAME), RowField("spelling", K.NAME),
+), tuple)
+
+
+def source_field_annotation(book: Any, declaration: Ref) -> tuple[str, Ref]:
+    """Read the field's annotation or the concorded result of its writers."""
+    field = book.page(CLASS_FIELD_DECLARATION).cell(declaration.row, declaration.column)
+    if field.annotation:
+        return field.annotation, declaration
+    result = book.latest_ref(SOURCE_FIELD_FACTORY_RESULT, declaration.row)
+    if result is None:
+        return "", declaration
+    return book.page(result.page).cell(result.row, result.column), result
+
+
 #: The authored body order of fields in an admitted NamedTuple class.
 #: Row is its exact CLASS_DECLARATION cell; fact is (NamedTuple base span,
 #: ordered (field name, CLASS_FIELD_DECLARATION cell, AnnAssign span) members).
@@ -857,6 +908,15 @@ CLASS_METHOD_DECLARATION = declare_page("class_method_declaration", (
     RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
     RowField("method", K.NAME),
 ), MethodFact)
+SOURCE_PROPERTY_READ = declare_page("source_property_read", (
+    RowField("read_span", K.PAGE_REF),
+), Ref)  # exact getter declaration
+SOURCE_CALLABLE_ROW_DISPATCH = declare_page("source_callable_row_dispatch", (
+    RowField("projection_span", K.PAGE_REF), RowField("tag", K.INDEX),
+), tuple)  # (mapping binding, key, tuple position, callable declaration)
+SOURCE_STATIC_CLOSURE_ENVIRONMENT = declare_page("source_static_closure_environment", (
+    RowField("module", K.SCOPE), RowField("specialization", K.NAME),
+), tuple)  # exact source declaration and immutable captured bindings
 ANNOTATION_DECLARATION = declare_page("annotation_declaration", (
     RowField("module", K.SCOPE), RowField("owner_qualname", K.NAME),
     RowField("name", K.NAME),
@@ -1396,6 +1456,7 @@ class MetadataRule(Enum):
     PRECISION_OPERATOR = "precision_operator"
     PRECISION_SELECTOR = "precision_selector"
     CALL_RESULT_PROJECTION = "call_result_projection"
+    RESIDENT_KEYED_FIELD_VIEW = "resident_keyed_field_view"
     BOUND_METHOD = "bound_method"
     CONDITIONAL_RESULT = "conditional_result"
     CATALOGUED_BUILTIN_CALL = "catalogued_builtin_call"
@@ -3361,6 +3422,7 @@ SCALAR_INTRINSIC_RECEIVER = declare_transform("scalar_intrinsic_receiver", 1)
 CALLSITE_FOLD_REMOVE_NODE = declare_transform("callsite_fold_remove_node", 1)
 CALLSITE_FOLD_REPLACE_ALIAS = declare_transform("callsite_fold_replace_alias", 1)
 CALLSITE_FOLD_LITERAL = declare_transform("callsite_fold_literal", 1)
+CALLSITE_PROJECT_RECORD_FIELD = declare_transform("callsite_project_record_field", 1)
 REGION_BOUNDARY_INPUT = declare_transform("region_boundary_input", 1)
 UNBROADCAST_CHAIN = declare_transform("unbroadcast_chain", 1)
 LOOP_BODY_CLONE = declare_transform("loop_body_clone", 1)
@@ -5307,6 +5369,43 @@ SOURCE_CALL_OBJECT_ALIAS = declare_page(
         RowField("callee_scope", K.SCOPE), RowField("formal", K.VALUE_ID),
     ), tuple,
 )
+#: A direct, effect-free function returns its sole formal. The authored
+#: return and exact call operand prove the result is that existing value.
+SOURCE_CALL_RETURN_ALIAS = declare_page(
+    "source_call_return_alias", (
+        RowField("caller_scope", K.SCOPE), RowField("call", K.VALUE_ID),
+    ), Ref,
+)
+#: On normal return this call returns the record held at (owner, field, key).
+#: Both the hit and the store are proved in source. The receipt does not
+#: provide a native row handle or transport the record's field storage.
+SOURCE_CALL_KEYED_RETURN_LOCATION = declare_page(
+    "source_call_keyed_return_location", (
+        RowField("caller_scope", K.SCOPE), RowField("call", K.VALUE_ID),
+    ), tuple,
+)
+SOURCE_CALL_BORROWED_ROW_RETURN = declare_page(
+    "source_call_borrowed_row_return", (
+        RowField("caller_scope", K.SCOPE), RowField("call", K.VALUE_ID),
+    ), SourceBorrowedRowReturn,
+)
+SOURCE_BORROWED_ROW_FIELD_WRITE = declare_page(
+    "source_borrowed_row_field_write", (
+        RowField("caller_scope", K.SCOPE), RowField("effect", K.VALUE_ID),
+    ), tuple,
+)
+SOURCE_BORROWED_ROW_FIELD_READ = declare_page(
+    "source_borrowed_row_field_read", (
+        RowField("caller_scope", K.SCOPE), RowField("read", K.VALUE_ID),
+    ), tuple,
+)
+#: A read of the keyed field on that result. Its two operands are the returned
+#: row and the owner's mapping from which its field storage is selected.
+SOURCE_CALL_KEYED_FIELD_VIEW = declare_page(
+    "source_call_keyed_field_view", (
+        RowField("caller_scope", K.SCOPE), RowField("read", K.VALUE_ID),
+    ), tuple,
+)
 #: One reached call's successful completion of a straight-line field effect.
 #: The callee's exact FunctionDef exit state is joined to the caller's Call
 #: exit through reachability and the same actual/formal object-alias receipt.
@@ -5401,6 +5500,24 @@ SOURCE_GUARDED_MAPPING_PAYLOAD = declare_page(
         RowField("get_call", K.VALUE_ID),
         RowField("borrowed_call", K.VALUE_ID),
     ), tuple,
+)
+#: The native keyed row slot is nonnegative. Only a missing key produces
+#: the absent handle, while the authored result still has two classes.
+SOURCE_KEYED_RECORD_LOOKUP = declare_page(
+    "source_keyed_record_lookup", (
+        RowField("source_scope", K.SCOPE),
+        RowField("get_call", K.VALUE_ID),
+    ), SourceKeyedRecordLookup,
+)
+SOURCE_KEYED_RECORD_PRESENCE_TEST = declare_page(
+    "source_keyed_record_presence_test", (
+        RowField("source_scope", K.SCOPE), RowField("comparison", K.VALUE_ID),
+    ), tuple,
+)
+SOURCE_KEYED_RECORD_BIRTH = declare_page(
+    "source_keyed_record_birth", (
+        RowField("source_scope", K.SCOPE), RowField("constructor", K.VALUE_ID),
+    ), SourceKeyedRecordBirth,
 )
 #: Each bounded whole-source evidence round cites only its changed cells and
 #: direct edges. Its before/after fingerprints replay through that delta and

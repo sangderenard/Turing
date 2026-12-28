@@ -167,6 +167,7 @@ def publish_program_abi_graph_identities(
         return
 
     repository_records = dict(program_abi.get("records") or {})
+    scalar_keyed_views = {}
 
     def schema_named(identity: object):
         matches = tuple(
@@ -438,6 +439,20 @@ def publish_program_abi_graph_identities(
                 )
                 if isinstance(field, Mapping):
                     storage = str(field.get("storage") or "")
+                    if (
+                        storage == "keyed"
+                        and field.get("dtype") in {"bool", "int64", "float64", "float32"}
+                        and not any(field.get(name) for name in (
+                            "value_record", "value_tensor", "value_optional", "value_identity",
+                        ))
+                    ):
+                        from .frame_identity_book import _record_field_declaration_cell
+
+                        declaration = _record_field_declaration_cell(
+                            schema_match[1], field_name, owner_identity,
+                        )
+                        if declaration is not None:
+                            scalar_keyed_views[node_id] = (declaration, field)
                     declared_shape = field.get("shape")
                     if (
                         declared_shape is None
@@ -702,9 +717,82 @@ def publish_program_abi_graph_identities(
         }
         guard.round(changed)
 
+    if scalar_keyed_views:
+        _publish_scalar_keyed_field_views(graph_obj, scalar_keyed_views)
     graph_obj.graph[
         "program_abi_identity_publication_receipt"
     ] = receipt
+
+
+def _publish_scalar_keyed_field_views(graph_obj: Any, views: Mapping) -> None:
+    """Join late-bound dictionary field projections to their resident row ABI."""
+
+    from types import SimpleNamespace
+
+    from ..common.tensors.topological_reducer import _operand_position_scope, _posted_node_identity_cell
+    from .concordance_declarations import PROCESS_GRAPH_OPERANDS, REDUCTION, SEQUENCE_ROW_LAYOUT, SOURCE_SEQUENCE_MUTATION
+    from .process_graph_facts import local_operands
+
+    book = current_identity_book()
+    scope = shape_scope_of(graph_obj)
+    graph = SimpleNamespace(G=graph_obj)
+    layouts = {}
+    for node_id, (declaration, field) in views.items():
+        identity = _posted_node_identity_cell(graph_obj, int(node_id))
+        if identity is None:
+            continue
+        data = graph_obj.nodes[node_id]
+        value_id = int(data.get("value_id", node_id))
+        attributes = data.setdefault("attributes", {})
+        # ProgramABI's keyed storage uses an int64 key column (a string
+        # token when declared) and the field's own scalar value column.
+        # Carry the declaration even when the nested record was resolved
+        # after the reducer first visited this read.
+        dtypes = ("int64", str(field["dtype"]))
+        commit_sequence_row_layout(
+            scope, value_id, ((), ()), dtypes,
+            source="declared keyed instance field", sources=(declaration, identity),
+        )
+        layouts[node_id] = book.latest_ref(SEQUENCE_ROW_LAYOUT, (scope, value_id))
+        attributes.update({
+            "aggregate_kind": "dict", "producer_kind": "record_field",
+            "record_field": declaration.row[1:], "field_declaration_cell": declaration,
+            "sequence_column_count": 2, "sequence_key_columns": (0,),
+            "sequence_writable": bool(field.get("mutable")),
+            "mapping_key_dtype": dtypes[0], "mapping_value_dtype": dtypes[1],
+            **({"mapping_key_class_ref": "builtins.str"} if field.get("key_encoding") == "string_token" else {}),
+        })
+
+    # IndexedStore can first reach reduction before its nested receiver
+    # acquires a record view. Rejoin its exact base and operands here once
+    # the actual field's storage is proven, before numerical regions freeze.
+    source_scope = graph_obj.graph.get("authored_function_identity")
+    if source_scope is None:
+        return
+    for node_id, data in graph_obj.nodes(data=True):
+        if str(data.get("op") or "").casefold() != "indexedstore" or not any(
+            role == "base" and base in layouts for base, role in data.get("parents") or ()
+        ):
+            continue
+        value_id = int(data.get("value_id", node_id))
+        row = (source_scope, value_id)
+        if book.page(SOURCE_SEQUENCE_MUTATION).latest(row) is not None:
+            continue
+        if book.latest_ref(PROCESS_GRAPH_OPERANDS, (_operand_position_scope(graph), int(node_id))) is None:
+            continue
+        links, operand_cell = local_operands(graph, node_id)
+        if sorted(role for _, role in links) != ["base", "index", "value"]:
+            continue
+        roles = {role: operand for operand, role in links}
+        if roles["base"] not in layouts:
+            continue
+        base = graph_obj.nodes[roles["base"]]
+        fact = (int(base.get("value_id", roles["base"])), "setitem", "unique", (roles["index"], roles["value"]), "mapping")
+        book.post(
+            SOURCE_SEQUENCE_MUTATION, row, fact, stage=REDUCTION,
+            provenance=Derived((operand_cell, layouts[roles["base"]])),
+            mode=Mode.CONCORD,
+        )
 
 
 def publish_projected_iterable_layouts(module: Any) -> None:
@@ -19375,7 +19463,9 @@ class CorrelationTable:
         # a second spelling inventory incorrectly called them float keys.
         from ..transmogrifier.dtype_layout import layout_for
         from .concordance_declarations import CALL_RECORD, SEQUENCE_DESCRIPTOR, RESULT_STORAGE_BINDING
-        from .ssa_record_return_state import map_sequence_descriptor, map_child_pool
+        from .ssa_record_return_state import (
+            map_sequence_descriptor, map_child_pool, returned_record_sequence_pairs,
+        )
         from .ssa_record_return_state import ssa_value_identity_cell
         from .concordance_declarations import (
             SSA_VALUE, CELL_SET, CANONICAL_VALUE, INGESTION_VALUE, VALUE_TYPE_ABI,
@@ -19595,7 +19685,16 @@ class CorrelationTable:
                     source_table = (getattr(module, "sequence_tables", {}) or {}).get(record.callee_symbol)
                     if source_table is None:
                         continue
-                    for source_id, target_id in record.result_bindings:
+                    record_tables = getattr(module, "record_tables", {}) or {}
+                    pairs = (
+                        *record.result_bindings,
+                        *((source, target) for source, target, _callee, _caller
+                          in returned_record_sequence_pairs(
+                              record_tables.get(record.callee_symbol),
+                              record_tables.get(function_name), record.result_bindings,
+                          )),
+                    )
+                    for source_id, target_id in pairs:
                         if (int(target_id) != int(sequence_id)
                                 or (source_table.book, (source_table.owner, int(source_id))) not in sources):
                             continue

@@ -61,6 +61,21 @@ def root(flag, seen, x):
     return (x, seen)
 '''
 
+START_STOP_AFTER_VALIDATION = '''
+def root(flag, seen, x, period):
+    if not period >= 0.0:
+        raise ValueError("invalid period")
+    flag = bool(flag)
+    seen = bool(seen)
+    if flag and not seen:
+        x += 1.5
+    elif seen and not flag:
+        x -= 2.0
+    if period > 0.0 and (flag or x > 0.0):
+        x *= 2.0
+    return (x,)
+'''
+
 # Module constants spelled through a builtin: ``freight_lift_control`` numbers
 # its commands with ``range(5)``, engine_toy ``fab_kpath`` writes its tape
 # magic as ``float(0x4B505450)``.  Neither was literal structure to the module
@@ -83,6 +98,7 @@ GRIDS = {
     "flag": (0, 1, 7, 200),
     "seen": (0, 1),
     "x": (0., 2.5),
+    "period": (0., 0.1),
 }
 
 
@@ -162,6 +178,14 @@ def test_int_port_and_not_int_port_as_a_predicate(width, tmp_path):
     assert _assert_parity(
         EDGE_FLAG, {"flag": width, "seen": width, "x": "float64"}, tmp_path,
     ) == 16
+
+
+def test_nested_start_stop_keeps_predicate_producer_outside_the_arm(tmp_path):
+    assert _assert_parity(
+        START_STOP_AFTER_VALIDATION,
+        {"flag": "uint8", "seen": "uint8", "x": "float64", "period": "float64"},
+        tmp_path,
+    ) == 32
 
 
 # The row's entry is ``step``; so is a function of a module it calls.  Pursuit

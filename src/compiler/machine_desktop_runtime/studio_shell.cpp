@@ -454,6 +454,8 @@ int main(int argc, char** argv) {
             bool accepted=false;
             if(input_v2.canvas) {
                 NodusShellInputV2 sample{record,{}};
+                if (captured && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK))
+                    sample.devices.mouse_captured = nodus::shell::captured_with_primary;
                 std::copy(std::begin(mouse_presses),std::end(mouse_presses),sample.mouse_presses);
                 accepted=nodus_headless_canvas_port_publish(input_v2.canvas,input_v2.name,&sample,sizeof(sample))!=0;
             } else accepted=nodus_headless_canvas_port_publish(input.canvas,input.name,&record,sizeof(record))!=0;

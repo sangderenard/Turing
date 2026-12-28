@@ -4523,6 +4523,35 @@ def test_loop_call_replacement_lease_posts_its_callee_type(tmp_path):
     )
 
 
+@pytest.mark.parametrize("construction", ["Record(v + 10.0, v + 20.0)", "make_record(v)"])
+def test_guarded_loop_writes_the_fields_of_the_callers_record(construction, tmp_path):
+    source = f"""
+class Record:
+    first: float
+    second: float
+
+    def __init__(self, first: float, second: float) -> None:
+        self.first = first
+        self.second = second
+
+def make_record(v: float) -> Record:
+    return Record(v + 10.0, v + 20.0)
+
+def writer(item: Record, v: float) -> None:
+    for i in range(2):
+        if v + i > 0.0:
+            item.first = v * 2.0 + i
+        else:
+            item.second = v * 3.0 + i
+
+def root(v: float) -> tuple[float, float]:
+    item = {construction}
+    writer(item, v)
+    return item.first, item.second
+"""
+    _assert_native_matches_python(source, [{"v": v} for v in (2.0, 0.0, -3.0)], tmp_path)
+
+
 def test_indexed_record_field_write_keeps_one_resident_call_frame():
     """A post-IndexedStore field read is the mutated resident span."""
 

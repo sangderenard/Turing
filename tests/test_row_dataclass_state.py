@@ -70,6 +70,7 @@ def _answers_as_python(source, kinds, name, directory):
         )
         assert actual == expected, arguments
         assert list(map(type, actual)) == list(map(type, expected)), arguments
+    return module
 
 
 ACCOUNT = '''
@@ -818,6 +819,122 @@ def test_collection_of_a_returned_object_is_refused(kind, make, rows, reader):
             extraction_contract=str(CONTRACT),
             progress=lambda _message: None, progress_bars=False,
         )
+
+
+def test_identity_return_keeps_the_callers_keyed_field(tmp_path):
+    from src.compiler.concordance_declarations import (
+        FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS, SOURCE_CALL_RETURN_ALIAS, SOURCE_SPAN,
+    )
+
+    module = _answers_as_python('''
+from dataclasses import dataclass
+
+@dataclass
+class Mix:
+    kg: dict[int, int]
+
+def root(a: int, b: int) -> int:
+    mix = Mix({1: a})
+    before = keep(mix).kg[1]
+    alias = keep(m=mix)
+    alias.kg = {1: b}
+    return before * 100 + mix.kg[1] * 10 + alias.kg[1]
+
+def keep(m: Mix) -> Mix:
+    return m
+''', {"a": "int64", "b": "int64"}, "row_keyed_identity_return", tmp_path)
+    book = module.metadata["identity_book"]
+    page = book.page(SOURCE_CALL_RETURN_ALIAS)
+    rows = tuple(page.rows())
+    assert len(rows) == 2
+    assert page.latest(rows[0]) == page.latest(rows[1])
+    for row in rows:
+        receipt = book.latest_ref(SOURCE_CALL_RETURN_ALIAS, row)
+        assert {source.page for source, _stage in book.edges_into(receipt)} >= {
+            FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS, SOURCE_SPAN,
+        }
+
+
+def test_effectful_return_is_not_replaced_with_its_actual():
+    source = '''
+from dataclasses import dataclass
+
+@dataclass
+class Mix:
+    kg: dict[int, int]
+
+def reset(m: Mix) -> Mix:
+    m.kg = {1: 99}
+    return m
+
+def root(value: int) -> int:
+    mix = Mix({1: value})
+    return reset(mix).kg[1]
+'''
+    with pytest.raises(ValueError, match="returned_collection_read"):
+        lower_ast_source_to_ssa(
+            source, "root", name="row_effectful_keyed_return", extraction_contract=str(CONTRACT),
+            progress=lambda _message: None, progress_bars=False,
+        )
+
+
+@pytest.mark.parametrize("store_key", ["key", "key + 1"])
+def test_conditional_keyed_return_records_the_source_location(store_key):
+    from src.compiler.concordance_declarations import (
+        CLASS_FIELD_DECLARATION, FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS,
+        SOURCE_CALL_KEYED_RETURN_LOCATION, SOURCE_SPAN,
+    )
+    from src.compiler.identity_concordance import IdentityBook
+
+    source = '''
+from dataclasses import dataclass
+
+@dataclass
+class Mix:
+    kg: dict[int, int]
+
+@dataclass
+class Field:
+    mix: dict[int, Mix]
+
+def contents(owner: Field, key: int, value: int) -> Mix:
+    item = owner.mix.get(key)
+    if item is None:
+        amount = value + 10
+        item = Mix({1: amount})
+        owner.mix[STORE_KEY] = item
+    return item
+
+def root(key: int, value: int) -> int:
+    owner = Field({4: Mix({1: 0})})
+    item = contents(owner, key, value)
+    return item.kg.get(1, 0)
+'''.replace("STORE_KEY", store_key)
+    book = IdentityBook()
+    detail = ": keyed_return_storage" if store_key == "key" else ""
+    with pytest.raises(ValueError, match=rf"\(returned_collection_read{detail}\)"):
+        lower_ast_source_to_ssa(
+            source, "root", name="row_conditional_keyed_return",
+            extraction_contract=str(CONTRACT), identity_book=book,
+            progress=lambda _message: None, progress_bars=False,
+        )
+    namespace = {"__name__": "row_conditional_keyed_return"}
+    exec(source, namespace)
+    assert namespace["root"](4, 2) == 0
+    assert namespace["root"](5, 2) == 12
+
+    page = book.page(SOURCE_CALL_KEYED_RETURN_LOCATION)
+    if store_key != "key":
+        assert not tuple(page.rows())
+        return
+    row, = page.rows()
+    owner, field, key, declaration = page.latest(row)
+    assert field == "mix" and owner != key
+    assert declaration.row[1:] == ("Field", "mix")
+    receipt = book.latest_ref(SOURCE_CALL_KEYED_RETURN_LOCATION, row)
+    assert {source.page for source, _stage in book.edges_into(receipt)} >= {
+        CLASS_FIELD_DECLARATION, FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS, SOURCE_SPAN,
+    }
 
 
 @pytest.mark.parametrize("body", [

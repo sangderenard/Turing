@@ -332,7 +332,8 @@ def _portal_path(link):
     return (*start, *end, sum(math.dist(a, b) for a, b in zip(points, points[1:])))
 
 
-def _package_map_machine(data, out: Path, origin: Path | None, product: Path | None, add, quoted) -> None:
+def _package_map_machine(data, out: Path, origin: Path | None, product: Path | None, add, quoted,
+                         *, additional_inventory: int = 0) -> None:
     from src.compiler.machine_product import load_machine_origin
     from src.compiler.machine_studio_map_product import compile_map_product, write_map_origin
 
@@ -401,7 +402,7 @@ def _package_map_machine(data, out: Path, origin: Path | None, product: Path | N
                      for part in card["chips"])
         hotbar = Hotbar.from_inventory(EntityInventory(f"{owner}/inventory", owner))
         add("map_inventory_board", quoted(f"{owner}/inventory_board"), quoted(firmware["source"]),
-            len(items), len(hotbar.slots), firmware["settings"]["actors"])
+            len(items) + additional_inventory, len(hotbar.slots), firmware["settings"]["actors"])
     for endpoint in route["manifest"]["endpoints"]:
         if endpoint["method"] == "GET" and endpoint["from"].startswith(chip["name"] + "."):
             add("map_read", quoted(endpoint["path"]), quoted(endpoint["from"].split(".", 1)[1]))
@@ -1606,7 +1607,9 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    projectile_products: Path | None = None,
                    standalone_walk: bool = False,
                    spectral_camera: bool = False,
-                   pose_owners: dict[str, int] | None = None) -> Path:
+                   photo_renderer: str = "auto",
+                   pose_owners: dict[str, int] | None = None,
+                   portable_fabricator: tuple[Path, Path] | None = None) -> Path:
     import numpy as np
 
     manifest, assets_dir, out = (path.resolve() for path in (manifest, assets_dir, out))
@@ -1622,6 +1625,8 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
     view_rack = data.get("view_rack")
     phong_glyphs = data.get("phong_glyphs")
     walk = data["walk"]
+    if portable_fabricator and (standalone_walk or not data.get("map_machine") or not data.get("inventory_parts")):
+        raise ValueError("The portable Fabricator requires the House map and its inventory")
     for lamp in data.get("sodium_luminaires", ()):
         if lamp["room"] not in walk["floor_surfaces"]:
             raise ValueError(f"Unplaced sodium luminaire: {lamp['group']}")
@@ -1629,6 +1634,23 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
     if (data["schema"], walk["schema"]) != ("machine-sim.studio-property.v1", "engine-toy.house-walk-v1"):
         raise ValueError("Expected an enclosed Machine Sim Studio property")
     assets = json.loads((assets_dir / "assets.json").read_text(encoding="utf-8"))
+    for key, finish in data.get("engine_finishes", {}).items():
+        index = assets["material_index"]
+        if key in index or not key.startswith("engine_sim_"):
+            raise ValueError(f"Duplicate or invalid Engine Sim finish {key}")
+        neutral = index["reference_gray18_matte"]
+        tables = assets["materials"]
+        index[key] = tables["pbr"]["records"]
+        for name, table in tables.items():
+            stride = table["floats_per_record"]
+            row = table["data"][neutral*stride:(neutral+1)*stride]
+            if name in finish:
+                values = finish[name]
+                if len(values) != (16 if name == "pbr" else 8) or len(values) > stride or not np.isfinite(values).all():
+                    raise ValueError(f"Invalid {name} record for {key}")
+                row[:len(values)] = values
+            table["data"].extend(row)
+            table["records"] += 1
     if data.get("sodium_luminaires") and "sodium_arc_envelope" not in assets["material_index"]:
         # Append the spectral material from the canonical material exporter.
         # The installed asset table's other row identities are retained.
@@ -1664,9 +1686,10 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
     if heads := data.get("camera_heads"):
         with (out/"camera-heads.txt").open("w",encoding="utf-8") as target:
             for head in heads:
-                chip, = (chip for board in head["circuit"]["boards"] for chip in board["chips"])
-                if chip["source"] != "nodus.studio.camera.head":
-                    raise ValueError(f"Camera head {head['board']} has no pose firmware")
+                pose_chips = [chip for board in head["circuit"]["boards"] for chip in board["chips"]
+                              if chip.get("source") == "nodus.studio.camera.head"]
+                if len(pose_chips) != 1:
+                    raise ValueError(f"Camera head {head['board']} needs exactly one pose chip")
                 numbers = " ".join(str(value) for value in (*head["eye"],*head["direction"]))
                 target.write(f'{json.dumps(head["owner"])} {json.dumps(head["board"])} {numbers}\n')
     # Marble Studio's material program, built from spectral-analyzer here,
@@ -2052,7 +2075,8 @@ void main() {""")
             add("map_chip", quoted("nodus"), quoted("tcp_byte_stream"))
     _package_projectile_boards(data,out,projectile_products,add,quoted)
     if data.get("map_machine"):
-        _package_map_machine(data, out, map_origin, map_product, add, quoted)
+        _package_map_machine(data, out, map_origin, map_product, add, quoted,
+                             additional_inventory=int(portable_fabricator is not None))
         if clearance := data.get("edit_clearance"):
             add("map_edit_clearance",quoted(clearance))
         if curtains := data.get("curtain_poses"):
@@ -2192,6 +2216,12 @@ void main() {""")
                 shutil.copyfile(manifest.parent / path, target)
             add("map_dyno_cell", quoted(card["board"]), *(quoted(path.as_posix()) for path in paths))
         _package_photo_desk(data, add, quoted)
+        if photo_renderer != "auto":
+            if not data.get("photo_desk") or photo_renderer not in ("phong", "spectral"):
+                raise ValueError("A photo renderer setting needs the Photo Desk and a known renderer")
+            if photo_renderer == "spectral" and not spectral_camera:
+                raise ValueError("Spectral selection requires its camera worker")
+            add("map_camera_renderer", quoted(photo_renderer))
         if spectral_camera:
             if not data.get("photo_desk") or not data.get("camera_heads"):
                 raise ValueError("Spectral camera packaging requires the Photo Desk and placed camera heads")
@@ -2269,6 +2299,10 @@ void main() {""")
                 not link["to"].startswith(data["map_machine"]["board"].rsplit("/", 1)[0] + "/")):
                 raise ValueError("Blueprint fiber must connect the actual Blueprint and Walk / Collide machines")
             add("map_blueprint", quoted(blueprint["board"]), quoted(data["living_map"]["identity"]))
+            if review := blueprint.get("structural_review"):
+                card = (manifest.parent / review["canvas"]).resolve(strict=True).relative_to(manifest.parent)
+                add("map_blueprint_structural_review", quoted(card.as_posix()),
+                    *review["member_key"], review["pose_lanes"])
             # The Blueprint fiber, from the publisher to Walk / Collide's LC receiver (the shell's board of that name).
             _cable(add, quoted, blueprint["board"], "fiber", "Walk / Collide LC receiver", "fiber",
                    "bytes 8 slots 4 type abstract-tensor dtype 16 medium fiber")
@@ -2512,6 +2546,8 @@ void main() {""")
         _package_table_modes(data, add, quoted)
         _package_room_timing(data, manifest.parent, out, add, quoted)
         _package_render_timing(data, out, add, quoted)
+    elif standalone_walk and data.get("panel_screens"):
+        _package_photo_desk(data, add, quoted)
     physics = data["native_physics"]
     if physics["abi"] != "f64-input-output-arrays":
         raise ValueError("Unsupported compiled world physics ABI")
@@ -3283,6 +3319,31 @@ void main() {""")
                                       data.get("house_electrical", {}).get("light_branches", {}),
                                       owners, shifted_controls, next_pose, add, quoted)
     next_pose = _package_studio_cords(data.get("studio_cords", ()), owners, next_pose, add, quoted)
+    rack_meshes = ()
+    if portable_fabricator:
+        from machine_catalogue_mesh import developer_parts
+
+        folder, runtime = portable_fabricator
+        runtime = runtime.resolve(strict=True)
+        records, report = [], []
+        lot = np.asarray(walk["site"]["lot_m"])
+        width, depth = np.ptp(lot, axis=0)
+        laid = list(developer_parts(folder, False, (width, np.inf, depth), records, report,
+                                   first_pose=next_pose, identity="fabricator-rack"))
+        if len(laid) != 1:
+            raise ValueError(f"The portable Fabricator catalogue entry did not lay: {report}")
+        rack_meshes, pose, finishes = laid[0]
+        for record in records:
+            if record.startswith("map_developer_slot "):
+                _, _, catalogue, *half = record.split()
+                add("map_developer_slot", len(data["inventory_parts"]), catalogue, *half,
+                    walk["site"]["grade_y_m"])
+            elif not record.startswith("poses "):
+                lines.append(record)
+        for _, body in rack_meshes:
+            owners[body["identity"]] = pose
+        next_pose = pose + 1
+        add("map_mount_canvas", quoted("Fabricator rack runtime"), quoted(runtime.as_posix()))
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
@@ -3409,6 +3470,30 @@ void main() {""")
     coordinates = np.memmap(geometry, mode="r", dtype="<f4")
     if coordinates.size != data["float_count"]:
         raise ValueError("Incomplete Studio property geometry")
+    if rack_meshes:
+        from material_physics import profile
+        from studio_materials import entry
+
+        offset = coordinates.size
+        shapes, buffers = {}, []
+        for part, body in rack_meshes:
+            shape = id(part.geometry)
+            if shape not in shapes:
+                points, normals = (np.asarray(values, dtype="<f4").ravel() for values in part.geometry)
+                shapes[shape] = offset, points.size
+                buffers.extend((points, normals))
+                offset += points.size + normals.size
+            identity = body["identity"]
+            material = finishes.get(body["material"], body["material"])
+            studio_material = entry(material)["studio"]
+            if material not in data["material_physics"]:
+                data["material_physics"][material] = {**profile(material), "studio": studio_material}
+            data["placements"].append([
+                *shapes[shape], studio_material, identity, part.frame.tolist(),
+                part.translation.tolist(), -1, 0, None, "developer_fabricator-rack", False,
+                "developer_fabricator-rack", [], None, identity, material,
+            ])
+        coordinates = np.concatenate((coordinates, *buffers))
     _package_emissive_lights(data["placements"], coordinates, assets, add)
     # One geometry range per shape, with each authored placement in a separate
     # instance record. The SDL shell uploads each range exactly once.
@@ -3789,6 +3874,10 @@ def main() -> None:
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--standalone-walk", action="store_true")
     parser.add_argument("--spectral-camera", action="store_true", help="Fit Spectral shutter, HDR retouch and Fresnel rows")
+    parser.add_argument("--portable-fabricator", type=Path, nargs=2, metavar=("CATALOGUE", "CANVAS"),
+                        help="Install the portable Fabricator rack and its saved runtime")
+    parser.add_argument("--photo-renderer", choices=("auto", "phong", "spectral"), default="auto",
+                        help="Set the firing camera's default renderer")
     args = parser.parse_args()
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
                                   map_origin=args.map_origin, map_product=args.map_product,
@@ -3798,7 +3887,8 @@ def main() -> None:
                                   avatar_learning_table=args.avatar_learning_table,
                                   chicken_learning_table=args.chicken_learning_table,
                                   avatar_reward_product=args.avatar_reward_product, plant_law=args.plant_law,
-                                  standalone_walk=args.standalone_walk, spectral_camera=args.spectral_camera)))
+                                  standalone_walk=args.standalone_walk, spectral_camera=args.spectral_camera,
+                                  photo_renderer=args.photo_renderer, portable_fabricator=args.portable_fabricator)))
 
 
 if __name__ == "__main__":

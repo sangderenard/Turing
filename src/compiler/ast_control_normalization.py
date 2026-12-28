@@ -2422,6 +2422,54 @@ def _normalize_binary_short_circuit(
     return tuple(receipts)
 
 
+def _normalize_first_row_returns(tree: ast.Module) -> None:
+    """Keep tail ``next((row for row in rows if ...), None)`` lazy."""
+
+    # Each rewritten function contains only the return (and possibly its
+    # docstring), so the original generator target has no later readers.
+    if any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "next"
+        or isinstance(node, ast.arg) and node.arg == "next"
+        or isinstance(node, ast.Name) and node.id == "next" and isinstance(node.ctx, (ast.Store, ast.Del))
+        or isinstance(node, ast.alias) and (node.asname or node.name.split(".", 1)[0]) in {"next", "*"}
+        for node in ast.walk(tree)
+    ):
+        return
+    for function in list(ast.walk(tree)):
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        docstring_length = int(ast.get_docstring(function, clean=False) is not None)
+        match function.body[docstring_length:]:
+            case [ast.Return(value=ast.Call(
+                func=ast.Name(id="next"),
+                args=[ast.GeneratorExp(
+                    elt=ast.Name(id=yielded),
+                    generators=[ast.comprehension(
+                        target=ast.Name(id=target), iter=sequence, ifs=filters, is_async=0,
+                    )],
+                ), ast.Constant(value=None) as missing], keywords=[],
+            )) as returned] if target == yielded:
+                pass
+            case _:
+                continue
+        if any(isinstance(node, ast.Name) and node.id == target for node in ast.walk(sequence)):
+            continue
+        if any(isinstance(node, (ast.Yield, ast.YieldFrom, ast.Await, ast.NamedExpr))
+               for predicate in filters for node in ast.walk(predicate)):
+            continue
+        record = ast.copy_location(ast.Name(id=target, ctx=ast.Load()), returned)
+        body = [ast.copy_location(ast.Return(value=record), returned)]
+        for predicate in reversed(filters):
+            body = [ast.copy_location(ast.If(test=predicate, body=body, orelse=[]), returned)]
+        loop = ast.copy_location(ast.For(
+            target=ast.Name(id=target, ctx=ast.Store()), iter=sequence, body=body,
+            orelse=[], type_comment=None,
+        ), returned)
+        function.body[docstring_length:] = [
+            ast.fix_missing_locations(loop), ast.copy_location(ast.Return(value=missing), returned),
+        ]
+
+
 def _normalize_loop_else(
     tree: ast.Module,
 ) -> tuple[dict[str, Any], ...]:

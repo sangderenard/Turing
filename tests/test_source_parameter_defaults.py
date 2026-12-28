@@ -14,7 +14,7 @@ from src.common.tensors.topological_reducer import reduce_abstract_tensor_topolo
 from src.common.tensors.abstraction import AbstractTensor
 from src.compiler.concordance_declarations import (
     PLANNER_HIERARCHY, PLANNER_SPECIALIZATION_PAGE,
-    SOURCE_PARAMETER_DEFAULT, SOURCE_SPAN,
+    PROVEN_LITERAL, SOURCE_PARAMETER_DEFAULT, SOURCE_SPAN,
     SpecializationFact, SpecializationSource,
 )
 from src.compiler.extraction_contract import ExtractionContract
@@ -45,6 +45,42 @@ def _reduced_function(source: str, name: str):
         graph.build_from_ast(ast.parse(source))
         reduce_abstract_tensor_topology(graph)
     return graph.function_table.entry(name).graph
+
+
+def test_nested_contract_constant_specializes_the_shared_callee():
+    sheets = Path(__file__).resolve().parents[1] / "extraction_contracts"
+    policy = ExtractionContract(sheets / "program_extraction.yaml").with_program_abi({
+        "records": {
+            "Fluid": {"identity": "authored.Fluid", "fields": {"externally_scheduled": {
+                "storage": "scalar", "dtype": "bool", "default": False, "constant": True,
+            }}},
+            "Engine": {"identity": "authored.Engine", "fields": {
+                "fluid": {"storage": "record", "record": "Fluid"},
+            }},
+        },
+        "bindings": [{"function": "root", "parameter": "engine", "record": "Engine"}],
+        "values": [{"function": "root", "parameter": "a", "storage": "scalar",
+                    "dtype": "int64", "python_type": "builtins.int"}],
+    }).with_execution_file(sheets / "vehicle_full_native_execution.yaml")
+    source = """
+def select(a, external):
+    if external:
+        return a * 3
+    return a + 1
+
+def root(engine, a):
+    return select(a, engine.fluid.externally_scheduled)
+"""
+    module, _outputs, _exports = lower_ast_source_to_ssa(
+        source, "root", name="nested_contract_constant", extraction_contract=policy,
+        progress=lambda _message: None, progress_bars=False,
+    )
+    book = module.metadata["identity_book"]
+    page = book.page(PLANNER_SPECIALIZATION_PAGE)
+    [shared] = [row for row in page.rows() if row[1] == "external" and "|fork" not in row[0][0]]
+    assert page.latest(shared) == SpecializationFact(False, SpecializationSource.LITERAL)
+    receipt = book.latest_ref(PLANNER_SPECIALIZATION_PAGE, shared)
+    assert any(cell.page == PROVEN_LITERAL for cell, _stage in book.edges_into(receipt))
 
 
 def test_positional_and_keyword_only_defaults_are_concorded(source_book):

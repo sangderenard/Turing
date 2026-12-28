@@ -9048,19 +9048,25 @@ def _normalize_lexical_values(
         stored_field_cache[str(callee)] = frozenset(found)
         return stored_field_cache[str(callee)]
 
-    def storing_call_operands(node: ast.AST) -> tuple[ast.AST, ...]:
-        """The Name and field operands in ``node`` a call may store into."""
+    from ...compiler.concordance_declarations import SOURCE_CALL_RETURN_ALIAS
 
-        operands: list[ast.AST] = []
+    def call_return_is_pure_alias(call_id: int) -> bool:
+        page = current_identity_book().pages.get(SOURCE_CALL_RETURN_ALIAS.name)
+        return page is not None and isinstance(page.latest((value_class_scope, call_id)), _Ref)
+
+    def storing_call_operands(node: ast.AST) -> tuple[tuple[int, ast.AST], ...]:
+        """The call occurrences and operands they may store into."""
+
+        operands: list[tuple[int, ast.AST]] = []
         for call in source_walk(node):
-            if not isinstance(call, ast.Call):
+            if not isinstance(call, ast.Call) or call_return_is_pure_alias(id(call)):
                 continue
             if (
                 isinstance(call.func, ast.Attribute)
                 and isinstance(call.func.value, (ast.Name, ast.Attribute))
                 and callee_may_store(call.func.attr, receiver=True)
             ):
-                operands.append(call.func.value)
+                operands.append((id(call), call.func.value))
             callee = (
                 call.func.id if isinstance(call.func, ast.Name)
                 else call.func.attr if isinstance(call.func, ast.Attribute)
@@ -9071,20 +9077,20 @@ def _normalize_lexical_values(
                     callee is None
                     or callee_may_store(callee, position=index)
                 ):
-                    operands.append(argument)
+                    operands.append((id(call), argument))
             for keyword in call.keywords:
                 if isinstance(keyword.value, (ast.Name, ast.Attribute)) and (
                     callee is None or keyword.arg is None
                     or callee_may_store(callee, keyword=keyword.arg)
                 ):
-                    operands.append(keyword.value)
+                    operands.append((id(call), keyword.value))
         return tuple(operands)
 
     def storing_call_names(node: ast.AST) -> set[str]:
         """Names in ``node`` that a call may store into."""
 
         return {
-            str(operand.id) for operand in storing_call_operands(node)
+            str(operand.id) for _call, operand in storing_call_operands(node)
             if isinstance(operand, ast.Name)
         }
 
@@ -9133,7 +9139,9 @@ def _normalize_lexical_values(
                     )
                 passed[value] = ast.unparse(operand)
 
-    def stored_object_values(node: ast.AST) -> set[int]:
+    def stored_object_values(
+        node: ast.AST, *, by_call: dict[int, set[Any]] | None = None,
+    ) -> set[Any]:
         """The values the calls in ``node`` may store into, as bound now.
 
         Program: ``acc = Acc(a); box = Box(acc); add(box.acc, b); return
@@ -9144,15 +9152,13 @@ def _normalize_lexical_values(
         ``box`` was built from.
         """
 
-        found: set[Any] = set()
-
-        def named(expression: ast.AST) -> int | None:
+        def named(expression: ast.AST, found: set) -> int | None:
             if isinstance(expression, ast.Name):
                 value = environment.get(expression.id)
                 return int(value) if isinstance(value, int) else None
             if not isinstance(expression, ast.Attribute):
                 return None
-            holder = named(expression.value)
+            holder = named(expression.value, found)
             if holder is None:
                 return None
             held = constructed_field_value(
@@ -9168,22 +9174,28 @@ def _normalize_lexical_values(
                 return parameter_held_nodes.get((holder, str(expression.attr)))
             return held
 
-        frontier = [
-            value for operand in storing_call_operands(node)
-            if (value := named(operand)) is not None
-        ]
-        while frontier:
-            value = int(frontier.pop())
-            if value in found:
-                continue
-            found.add(value)
-            if value in graph.G and is_local_object(value):
-                frontier.extend(
-                    int(parent) for parent, _role in
-                    graph.G.nodes[value].get("parents") or ()
-                    if is_local_object(int(parent))
-                )
-        return found
+        groups: dict = {} if by_call is None else by_call
+        pending: dict = {}
+        for call_id, operand in storing_call_operands(node):
+            group = None if by_call is None else call_id
+            found = groups.setdefault(group, set())
+            value = named(operand, found)
+            if value is not None:
+                pending.setdefault(group, []).append(value)
+        for group, frontier in pending.items():
+            found = groups[group]
+            while frontier:
+                value = int(frontier.pop())
+                if value in found:
+                    continue
+                found.add(value)
+                if value in graph.G and is_local_object(value):
+                    frontier.extend(
+                        int(parent) for parent, _role in
+                        graph.G.nodes[value].get("parents") or ()
+                        if is_local_object(int(parent))
+                    )
+        return groups.get(None, set())
 
     #: ``(holder, field) -> read`` for an object held by one a call returned.
     #:
@@ -9470,16 +9482,15 @@ def _normalize_lexical_values(
 
     def refuse_uncarried_collection_read(
         receiver: int, occurrence: ast.Attribute,
-    ) -> None:
-        """Refuse a read of a returned object's ``list``/``dict`` field.
+    ) -> _Ref | None:
+        """Require storage evidence for a read of a returned collection field.
 
         Program: ``def cnt(v): m = made(v); return len(m.parts)``, ``made``
         storing ``[v, 2, 7]`` into ``parts: list`` (or ``list[int]``, wrong
         since 618cfe89a).  Wrong record: the field's rows stay in the
         callee's frame, and the caller read the length of a list of its own
-        that nothing fills (0, 16 of 16 wrong).  Rule: no rows of a returned
-        object's collection cross the return, so the object may be kept and
-        passed, but its collection may not be read from the caller.
+        that nothing fills (0, 16 of 16 wrong). A keyed result can carry a
+        row handle when the caller already owns that field's backing pool.
         """
 
         origin = int(receiver)
@@ -9517,6 +9528,29 @@ def _normalize_lexical_values(
             "list", "dict", "set", "bytearray",
         }:
             return
+        keyed_location = keyed_record_return_location(origin, declaration)
+        if keyed_location is not None:
+            from ...compiler.process_graph_facts import local_value
+
+            owner, field, _, _ = field_state_book.page(
+                keyed_location.page
+            ).cell(keyed_location.row, keyed_location.column)
+            owner_data = graph.G.nodes[local_value(graph, owner)]
+            # A constructor expression still needs its own admitted outer
+            # pool. A caller-owned record or field can borrow the live pool.
+            if (
+                origin == receiver
+                and annotation_aggregate_kind(annotation) == "dict"
+                and (owner_data.get("attributes") or {}).get("class_ref") is None
+            ):
+                return keyed_location
+            raise ValueError(
+                f"the returned record is stored in {field!r} under the "
+                f"lookup key, but its native field storage has no return "
+                f"binding in {statement.name}: {ast.unparse(occurrence)} "
+                f"at line {getattr(occurrence, 'lineno', '?')} "
+                "(returned_collection_read: keyed_return_storage)"
+            )
         raise ValueError(
             "a list or dict held by an object a call returned is read, and "
             f"its rows do not cross the return, in {statement.name}: "
@@ -9524,8 +9558,265 @@ def _normalize_lexical_values(
             f"{getattr(occurrence, 'lineno', '?')} (returned_collection_read)"
         )
 
+    def post_borrowed_row_return(call_id, collection_id, record_class, *, optional, sources):
+        from ...compiler.concordance_declarations import (
+            SOURCE_CALL_BORROWED_ROW_RETURN, SourceBorrowedRowReturn,
+        )
+
+        row = (value_class_scope, int(call_id))
+        row_cell = node_identity_cell(graph, call_id)
+        collection = node_identity_cell(graph, collection_id)
+        receipt = field_state_book.post(
+            SOURCE_CALL_BORROWED_ROW_RETURN, row,
+            SourceBorrowedRowReturn(collection, row_cell, optional, str(record_class)),
+            stage=_REDUCTION, mode=_Mode.CONCORD,
+            provenance=_Derived((collection, row_cell, *sources)),
+        )
+        graph.G.nodes[call_id].setdefault("attributes", {})["source_call_borrowed_row_return"] = receipt
+        return receipt
+
+    def post_keyed_return_field_view(call_id: int, read_id: int, location: _Ref) -> None:
+        from ...compiler.concordance_declarations import SOURCE_CALL_KEYED_FIELD_VIEW
+        from ...compiler.process_graph_facts import local_value, operands
+
+        owner_cell, field, _key_cell, declaration = field_state_book.page(location.page).cell(
+            location.row, location.column,
+        )
+        owner_id = local_value(graph, owner_cell)
+        read = graph.G.nodes[read_id]
+        previous = (read.get("attributes") or {}).get("source_call_keyed_field_view")
+        if previous is not None:
+            _record, mapping, incumbent = field_state_book.page(previous.page).cell(
+                previous.row, previous.column,
+            )
+            if incumbent != location:
+                raise ValueError("a keyed record field read changed its owner's mapping")
+            mapping_id = local_value(graph, mapping)
+            if (mapping_id, "keyed_return_owner") not in read["parents"]:
+                _replace_inputs(
+                    graph, read_id, (*read["parents"], (mapping_id, "keyed_return_owner")),
+                )
+            return
+        owner_class = receiver_class_identity(owner_id)
+        returned_class = receiver_class_identity(call_id)
+        from ...compiler.concordance_declarations import SOURCE_CALL_BORROWED_ROW_RETURN
+
+        previous_return = field_state_book.latest_ref(
+            SOURCE_CALL_BORROWED_ROW_RETURN, (value_class_scope, call_id),
+        )
+        if previous_return is not None:
+            returned = field_state_book.page(previous_return.page).cell(previous_return.row, previous_return.column)
+            mapping_id = local_value(graph, returned.collection)
+        else:
+            mapping_id = None
+        mapping_contract = dict((class_field_mapping_contracts or {}).get((owner_class, field)) or {})
+        if mapping_id is None:
+            mapping_id = new_node(
+                "GetAttr", f"keyed return backing field {field}",
+                attributes={
+                    **mapping_contract,
+                    "attribute": field,
+                    "producer_kind": "record_field",
+                    "field_declaration_cell": declaration,
+                    "record_field": (owner_class, field),
+                    "aggregate_kind": "dict",
+                    "sequence_key_columns": (0,),
+                    "sequence_column_count": 2,
+                    "sequence_writable": True,
+                    "mapping_value_record": returned_class,
+                    "mapping_value_dtype": "int64",
+                },
+                parents=((owner_id, "value"),),
+                source_cell=(location, declaration),
+            )
+        borrowed = post_borrowed_row_return(
+            call_id, mapping_id, returned_class, optional=False, sources=(location,),
+        )
+        _replace_inputs(graph, read_id, (*read["parents"], (mapping_id, "keyed_return_owner")))
+        _edges, edge_cell = operands(graph, read_id)
+        row = (value_class_scope, read_id)
+        record = node_identity_cell(graph, call_id)
+        mapping = node_identity_cell(graph, mapping_id)
+        view = field_state_book.post(
+            SOURCE_CALL_KEYED_FIELD_VIEW, row, (record, mapping, location),
+            stage=_REDUCTION, mode=_Mode.CONCORD,
+            provenance=_Derived((record, mapping, borrowed, edge_cell)),
+        )
+        read.setdefault("attributes", {})["source_call_keyed_field_view"] = view
+        graph.G.nodes[mapping_id]["attributes"]["source_keyed_field_backing"] = view
+
+    active_row_presence = {}
+
+    def row_presence_tests(test: ast.expr):
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            for operand in test.values:
+                yield from row_presence_tests(operand)
+        else:
+            subject = presence_test_subject(test)
+            if subject is not None:
+                yield subject
+
+    def selected_sequence_return(call_id: int) -> _Ref | None:
+        from ...compiler.concordance_declarations import (
+            SOURCE_CALL_BORROWED_ROW_RETURN, source_field_annotation,
+        )
+        from ...compiler.process_graph_facts import local_value, operands
+
+        book = field_state_book
+        row = (value_class_scope, call_id)
+        incumbent = book.latest_ref(SOURCE_CALL_BORROWED_ROW_RETURN, row)
+        if incumbent is not None:
+            return incumbent
+        call = graph.G.nodes[call_id]
+        expression = call.get("expr_obj")
+        attrs = call.get("attributes") or {}
+        address = attrs.get("callee_ref", attrs.get("method_ref"))
+        if (not isinstance(expression, ast.Call) or address is None or expression.keywords
+                or any(isinstance(arg, ast.Starred) for arg in expression.args)):
+            return None
+        entry = function_table.entry(int(address))
+        definition = (resolved_definitions or {}).get(entry.metadata.get("source_node"))
+        if not isinstance(definition, ast.FunctionDef) or definition.decorator_list:
+            return None
+        statements = definition.body[int(ast.get_docstring(definition, clean=False) is not None):]
+        match statements:
+            case [*prefix, ast.For(target=ast.Name(id=target), iter=sequence, body=body, orelse=[]) as loop,
+                  ast.Return(value=ast.Constant(value=None)) as missing]:
+                if not all(
+                    isinstance(statement, (ast.Import, ast.ImportFrom))
+                    or (
+                        isinstance(statement, ast.If) and not statement.orelse
+                        and len(statement.body) == 1
+                        and isinstance(statement.body[0], ast.Return)
+                        and isinstance(statement.body[0].value, ast.Constant)
+                        and statement.body[0].value.value is None
+                        and all(isinstance(node, (
+                            ast.Name, ast.Load, ast.Constant, ast.Compare, ast.cmpop,
+                            ast.BoolOp, ast.boolop, ast.UnaryOp, ast.Not,
+                        )) for node in ast.walk(statement.test))
+                    )
+                    for statement in prefix
+                ):
+                    return None
+            case _:
+                return None
+        while len(body) == 1 and isinstance(body[0], ast.If) and not body[0].orelse:
+            body = body[0].body
+        match body:
+            case [ast.Return(value=ast.Name(id=yielded)) as found] if yielded == target:
+                pass
+            case _:
+                return None
+        parts = []
+        owner = sequence
+        while isinstance(owner, ast.Attribute):
+            parts.insert(0, owner.attr)
+            owner = owner.value
+        if not isinstance(owner, ast.Name):
+            return None
+        if any(
+            owner.id == (alias.asname or alias.name.split(".", 1)[0])
+            or alias.name == "*"
+            for statement in prefix if isinstance(statement, (ast.Import, ast.ImportFrom))
+            for alias in statement.names
+        ):
+            return None
+        args = definition.args
+        parameters = (*args.posonlyargs, *args.args)
+        roles = (("operand",) if isinstance(expression.func, ast.Attribute) else ()) + tuple(
+            f"arg:{index}" for index in range(len(expression.args))
+        )
+        if args.vararg or args.kwarg or args.kwonlyargs or len(parameters) != len(roles):
+            return None
+        actual_role = next((role for formal, role in zip(parameters, roles) if formal.arg == owner.id), None)
+        formal = next((formal for formal in parameters if formal.arg == owner.id), None)
+        bound, operand_cell = operands(graph, call_id)
+        actual = next((cell for cell, role in bound if role == actual_role), None)
+        if actual is None or formal is None:
+            return None
+        collection_id = local_value(graph, actual)
+        annotation = formal.annotation
+        owner_class = receiver_class_identity(collection_id)
+        path = []
+        for field in parts:
+            declaration = declared_field_schema_cell(owner_class, field)
+            if declaration is None:
+                return None
+            field_type, type_cell = source_field_annotation(book, declaration)
+            if not field_type:
+                return None
+            try:
+                annotation = ast.parse(field_type, mode="eval").body
+                if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+                    annotation = ast.parse(annotation.value, mode="eval").body
+            except SyntaxError:
+                return None
+            field_class = (class_field_classes or {}).get((owner_class, field))
+            if field_class is None and isinstance(annotation, ast.Name):
+                field_class = annotation.id
+            path.append((field, owner_class, field_class, declaration, type_cell))
+            owner_class = field_class
+        match annotation:
+            case ast.Subscript(value=ast.Name(id="list"), slice=ast.Name(id=record_class)):
+                pass
+            case _:
+                return None
+        sources = (function_address_cell(int(address)), operand_cell,
+                   *(_post_source_span(node) for node in (formal, *prefix, loop, found, missing)))
+        if None in sources:
+            return None
+        for index, (field, owner_class, field_class, declaration, type_cell) in enumerate(path):
+            final = index == len(path) - 1
+            collection_id = new_node(
+                "GetAttr", f"borrowed row backing field {field}",
+                attributes={
+                    "attribute": field, "producer_kind": "record_field",
+                    "record_field": (owner_class, field),
+                    "field_declaration_cell": declaration,
+                    **({"aggregate_kind": "list", "sequence_value_record": record_class,
+                        "sequence_writable": True} if final else {"result_class_ref": field_class}),
+                },
+                parents=((collection_id, "value"),),
+                source_cell=tuple(dict.fromkeys((declaration, type_cell, *sources))),
+            )
+        result = post_borrowed_row_return(call_id, collection_id, record_class, optional=True, sources=sources)
+        if path:
+            current_id = collection_id
+            for _ in path:
+                node = graph.G.nodes[current_id]
+                node["attributes"]["source_borrowed_row_backing"] = result
+                current_id = node["parents"][0][0]
+        return result
+
+    def post_borrowed_row_field_read(receiver: int, read_id: int, field: str) -> bool:
+        from ...compiler.concordance_declarations import SOURCE_BORROWED_ROW_FIELD_READ
+        from ...compiler.process_graph_facts import local_value
+        from ...transmogrifier.dtype_layout import source_annotation_dtype
+
+        guard = active_row_presence.get(receiver)
+        borrowed = selected_sequence_return(receiver) if guard is not None else None
+        if borrowed is None:
+            return False
+        fact = field_state_book.page(borrowed.page).cell(borrowed.row, borrowed.column)
+        declaration = declared_field_schema_cell(fact.record, field)
+        if not fact.optional or declaration is None:
+            return False
+        field_fact = field_state_book.page(declaration.page).cell(declaration.row, declaration.column)
+        if source_annotation_dtype(field_fact.annotation) is None:
+            return False
+        collection_id = local_value(graph, fact.collection)
+        _replace_inputs(graph, read_id, ((receiver, "value"), (collection_id, "borrowed_row_collection")))
+        attributes = graph.G.nodes[read_id].setdefault("attributes", {})
+        attributes["field_declaration_cell"] = declaration
+        attributes["source_borrowed_row_field_read"] = field_state_book.post(
+            SOURCE_BORROWED_ROW_FIELD_READ, (value_class_scope, read_id),
+            (borrowed, declaration, guard), stage=_REDUCTION, mode=_Mode.CONCORD,
+            provenance=_Derived((borrowed, declaration, guard, node_identity_cell(graph, read_id))),
+        )
+        return True
+
     def refuse_unstored_result_write(
-        receiver: int, occurrence: ast.Attribute,
+        receiver: int, occurrence: ast.Attribute, effect_id: int,
     ) -> None:
         """Refuse a write to a returned object's field that has no slot.
 
@@ -9544,6 +9835,25 @@ def _normalize_lexical_values(
             or attributes.get("class_ref") is not None
         ):
             return
+        guard = active_row_presence.get(int(receiver))
+        if guard is not None:
+            from ...compiler.concordance_declarations import SOURCE_BORROWED_ROW_FIELD_WRITE
+            from ...compiler.process_graph_facts import local_value
+
+            borrowed = selected_sequence_return(int(receiver))
+            if borrowed is not None:
+                fact = field_state_book.page(borrowed.page).cell(borrowed.row, borrowed.column)
+                declaration = declared_field_schema_cell(fact.record, occurrence.attr)
+                if fact.optional and declaration is not None and not record_class_is_frozen(fact.record):
+                    effect = graph.G.nodes[effect_id]
+                    collection_id = local_value(graph, fact.collection)
+                    _replace_inputs(graph, effect_id, (*effect["parents"], (collection_id, "borrowed_row_collection")))
+                    effect.setdefault("attributes", {})["source_borrowed_row_field_write"] = field_state_book.post(
+                        SOURCE_BORROWED_ROW_FIELD_WRITE, (value_class_scope, effect_id),
+                        (borrowed, declaration, guard), stage=_REDUCTION, mode=_Mode.CONCORD,
+                        provenance=_Derived((borrowed, declaration, guard, node_identity_cell(graph, effect_id))),
+                    )
+                    return
         class_identity = receiver_class_identity(int(receiver))
         if class_identity is None:
             # ``def make(v): p = Pt(v, 5); return p`` names no class for what
@@ -10050,6 +10360,11 @@ def _normalize_lexical_values(
         page = field_state_book.pages.get(_CLASS_FIELD_DECLARATION.name)
         if page is None:
             return None
+        module_name, separator, owner_name = str(class_identity).rpartition(".")
+        if separator:
+            qualified_row = (module_name, owner_name, str(attr))
+            if page.latest(qualified_row) is not None:
+                return field_state_book.latest_ref(_CLASS_FIELD_DECLARATION, qualified_row)
         # Imported Vocabulary publishes both Vocabulary and its qualified
         # alias.  Suffix matching made that one exact owner look ambiguous,
         # so every dictionary GetAttr lost its declaration cell.  The
@@ -12417,6 +12732,187 @@ def _normalize_lexical_values(
             provenance=_Derived(cells), mode=_Mode.CONCORD,
         )
 
+    def returned_collection_owner(call: ast.Call, address: int, inputs: tuple) -> int | None:
+        """Resolve a pure formal return before a field read allocates storage.
+
+        ``keep(m).kg`` reads the caller's ``m.kg`` when the exact declaration
+        of ``keep`` only returns its parameter. Treating the call as a new
+        record leaves the caller's keyed storage behind the wrong receiver.
+        The authored return, callable address and bound operand prove the
+        existing object. Calls with effects or an unknown actual stay calls.
+        """
+        if (len(inputs) != 1 or len(call.args) + len(call.keywords) != 1
+                or any(isinstance(arg, ast.Starred) for arg in call.args)
+                or any(keyword.arg is None for keyword in call.keywords)):
+            return None
+        entry = function_table.entry(address)
+        definition = (resolved_definitions or {}).get(entry.metadata.get("source_node"))
+        if (not isinstance(definition, ast.FunctionDef) or definition.decorator_list
+                or len(definition.body) != 1 or definition.args.vararg or definition.args.kwarg):
+            return None
+        returned = definition.body[0]
+        if not isinstance(returned, ast.Return) or not isinstance(returned.value, ast.Name):
+            return None
+        parameters = (*definition.args.posonlyargs, *definition.args.args, *definition.args.kwonlyargs)
+        if len(parameters) != 1 or parameters[0].arg != returned.value.id:
+            return None
+        actual, role = inputs[0]
+        if role == "arg:0":
+            if definition.args.kwonlyargs:
+                return None
+        elif role != f"kw:{returned.value.id}" or definition.args.posonlyargs:
+            return None
+        class_identity = receiver_class_identity(int(actual))
+        if class_identity is None or not any(
+            kind in {"dict", "list", "set", "bytearray"}
+            and owner in {class_identity, class_identity.rsplit(".", 1)[-1]}
+            for (owner, _field), kind in (class_field_aggregate_kinds or {}).items()
+        ):
+            return None
+
+        from ...compiler.process_graph_facts import local_value, operands
+
+        book = current_identity_book()
+        call_id = id(call)
+        call_cell = node_identity_cell(graph, int(call_id))
+        actual_cell = node_identity_cell(graph, int(actual))
+        bound_operands, operand_cell = operands(graph, call_id)
+        address_cell = function_address_cell(address)
+        return_cell = _post_source_span(returned)
+        formal_cell = _post_source_span(parameters[0])
+        if (None in (call_cell, actual_cell, address_cell, return_cell, formal_cell)
+                or bound_operands != ((actual_cell, role),)):
+            return None
+        row = (value_class_scope, int(call_id))
+        book.post(
+            SOURCE_CALL_RETURN_ALIAS, row, actual_cell, stage=_REDUCTION,
+            provenance=_Derived((call_cell, operand_cell, address_cell, return_cell, formal_cell)),
+            mode=_Mode.CONCORD,
+        )
+        return local_value(graph, book.page(SOURCE_CALL_RETURN_ALIAS).latest(row))
+
+    def keyed_record_return_location(call_id: int, returned_field: _Ref) -> _Ref | None:
+        """Prove the source location on the hit and on the insertion path."""
+        from ...compiler.concordance_declarations import SOURCE_CALL_KEYED_RETURN_LOCATION
+        from ...compiler.process_graph_facts import local_value, operands
+
+        call = graph.G.nodes[call_id]
+        expression = call.get("expr_obj")
+        attrs = call.get("attributes") or {}
+        callable_cell = field_state_book.latest_ref(
+            _CALLABLE_IDENTITY, (_source_numeric_scope(graph), int(call_id)),
+        )
+        address = (
+            field_state_book.page(callable_cell.page).cell(callable_cell.row, callable_cell.column)
+            if callable_cell is not None else attrs.get("callee_ref", attrs.get("method_ref"))
+        )
+        if address is None or expression.keywords or any(
+            isinstance(arg, ast.Starred) for arg in expression.args
+        ):
+            return None
+        entry = function_table.entry(int(address))
+        definition = (resolved_definitions or {}).get(entry.metadata.get("source_node"))
+        if not isinstance(definition, ast.FunctionDef) or definition.decorator_list:
+            return None
+        args = definition.args
+        if args.vararg or args.kwarg or args.kwonlyargs:
+            return None
+        parameters = (*args.posonlyargs, *args.args)
+        is_method = isinstance(expression.func, ast.Attribute)
+        roles = (("operand",) if is_method else ()) + tuple(
+            f"arg:{index}" for index in range(len(expression.args))
+        )
+        if len(parameters) != len(roles):
+            return None
+        match definition.body:
+            case [
+                ast.Assign(
+                    targets=[ast.Name(id=local)],
+                    value=ast.Call(
+                        func=ast.Attribute(
+                            value=ast.Attribute(value=ast.Name(id=owner), attr=field),
+                            attr="get",
+                        ),
+                        args=[ast.Name(id=key)], keywords=[],
+                    ) as lookup,
+                ),
+                ast.If(
+                    test=ast.Compare(
+                        left=ast.Name(id=checked), ops=[ast.Is()],
+                        comparators=[ast.Constant(value=None)],
+                    ),
+                    body=[
+                        *prefix,
+                        ast.Assign(
+                            targets=[ast.Subscript(
+                                value=ast.Attribute(value=ast.Name(id=store_owner), attr=store_field),
+                                slice=ast.Name(id=store_key),
+                            )],
+                            value=ast.Name(id=stored),
+                        ) as store,
+                    ],
+                    orelse=[],
+                ) as branch,
+                ast.Return(value=ast.Name(id=result)) as returned,
+            ] if (
+                local == checked == stored == result
+                and owner == store_owner and field == store_field and key == store_key
+                and local not in {owner, key} and owner != key
+            ):
+                pass
+            case _:
+                return None
+        if any(
+            (isinstance(node, ast.stmt) and not isinstance(node, (ast.Assign, ast.AnnAssign, ast.If)))
+            or isinstance(node, (ast.Yield, ast.YieldFrom, ast.Await))
+            or (isinstance(node, ast.Name) and node.id == owner)
+            or (isinstance(node, ast.Name) and node.id == key and isinstance(node.ctx, (ast.Store, ast.Del)))
+            or (isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)))
+            for statement in prefix
+            for node in ast.walk(statement)
+        ):
+            return None
+        bound, binding_cell = operands(graph, int(call_id))
+        by_role = {role: cell for cell, role in bound}
+        actuals = {formal.arg: by_role.get(role) for formal, role in zip(parameters, roles)}
+        owner_cell, key_cell = actuals.get(owner), actuals.get(key)
+        owner_id = None if owner_cell is None else local_value(graph, owner_cell)
+        if owner_id is None or key_cell is None:
+            return None
+        schema = field_schema_cell(owner_id, field)
+        if schema is None:
+            return None
+        field_fact = field_state_book.page(schema.page).cell(schema.row, schema.column)
+        try:
+            annotation = ast.parse(str(field_fact.annotation), mode="eval").body
+        except (AttributeError, SyntaxError):
+            return None
+        # The hit and store refer to one built-in dictionary. Restrict the
+        # proof to stable scalar keys and the exact declared value record.
+        match annotation:
+            case ast.Subscript(
+                value=ast.Name(id="dict"),
+                slice=ast.Tuple(elts=[ast.Name(id=key_type), ast.Name(id=value_type)]),
+            ) if key_type in {"int", "str"} and value_type == str(returned_field.row[1]):
+                pass
+            case _:
+                return None
+        sources = (
+            binding_cell, function_address_cell(int(address)), owner_cell, key_cell,
+            schema, returned_field,
+            *(_post_source_span(node) for node in (lookup, branch, store, returned)),
+        )
+        if None in sources:
+            return None
+        row = (value_class_scope, int(call_id))
+        field_state_book.post(
+            SOURCE_CALL_KEYED_RETURN_LOCATION, row, (owner_cell, field, key_cell, schema),
+            stage=_REDUCTION,
+            provenance=_Derived(sources if callable_cell is None else (*sources, callable_cell)),
+            mode=_Mode.CONCORD,
+        )
+        return field_state_book.latest_ref(SOURCE_CALL_KEYED_RETURN_LOCATION, row)
+
     def bind_loop_target(target: ast.AST) -> None:
         if isinstance(target, ast.Name):
             target_identity = id(target)
@@ -13276,6 +13772,109 @@ def _normalize_lexical_values(
         )
         return True
 
+    def post_keyed_record_lookup(call: ast.Call, node_id: int, mapping_id: int, attributes: Mapping):
+        from ...compiler.concordance_declarations import (
+            SOURCE_KEYED_RECORD_LOOKUP, SourceKeyedRecordLookup,
+        )
+        from ...compiler.process_graph_facts import operands
+
+        value_record = attributes.get("mapping_value_record")
+        declaration = attributes.get("field_declaration_cell") or attributes.get(
+            "mapping_value_annotation_cell"
+        )
+        if (
+            attributes.get("aggregate_kind") != "dict"
+            or attributes.get("mapping_value_optional")
+            or not value_record
+            or not isinstance(declaration, _Ref)
+            or call.keywords
+            or len(call.args) not in {1, 2}
+            or isinstance(call.args[0], ast.Starred)
+            or len(call.args) == 2 and not (
+                isinstance(call.args[1], ast.Constant) and call.args[1].value is None
+            )
+        ):
+            return None
+        bound, operand_cell = operands(graph, node_id)
+        mapping = node_identity_cell(graph, mapping_id)
+        if (mapping, "operand") not in bound:
+            return None
+        keys = tuple(cell for cell, role in bound if role == "arg:0")
+        if len(keys) != 1:
+            return None
+        span = _post_source_span(call)
+        if span is None:
+            return None
+        book = current_identity_book()
+        row = (value_class_scope, node_id)
+        book.post(
+            SOURCE_KEYED_RECORD_LOOKUP, row,
+            SourceKeyedRecordLookup(
+                (str(value_record), "builtins.NoneType"), mapping, keys[0], declaration, -1,
+            ),
+            stage=_REDUCTION, mode=_Mode.CONCORD,
+            provenance=_Derived((span, declaration, operand_cell, mapping, keys[0])),
+        )
+        return book.latest_ref(SOURCE_KEYED_RECORD_LOOKUP, row)
+
+    def lower_keyed_record_presence_test(expression: ast.Compare, node_id: int) -> None:
+        from ...compiler.concordance_declarations import SOURCE_KEYED_RECORD_PRESENCE_TEST
+        from ...compiler.source_guarded_payload import keyed_record_lookup_fact
+        from ...compiler.process_graph_facts import operands
+
+        if len(expression.comparators) != 1:
+            return
+        left, right = expression.left, expression.comparators[0]
+        if isinstance(right, ast.Constant) and right.value is None:
+            lookup_role = "lhs"
+        elif isinstance(left, ast.Constant) and left.value is None:
+            lookup_role = "rhs"
+        else:
+            return
+        data = graph.G.nodes[node_id]
+        lookup = next((
+            parent for parent, role in data.get("parents") or () if role == lookup_role
+        ), None)
+        fact, cell = keyed_record_lookup_fact(graph.G.nodes.get(lookup, {}))
+        if fact is None or data.get("attributes", {}).get("source_keyed_record_presence_test"):
+            return
+        _bound, operand_cell = operands(graph, node_id)
+        span = _post_source_span(expression)
+        if span is None:
+            return
+        # The native map can hold row zero. The reserved absent handle is
+        # produced only on the same lookup's miss edge.
+        absent = new_node(
+            "Const", "absent keyed record reference",
+            attributes={"value": fact.absent_handle},
+            source=expression, source_cell=(cell, span),
+        )
+        graph.G.nodes[absent]["tensor"] = {"shape": (), "dtype": "int64"}
+        is_absent = isinstance(expression.ops[0], ast.Is)
+        operation = "equal" if is_absent else "not_equal"
+        native_expression = copy.copy(expression)
+        native_expression.ops = [ast.Eq() if is_absent else ast.NotEq()]
+        absent_expression = ast.copy_location(ast.Constant(value=fact.absent_handle), expression)
+        native_expression.left = left if lookup_role == "lhs" else absent_expression
+        native_expression.comparators = [right if lookup_role == "rhs" else absent_expression]
+        data.update(type=operation, op=operation, expr_obj=native_expression,
+                    tensor={"shape": (), "dtype": "bool"})
+        _replace_inputs(
+            graph, node_id,
+            ((lookup, "lhs"), (absent, "rhs")) if lookup_role == "lhs"
+            else ((absent, "lhs"), (lookup, "rhs")),
+        )
+        book = current_identity_book()
+        row = (value_class_scope, node_id)
+        book.post(
+            SOURCE_KEYED_RECORD_PRESENCE_TEST, row, (cell, is_absent),
+            stage=_REDUCTION, mode=_Mode.CONCORD,
+            provenance=_Derived((cell, span, operand_cell, node_identity_cell(graph, absent))),
+        )
+        data.setdefault("attributes", {})["source_keyed_record_presence_test"] = (
+            book.latest_ref(SOURCE_KEYED_RECORD_PRESENCE_TEST, row)
+        )
+
     def resolve_expression(expression: ast.AST | None) -> int | None:
         if isinstance(expression, ast.Lambda):
             reference = (lexical_function_bindings or {}).get(id(expression))
@@ -13626,7 +14225,17 @@ def _normalize_lexical_values(
             return node_id if node_id in graph.G else None
         if isinstance(expression, ast.IfExp):
             test_value = resolve_expression(expression.test)
-            body_value = resolve_expression(expression.body)
+            prior_presence = dict(active_row_presence)
+            if isinstance(test_value, int):
+                for subject in row_presence_tests(expression.test):
+                    row = environment.get(subject)
+                    if isinstance(row, int):
+                        active_row_presence[row] = node_identity_cell(graph, test_value)
+            try:
+                body_value = resolve_expression(expression.body)
+            finally:
+                active_row_presence.clear()
+                active_row_presence.update(prior_presence)
             else_value = resolve_expression(expression.orelse)
             node_id = id(expression)
             if node_id in graph.G:
@@ -14100,7 +14709,7 @@ def _normalize_lexical_values(
                         occurrence=expression,
                     )
             elif isinstance(receiver, int):
-                refuse_uncarried_collection_read(int(receiver), expression)
+                keyed_return_location = refuse_uncarried_collection_read(int(receiver), expression)
                 expression_id = id(expression)
                 attribute_id = (
                     expression_id
@@ -14119,6 +14728,10 @@ def _normalize_lexical_values(
                         source=expression,
                     )
                     materialized_attribute_nodes[expression_id] = attribute_id
+                if id(expression) not in method_lookup_ids and post_borrowed_row_field_read(
+                    int(receiver), attribute_id, expression.attr,
+                ):
+                    return attribute_id
                 # A field read immediately from an authored record
                 # construction is the exact constructor argument.  Preserve
                 # that identity directly, especially when the argument is a
@@ -14132,6 +14745,10 @@ def _normalize_lexical_values(
                 ).get("class_ref")
                 stable_method_lookup = False
                 lookup_class = receiver_class_identity(int(receiver))
+                if lookup_class is None and int(receiver) in active_row_presence:
+                    borrowed = receiver_data.get("attributes", {}).get("source_call_borrowed_row_return")
+                    if borrowed is not None:
+                        lookup_class = field_state_book.page(borrowed.page).cell(borrowed.row, borrowed.column).record
                 if lookup_class is not None and id(expression) in method_lookup_ids:
                     try:
                         declared_member = navigation_table.resolve_dot(
@@ -15130,6 +15747,8 @@ def _normalize_lexical_values(
                            and refined_field_cell is not None else {}),
                         **mapping_contract,
                     })
+                if keyed_return_location is not None:
+                    post_keyed_return_field_view(int(receiver), int(attribute_id), keyed_return_location)
                 page_key_cell = page_key_field_schemas.get((
                     int(receiver), str(expression.attr),
                 ))
@@ -15681,6 +16300,13 @@ def _normalize_lexical_values(
                         "python_replacement_kind": identity_program.kind,
                         **identity_program.direct_attributes,
                     })
+                    if (identity_program.direct_operator == "to_dtype"
+                            and "target_dtype" in identity_program.direct_attributes):
+                        # The qualified NumPy spelling may have supplied a
+                        # tentative operation name (e.g. ``float64``). The
+                        # exact imported cast identity owns the operation.
+                        graph.G.nodes[node_id].update(type="to_dtype", op="to_dtype")
+                        call_attributes.pop("tensor_candidate", None)
                     descriptor = (
                         str(identity),
                         str(identity_program.kind),
@@ -16183,6 +16809,11 @@ def _normalize_lexical_values(
                     graph, node_id, tuple(resolved_inputs),
                     fork_from=receiver_fork or None,
                 )
+                if callee_reference is not None and isinstance(expression.func, ast.Name):
+                    alias = returned_collection_owner(expression, int(callee_reference), tuple(resolved_inputs))
+                    if alias is not None:
+                        _redirect_value(graph, int(node_id), alias)
+                        return alias
                 # The lexical call's argument slots now have their exact source
                 # bindings. A known positional variadic formal collects those
                 # ordered values into one immutable tuple for the callee.
@@ -16509,7 +17140,11 @@ def _normalize_lexical_values(
                 result_book = current_identity_book()
                 selected_callee = None
                 return_sources = ()
-                if result_class is not None and callee_reference is not None:
+                # A bound method can be selected during this very reduction.
+                # Resolve its declared result before lowering a chained field.
+                if callee_reference is not None and (
+                    result_class is not None or isinstance(expression.func, ast.Attribute)
+                ):
                     try:
                         selected_callee = function_table.entry(int(callee_reference))
                     except KeyError:
@@ -16854,6 +17489,37 @@ def _normalize_lexical_values(
                 graph.G.nodes[mapping_base_id].get("attributes") or {}
                 if mapping_base_id in graph.G else {}
             )
+            literal_items = mapping_base_attributes.get("compile_time_mapping_items")
+            if literal_items is not None and len(expression.args) == 2 and not expression.keywords:
+                default_node = call_parents.get("arg:1")
+                default_expr = expression.args[1]
+                default_type = type(default_expr.value) if isinstance(default_expr, ast.Constant) else None
+                scalar_types = {bool: ("builtins.bool", "bool"), int: ("builtins.int", "int64"),
+                                float: ("builtins.float", "float64")}
+                if (default_node in graph.G and default_type in scalar_types
+                        and all(type(value) is default_type for _, value in literal_items)):
+                    from ...compiler.process_graph_facts import operands
+
+                    _records, operand_cell = operands(graph, node_id)
+                    class_ref, dtype = scalar_types[default_type]
+                    _concord_source_value_class(
+                        value_class_scope, node_id, class_ref,
+                        source="literal mapping values and explicit default",
+                        provenance=_Derived((operand_cell, node_identity_cell(graph, mapping_base_id),
+                                             node_identity_cell(graph, default_node))),
+                    )
+                    graph.G.nodes[node_id]["tensor"] = {"shape": (), "dtype": dtype}
+            lookup_cell = post_keyed_record_lookup(
+                expression, node_id, mapping_base_id, mapping_base_attributes,
+            )
+            if lookup_cell is not None:
+                graph.G.nodes[node_id]["tensor"] = {"shape": (), "dtype": "int64"}
+                graph.G.nodes[node_id].setdefault("attributes", {}).update({
+                    "producer_kind": "mapping_lookup_result",
+                    "source_keyed_record_lookup": lookup_cell,
+                    "optional_result_class_ref": str(mapping_base_attributes["mapping_value_record"]),
+                    "optional_result_class_cell": lookup_cell,
+                })
             mapping_value_columns = tuple(
                 mapping_base_attributes.get("mapping_value_columns") or ()
             )
@@ -16903,6 +17569,13 @@ def _normalize_lexical_values(
                 post_source_aggregate_layout(
                     int(node_id), "tuple", tuple(result_members),
                 )
+        if (
+            isinstance(expression, ast.Compare)
+            and len(expression.ops) == 1
+            and isinstance(expression.ops[0], (ast.Is, ast.IsNot))
+            and node_id in graph.G
+        ):
+            lower_keyed_record_presence_test(expression, node_id)
         if isinstance(expression, ast.Subscript) and node_id in graph.G:
             base_id = resolve_expression(expression.value)
             if (
@@ -19920,7 +20593,7 @@ def _normalize_lexical_values(
                         "attribute_slot"
                     ] = (class_identity, slot)
             refuse_merged_object_write(int(receiver), target)
-            refuse_unstored_result_write(int(receiver), target)
+            refuse_unstored_result_write(int(receiver), target, int(node_id))
             note_object_stores((int(receiver),))
             return
         if isinstance(target, ast.Subscript):
@@ -20716,12 +21389,15 @@ def _normalize_lexical_values(
             ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
         )):
             return reduce_statement_body(body_statement)
-        entry_values = stored_object_values(body_statement)
+        entry_values: dict[int, set[Any]] = {}
+        stored_object_values(body_statement, by_call=entry_values)
         result = reduce_statement_body(body_statement)
         # The statement's calls ran on the values bound when it began.  A
         # name it binds first was marked by its call's own resolution, at
         # the value the call received; its value now may be a new binding.
-        storing_call_values.update(entry_values)
+        for call_id, values in entry_values.items():
+            if not call_return_is_pure_alias(call_id):
+                storing_call_values.update(values)
         return result
 
     def record_closure_environment(
@@ -21132,6 +21808,7 @@ def _normalize_lexical_values(
                 # the site cell; the legacy span-keyed receipts are read
                 # views over them (``return_site_spans`` joins the two).
                 return_site_spans[return_site_cell] = return_span
+                returned._turing_return_site_cell = return_site_cell
                 slot_cells: dict[int, _Ref] = {}
                 for index, slot_value in enumerate(slot_values):
                     slot_row = (ingestion_read_scope, return_site_cell, index)
@@ -21367,8 +22044,20 @@ def _normalize_lexical_values(
             environment.clear()
             environment.update(body_environment)
             body_result = None
-            for nested in body_statement.body:
-                body_result = reduce_statement(nested)
+            prior_presence = dict(active_row_presence)
+            guarded_rows = set()
+            if isinstance(test_value, int):
+                for subject in row_presence_tests(body_statement.test):
+                    row = before.get(subject)
+                    if isinstance(row, int):
+                        guarded_rows.add(row)
+                        active_row_presence[row] = node_identity_cell(graph, test_value)
+            try:
+                for nested in body_statement.body:
+                    body_result = reduce_statement(nested)
+            finally:
+                active_row_presence.clear()
+                active_row_presence.update(prior_presence)
             body_environment = dict(environment)
             body_field_cells = dict(field_state_cursor)
             environment.clear()
@@ -21380,6 +22069,17 @@ def _normalize_lexical_values(
                 else_result = reduce_statement(nested)
             else_environment = dict(environment)
             else_field_cells = dict(field_state_cursor)
+            for guarded_row in guarded_rows:
+                borrowed = (graph.G.nodes[guarded_row].get("attributes") or {}).get(
+                    "source_call_borrowed_row_return",
+                )
+                if borrowed is not None and field_state_book.page(borrowed.page).cell(borrowed.row, borrowed.column).optional:
+                    # The absent arm has no field to seed a value merge.
+                    # A later guarded use reads the live collection again.
+                    for arm_cells in (before_field_cells, body_field_cells, else_field_cells):
+                        for field_key in tuple(arm_cells):
+                            if field_key[0] == guarded_row:
+                                arm_cells.pop(field_key)
             environment.clear()
             environment.update(before)
             field_state_cursor.clear()
@@ -21841,6 +22541,14 @@ def _normalize_lexical_values(
                         "attribute": attribute_name,
                         "initial_record_field_state": True,
                     }
+                    # The no-write arm reads the same receiver slot that
+                    # the other arm writes. It has no authored GetAttr AST;
+                    # carry its declaration from that receiver to the read.
+                    declaration = declared_field_schema_cell(
+                        receiver_class, attribute_name,
+                    ) if receiver_class is not None else None
+                    if declaration is not None:
+                        initial_attributes["field_declaration_cell"] = declaration
                     if field_kind is not None:
                         mapping_contract = dict(
                             (class_field_mapping_contracts or {}).get((
@@ -28428,8 +29136,31 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
             if len(annotations) == 1 and None not in annotations
         }
 
+    def plain_dataclass_field_constructor(definition: ast.ClassDef) -> bool:
+        decorators = getattr(definition, "_turing_declared_decorators", definition.decorator_list)
+        if definition.bases or definition.keywords or len(decorators) != 1:
+            return False
+        decorator = decorators[0]
+        if not (isinstance(decorator, ast.Name) and decorator.id == "dataclass"):
+            return False
+        fields = tuple(member for member in definition.body if isinstance(member, ast.AnnAssign))
+        if len(fields) != 1:
+            return False
+        declaration = fields[0]
+        if isinstance(declaration.value, ast.Call) and (
+            not isinstance(declaration.value.func, ast.Name)
+            or declaration.value.func.id != "field"
+            or declaration.value.args
+            or any(keyword.arg != "default_factory" for keyword in declaration.value.keywords)
+        ):
+            return False
+        return not any(isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name in {
+            "__init__", "__new__", "__post_init__", "__setattr__", "__getattribute__", "__getattr__",
+        } for member in definition.body)
+
     graph.G.graph["class_table"] = {
         class_name: {
+            "plain_dataclass_field_constructor": plain_dataclass_field_constructor(definition),
             "methods": {
                 member.name: function_nodes[id(member)].address
                 for member in definition.body

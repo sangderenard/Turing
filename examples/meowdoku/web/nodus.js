@@ -548,7 +548,7 @@ async function walkLeave() {
 async function setupWalk() {
   const res = await get("/api/whoami");
   const who = res.status === 200 && res.body ? res.body : null;
-  state.canEdit = !!(who && (who.capabilities || []).includes("nodus_edit"));
+  state.canEdit = !!(who && who.role === "admin" && (who.capabilities || []).includes("nodus_edit"));
   if (!who || !(who.capabilities || []).includes("dev_ui")) return;
   offerBrowse();
   $("walk").hidden = false;

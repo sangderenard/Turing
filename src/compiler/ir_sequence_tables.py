@@ -2196,6 +2196,104 @@ def _lower_dynamic_child_copy(destination, source, *, function_name, first_value
         "named_outputs":(("status",status.id),)})
     return SSASequenceLowering((function,*fixed.functions,*reserve_lowering.functions))
 
+def lower_keyed_record_setdefault_with_child_copy(
+    destination: SSASequenceDescriptor,
+    source: SSASequenceDescriptor,
+    *,
+    function_name: str | None = None,
+    first_value_id: int | None = None,
+) -> SSASequenceLowering:
+    """Return a stored record slot, allocating a fresh child only on a miss.
+
+    The default is a fresh, unaliased record with one sequence field. The
+    caller proves that the default has no other owners. The destination is
+    an append-only pool with one independently owned slot per inserted key.
+    This is the same child copy and reservation used by sequence append.
+    """
+    unsupported = _unsupported_destination(destination, "keyed_record_setdefault", allow_dynamic=True)
+    if unsupported is not None:
+        return unsupported
+    pool = destination.child_table_pool
+    if (
+        pool is None or not pool.writable or not destination.key_columns
+        or destination.live_flags_value_id is not None
+        or set(destination.key_columns) != set(range(len(destination.column_value_ids))) - {pool.handle_column}
+        or destination.column_dtypes[pool.handle_column] != "int64"
+    ):
+        raise ValueError("keyed record insertion requires an append-only keyed child pool with int64 slots")
+    if (
+        source.child_table_pool is not None
+        or tuple(pool.column_dtypes) != tuple(source.column_dtypes)
+        or tuple(pool.key_columns) != tuple(source.key_columns)
+    ):
+        raise ValueError("keyed record insertion requires matching child row storage")
+
+    name = function_name or f"ssa_sequence_{destination.sequence_id}_keyed_record_setdefault"
+    read = lower_table_lookup(destination, function_name=name + "__lookup",
+                              default_parameter=True, first_value_id=first_value_id)
+    copy = _lower_child_copy_after_admission(
+        destination, source, function_name=name + "__copy",
+        first_value_id=first_value_id, raise_when_full=False,
+    )
+    if not copy.complete:
+        return copy
+    key_count = len(destination.key_columns)
+    read_storage = read.entry.args[:-(key_count + 1)]
+    copy_storage = copy.entry.args[:-key_count]
+    storage = {int(value.id): SSAValue(
+        value.id, value.dtype, shape=tuple(value.shape or ()), accounting=dict(value.accounting or {}),
+    ) for value in (*copy_storage, *read_storage)}
+    builder = _Builder(_first_fresh_identity(
+        destination, source, values=tuple(storage.values()), minimum=first_value_id,
+    ))
+    keys = tuple(builder.fresh(destination.column_dtypes[i]) for i in destination.key_columns)
+    entry, hit, miss, insert, inserted, invalid, merge = (builder.block(block_name) for block_name in (
+        "entry", "hit", "miss", "insert", "inserted", "invalid", "merge",
+    ))
+    absent = builder.const(entry, -1, dtype="int64")
+    zero = builder.const(entry, 0, dtype="int64")
+    existing = builder.fresh("int64")
+    builder.emit(entry, "Call", [*(storage[value.id] for value in read_storage), *keys, absent],
+                 existing, attributes={"callee": read.entry.name})
+    found = builder.fresh("bool")
+    builder.emit(entry, "Ne", [existing, absent], found)
+    builder.cond(entry, found, hit, miss)
+    builder.branch(hit, merge)
+
+    length_slot = builder.fresh("ptr")
+    count = builder.fresh("int64")
+    builder.emit(miss, "GetElementPtr", [storage[source.length_address_id], zero], length_slot)
+    builder.emit(miss, "Load", [length_slot], count)
+    nonnegative, fits, valid = tuple(builder.fresh("bool") for _ in range(3))
+    builder.emit(miss, "Ge", [count, zero], nonnegative)
+    builder.emit(miss, "Le", [count, storage[source.capacity_value_id]], fits)
+    builder.emit(miss, "LAnd", [nonnegative, fits], valid)
+    builder.cond(miss, valid, insert, invalid)
+
+    outer_length_slot = builder.fresh("ptr")
+    row = builder.fresh("int64")
+    builder.emit(insert, "GetElementPtr", [storage[destination.length_address_id], zero], outer_length_slot)
+    builder.emit(insert, "Load", [outer_length_slot], row)
+    status = builder.fresh("int")
+    builder.emit(insert, "Call", [*(storage[value.id] for value in copy_storage), *keys],
+                 status, attributes={"callee": copy.entry.name})
+    success = builder.fresh("bool")
+    builder.emit(insert, "Eq", [status, builder.const(insert, 1)], success)
+    builder.cond(insert, success, inserted, invalid)
+    builder.branch(inserted, merge)
+    builder.branch(invalid, merge)
+    selected = builder.fresh("int64")
+    builder.emit(merge, "Phi", [existing, row, absent], selected,
+                 attributes={"incoming_blocks": (hit.name, inserted.name, invalid.name)})
+    builder.emit(merge, "Ret", [selected])
+    function = Function(name, [*storage.values(), *keys], builder.blocks, metadata={
+        **copy.entry.metadata,
+        "ssa_sequence_operation": "keyed_record_setdefault",
+        "named_outputs": (("slot", int(selected.id)),),
+    })
+    return SSASequenceLowering((function, *read.functions, *copy.functions))
+
+
 def lower_glyph_key_add(
     destination: SSASequenceDescriptor,
     source: SSASequenceDescriptor,
@@ -6289,6 +6387,7 @@ __all__ = [
     "lower_sequence_aggregate_constants",
     "lower_sequence_append",
     "lower_record_sequence_append_with_child_copy",
+    "lower_keyed_record_setdefault_with_child_copy",
     "lower_sequence_contains",
     "lower_sequence_extend",
     "lower_sequence_insert",
