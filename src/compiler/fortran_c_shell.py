@@ -28404,12 +28404,14 @@ def _class_surface_ssa_program(
                     # ``AbstractTensor.tensor([...])`` makes its slice-store
                     # extent dynamic, measured on this program.)
                     from .glsl_deployment_strategy import (
+                        _concorded_single_call_result_descriptor,
                         _descriptor_states_tensor_contract as _states_tensor,
                         _tensor_descriptor as _member_tensor_descriptor,
                     )
                     from .identity_concordance import (
                         SHAPE_STATE_PAGE as _MEMBER_SHAPE_STATE,
                         shape_scope_of as _member_shape_scope,
+                        shape_transformation_state,
                     )
 
                     member_owner = planned_process_graphs_by_graph.get(
@@ -28560,59 +28562,33 @@ def _class_surface_ssa_program(
                                 )
                         if _shape and _dtype in {"double", "float64"}:
                             piece_output_shape = tuple(map(int, _shape))
-                    # Program: ``ratios = penalties(spans)`` then
-                    # ``ratios.max()`` (``participants.worst_penalty``).
-                    # Wrong record: a source callee's single returned tensor
-                    # is an operator result (``AbstractTensor.where``) with
-                    # no class row, so the call result had no class, no
-                    # VALUE_TYPE_ABI and no storage, and the planned region
-                    # reducing it refused "tensor extent/shape or structural
-                    # operands are not available in SSA" (operand (45,)).
-                    # The callsite copy states the return exactly
-                    # (``callsite_return_specialization``: one output, its
-                    # shape, dtype and rank).  Rule: a Call result whose
-                    # callsite return specialization is one rank >= 1
-                    # numeric span is an AbstractTensor, when its own planned
-                    # descriptor has that shape.
+                    # The same class fallback applies to one exact
+                    # authored call result. A returned reshape can declare
+                    # rank and element dtype while its extents stay runtime.
+                    # Match that full return descriptor to this call value,
+                    # rather than using a missing shape as a missing class.
+                    call_result = None
                     if (
                         piece_output_shape is None
-                        and str(planned_graph.nodes[node_id].get("type") or "")
-                        in {"Call", "call"}
-                        and attributes.get("callee_ref") is not None
                         and member_owner is not None
                     ):
-                        _return_page = shape_identity_book.page(
-                            "callsite_return_specialization"
+                        returned, _ = _concorded_single_call_result_descriptor(
+                            member_owner, int(node_id),
                         )
-                        _caller_shape_scope = _member_shape_scope(member_owner)
-                        _returns = {
-                            tuple(
-                                (tuple(map(int, item[0] or ())), str(item[1]), int(item[2]))
-                                for item in fact
-                            )
-                            for row in _return_page.rows()
-                            if len(row) == 3
-                            and row[0] == _caller_shape_scope
-                            and int(row[2]) == int(value_id)
-                            for fact in (_return_page.latest(row),)
-                            if isinstance(fact, tuple) and fact
-                            and all(isinstance(item, tuple) and len(item) >= 3 for item in fact)
-                        }
-                        if len(_returns) == 1:
-                            (_return,) = _returns
-                            if (
-                                len(_return) == 1
-                                and _return[0][0]
-                                and _return[0][2] == len(_return[0][0]) >= 1
-                                and _return[0][1] in {"float64", "float32", "int64", "int32", "bool"}
-                            ):
-                                piece_output_shape = _return[0][0]
-                    container_member = (
-                        container_member or piece_output_shape is not None
-                    )
+                        if (
+                            _states_tensor(returned)
+                            and int(returned.get("rank", 0)) > 0
+                            and returned.get("dtype") in {
+                                "float64", "float32", "int64", "int32", "bool",
+                            }
+                        ):
+                            call_result = returned
                     member_descriptor = (
                         _member_tensor_descriptor(member_owner, int(node_id))
-                        if container_member and member_owner is not None
+                        if member_owner is not None and (
+                            container_member or piece_output_shape is not None
+                            or call_result is not None
+                        )
                         else None
                     )
                     if (
@@ -28620,6 +28596,12 @@ def _class_surface_ssa_program(
                         and isinstance(member_descriptor, Mapping)
                         and tuple(member_descriptor.get("shape") or ())
                         != piece_output_shape
+                    ):
+                        member_descriptor = None
+                    if (
+                        call_result is not None
+                        and shape_transformation_state(member_descriptor)
+                        != shape_transformation_state(call_result)
                     ):
                         member_descriptor = None
                     member_state_cell = (
