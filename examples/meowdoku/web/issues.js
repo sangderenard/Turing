@@ -607,4 +607,12 @@ try {
       else byId("detail").replaceChildren(el("p", "This ticket link is invalid. Check the link or select a ticket from the list."));
     }
   }
-} catch (error) { status(error.message); }
+} catch (error) {
+  status(error.message);
+  if (byId("account-content").hidden && byId("signin").hidden) {
+    const retry = el("button", "Reload to check your account again");
+    retry.type = "button";
+    retry.onclick = () => location.reload();
+    byId("message").after(retry);
+  }
+}
