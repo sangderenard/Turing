@@ -514,6 +514,11 @@ class _ASTExpressionParser:
                     operation.text, _type_of(left), _type_of(right))
                 left = _typed(_binary(left, operation.text, right), result_type)
             left._glsl_source_location = (operation.line,operation.column,operation.text)
+            if (self.context is not None and _type_of(left) == "uint"
+                    and operation.text in {"<<", ">>", "&", "|", "^"}):
+                # Give the width to the expression itself before a nested
+                # shift reaches a mask, bitcast, or constant-folding pass.
+                left = self._hold(left, operation)
         if minimum == 0 and self._peek("?") is not None:
             question = self._take("?")
             if_true, true_branch = self._branch(lambda: self._expression(0))

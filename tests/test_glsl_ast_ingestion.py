@@ -689,12 +689,64 @@ def test_declared_int_return_and_folded_constants_keep_glsl_widths_on_llvm():
         assert int(outs[0]) == expected
 
 
+def test_unsigned_glsl_bit_operations_keep_shift_and_bitcast_widths(tmp_path):
+    from pathlib import Path
+
+    import numpy as np
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_c_backend import emit_ssa_module_to_c
+    from src.compiler.ssa_llvm_backend import (
+        compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+    )
+
+    source = """#version 430
+    layout(local_size_x = 1) in;
+    layout(std430, binding = 0) readonly buffer Flags { uint flags[]; };
+    layout(std430, binding = 1) buffer Output { float out_values[]; };
+    void main() {
+        uint flag = flags[0];
+        out_values[0] = float((flag >> 8u) & 0xffu);
+        out_values[1] = uintBitsToFloat(flag | (1u << 1u));
+    }
+    """
+    root = Path(__file__).resolve().parents[1]
+    span = {"function": "main", "storage": "span", "rank": 1,
+            "python_type": "src.common.tensors.abstraction.AbstractTensor"}
+    contract = ExtractionContract(
+        root / "extraction_contracts/program_extraction.yaml"
+    ).with_execution_file(
+        root / "extraction_contracts/vehicle_full_native_execution.yaml"
+    ).with_program_abi({"records": {}, "bindings": [], "values": [
+        {**span, "parameter": "flags", "dtype": "uint32"},
+        {**span, "parameter": "out_values", "dtype": "float32"},
+    ]})
+    module, _, exports = lower_ast_source_to_ssa(
+        source, "main", source_language="glsl", extraction_contract=contract,
+        name=str(tmp_path / "glsl_word"), progress_bars=False,
+    )
+    entry = exports[0]
+    assert not emit_ssa_module_to_c(module, entry).shortfalls
+    emitted = emit_ssa_function_to_llvm(module, entry)
+    assert not emitted.shortfalls
+    artifact = compile_artifact(emitted, directory=str(tmp_path))
+    names = dict(module.functions[entry].metadata["parameter_names"])
+    output = np.zeros(2, dtype=np.float32)
+    prepare_artifact_execution(artifact, {
+        names["flags"]: np.array([0xC0000100], dtype=np.uint32),
+        names["out_values"]: output,
+    }).run()
+    assert output[0] == 1.0
+    assert output.view(np.uint32)[1] == 0xC0000102
+
+
 def test_compute_invocation_components_are_named_launcher_inputs(tmp_path):
     from pathlib import Path
 
     import numpy as np
     from src.compiler.extraction_contract import ExtractionContract
     from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.ssa_c_backend import emit_ssa_module_to_c
     from src.compiler.ssa_llvm_backend import (
         compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
     )
@@ -726,6 +778,7 @@ def test_compute_invocation_components_are_named_launcher_inputs(tmp_path):
         ("global_invocation_id", "y", "uint32"),
     )
     entry = exports[0]
+    assert not emit_ssa_module_to_c(module, entry).shortfalls
     names = dict(module.functions[entry].metadata["parameter_names"])
     emitted = emit_ssa_function_to_llvm(module, entry)
     assert not emitted.shortfalls
