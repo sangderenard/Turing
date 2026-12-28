@@ -291,12 +291,16 @@ class _HelperSignature:
     # vector or struct is ``inout`` (returned), an array is passed as its
     # list and written in place (``_source_mutable_globals``).
     globals: tuple[tuple[str, str, bool], ...] = ()
+    # Read-only document inputs have reserved carried names so a helper
+    # parameter or local can shadow the original source spelling.
+    inputs: tuple[tuple[str, str], ...] = ()
 
     @property
     def carried_parameters(self) -> list[tuple[str, str, str]]:
         return [*self.parameters, *(
             ("inout" if written and not _array_type(kind) else "in", kind, name)
-            for name, kind, written in self.globals)]
+            for name, kind, written in self.globals), *(
+            ("in", kind, f"__glsl_input_{name}") for name, kind in self.inputs)]
 
     @property
     def outputs(self) -> list[int]:
@@ -331,6 +335,7 @@ class _ReaderContext:
         # ``bit_reinterpretation`` functions the document calls.
         self.imports: set[str] = set()
         self.math_imports: set[str] = set()
+        self.input_bindings: dict[str, str] = {}
         # Local ``const int K = 8;`` integral constants, by source name: a
         # GLSL constant expression, so it may size a local array.
         self.constants: dict[str, int] = {}
@@ -987,7 +992,9 @@ class _ASTExpressionParser:
         # neither handed in nor written back (``outputs`` below).
         args = [*args, *(
             _typed(_name(name), kind)
-            for name, kind, _written in signature.globals)]
+            for name, kind, _written in signature.globals), *(
+            _typed(_name(self.context.input_bindings.get(name, name)), kind)
+            for name, kind in signature.inputs)]
         call = _call(token.text, [*args, *map(_name, signature.buffers)])
         outputs = signature.outputs
         if not outputs:
@@ -2473,10 +2480,13 @@ def lower_glsl_source_to_ast(
                 written.add(spelling)
         return written
 
-    global_uses, global_written = {}, {}
+    global_uses, global_written, input_uses = {}, {}, {}
+    input_types = {name: argument_types[name] for name in arguments}
     for helper, (text, _line, _column) in source_functions.items():
         shadowed = {name for _, _, name in helpers[helper].parameters}
-        global_uses[helper] = (identifiers(text) & set(mutable_global_types)) - shadowed
+        referenced = identifiers(text) - shadowed
+        global_uses[helper] = referenced & set(mutable_global_types)
+        input_uses[helper] = referenced & set(input_types)
         global_written[helper] = global_writes(text) - shadowed
     changed = True
     while changed:
@@ -2484,14 +2494,20 @@ def lower_glsl_source_to_ast(
         for helper, callees in helper_calls.items():
             uses = global_uses[helper].union(*(global_uses[c] for c in callees))
             writes = global_written[helper].union(*(global_written[c] for c in callees))
-            if uses != global_uses[helper] or writes != global_written[helper]:
+            inputs = input_uses[helper].union(*(input_uses[c] for c in callees))
+            if (uses != global_uses[helper] or writes != global_written[helper]
+                    or inputs != input_uses[helper]):
                 global_uses[helper], global_written[helper] = uses, writes
+                input_uses[helper] = inputs
                 changed = True
     for helper in source_functions:
         helpers[helper].globals = tuple(
             (name, kind, name in global_written[helper])
             for name, kind in mutable_global_types.items()
             if name in global_uses[helper])
+        helpers[helper].inputs = tuple(
+            (name, kind) for name, kind in input_types.items()
+            if name in input_uses[helper])
     main_names = identifiers(body)
     main_buffers = tuple(b for b in resources if b in main_names or any(
         b in buffer_uses[helper] for helper in main_names & set(source_functions)))
@@ -2567,7 +2583,11 @@ def lower_glsl_source_to_ast(
             # Document globals are visible in every helper; parameters shadow.
             context.scope = dict(global_types)
             context.scope.update({name: kind for _, kind, name in signature.carried_parameters})
-            context.lexical = [{}]
+            context.input_bindings = {
+                name: f"__glsl_input_{name}" for name, _kind in signature.inputs
+            }
+            context.lexical = [dict(context.input_bindings)]
+            context.lexical.append({name: name for _, _, name in signature.parameters})
             helper_reader=_ASTStatementReader(_source_tokens(helper_body,helper_line,helper_column),
                 reserved_names=[*(name for _, _, name in signature.carried_parameters),
                                 *signature.buffers],context=context)

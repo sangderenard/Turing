@@ -247,6 +247,25 @@ def test_ast_reader_keeps_source_helpers_as_normal_calls():
     assert ns['main'](4)==14
 
 
+def test_ast_reader_threads_uniforms_through_helpers_without_changing_entry_abi():
+    result = lower_glsl_source_to_ast("""
+      uniform int n_mats;
+      out int answer;
+      int leaf(int mat) { return mat < n_mats ? mat : -1; }
+      int wrapper(int n_mats) { return leaf(3) + n_mats; }
+      void main() { answer = wrapper(2); }
+    """)
+    assert result.complete, result.shortfall_report()
+    functions = {node.name: node for node in result.module.body if isinstance(node, ast.FunctionDef)}
+    assert [arg.arg for arg in functions["main"].args.args] == ["n_mats"]
+    assert [arg.arg for arg in functions["leaf"].args.args] == ["mat", "__glsl_input_n_mats"]
+    assert [arg.arg for arg in functions["wrapper"].args.args] == ["n_mats", "__glsl_input_n_mats"]
+    namespace = {}
+    exec(compile(result.module, "<glsl-ast>", "exec"), namespace)
+    assert namespace["main"](4) == 5
+    assert namespace["main"](3) == 1
+
+
 def test_ast_reader_inout_helper_copies_out_to_the_caller():
     # GLSL copies inout/out parameters back on return.  The helper returns
     # (result, outs...) and the call site unpacks them before the consumer.
