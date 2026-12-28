@@ -107,6 +107,7 @@ async function load(append = false) {
       byId("list").replaceChildren();
     }
     // Inserts ahead of an offset can repeat a ticket on the next page.
+    const previousCount = listedRows.size;
     let firstAdded;
     for (const [id, row] of rows) {
       const previous = listedRows.get(id);
@@ -130,9 +131,14 @@ async function load(append = false) {
     }
     more.hidden = nextOffset === null;
     if (!listedRows.size && nextOffset === null) byId("list").append(el("p", "No matching tickets."));
-    status(!listedRows.size && nextOffset !== null
-      ? "No tickets on this page. Select Load more to keep looking."
-      : "Tickets are up to date.");
+    const count = listedRows.size;
+    if (!count) {
+      status(nextOffset === null ? "No matching tickets." : "No tickets on this page. Select Load more to keep looking.");
+    } else {
+      const unchanged = append && count === previousCount ? "No additional tickets on this page. " : "";
+      const paging = nextOffset !== null ? " Select Load more to continue." : append ? " End of list." : "";
+      status(`${unchanged}${count} ${count === 1 ? "ticket" : "tickets"} shown.${paging}`);
+    }
     return generation;
   } catch (error) { if (generation === listGeneration) status(error.message); }
   finally { if (generation === listGeneration) more.removeAttribute("aria-disabled"); }
