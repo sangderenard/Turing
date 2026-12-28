@@ -68,6 +68,14 @@ _PROGRAMS = {
     # A local array written and read in place.
     "local_float_array": (
         "void main(){ float a[4]; a[1] = 2.5; o[0] = a[1] + a[3]; }\n", 2.5),
+    "conditional_vector_reassignment": ("""
+        void main() {
+            vec3 normal = vec3(o[0] + 1.0, 2.0, 3.0);
+            vec3 direction = vec3(1.0, 0.0, 0.0);
+            if (dot(direction, normal) > 0.0) normal = -normal;
+            o[0] = normal.x + 2.0 * normal.y + 4.0 * normal.z;
+        }
+        """, -17.0),
     "local_array_indexed_by_loop_counter": ("""
         void main() {
             int values[64];

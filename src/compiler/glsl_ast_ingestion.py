@@ -1417,6 +1417,25 @@ class _ASTStatementReader(_ASTExpressionParser):
             if token.text == "if" and self._peek("else"):
                 self._take()
                 otherwise = self.statement()
+            # A single vector reassignment is a selection between values
+            # of the same vector type. Use the existing conditional
+            # expression lowering so the record's fields cross the merge
+            # through their typed projections instead of a runtime handle.
+            if token.text == "if" and not otherwise and len(body) == 1:
+                assignment = body[0]
+                if isinstance(assignment, ast.Assign) and len(assignment.targets) == 1:
+                    target, = assignment.targets
+                    vector_type = _type_of(target)
+                    if (
+                        isinstance(target, ast.Name)
+                        and _vector_shape(vector_type) is not None
+                        and _type_of(assignment.value) == vector_type
+                    ):
+                        entered = _typed(ast.Name(id=target.id, ctx=ast.Load()), vector_type)
+                        assignment.value = _typed(ast.IfExp(
+                            test=test, body=assignment.value, orelse=entered,
+                        ), vector_type)
+                        return prelude + [assignment]
             node = (ast.If if token.text == "if" else ast.While)(
                 test=test, body=body, orelse=otherwise)
             return prelude + [node]
