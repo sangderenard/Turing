@@ -1552,7 +1552,7 @@ def _unroll_loop_activity(
     loop_id: int,
     layout: tuple,
     iteration_mappings: tuple[dict[int, int], ...],
-) -> Any:
+) -> frozenset[int]:
     """Give an evaporated loop's copy its own unrolled activity graph.
 
     Program: ``for x in range(6): if x * 2 > n: total += x`` (corpus c65),
@@ -1595,6 +1595,14 @@ def _unroll_loop_activity(
     span_page = book.page(SOURCE_SPAN)
     body_occurrences = frozenset(row[1] for row in body)
     loop_path = str(occurrence.row[2])
+    # The fold may already have removed a guard from the process graph.
+    # Its retained control record still belongs to the original activity
+    # body and must retire with that body, just like a resident guard.
+    retired_controls = set()
+    for node_id in graph.G.graph.get("source_control_records") or {}:
+        old_points, _ = binding(graph, int(node_id), book=book, scope=scope)
+        if old_points is not None and any(point.row in body for point in old_points):
+            retired_controls.add(int(node_id))
 
     def unique(cells):
         return tuple(dict.fromkeys(cell for cell in cells if cell is not None))
@@ -1782,11 +1790,12 @@ def _unroll_loop_activity(
                 ))),
                 mode=Mode.CONCORD,
             )
-    return book.post(
+    book.post(
         SOURCE_ACTIVITY_SCOPE, (read_scope,), unrolled, stage=LOOP_COMPOSER,
         provenance=Derived(unique((scope_cell, occurrence))),
         mode=Mode.REVISE,
     )
+    return frozenset(retired_controls)
 
 
 def _failure_site_loops() -> frozenset[Any]:
@@ -3022,7 +3031,7 @@ def evaporate_unrolled_loops(
             )))
 
         if activity_layout is not None:
-            _unroll_loop_activity(
+            retired_controls = _unroll_loop_activity(
                 graph, int(loop.node_id), activity_layout,
                 tuple(iteration_mappings),
             )
@@ -3040,7 +3049,7 @@ def evaporate_unrolled_loops(
                 for node_id, record in (
                     graph.G.graph.get("source_control_records") or {}
                 ).items()
-                if int(node_id) not in body_ids
+                if int(node_id) not in retired_controls and int(node_id) not in body_ids
             }
         clone_activity_owned[0] = False
         for _name, _initial, updated in carried_bindings:
@@ -6848,6 +6857,20 @@ def analyze_shader_loop_reductions(
     plans_by_loop_id = {
         int(plan.loop.node_id): plan for plan in plans
     }
+    cloned_body_nodes: dict[int, list[int]] = {}
+    cloned_nodes = {
+        int(node) for node, data in graph.G.nodes(data=True)
+        if (data.get("attributes") or {}).get("unrolled_from") is not None
+    }
+    if plans_by_loop_id and cloned_nodes:
+        from .control_activity import memberships
+
+        for node, guards in memberships(graph).items():
+            if node not in cloned_nodes:
+                continue
+            for owner, arm in guards:
+                if owner in plans_by_loop_id and arm == "body":
+                    cloned_body_nodes.setdefault(owner, []).append(node)
 
     def expanded_loop_body_nodes(
         loop: LoopDescriptor,
@@ -6882,6 +6905,10 @@ def analyze_shader_loop_reductions(
                 expanded.extend(expanded_loop_body_nodes(
                     child.loop, visiting | {loop_id},
                 ))
+        # Discovery precedes evaporation. A retained outer loop owns the
+        # live copies of its unrolled inner body through their activity
+        # guards, even after the inner loop and its original nodes leave.
+        expanded.extend(cloned_body_nodes.get(loop_id, ()))
         return tuple(dict.fromkeys(expanded))
 
     routed_generator_mutations: dict[
@@ -7976,28 +8003,25 @@ def analyze_shader_loop_reductions(
             ):
                 policy = "unique"
             argument_kind = effect.argument_kind
-            if (
-                effect.operator == "extend"
-                and effect.argument_value_ids
-                and argument_kind == "value"
-            ):
+            if effect.operator == "extend" and len(effect.argument_value_ids) == 1:
+                from .resident_sequence_materialization import unrolled_generator_rows
+
+                argument_id = int(effect.argument_value_ids[0])
                 argument_node = graph.G.nodes.get(
-                    int(effect.argument_value_ids[0]), {}
+                    argument_id, {}
                 )
                 argument_expression = argument_node.get("expr_obj")
-                argument_kind = (
-                    "generator"
-                    if isinstance(argument_expression, ast.GeneratorExp)
-                    else (
-                        "filtered_sequence"
-                        if isinstance(argument_expression, ast.ListComp)
-                        and any(
-                            generator.ifs
-                            for generator in argument_expression.generators
-                        )
-                        else "sequence"
-                    )
-                )
+                if unrolled_generator_rows(graph.G, argument_id) is not None:
+                    argument_kind = "sequence"
+                elif argument_kind == "value":
+                    if isinstance(argument_expression, ast.GeneratorExp):
+                        argument_kind = "generator"
+                    elif isinstance(argument_expression, ast.ListComp) and any(
+                        clause.ifs for clause in argument_expression.generators
+                    ):
+                        argument_kind = "filtered_sequence"
+                    else:
+                        argument_kind = "sequence"
             mutation_arguments = expanded_row_arguments(
                 effect.argument_value_ids
             )
