@@ -1,9 +1,12 @@
 """Read-only Alpaca request shapes and cache boundaries."""
 from __future__ import annotations
 
+import io
+import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +14,71 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "examples")]
 
 from meowdoku import alpaca_credentials, market_data  # noqa: E402
+
+
+class PublicBookTest(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime.now(timezone.utc)
+        self.book = {"a": [{"p": 11, "s": 1}, {"p": 12, "s": .5}],
+                     "b": [{"p": 10, "s": .75}, {"p": 9, "s": 1}], "t": self.now.isoformat()}
+        self.response = {"orderbooks": {"BTC/USD": self.book}}
+        key = (None, "public-book", "BTC/USD")
+        market_data._cache.pop(key, None)
+        self.addCleanup(market_data._cache.pop, key, None)
+
+    def test_anonymous_get_is_bounded_and_callers_do_not_share_mutable_depth(self):
+        def read(request, timeout):
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.full_url,
+                             "https://data.alpaca.markets/v1beta3/crypto/us/latest/orderbooks?symbols=BTC%2FUSD")
+            self.assertEqual(request.header_items(), [("Accept", "application/json")])
+            self.assertEqual(timeout, 4)
+            raw = io.BytesIO(json.dumps(self.response).encode())
+            raw.headers = {}
+            return raw
+
+        with patch.object(market_data.urllib.request, "urlopen", side_effect=read) as opened, \
+                patch.object(market_data.time, "monotonic", return_value=10.) as monotonic:
+            first = market_data.public_btc_book()
+            self.assertEqual(first, self.book)
+            first["b"][0]["s"] = 0
+            monotonic.return_value = 11.9
+            self.assertEqual(market_data.public_btc_book(), self.book)
+            self.assertEqual(opened.call_count, 1)
+            monotonic.return_value = 12.
+            self.assertEqual(market_data.public_btc_book(), self.book)
+            self.assertEqual(opened.call_count, 2)
+
+    def test_bad_shapes_sizes_prices_order_and_time_fail_closed(self):
+        for key, invalid in (
+            ("t", [None, "unknown", self.now.replace(tzinfo=None).isoformat(),
+                   self.now.astimezone(timezone(timedelta(hours=1))).isoformat(),
+                   (self.now - timedelta(seconds=31)).isoformat(), (self.now + timedelta(seconds=10)).isoformat()]),
+            ("a", [None, [], {}, [None], [{}], self.book["a"][::-1], self.book["a"] * 2,
+                   [{"p": 10, "s": 1}], [{"p": 9, "s": 1}]]),
+            ("b", [[], self.book["b"][::-1], [{"p": 10, "s": 1}] * 2]),
+        ):
+            for value in invalid:
+                with self.subTest(key=key, value=value), self.assertRaises(market_data.MarketError):
+                    market_data._btc_levels({"orderbooks": {"BTC/USD": {**self.book, key: value}}})
+        for field in ("p", "s"):
+            for value in (True, 0, -.1, "2", float("nan"), float("inf"), 10**500):
+                book = {**self.book, "a": [{**self.book["a"][0], field: value}]}
+                with self.subTest(field=field, value=value), self.assertRaises(market_data.MarketError):
+                    market_data._btc_levels({"orderbooks": {"BTC/USD": book}})
+        for invalid in ({}, {"orderbooks": None}, {"orderbooks": {"ETH/USD": self.book}}):
+            with self.assertRaises(market_data.MarketError):
+                market_data._btc_levels(invalid)
+
+    def test_book_can_age_out_during_two_second_cache_window(self):
+        with patch.object(market_data, "_fetch", return_value=(self.response, {})) as fetch, \
+                patch.object(market_data, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now + timedelta(seconds=30)
+            self.assertEqual(market_data.public_btc_book(), self.book)
+            clock.now.return_value += timedelta(microseconds=1)
+            with self.assertRaises(market_data.MarketError):
+                market_data.public_btc_book()
+            self.assertEqual(fetch.call_count, 1)
 
 
 class MarketDataTest(unittest.TestCase):

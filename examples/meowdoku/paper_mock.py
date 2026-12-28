@@ -1,20 +1,135 @@
 """Fast internal paper venue with explicit, separate simulated accounting.
 
-Fills use cached latest bars plus fixed spread, markup and fee assumptions.
-They are never Alpaca receipts and must not be labeled real order success.
+Bar fills use a simulated spread. Depth fills use the observed bid/ask spread.
+Neither is a broker receipt.
 """
 from __future__ import annotations
 
 import hashlib
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, localcontext
 
-from meowdoku import paper_arena
+from meowdoku import market_data, paper_arena
 
 SPREAD_BPS = Decimal("10")
 MARKUP_BPS = Decimal("5")
 FEE_BPS = Decimal("5")
 DENOM = Decimal("10000")
+SATS_PER_UNIT = 100_000_000
+
+
+def _settle(side, quantity, net, cash, held_qty, held_cost, realized, *, whole_cost=False):
+    """Single long-only average-cost calculation for both virtual ledgers."""
+    if side == "buy":
+        if cash < net:
+            raise paper_arena.ArenaError("mock strategy cash exhausted", 403)
+        return cash - net, held_qty + quantity, held_cost + net, realized
+    if quantity > held_qty:
+        raise paper_arena.ArenaError("mock strategy lacks holdings for this sell", 403)
+    released_cost = held_cost if quantity == held_qty else held_cost * quantity / held_qty
+    if whole_cost:
+        # Move the same whole cents from inventory to realized P&L. Closing
+        # the position releases the entire remainder, including rounding.
+        released_cost = Decimal(round(released_cost))
+    return cash + net, held_qty - quantity, held_cost - released_cost, realized + (net - released_cost)
+
+
+def _depth_terms(side, sats, markup_bp, fee_bp):
+    if side not in ("buy", "sell") or type(sats) is not int or sats <= 0:
+        raise paper_arena.ArenaError("choose buy or sell and a positive whole quantity of sats")
+    if any(type(rate) is not int or not 0 <= rate < DENOM for rate in (markup_bp, fee_bp)):
+        raise paper_arena.ArenaError("invalid virtual markup or fee in basis points")
+
+
+def _depth_receipt(levels, stamp, side, sats, markup_bp, fee_bp):
+    """Reconstruct the fill from the consumed levels, including the last partial level."""
+    if not isinstance(levels, list) or not levels:
+        raise paper_arena.ArenaError("missing fill levels")
+    buying = side == "buy"
+    with localcontext() as context:
+        context.prec = 60
+        weighted = Decimal(0)
+        total = 0
+        prior = None
+        for level in levels:
+            if not isinstance(level, dict) or set(level) != {"sats", "price"}:
+                raise paper_arena.ArenaError("invalid fill level")
+            size, value = level["sats"], level["price"]
+            if (type(size) is not int or size <= 0 or not isinstance(value, str)
+                    or not value.isascii() or not value.replace(".", "", 1).isdigit()):
+                raise paper_arena.ArenaError("invalid fill quantity or price")
+            price = Decimal(value)
+            if price <= 0 or (prior is not None and (price <= prior if buying else price >= prior)):
+                raise paper_arena.ArenaError("invalid fill price or depth ordering")
+            total += size
+            weighted += size * price
+            prior = price
+        if total != sats:
+            raise paper_arena.ArenaError("fill levels do not cover the requested quantity")
+        # Apply markup to the book VWAP and fee to the marked notional.
+        # Round the cumulative amounts, never each slice. The components
+        # then reconcile exactly with a single conservative cash rounding.
+        sign = 1 if buying else -1
+        rounding = ROUND_CEILING if buying else ROUND_FLOOR
+        gross = weighted * 100 / SATS_PER_UNIT
+        multiplier = 1 + sign * Decimal(markup_bp) / DENOM
+        marked = gross * multiplier
+        net = marked * (1 + sign * Decimal(fee_bp) / DENOM)
+        gross_cents, marked_cents, cash_cents = (
+            int(value.to_integral_value(rounding=rounding)) for value in (gross, marked, net))
+        if cash_cents <= 0:
+            raise paper_arena.ArenaError("virtual proceeds are less than one cent")
+        return {"sats": sats, "side": side, "gross_cents": gross_cents,
+                "markup_bp": markup_bp, "fee_bp": fee_bp,
+                "markup_cents": sign * (marked_cents - gross_cents),
+                "fee_cents": sign * (cash_cents - marked_cents), "cash_cents": cash_cents,
+                "levels": levels, "book_time": stamp,
+                "execution_price": format(weighted * multiplier / sats, "f")}
+
+
+def depth_quote(book, side, sats, markup_bp, fee_bp):
+    """Quote a complete virtual fill from a UTC depth snapshot. Live age checks belong to the feed."""
+    _depth_terms(side, sats, markup_bp, fee_bp)
+    try:
+        book = market_data.validate_book(book)
+    except market_data.MarketError as exc:
+        raise paper_arena.ArenaError(str(exc), 503) from None
+    remaining = sats
+    levels = []
+    for level in book["a" if side == "buy" else "b"]:
+        available = int(Decimal(str(level["s"])) * SATS_PER_UNIT)
+        if not available:
+            continue
+        take = min(available, remaining)
+        levels.append({"sats": take, "price": format(Decimal(str(level["p"])), "f")})
+        remaining -= take
+        if not remaining:
+            return _depth_receipt(levels, book["t"], side, sats, markup_bp, fee_bp)
+    raise paper_arena.ArenaError("insufficient visible depth for the full virtual fill", 409)
+
+
+def settle_depth(quote, cash_cents, held_sats, cost_cents, realized_cents):
+    """Apply a server-owned fill to one virtual position. All persisted amounts are integers."""
+    account = (cash_cents, held_sats, cost_cents, realized_cents)
+    if (any(type(value) is not int for value in account) or min(account[:3]) < 0
+            or (not held_sats and cost_cents)):
+        raise paper_arena.ArenaError("invalid virtual position")
+    if not isinstance(quote, dict):
+        raise paper_arena.ArenaError("missing depth quote")
+    terms = tuple(quote.get(key) for key in ("side", "sats", "markup_bp", "fee_bp"))
+    _depth_terms(*terms)
+    try:
+        market_data.book_timestamp(quote.get("book_time"))
+    except market_data.MarketError as exc:
+        raise paper_arena.ArenaError(str(exc)) from None
+    verified = _depth_receipt(quote.get("levels"), quote["book_time"], *terms)
+    if any(type(quote.get(k)) is not type(v) or quote[k] != v for k, v in verified.items()):
+        raise paper_arena.ArenaError("depth quote does not reconcile with its fill levels")
+    with localcontext() as context:
+        context.prec = 60
+        balances = _settle(verified["side"], Decimal(verified["sats"]), Decimal(verified["cash_cents"]),
+                           *map(Decimal, account), whole_cost=True)
+    return dict(zip(("cash_cents", "held_sats", "cost_cents", "realized_cents"), map(int, balances)))
 
 
 def prepare(db):
@@ -91,20 +206,8 @@ def place(db, owner: int, body: dict, mark) -> dict:
         execution = mark * (1 + direction * (SPREAD_BPS + MARKUP_BPS) / DENOM)
         quantity = amount / execution
         fee = amount * FEE_BPS / DENOM
-        if side == "buy":
-            if cash < amount + fee:
-                raise paper_arena.ArenaError("mock strategy cash exhausted", 403)
-            cash -= amount + fee
-            held_qty += quantity
-            held_cost += amount + fee
-        else:
-            if quantity > held_qty:
-                raise paper_arena.ArenaError("mock strategy lacks holdings for this sell", 403)
-            released_cost = held_cost * quantity / held_qty
-            held_qty -= quantity
-            held_cost -= released_cost
-            cash += amount - fee
-            realized += amount - fee - released_cost
+        cash, held_qty, held_cost, realized = _settle(
+            side, quantity, amount + direction * fee, cash, held_qty, held_cost, realized)
         db.execute("INSERT INTO paper_mock_accounts VALUES(?,?,?) ON CONFLICT(strategy_id) DO UPDATE "
                    "SET cash=excluded.cash,realized_pnl=excluded.realized_pnl",
                    (strategy["id"], str(cash), str(realized)))

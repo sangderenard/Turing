@@ -99,6 +99,8 @@ from meowdoku.rest_api import routes as shared_rest   # noqa: E402  SpeakToMe ow
 from meowdoku.rest_api import reports as shared_reports
 from meowdoku.rest_api import groups as shared_groups
 from meowdoku import account_content
+from meowdoku import kit_registry
+from meowdoku import play_identity, play_link
 from meowdoku import authored_pages, publication_reconciliation as page_releases
 from meowdoku.game_pages import GAMES
 from meowdoku.rest_api import catalog as shared_catalog   # noqa: E402  the declared REST index (None on an older checkout)
@@ -444,6 +446,7 @@ class Sessions:
         self.anim_misses: dict[str, list] = {}            # [STUDIO] wrong owner tokens per address
         self.accounts = accounts_mod.Accounts(self.state.accounts_db)   # [ACCOUNTS] real password login
         self.accounts_db = self.state.accounts_db
+        play_identity.prepare(self.accounts_db)
         public_origin = os.environ.get("SPEAKTOME_PUBLIC_ORIGIN")
         public_aliases = [x.strip() for x in os.environ.get("SPEAKTOME_PUBLIC_ORIGIN_ALIASES", "").split(",") if x.strip()]
         self.oauth_mcp = OAuthMCP(self.accounts, self.accounts_db, public_origin, SHADER_LIFT,
@@ -599,6 +602,13 @@ def make_handler(sessions: Sessions):
                 self._classify()
             return isinstance(self.connection, ssl.SSLSocket) or self._scheme == "https"
 
+        def _play_front_origin(self):
+            # The TLS relay keeps the upstream certificate's Host. Only a
+            # configured external authority, via the trusted proxy, can replace it.
+            if not self._via_proxy or sessions.oauth_mcp is None:
+                return None
+            return sessions.oauth_mcp.origin_for(self)
+
         def _account(self) -> dict | None:
             """The logged-in account for this request (accounts.py), or None.
             Inspect cookie and explicit token independently; the token decides identity
@@ -613,7 +623,8 @@ def make_handler(sessions: Sessions):
             authorization = self.headers.get_all("Authorization", [])
             account_path = self.path.partition("?")[0]
             own_graph = account_path == "/api/nodus/own-graph" or account_path.startswith("/api/nodus/own-graph/")
-            if (sessions.oauth_mcp is not None and account_path.startswith("/api/") and not own_graph and
+            kit_path = kit_registry.matches(account_path)
+            if (sessions.oauth_mcp is not None and account_path.startswith("/api/") and not own_graph and not kit_path and
                 self.client_address[0] in ("127.0.0.1", "::1") and not getattr(self, "_via_proxy", False) and
                 len(authorization) == 1 and authorization[0].startswith("Bearer ")):
                 user = sessions.oauth_mcp.user_for_token(authorization[0][7:])
@@ -624,7 +635,7 @@ def make_handler(sessions: Sessions):
                         agent_presence_mod.note_inbound(user["username"], mcp=True)
                     return user
                 return None
-            if (sessions.oauth_mcp is not None and self.path.partition("?")[0].startswith("/api/") and
+            if (sessions.oauth_mcp is not None and account_path.startswith("/api/") and not kit_path and
                 self.client_address[0] in ("127.0.0.1", "::1") and not getattr(self, "_via_proxy", False) and
                 len(authorization) == 1 and authorization[0].startswith("Preview ")):
                 user = sessions.accounts.user_for_token(authorization[0][8:])
@@ -635,7 +646,7 @@ def make_handler(sessions: Sessions):
                         agent_presence_mod.note_inbound(user["username"], mcp=True)
                     return user
                 return None
-            if account_path.startswith("/api/messages/") or own_graph:
+            if account_path.startswith("/api/messages/") or own_graph or kit_path:
                 if authorization:
                     # Explicit credentials win, including invalid ones: never silently
                     # fall back to an ambient browser cookie for another account.
@@ -3070,6 +3081,82 @@ def make_handler(sessions: Sessions):
             import sqlite3
             return sqlite3.connect(Path(sessions.accounts_db).as_uri() + "?mode=ro", uri=True, timeout=5)
 
+        def _own_nodus_play(self, path, method, database, owner):
+            import sqlite3
+            from meowdoku import own_nodus_play as play
+            from meowdoku.own_nodus_graph import RegistrationMissing, instance_id
+
+            parts = path.removeprefix(play.PATH + "/").split("/")
+            instance, tail = parts[0], parts[1:]
+            try:
+                launch = path == play.NEW
+                if not launch:
+                    instance_id(instance)
+                if method == "GET" and not tail:
+                    if launch:
+                        raise play.PlayError("Unknown play endpoint", 404)
+                    body = play.page(instance, play.target(database, owner, instance))
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                                     "connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if method == "GET" and len(tail) == 2 and tail[0] == "turns":
+                    return self._json(play.status(database, owner, instance, instance_id(tail[1])))
+                if method != "POST":
+                    raise play.PlayError("Unknown play endpoint", 404)
+                origin = ("https://" if self._is_secure() else "http://") + self.headers.get("Host", "")
+                if self.headers.get("Origin") not in (None, origin) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    raise play.PlayError("Same-origin request required", 403)
+                if (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
+                    raise play.PlayError("JSON only", 415)
+                browser = launch or tail == ["turns"]
+                if not browser and not self.headers.get("Authorization", "").startswith("Bearer "):
+                    raise play.PlayError("Host publication credentials required", 403)
+                if not (browser or tail == ["claim"] or
+                        (len(tail) == 3 and tail[0] == "turns" and tail[2] == "result")):
+                    raise play.PlayError("Unknown play endpoint", 404)
+                body = self._body_json(2048 if browser or tail == ["claim"] else 128 * 1024)
+                if body is None:
+                    return
+                if not isinstance(body, dict):
+                    raise play.PlayError("Expected a play request")
+                if launch:
+                    if set(body) != {"instance"}:
+                        raise play.PlayError("Expected a private instance")
+                    if not self._caps().intersection({"account_manage", "lifecycle_admin"}):
+                        raise play.PlayError("Instance management permission required", 403)
+                    from contextlib import closing
+                    from meowdoku import instance_control
+                    try:
+                        with closing(sqlite3.connect(sessions.accounts_db, timeout=5, isolation_level=None)) as db:
+                            request = play.request_launch(db, HERE / "deploy" / "instances.json",
+                                                          self._principal(), body["instance"])
+                    except instance_control.ControlError as error:
+                        return self._json({"error": error.message}, error.status)
+                    return self._json({"request": request["id"]}, HTTPStatus.ACCEPTED)
+                if browser and set(body) == {"command"}:
+                    ticket = play.submit(database, owner, instance, body["command"])
+                    return self._json({"ticket": ticket}, HTTPStatus.ACCEPTED)
+                if tail == ["claim"] and not body:
+                    return self._json({"turn": play.claim(database, owner, instance)})
+                if len(tail) == 3:
+                    play.finish(database, owner, instance, instance_id(tail[1]), body)
+                    return self._json({"accepted": True})
+                raise play.PlayError("Invalid play request")
+            except RegistrationMissing:
+                return self._json({"error": "Graph registration not found"}, HTTPStatus.NOT_FOUND)
+            except play.PlayError as error:
+                return self._json({"error": str(error)}, error.status)
+            except ValueError:
+                return self._json({"error": "Invalid play request"}, HTTPStatus.BAD_REQUEST)
+            except sqlite3.Error:
+                return self._json({"error": "Play storage is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+
         def _own_nodus_graph(self, path: str, method: str) -> None:
             import sqlite3
             from urllib.parse import parse_qs
@@ -3091,6 +3178,8 @@ def make_handler(sessions: Sessions):
             self._set_cookie = []
             path_db = sessions.state.sql_dir / "own_nodus_graph.sqlite"
             owner = str(principal.user_id)
+            if path.startswith(own.FEED + "/play/"):
+                return self._own_nodus_play(path, method, path_db, owner)
             if path == own.VIEW:
                 try:
                     query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
@@ -3099,11 +3188,12 @@ def make_handler(sessions: Sessions):
                         return self._json({"error": "Expected one instance"}, HTTPStatus.BAD_REQUEST)
                     instance = own.instance_id(selection[0]) if selection and selection[0] else None
                     registrations = own.instances(path_db, owner)
+                    meowdoku_fallback = False
                     if instance is not None:
                         own.reading(path_db, owner, instance)
-                    elif registrations and own.reading(path_db, owner) is None:
-                        instance = next((row["instance"] for row in registrations if row["ready"]),
-                                        registrations[0]["instance"])
+                    elif own.reading(path_db, owner) is None:
+                        instance = next((row["instance"] for row in registrations if row["ready"]), None)
+                        meowdoku_fallback = instance is None
                 except own.RegistrationMissing:
                     return self._json({"error": "Graph registration not found"}, HTTPStatus.NOT_FOUND)
                 except ValueError:
@@ -3111,15 +3201,22 @@ def make_handler(sessions: Sessions):
                 except sqlite3.Error:
                     return self._json({"error": "Graph storage is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
                 try:
-                    page = own.viewer(sessions.nodus_graph_page_port, instance, registrations)
-                except (ValueError, OSError):
+                    profiles = []
+                    if self._caps().intersection({"account_manage", "lifecycle_admin"}):
+                        from contextlib import closing
+                        from meowdoku import own_nodus_play as play
+                        with closing(self._nodus_db()) as db:
+                            profiles = play.launch_profiles(db, HERE / "deploy" / "instances.json", principal.username)
+                    page = own.viewer(sessions.nodus_graph_page_port, instance, registrations, profiles,
+                                      meowdoku_fallback=meowdoku_fallback)
+                except (ValueError, OSError, sqlite3.Error):
                     return self._json({"error": "Graph viewer is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(page)))
                 self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; "
-                                 "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+                                 "style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'")
                 self.end_headers()
                 self.wfile.write(page)
                 return
@@ -3537,6 +3634,8 @@ def make_handler(sessions: Sessions):
             self.wfile.write(body)
 
         def end_headers(self):
+            if getattr(self, "path", "").partition("?")[0] in (play_identity.PATH, play_link.PATH) and self.close_connection:
+                self.send_header("Connection", "close")
             if getattr(self, "command", "") == "POST" and getattr(self, "path", "").split("?", 1)[0].startswith(("/api/issues", "/api/reports", "/api/account/groups")) and self.close_connection:
                 self.send_header("Connection", "close")
             # A malformed request (e.g. TLS bytes on this http port) is answered
@@ -3950,6 +4049,10 @@ def make_handler(sessions: Sessions):
                 return
             if self._route_gate(path, "GET"):                     # [ROUTE]
                 return
+            if path == play_identity.PATH:
+                return play_identity.route(self, sessions.accounts_db, PLAYER_COOKIE_SECONDS)
+            if kit_registry.matches(path):
+                return kit_registry.route(self, sessions, path, "GET")
             if path.startswith("/api/guest/"):
                 return self._guest_route(path, "GET")
             if path == "/api/palette":
@@ -4186,7 +4289,8 @@ def make_handler(sessions: Sessions):
             if path.startswith("/api/worldmap/"):                 # [WORLDMAP]
                 return self._worldmap_get(path)
             if (path in ("/api/nodus/own-graph", "/api/nodus/own-graph/view", "/api/nodus/own-graph/instances")
-                    or re.fullmatch(r"/api/nodus/own-graph/[0-9a-f]{32}", path)):
+                    or re.fullmatch(r"/api/nodus/own-graph/[0-9a-f]{32}", path)
+                    or path.startswith("/api/nodus/own-graph/play/")):
                 return self._own_nodus_graph(path, "GET")
             if path.startswith("/api/nodus/"):                    # [NODUS]
                 return self._nodus_get(path)
@@ -4720,6 +4824,7 @@ def make_handler(sessions: Sessions):
                 if path0 == "/mcp/guest":
                     return sessions.oauth_mcp.mcp(self, "POST", guest=True)
             if self._principal().role == "trial" and path0 not in (
+                    play_identity.PATH, play_link.PATH,
                     "/api/account/keep", "/api/account/recover", "/api/account/logout", "/api/account/login", "/api/account/signup",
                     "/api/guest/tests", "/api/guest/submissions", "/api/guest/inbound-request", "/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
                     "/api/palette/round", "/api/palette/clear", "/api/scratch") and not _TRIAL_NEWSLETTER_POST.fullmatch(path0):
@@ -4728,6 +4833,12 @@ def make_handler(sessions: Sessions):
                 return
             if self._route_gate(path0, "POST"):                   # [ROUTE]
                 return
+            if path0 == play_identity.PATH:
+                return play_identity.route(self, sessions.accounts_db, PLAYER_COOKIE_SECONDS)
+            if path0 == play_link.PATH:
+                return play_link.route(self, sessions)
+            if kit_registry.matches(path0):
+                return kit_registry.route(self, sessions, path0, "POST")
             if path0.startswith("/api/guest/"):
                 return self._guest_route(path0, "POST")
             if path0 in ("/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
@@ -5038,7 +5149,8 @@ def make_handler(sessions: Sessions):
             if path0.startswith("/api/paper/"):
                 return self._paper_route(path0, "POST")
             if (path0 in ("/api/nodus/own-graph", "/api/nodus/own-graph/register")
-                    or re.fullmatch(r"/api/nodus/own-graph/[0-9a-f]{32}", path0)):
+                    or re.fullmatch(r"/api/nodus/own-graph/[0-9a-f]{32}", path0)
+                    or path0.startswith("/api/nodus/own-graph/play/")):
                 return self._own_nodus_graph(path0, "POST")
             if path0.startswith("/api/nodus/"):                # [NODUS]
                 return self._nodus_post(path0)

@@ -84,7 +84,7 @@ def object_address(part: str) -> tuple[str, str, str]:
 
 
 def _class_field_name(name: str) -> str:
-    """A field name as a table class document writes it: quoted when it holds whitespace or a quote."""
+    """A class or field name in the native table document's quoted-token format."""
     if not any(ch.isspace() or ch in '"\\' for ch in name):
         return name
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -100,20 +100,20 @@ class ObjectRegister:
 
     def place(self, part: str, instance: int) -> None:
         obj, maker, field = object_address(part)
+        if not maker.strip() or any(ch in part for ch in "\x00\r\n"):
+            raise ValueError(f"Invalid object part identity {part!r}")
         fields, objects = self.classes.setdefault(maker, ({}, {}))
         parts = objects.setdefault(obj, {})
         name, again = field, 1
         while name in parts:  # the same part placed again in one object: its next placement, in order
             again += 1
             name = f"{field}#{again}"
-        if any(ch.isspace() for ch in maker):
-            raise ValueError(f"Object part {part!r} has whitespace in its class")
         fields.setdefault(name, len(fields))
         parts[name] = instance
 
     def table_class(self, maker: str) -> str:
         fields, objects = self.classes[maker]
-        return "\n".join(["nodus.table-class.v1", f"class {maker}",
+        return "\n".join(["nodus.table-class.v1", f"class {_class_field_name(maker)}",
                           *(f"field {_class_field_name(name)} int32 {len(objects)}" for name in fields),
                           # what every object may show, and its revision (machines/object_store.h)
                           f"field @texture uint64 {len(objects)}",
@@ -657,10 +657,52 @@ def _package_dt_system(out, controls):
     return table, program
 
 
+def _package_cable_kernels(boards, out, add, quoted):
+    for placement, circuit in boards.items():
+        for card in circuit["boards"]:
+            for chip in card["chips"]:
+                products = chip["settings"].get("cable_products", ())
+                seen = set()
+                for folder in products:
+                    source = Path(folder).resolve()
+                    product = json.loads((source / "nodus-row-tool-product.json").read_text(encoding="utf-8"))
+                    abi = product["buffer_abi"]
+                    columns = {b["ssa_value_id"]: b for b in abi["buffers"]}
+                    width = columns[abi["arguments"][0]]["shape"][0]
+                    buffers = [columns[i] for i in (*abi["arguments"], *abi["outputs"])]
+                    expected = list(zip(
+                        ("delta", "rest", "enabled", "mobility", "axes", "correction"),
+                        ([width, 3], [width, 1], [width, 1], [width, 1], [3, 1], [width, 3]),
+                        ("input",)*5 + ("output",)))
+                    if (not product["loadable"] or abi["backend"] != "llvm" or abi["extent_dtype"] != "i32"
+                            or abi["symbol"] != "cable_projection" or type(width) is not int
+                            or width < 1 or width > 1_000_000 or width in seen
+                            or any(b["dtype"] != "f64" for b in buffers)
+                            or [(b["column"], b["shape"], b["role"]) for b in buffers] != expected):
+                        raise ValueError(f"{source} is not a retained fixed cable projection product")
+                    seen.add(width)
+                    dest = out / "compute" / "line-droop" / str(width)
+                    for artifact in product["artifacts"]:
+                        file = (source / artifact["path"]).resolve()
+                        rel = file.relative_to(source)
+                        data = file.read_bytes()
+                        if len(data) != artifact["bytes"] or hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+                            raise ValueError(f"Cable projection artifact changed at {file}")
+                        target = dest / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(data)
+                    library, = (a["path"] for a in product["artifacts"] if a["kind"] == "native-library")
+                    for name in ("nodus-row-tool-product.json", product["adoption_receipt"]):
+                        (dest / name).write_bytes((source / name).read_bytes())
+                    add("map_compute_cable_kernel", quoted(placement), width,
+                        quoted((dest / library).relative_to(out).as_posix()))
+
+
 def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server="", origin=None):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
     add("map_compute_rack", quoted(rack["identity"]))
+    _package_cable_kernels(rack["boards"], out, add, quoted)
     if matrix := rack.get("video_matrix"):
         buffers = [matrix["buffers"][feed] for feed in ("player", "studio")]
         if map_video := matrix.get("map_video"):
@@ -3057,6 +3099,8 @@ void main() {""")
                     add("excavation_spoil",pose,x,z,dx,dz,min(i+1,3-i)*min(j+1,3-j))
     if (travel := data.get("go_to")) and data.get("map_machine"):
         add("map_go_to", quoted(travel["board"]), quoted(travel["revision"]))
+    for board in data.get("player_seat_boards", ()):
+        add("map_player_seat_board", quoted(board["board"]), board["reserved"], board["public"])
     if (reader := data.get("joystick_reader")) and data.get("map_machine"):
         add("map_joystick_reader",quoted(reader["board"]),quoted(reader["game_io_board"]))
     if (antenna := data.get("antenna_driver")) and data.get("map_machine"):
@@ -3289,6 +3333,14 @@ void main() {""")
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
+    if meter := (data.get("compute_rack") or {}).get("cable_meter"):
+        if len(meter) != 12 or len(set(meter)) != 12 or any(part in owners for part in meter):
+            raise ValueError("The cable worker needs twelve independent LED poses")
+        first = next_pose
+        for part in meter:
+            owners[part] = next_pose
+            next_pose += 1
+        add("map_compute_cable_meter", *range(first, next_pose))
     add("poses", next_pose)
 
     boxes = walk["collision_boxes"]

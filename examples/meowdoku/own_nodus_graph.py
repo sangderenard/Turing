@@ -7,6 +7,7 @@ import math
 import re
 import sqlite3
 import time
+from collections import Counter
 from contextlib import closing
 
 
@@ -71,10 +72,22 @@ def instances(path, owner):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_instances'").fetchone():
             return []
         cutoff = time.time() - LIVE_SECONDS
-        rows = db.execute("SELECT instance, label, published>=? FROM graph_instances "
+        rows = db.execute("SELECT instance, label, published>=?, snapshot FROM graph_instances "
                           "WHERE owner=? AND seen>=? ORDER BY seen DESC, instance", (cutoff, owner, cutoff))
-        return [{"instance": key, "label": label, "ready": bool(ready), "view": f"{VIEW}?instance={key}"}
-                for key, label, ready in rows]
+        registrations = []
+        for key, label, ready, snapshot in rows:
+            entry = {"instance": key, "label": label, "ready": bool(ready), "view": f"{VIEW}?instance={key}"}
+            if ready and snapshot:
+                reading = json.loads(snapshot)
+                play = reading.get("play")
+                if play:
+                    entry["play"] = play
+                    if play["shaders"]:
+                        entry["graph"] = reading["id"]
+                    if play["text"]:
+                        entry["join"] = f"{FEED}/play/{key}"
+            registrations.append(entry)
+        return registrations
 
 
 def _int(value, minimum=0, maximum=(1 << 53) - 1):
@@ -153,6 +166,32 @@ def _graph(body):
     graph = {"id": _label(body.get("id", "my-graph")), "label": _label(body.get("label", "My graph")),
              "ticks": _int(body.get("ticks", 0)), "run": _number(body.get("run", 0)), "status": "complete",
              "canvases": result, "wires": wires}
+    if "play" in body:
+        play = body["play"]
+        modes = ("shaders", "text")
+        if (not isinstance(play, dict) or set(play) - {*modes, "open_slots", "public_slots", "reserved_slots"} or
+                any(type(play.get(mode)) is not bool for mode in modes)):
+            raise ValueError("Expected shader and text play capabilities")
+        if any(play[mode] for mode in modes):
+            graph["play"] = {mode: play[mode] for mode in modes}
+            for name in ("open_slots", "public_slots", "reserved_slots"):
+                if name not in play:
+                    continue
+                slots = _int(play[name], 0, 4096)
+                graph["play"][name] = slots
+    links = _list(body.get("connections", []), counts[0])
+    if links:
+        graph["connections"] = []
+        for link in links:
+            if not isinstance(link, dict):
+                raise ValueError("Invalid graph connection")
+            connection = instance_id(link.get("connection"))
+            counters = _list(link.get("counts"), 9)
+            if len(counters) != 9:
+                raise ValueError("Incomplete graph connection counters")
+            graph["connections"].append({"connection": connection, "role": _int(link.get("role"), 1, 2),
+                                         "table": _int(link.get("table"), 0, counts[0] - 1),
+                                         "counts": [_number(n) for n in counters]})
     copies = _list(body.get("copies", []), MAX_TABLES)
     if copies:
         graph["copies"] = []
@@ -227,7 +266,65 @@ def reading(path, owner, instance=None):
     return json.loads(row[0]) if row is not None and row[0] is not None else None
 
 
-def viewer(port, instance=None, registrations=()):
+_PLAY_CONTROLS = b"""
+<div id="registered-play" hidden></div>
+<section id="registered-player" hidden>
+  <button type="button">Close player</button>
+  <iframe title="Marble Studio player" allow="fullscreen" style="width:100%;height:75vh;border:0"></iframe>
+</section>
+<script>
+{
+  const menu=document.getElementById('registered-play'), player=document.getElementById('registered-player');
+  const frame=player.querySelector('iframe');
+  player.querySelector('button').onclick=()=>{frame.removeAttribute('src');player.hidden=true;};
+  function open(url){frame.src=url;player.hidden=false;player.scrollIntoView({block:'start'});}
+  function button(label,action){
+    const control=document.createElement('button');
+    control.type='button';control.textContent=label;control.onclick=action;return control;
+  }
+  const json=async url=>{
+    const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(2500)});
+    if(!response.ok)throw Error('Play offer unavailable');
+    return response.json();
+  };
+  let prior='';
+  async function refresh(){
+    try{
+      const [{instances},gateway]=await Promise.all([
+        json('/api/nodus/own-graph/instances'),
+        json('/marble-studio/api/play').catch(()=>null)
+      ]);
+      const active=instances.filter(entry=>entry.ready&&entry.play);
+      const key=JSON.stringify([active,gateway]);
+      if(key===prior)return;
+      prior=key;menu.replaceChildren();
+      for(const entry of active){
+        const line=document.createElement('div');
+        const count=entry.play.public_slots;
+        line.textContent=entry.label+(Number.isInteger(count)?' - '+count+' open '+(count===1?'spot':'spots'):'')+' ';
+        const matches=gateway?.graph===entry.graph&&((entry.play.text&&gateway.text)||(entry.play.shaders&&gateway.shaders));
+        if(matches&&(gateway.public_rejoin===true||(count>0&&gateway.public_slots>0))){
+          line.append(button(gateway.public_rejoin===true?'Rejoin':'Join',()=>open('/marble-studio/#join='+encodeURIComponent(entry.graph))));
+        }
+        if(matches&&(gateway.reserved_rejoin===true||(entry.play.reserved_slots>0&&gateway.reserved_slots>0))){
+          line.append(button(gateway.reserved_rejoin===true?'Rejoin reserved seat':'Join reserved seat',()=>open('/marble-studio/#reserve='+encodeURIComponent(entry.graph))));
+        }
+        if(!Number.isInteger(count)&&entry.join===('/api/nodus/own-graph/play/'+entry.instance)){
+          line.append(button('Play text',()=>open(entry.join)));
+        }
+        menu.append(line);
+      }
+      menu.hidden=!active.length;
+    }catch(_){prior='';menu.replaceChildren();menu.hidden=true;}
+    finally{setTimeout(refresh,3000);}
+  }
+  refresh();
+}
+</script>
+"""
+
+
+def viewer(port, instance=None, registrations=(), launch_profiles=(), *, meowdoku_fallback=False):
     """Reuse the native viewer's static shell with its input bound to the owner feed."""
     conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=3)
     try:
@@ -240,24 +337,52 @@ def viewer(port, instance=None, registrations=()):
         raise ValueError("Graph viewer is unavailable") from error
     finally:
         conn.close()
-    feed = FEED if instance is None else f"{FEED}/{instance_id(instance)}"
+    if instance is not None:
+        feed = f"{FEED}/{instance_id(instance)}"
+    else:
+        feed = "/marble-studio/api/graph" if meowdoku_fallback else FEED
     page, replaced = re.subn(rb"const LIVE='api/graph', SHELL='[0-9a-f]+';",
                              b"const LIVE='" + feed.encode() + b"';", page)
     start = page.find(b"\nconst REAL={on:false")
     end = page.rfind(b"</script>")
     if replaced != 1 or not 0 <= start < end:
         raise ValueError("Graph viewer template is incompatible")
-    page = page[:start].replace(b"title:'All live feeds'", b"title:reading.label || 'My graph'") + page[end:]
+    title = b"title:reading.label || 'Meowdoku'" if meowdoku_fallback else b"title:reading.label || 'My graph'"
+    page = page[:start].replace(b"title:'All live feeds'", title) + page[end:]
+    menu = b""
     if registrations:
         choices = ['<option value="">Default</option>']
+        labels = Counter(entry["label"] for entry in registrations)
         for entry in registrations:
             key = instance_id(entry["instance"])
-            label = escape(entry["label"])
+            label = entry["label"]
+            if labels[label] > 1:
+                label += f" ({key[:8]})"
+            play = entry.get("play", {})
+            if "open_slots" in play:
+                number = play["open_slots"]
+                label += f" · {number} open player {'slot' if number == 1 else 'slots'}"
+            if play.get("text"):
+                label += " · text"
             selected = " selected" if key == instance else ""
-            choices.append(f'<option value="{key}"{selected}>{label}</option>')
+            choices.append(f'<option value="{key}"{selected}>{escape(label)}</option>')
         menu = (f'<form action="{VIEW}" method="get"><label>Instance '
                 f'<select name="instance">{"".join(choices)}</select></label> '
-                '<button type="submit">Open</button></form>').encode()
-        bar = b'<div id="bar">'
-        page = page.replace(bar, bar + menu, 1)
+                f'<button type="submit">Open graph</button></form>').encode()
+    if launch_profiles:
+        profiles = "".join(
+            f'<option value="{escape(profile["instance"], quote=True)}">{escape(profile["label"])}</option>'
+            for profile in launch_profiles
+        )
+        menu += (f'<form id="play-new"><label>Private instance <select name="instance">{profiles}</select></label> '
+                 f'<button type="submit">New</button> <output role="status"></output></form>'
+                 f'<script>document.getElementById("play-new").onsubmit=async function(event){{'
+                 f'event.preventDefault();const button=this.querySelector("button"),output=this.querySelector("output");'
+                 f'button.disabled=true;try{{const response=await fetch("{FEED}/play/new",{{method:"POST",'
+                 f'headers:{{"Content-Type":"application/json"}},body:JSON.stringify({{instance:this.elements.instance.value}})}});'
+                 f'const result=await response.json();if(!response.ok)throw Error(result.error);'
+                 f'output.textContent="Launch requested. Refresh the graph after the instance registers.";'
+                 f'}}catch(error){{output.textContent=error.message;button.disabled=false;}}}};</script>').encode()
+    bar = b'<div id="bar">'
+    page = page.replace(bar, _PLAY_CONTROLS + bar + menu, 1)
     return page

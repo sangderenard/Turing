@@ -1,4 +1,5 @@
 """Paper-order admission and retry behavior without contacting Alpaca."""
+import json
 import sys
 import time
 from pathlib import Path
@@ -27,6 +28,70 @@ def seat(db, owner=1, request_id="seat"):
 def order(strategy_id, request_id="decision"):
     return {"request_id": request_id, "strategy_id": strategy_id,
             "symbol": "BTC/USD", "side": "buy", "amount": "5"}
+
+
+@pytest.fixture
+def snapshot():
+    # First three real levels per side from the public BTC/USD depth capture.
+    return {"t": "2026-12-28T15:00:59.810941249Z",
+            "a": [{"p": 48505.981, "s": 0.0009976}, {"p": 48507.95, "s": 0.00200417},
+                  {"p": 48518.387, "s": 1.12194}],
+            "b": [{"p": 48485.02, "s": 0.0010053}, {"p": 48484.02, "s": 0.00200979},
+                  {"p": 48473.3, "s": 1.11388}]}
+
+
+def test_virtual_depth_uses_real_book_spread_once_and_prices_each_slice(snapshot):
+    for side, key in (("buy", "a"), ("sell", "b")):
+        quote = paper_mock.depth_quote(snapshot, side, 1000, 0, 0)
+        assert Decimal(quote["execution_price"]) == Decimal(str(snapshot[key][0]["p"]))
+        assert quote["fee_cents"] == quote["markup_cents"] == 0
+    buy = paper_mock.depth_quote(snapshot, "buy", 400000, 5, 5)
+    assert buy["book_time"] == snapshot["t"]
+    assert buy["levels"] == [{"sats": 99760, "price": "48505.981"},
+                             {"sats": 200417, "price": "48507.95"},
+                             {"sats": 99823, "price": "48518.387"}]
+    assert Decimal(buy["execution_price"]) == Decimal("48534.31859480901375")
+    assert (buy["gross_cents"], buy["markup_cents"], buy["fee_cents"], buy["cash_cents"]) == (19405, 9, 10, 19424)
+    sell = paper_mock.depth_quote(snapshot, "sell", 200000, 5, 5)
+    assert sell["levels"] == [{"sats": 100530, "price": "48485.02"}, {"sats": 99470, "price": "48484.02"}]
+    assert sell["cash_cents"] == sell["gross_cents"] - sell["markup_cents"] - sell["fee_cents"] == 9687
+    assert json.loads(json.dumps(buy)) == buy
+
+
+def test_virtual_depth_preserves_cost_and_realized_pnl_across_partial_close(snapshot):
+    buy = paper_mock.depth_quote(snapshot, "buy", 400000, 5, 5)
+    balance = paper_mock.settle_depth(buy, 100000, 0, 0, 0)
+    assert balance == dict(cash_cents=80576, held_sats=400000, cost_cents=19424, realized_cents=0)
+    for sats in (123456, 276544):
+        sell = paper_mock.depth_quote(snapshot, "sell", sats, 5, 5)
+        balance = paper_mock.settle_depth(sell, **balance)
+        assert balance["cash_cents"] + balance["cost_cents"] == 100000 + balance["realized_cents"]
+    assert balance["held_sats"] == balance["cost_cents"] == 0
+    assert balance["realized_cents"] < 0
+    with pytest.raises(paper_arena.ArenaError, match="lacks holdings"):
+        paper_mock.settle_depth(sell, **balance)
+    with pytest.raises(paper_arena.ArenaError, match="cash exhausted"):
+        paper_mock.settle_depth(buy, buy["cash_cents"] - 1, 0, 0, 0)
+
+
+def test_virtual_depth_rejects_unfunded_dust_or_altered_receipts(snapshot):
+    assert paper_mock.depth_quote(snapshot, "buy", 1, 0, 0)["cash_cents"] == 1
+    with pytest.raises(paper_arena.ArenaError, match="less than one cent"):
+        paper_mock.depth_quote(snapshot, "sell", 1, 0, 0)
+    with pytest.raises(paper_arena.ArenaError, match="insufficient visible depth"):
+        paper_mock.depth_quote(snapshot, "buy", 112494178, 0, 0)
+    for args in (("buy", 0, 0, 0), ("buy", True, 0, 0), ("short", 100, 0, 0),
+                 ("sell", 100, -1, 0), ("buy", 100, 0, 10000), ("buy", 100, 0, False)):
+        with pytest.raises(paper_arena.ArenaError):
+            paper_mock.depth_quote(snapshot, *args)
+    for bad in (None, {}, {**snapshot, "a": snapshot["b"]}, {**snapshot, "t": "unknown"}):
+        with pytest.raises(paper_arena.ArenaError):
+            paper_mock.depth_quote(bad, "buy", 100, 0, 0)
+    buy = paper_mock.depth_quote(snapshot, "buy", 400000, 5, 5)
+    for change in ({"cash_cents": 0}, {"gross_cents": False}, {"levels": buy["levels"][:-1]},
+                   {"levels": buy["levels"][::-1]}, {"execution_price": "NaN"}, {"side": "sell"}):
+        with pytest.raises(paper_arena.ArenaError):
+            paper_mock.settle_depth({**buy, **change}, 100000, 0, 0, 0)
 
 
 def test_strategy_and_order_idempotency_and_separation(db, monkeypatch):
