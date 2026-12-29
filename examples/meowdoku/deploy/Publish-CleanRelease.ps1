@@ -97,13 +97,14 @@ try {
     }
 
     # The clean source archives do not contain the installed native products.
+    $stageNodus = $false
     foreach ($tree in 'service','router') {
         $treeDir = Join-Path $products "nodus-staged/$tree"
         $pointer = Join-Path $treeDir 'next.json'
         if (-not (Test-Path -LiteralPath $pointer)) { $pointer = Join-Path $treeDir 'current.json' }
         $nativeStage = Read-Json (Join-Path $treeDir ((Read-Json $pointer).record + '/stage.json'))
         if ($nativeStage.commit -ne $pins.nodus -or $nativeStage.dirty) {
-            throw "The clean Nodus $tree product must match default $($pins.nodus) before selecting the release."
+            $stageNodus = $true
         }
     }
     if ($oldPins['spectral-analyzer'] -ne $pins['spectral-analyzer']) {
@@ -127,6 +128,11 @@ try {
         [ordered]@{ Name = $name; Commit = $entry.Value; Relative = $relative }
     }
     $versions | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $sourceRoot 'source-versions.json') -Encoding utf8
+
+    if ($stageNodus) {
+        & (Join-Path $PSScriptRoot 'Stage-NodusBuild.ps1') -Workspace $policy.repositories.workspace.path -StateDir $StateDir `
+            -CleanSource (Join-Path $sourceRoot 'nodus') -SourceCommit $pins.nodus -BuildRoot (Join-Path $release 'nodus-build')
+    }
 
     $newSpectral = Join-Path $sourceRoot 'spectral-analyzer'
     $extension = @(Get-ChildItem -LiteralPath (Join-Path $oldSource 'spectral-analyzer') -File -Filter '_spectral_kernels*.pyd')
