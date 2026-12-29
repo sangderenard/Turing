@@ -10,7 +10,7 @@ The home folder's stm.ps1 only forwards to this file in the live turing checkout
             (Stage-NodusBuild.ps1; safe while live; STAGED_NODUS_BUILDS.md). merge and publish run it when nodus moved.
   merge     move each live checkout to what landed (Update-LiveCheckouts.ps1; pages republish if turing moved, the
             Nodus build is staged if nodus moved)
-  publish   merge, and republish the pages even if nothing moved (Update-LiveCheckouts.ps1 -ExportWeb); then the same
+  publish   snapshot the clean GitHub defaults and stage the Windows pages and source for restart; then publish
             on the Oracle host (speaktome.dev) over SSH: its checkouts move to what landed, its pages re-export, the
             landed oracle-front.conf is installed if it changed, and its Apache reloads, which restarts ORACLE's
             instances (never this machine's). -NoOracle skips it; an unreachable Oracle warns, home's publish stands.
@@ -30,7 +30,7 @@ The home folder's stm.ps1 only forwards to this file in the live turing checkout
               agent withdraw <name>    stop scheduling it (its accounts and key stay)
 
 restart, stop, start, full, llama and agent install/key need an elevated shell (an SSH session as alber already is).
-merge, publish and full take -MoveIdentical: an untracked file in a live tree that is identical to what landed (an
+merge takes -MoveIdentical: an untracked file in a live tree that is identical to what landed (an
 agent wrote it there, then committed it through review) is moved to <state>\backups\untracked-<repo>-<time>\ and the
 fast-forward goes on (Update-LiveCheckouts.ps1 -MoveIdenticalUntracked). A file that differs still blocks.
 #>
@@ -207,17 +207,17 @@ switch ($Command) {
     'backup'  { Step 'Backup-State.ps1' }
     'stage'   { Step 'Stage-NodusBuild.ps1' }
     'merge'   { Step 'Update-LiveCheckouts.ps1' $Move }
-    'publish' { Step 'Update-LiveCheckouts.ps1' (@('ExportWeb') + $Move); Invoke-OraclePublish }
+    'publish' { Step 'Publish-CleanRelease.ps1'; Invoke-OraclePublish }
     'restart' { Invoke-Restart }
     'stop'    { Invoke-Stop }
     'start'   { Invoke-Start }
     'full'    {
         Need-Elevation; Assert-NoPhoto
         Step 'Backup-State.ps1'
-        Step 'Update-LiveCheckouts.ps1' (@('ExportWeb') + $Move)
+        Step 'Publish-CleanRelease.ps1'
         Invoke-OraclePublish
-        Write-Host "`nRead the table above. A 'skipped', 'ahead', 'diverged', 'blocked' or 'failed' repository did not move." -ForegroundColor Yellow
-        if ((Read-Host 'Restart the stack now? (y/n)') -eq 'y') { Invoke-Restart } else { Write-Host 'Not restarted; the moved code loads at the next restart.' }
+        Write-Host "`nThe table above identifies the exact sources prepared for the restart." -ForegroundColor Yellow
+        if ((Read-Host 'Restart the stack now? (y/n)') -eq 'y') { Invoke-Restart } else { Write-Host 'Not restarted; the published release loads at the next restart.' }
     }
     'llama'   {
         Need-Elevation
