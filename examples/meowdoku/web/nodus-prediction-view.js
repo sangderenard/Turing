@@ -55,7 +55,7 @@
     for (const [, , error] of edges) if (error !== undefined) maximum = Math.max(maximum, error);
     for (const [from, to, error] of edges) {
       const [x, y] = places.get(from), [u, v] = places.get(to);
-      const color = error === undefined ? '#687780' : css(ramp(error / (maximum || 1), [[0, [80, 217, 224]], [.5, [255, 215, 109]], [1, [255, 82, 126]]]));
+      const color = error === undefined ? '#687780' : ramp(error / (maximum || 1), [[0, [80, 217, 224]], [.5, [255, 215, 109]], [1, [255, 82, 126]]]);
       const path = svgElement('path', {d: `M${x + nodeWidth},${y + 22} Q${(x + nodeWidth + u) / 2},${y + 22} ${u},${v + 22}`,
                                       fill: 'none', stroke: color, 'stroke-width': 4});
       svg.append(path, svgElement('text', {x: (x + nodeWidth + u) / 2, y: Math.max(y, v) + 40, 'text-anchor': 'middle',
