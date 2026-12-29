@@ -140,8 +140,12 @@ def f(x, y, hidden):
     assert all(not hasattr(c, "_abstract_tensor_frontend_reference") for c in untouched)
 
 
-def test_cross_and_trailing_contraction_regions_keep_the_batch():
+@pytest.mark.parametrize("target", ["abstract_tensor", "llvm"])
+def test_cross_and_trailing_contraction_regions_keep_the_batch(target, tmp_path):
     from src.common.tensors.numpy_backend import NumPyTensorOperations
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
     from src.compiler.extraction_contract import ExtractionContract
     from src.compiler.identity_concordance import concordance_report
 
@@ -161,18 +165,35 @@ def f(x, y):
     module, outputs, (entry,) = lower_ast_source_to_ssa(
         source, "f", name="tensor_geometry", extraction_contract=contract,
         progress=lambda _: None, progress_bars=False,
+        tensor_ssa_reference=c_backend_repository_ssa_reference() if target == "llvm" else None,
     )
     assert "0 finding(s)" in concordance_report(module)
-    tree, skipped = materialize_ir_module(module, tensor_vocabulary=True)
-    # Test each actual numerical region. The outer string storage program
-    # has a separate Store contract and is not exercised by this test.
-    assert not (set(skipped) - {entry})
-    ns = {"AbstractTensor": AbstractTensor}
-    exec(compile(tree, "<tensor geometry>", "exec"), ns)
     original = {}
     exec(source, original)
     expected = original["f"](**data)
     parameters = dict(module.functions[entry].metadata["parameter_names"])
+    if target == "llvm":
+        # Exercise the complete entry, including the equation strings' storage,
+        # component selections and final stack. Keep the inputs exactly
+        # representable so this tests address and shape handling independently
+        # of the floating-point reduction order.
+        from src.compiler.ssa_llvm_backend import (
+            compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+        )
+        artifact = emit_ssa_function_to_llvm(module, entry)
+        assert artifact.complete, artifact.shortfalls
+        compiled = compile_artifact(artifact, directory=tmp_path)
+        run = prepare_artifact_execution(
+            compiled, {parameters[k]: v for k, v in data.items()},
+        ).run()
+        for output, reference in zip(outputs[entry], expected, strict=True):
+            np.testing.assert_array_equal(run.buffers[output.id], reference, strict=True)
+        return
+    tree, skipped = materialize_ir_module(module, tensor_vocabulary=True)
+    # The Python materializer handles the numerical regions separately.
+    assert not (set(skipped) - {entry})
+    ns = {"AbstractTensor": AbstractTensor}
+    exec(compile(tree, "<tensor geometry>", "exec"), ns)
     values = {parameters[k]: NumPyTensorOperations.tensor(v) for k, v in data.items()}
     actual = {}
     for block in module.functions[entry].blocks.values():
