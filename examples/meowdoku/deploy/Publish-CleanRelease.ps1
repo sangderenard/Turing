@@ -121,9 +121,9 @@ try {
         $relative = if ($name -eq 'workspace') { '' } else { $name }
         $directory = if ($relative) { Join-Path $sourceRoot $relative } else { $sourceRoot }
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        $archive = Join-Path $release "$name.tar"
-        Invoke-Checked 'git' @('-C', $source, 'archive', '--format=tar', "--output=$archive", $entry.Value)
-        Invoke-Checked 'tar' @('-xf', $archive, '-C', $directory)
+        $archive = Join-Path $release "$name.zip"
+        Invoke-Checked 'git' @('-C', $source, 'archive', '--format=zip', "--output=$archive", $entry.Value)
+        Expand-Archive -LiteralPath $archive -DestinationPath $directory
         Remove-Item -LiteralPath $archive
         [ordered]@{ Name = $name; Commit = $entry.Value; Relative = $relative }
     }
