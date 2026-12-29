@@ -193,7 +193,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     (automatic && submission !== submissionGeneration);
   try {
     const { ticket, can_assign, max_assignees } = (await request(`/api/issues/${encodeURIComponent(id)}`, undefined,
-      switching ? "Try selecting that ticket again in the list." : undefined)) ?? {};
+      switching ? "Try selecting that ticket again in the list." : automatic ? null : undefined)) ?? {};
     if (superseded()) return;
     if (ticket?.id !== id) throw new Error("The reply did not match the requested ticket. Try opening the ticket again.");
     if (!Number.isSafeInteger(ticket.version) || ticket.version < 1) {
@@ -535,7 +535,11 @@ byId("create-form").onsubmit = async event => {
   const receipt = byId("receipt");
   const confirmation = `Ticket ${result.id} submitted.` + addressWarning;
   // List and detail reads can stall or overwrite the shared status.
-  if (receipt) receipt.textContent = confirmation;
+  if (receipt) {
+    const link = latestTicketLink(result.id);
+    link.textContent = "Open submitted ticket (new tab)";
+    receipt.replaceChildren(confirmation + " ", link);
+  }
   status(receipt ? "Refreshing tickets…" : confirmation);
   // Move focus out of the hidden form before the list request can stall.
   if (focusReceipt) {
@@ -550,7 +554,8 @@ byId("create-form").onsubmit = async event => {
   if (submission !== submissionGeneration) return;
   // A superseded load also returns undefined. Only warn for our own failed read.
   const stale = listGeneration === previousList + 1 && refreshedList === undefined;
-  const warning = opened?.openError ? ` Could not open the submitted ticket. ${opened.openError}` : "";
+  const retry = receipt ? " Use the “Open submitted ticket” link in your receipt." : "";
+  const warning = opened?.openError ? ` Could not open the submitted ticket.${retry} ${opened.openError}` : "";
   const warnings = warning + (stale ? " The ticket list could not reload. Use Refresh to update it." : "");
   if (!receipt) status(confirmation + warnings);
   else if (warnings) status(warnings.trim());
