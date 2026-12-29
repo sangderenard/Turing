@@ -31,6 +31,23 @@ def test_local_graph_retains_connected_endpoints():
         own._graph(data)
 
 
+def test_account_graph_keeps_native_console_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(own, "MIN_INTERVAL", 0)
+    path = tmp_path / "graphs.sqlite"
+    instance = "43" * 16
+    own.register(path, "owner", instance, "MapState")
+    data = snapshot("rack")
+    table = data["canvases"][0]["tables"][0]
+    for state in ("dormant", "waking", "running", "failed"):
+        table["capsule"] = state
+        data["ticks"] += 1
+        assert own.publish_instance(path, "owner", instance, data)
+        assert own.reading(path, "owner", instance)["canvases"][0]["tables"][0]["capsule"] == state
+    table["capsule"] = "starting"
+    with pytest.raises(ValueError, match="Invalid console table state"):
+        own._graph(data)
+
+
 def test_registered_graph_advertises_only_its_available_play_modes(tmp_path):
     path = tmp_path / "graphs.sqlite"
     instance = "43" * 16

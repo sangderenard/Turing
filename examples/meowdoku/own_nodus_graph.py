@@ -193,6 +193,11 @@ def _graph(body):
                            "runs": _int(table.get("runs", 0)), "s": _number(table.get("s", 0)),
                            "o": _number(table.get("o", 0)), "measured": table.get("measured") is not False,
                            "rows": [_label(row) for row in _list(table.get("rows", []), 512)], "kids": kids})
+            if "capsule" in table:
+                capsule = table["capsule"]
+                if capsule not in ("dormant", "waking", "running", "failed"):
+                    raise ValueError("Invalid console table state")
+                tables[-1]["capsule"] = capsule
         edges = []
         for edge in _list(canvas.get("edges", []), 16000):
             a, b, ac, bc, *measures = _list(edge, 5)
