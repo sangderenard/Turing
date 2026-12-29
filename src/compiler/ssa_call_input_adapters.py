@@ -1881,13 +1881,28 @@ def _adapt_physical_call_inputs_round(
                             and source_numeric_dtype == 'float32'
                         )
                         pointer_formal = formal.dtype == 'ptr' or _imported_pointer_formal(callee, formal)
+                        # A retained comparison can feed both a kernel pointer
+                        # and a typed tensor formal (e.g. the saved ReLU mask
+                        # passed to bw_mul). Both need the same elementwise
+                        # value conversion. Keep the producer's bool storage.
+                        mask_to_float_span = (
+                            source_numeric_dtype == 'bool'
+                            and target_numeric_dtype in {'float32', 'float64'}
+                            and actual.dtype == 'bool' and formal.dtype == target_numeric_dtype
+                            and accounting.get('program_abi_storage') == 'span'
+                            and (formal.accounting or {}).get('program_abi_storage') == 'span'
+                            and bool(actual.shape)
+                            and actual.shape == formal.shape
+                            and all(isinstance(n, int) and n > 0 for n in actual.shape)
+                        )
                         physical_conversion = not (
                             not (accounting.get('program_abi_storage') or accounting.get('physical_dtype')
                                  or int(actual.id) in caller_formals or float32_span)
                             or (source_numeric_dtype == target_numeric_dtype
                                 if source_numeric_dtype is not None and target_numeric_dtype is not None
                                 else source_dtype == target_dtype)
-                            or (not scalar_region and not pointer_formal and actual.dtype != formal.dtype)
+                            or (not scalar_region and not pointer_formal
+                                and actual.dtype != formal.dtype and not mask_to_float_span)
                             or (scalar_region and actual.shape)
                             or (not actual.shape and (accounting.get('program_abi_storage') == 'span'
                                 or int(accounting.get('program_abi_rank') or 0) > 0))

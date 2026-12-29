@@ -51,6 +51,27 @@ def test_graph_reverse_is_a_compiled_parametric_vjp(tmp_path):
     )
 
 
+def test_graph_reverse_preserves_relu_mask_for_the_backward_call(tmp_path):
+    from src.common.tensors.abstract_nn.activations import ReLU
+
+    program = SSATensorProgram("relu_mask_vjp")
+    x = SSATensorOperations.input(program, (2, 3))
+    reverse = compile_native_graph_reverse(
+        ReLU().forward(x), bindings={"x": x}, wrt_value_ids=(0,),
+        name="relu_mask_vjp", directory=tmp_path,
+    )
+    seed_id, = reverse.seed_value_ids.values()
+    inputs = np.array([[-1., 0., 3.], [4., -5., 6.]])
+    seed = np.array([[7., 11., -13.], [17., 19., 23.]])
+    for sign in (1, -1):
+        values = prepare_artifact_execution(
+            reverse.artifact, {0: sign * inputs, seed_id: seed},
+        ).run().buffers
+        np.testing.assert_array_equal(
+            values[reverse.gradient_value_ids[0]], seed * (sign * inputs > 0),
+        )
+
+
 def test_native_parameter_groups_step_only_the_selected_state(tmp_path):
     program = SSATensorProgram("independent_parameter_groups")
     x, weight, bias, target = [
