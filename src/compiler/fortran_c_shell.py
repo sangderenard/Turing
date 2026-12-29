@@ -46795,7 +46795,7 @@ def _class_surface_ssa_program(
                         # Derived from the ``ssa_value`` cells of the
                         # physical parts the roles name (the record-abi
                         # minter posted each NOVEL).
-                        _frame_post(
+                        decomposition = _frame_post(
                             RECORD_FIELD_DECOMPOSITION,
                             (
                                 table.owner,
@@ -46809,6 +46809,17 @@ def _class_surface_ssa_program(
                                 for _role, part_id in roles
                             ),
                         )
+                        # A physical column of the declared mapping is also
+                        # a formal span in its own right. A caller may pass
+                        # the whole record without ever reading this field.
+                        for part_name, (storage, dtype, rank) in parts.items():
+                            if storage == "span":
+                                _post_unread_span_field_type_abi(
+                                    function, part_ids[part_name], record,
+                                    parameter_name, field_name,
+                                    {**field, "storage": storage, "dtype": dtype, "rank": rank},
+                                    decomposition, stage=RECORD_ABI_MATERIALIZATION,
+                                )
 
                     # Materialize once per function. A second pass over the
                     # same symbol sees different attribute occurrences, so
@@ -50608,6 +50619,8 @@ def _class_surface_ssa_program(
         )
 
     def bind_declared_keyed_storage(*, bind_query: bool = True) -> None:
+        from .concordance_declarations import VALUE_TYPE_ABI
+
         # Settle borrowed keyed views before recursive invocation leasing.
         # Reuse this binding after linking for parts produced by source calls.
         # A table lookup on a keyed mapping walks the mapping's own declared
@@ -50670,21 +50683,19 @@ def _class_surface_ssa_program(
                     ):
                         continue
                     value_dtype = str(parts["values"].dtype or "unknown")
-                    keyed_helper_dtypes = (
+                    storage_count = int(instruction.attributes.get("sequence_storage_count", 4))
+                    storage_dtypes = (
                         ("int64", None), (value_dtype, None),
                         ("int64", None), ("int64", None),
-                        ("int", (1,)), ("int64", None),
+                        *((None, None),) * (storage_count - 4),
                     )
-                    if sequence_operation == "contains":
-                        if len(instruction.args) < 5:
-                            continue
-                        helper_dtypes = (
-                            *keyed_helper_dtypes[:4], keyed_helper_dtypes[5],
-                        )
-                    else:
-                        if len(instruction.args) < 6:
-                            continue
-                        helper_dtypes = keyed_helper_dtypes
+                    status_position = len(storage_dtypes)
+                    status_dtypes = () if sequence_operation == "contains" else (("int", (1,)),)
+                    helper_dtypes = (*storage_dtypes, *status_dtypes, ("int64", None))
+                    if sequence_operation == "table_store":
+                        helper_dtypes = (*helper_dtypes, (value_dtype, None))
+                    if len(instruction.args) < len(helper_dtypes):
+                        continue
                     replaced_storage_ids.update(
                         int(argument.id) for argument in instruction.args[:4]
                     )
@@ -50700,12 +50711,12 @@ def _class_surface_ssa_program(
                     instruction.args[1] = parts["values"]
                     instruction.args[2] = parts["length"]
                     instruction.args[3] = parts["length"]
-                    if sequence_operation != "contains" and len(instruction.args) > 4:
+                    if status_dtypes:
                         # The status cell is the lookup's own per-frame scratch
                         # (found/missing).  It stays frame-allocated, but it is
                         # this owner's cell: say so, or the formal carrying it
                         # has no identity claim at all.
-                        status = instruction.args[4]
+                        status = instruction.args[status_position]
                         # Spelled as every other keyed part of this field is
                         # (``<field>.<part>`` of the owner record): a formal
                         # that names only its parameter reads as the record
@@ -50739,13 +50750,13 @@ def _class_surface_ssa_program(
                         # not been linked yet. Keep their incumbent formal type
                         # until the existing post-link query binding runs.
                         if not bind_query:
-                            helper_dtypes = (*helper_dtypes[:4], *(
-                                (argument.dtype, None) for argument in helper.args[4:]
-                            ))
+                            helper_dtypes = helper_dtypes[:4]
                         typed: dict[int, str] = {}
                         for position, (argument, (dtype, shape)) in enumerate(zip(
                             helper.args, helper_dtypes
                         )):
+                            if dtype is None:
+                                continue
                             prior_dtype = argument.dtype
                             revised_shape = (
                                 shape if shape is not None and not tuple(
@@ -50760,19 +50771,23 @@ def _class_surface_ssa_program(
                             # dtype of the caller operand bound at this
                             # position, DERIVED from that operand's cell;
                             # accounting is a view of the row.
+                            actual_id = int(instruction.args[position].id)
+                            argument_cell = _frame_value_cell(function, actual_id)
+                            part_abi = (
+                                current_identity_book().latest_ref(
+                                    VALUE_TYPE_ABI, (_frame_book_scope(function), actual_id),
+                                ) if position < 2 else None
+                            )
                             _revise_ssa_value(
                                 helper, int(argument.id), dtype=dtype,
                                 shape=revised_shape,
                                 stage=RECORD_ABI_MATERIALIZATION,
-                                sources=_frame_cells(*(
-                                    (_frame_value_cell(
-                                        function,
-                                        int(instruction.args[position].id),
-                                    ),)
-                                    if position < len(instruction.args)
-                                    else ()
-                                )),
-                                physical={"physical_dtype": dtype},
+                                sources=_frame_cells(argument_cell, part_abi),
+                                physical=(
+                                    _frame_physical_fields(function, actual_id)
+                                    if part_abi is not None
+                                    else {"physical_dtype": dtype}
+                                ),
                             )
                             argument.dtype = dtype
                             argument.shape = revised_shape
@@ -50856,6 +50871,58 @@ def _class_surface_ssa_program(
                                         stage=TABLE_REGISTRATION)
             if not replaced_storage_ids:
                 continue
+            # Bind the iteration's lexical field and length operands to the
+            # same record storage as the indexed helpers.
+            values_by_id = {int(value.id): value for value in function.args}
+            for block in function.blocks.values():
+                for instruction in block.instrs:
+                    original_args = instruction.args
+                    instruction.args = [
+                        values_by_id.get(keyed_storage_remap.get(int(argument.id)), argument)
+                        for argument in original_args
+                    ]
+                    if instruction.op != "Call" or not instruction.attributes.get(
+                        "ssa_sequence_operation"
+                    ):
+                        continue
+                    helper = all_functions.get(instruction.attributes.get("callee"))
+                    if helper is None or len(helper.args) != len(instruction.args):
+                        continue
+                    for old, actual, formal in zip(
+                        original_args, instruction.args, helper.args, strict=True,
+                    ):
+                        if int(old.id) == int(actual.id):
+                            continue
+                        physical = _frame_physical_fields(function, int(actual.id))
+                        if not isinstance(physical, Mapping) or physical.get("storage") != "span":
+                            continue
+                        # The descriptor was lowered over a provisional column.
+                        # When binding it to the record column, the generated
+                        # helper's formal borrows that same span and its ABI.
+                        actual_cell = _frame_value_cell(function, int(actual.id))
+                        abi_cell = current_identity_book().latest_ref(
+                            VALUE_TYPE_ABI, (_frame_book_scope(function), int(actual.id)),
+                        )
+                        _revise_ssa_value(
+                            helper, int(formal.id), dtype=actual.dtype, shape=actual.shape,
+                            stage=RECORD_ABI_MATERIALIZATION,
+                            sources=_frame_cells(actual_cell, abi_cell),
+                            physical=physical,
+                        )
+                        formal.accounting = _frame_accounting_from_posted(
+                            formal.accounting, _frame_physical_fields(helper, int(formal.id)),
+                        )
+            advanced_aliases = {
+                alias: keyed_storage_remap[target]
+                for alias, target in _concordant_function_aliases(function).items()
+                if target in keyed_storage_remap and alias != keyed_storage_remap[target]
+            }
+            if advanced_aliases:
+                _publish_concordant_function_aliases(
+                    function, advanced_aliases, provenance="program_abi_keyed_field_decomposition",
+                    sources={alias: _frame_cells(_frame_value_cell(function, target))
+                             for alias, target in advanced_aliases.items()},
+                )
             # The mapping's sequence descriptor was minted over the same
             # anonymous storage the helper calls just stopped using.  Left as
             # it was, the function carried the field twice -- the owner's parts

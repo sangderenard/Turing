@@ -4953,6 +4953,7 @@ class _ControlSSABuilder(TiledObject):
             "source_linked": True,
             "ssa_sequence_operation": "lookup",
             "sequence_id": int(sequence_id),
+            "sequence_storage_count": len(self.sequence_storage_values[int(sequence_id)]),
             "ssa_lookup_ownership": str(ownership),
             "ssa_lookup_owner_ids": tuple(map(int, owner_ids)),
         }
