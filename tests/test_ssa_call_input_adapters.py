@@ -437,6 +437,41 @@ def test_repository_output_position_outvotes_semantic_output_identity():
         end_identity_book(token)
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_typed_mask_span_conversion_is_local_to_the_read_only_edge(dtype):
+    functions, mask, formal, call = fixture()
+    functions["region"].metadata.clear()
+    mask.shape = formal.shape = (2, 3)
+    mask.accounting["program_abi_storage"] = "span"
+    formal.dtype = dtype
+    formal.accounting = {"program_abi_storage": "span", "physical_dtype": dtype}
+    assert adapt_physical_call_inputs(functions) == 1
+    cast = functions["root"].blocks["entry"].instrs[0]
+    assert cast.op == "Cast" and cast.args == [mask]
+    assert call.args[0] is cast.res and cast.res.shape == mask.shape
+    assert mask.accounting["physical_dtype"] == "bool"
+    assert functions["root"].blocks["entry"].instrs[-1].args[-1] is mask
+    assert current_identity_book().page("call_input_conversion").latest(
+        ("root", mask.id, "region", formal.id)
+    ) == (cast.res.id, "bool", dtype, "physical_region")
+    assert physical_call_input_conflicts(functions) == ()
+    assert adapt_physical_call_inputs(functions) == 0
+
+
+@pytest.mark.parametrize("shape,writes", [((3, 2), False), ((2, 3), True)])
+def test_mask_span_conversion_refuses_mismatched_shapes_and_writes(shape, writes):
+    functions, mask, formal, call = fixture()
+    functions["region"].metadata.clear()
+    mask.shape, formal.shape = (2, 3), shape
+    mask.accounting["program_abi_storage"] = "span"
+    formal.accounting = {"program_abi_storage": "span", "physical_dtype": "float64"}
+    if writes:
+        functions["region"].blocks["entry"].instrs.insert(0, Instr("Store", [formal, formal], None))
+    assert adapt_physical_call_inputs(functions) == 0
+    assert call.args[0] is mask
+    assert physical_call_input_conflicts(functions) == (("root", 0, "bool", "region", 10, "float64"),)
+
+
 def test_pointer_contract_compares_element_type_instead_of_address_marker():
     functions, field, formal, _ = fixture()
     formal.dtype = 'ptr'
