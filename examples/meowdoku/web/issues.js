@@ -591,6 +591,7 @@ byId("cancel").onclick = () => {
   byId("new-ticket").focus();
 };
 byId("refresh").onclick = async () => {
+  status("Refreshing tickets…");
   const detailAtRefresh = detailGeneration;
   const refreshedList = await load();
   if (refreshedList !== listGeneration) return;
@@ -607,7 +608,9 @@ byId("scope").onchange = byId("filter").onchange = () => {
   return load();
 };
 byId("more").onclick = event => {
-  if (!event.currentTarget.hasAttribute("aria-disabled")) return load(true);
+  if (event.currentTarget.hasAttribute("aria-disabled")) return;
+  status("Loading more tickets…");
+  return load(true);
 };
 try {
   const who = await request("/api/whoami", undefined, "Select Reload to check your account again.");
