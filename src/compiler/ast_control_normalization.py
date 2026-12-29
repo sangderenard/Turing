@@ -509,20 +509,25 @@ def _filter_torch_device_placement(
         for statement in tree.body
         if isinstance(statement, ast.Import)
         for alias in statement.names
-        if alias.name in {"numpy", "torch"} and alias.asname
+        if alias.name in {"numpy", "torch"}
     )
     frontend_aliases: frozenset[str] = frozenset()
+    numpy_aliases: frozenset[str] = frozenset()
     if frontend_imports:
         rebound = _rebound_names(tree, except_imports=frontend_imports)
         frontend_aliases = frozenset(
-            alias.asname for alias in frontend_imports if alias.asname not in rebound
+            alias.asname for alias in frontend_imports if alias.asname and alias.asname not in rebound
+        )
+        numpy_aliases = frozenset(
+            alias.asname or alias.name for alias in frontend_imports
+            if alias.name == "numpy" and (alias.asname or alias.name) not in rebound
         )
 
     class Rewriter(ast.NodeTransformer):
         def visit_Call(self, call):  # noqa: N802
             call = self.generic_visit(call)
             operation = tensor_operation_name(
-                call, frontend_aliases=frontend_aliases,
+                call, frontend_aliases=frontend_aliases, numpy_aliases=numpy_aliases,
             )
             if operation is None:
                 return call

@@ -132,6 +132,9 @@ _BINARY_TENSOR_NAME: dict[str, str] = {
 # elementwise forms as its operators (``__and__`` is ``logical_and`` on two
 # boolean tensors), so those are the tensor-vocabulary spellings.
 _BINARY_TENSOR_SPELLING: dict[str, str] = {
+    # np.bitwise_and on two mask spans lowers to BitAnd. int(span) loses
+    # the tensor. AbstractTensor.__and__ already distinguishes bool and int.
+    "BitAnd": "({0} & {1})",
     "And": "({0} & {1})",
     "LAnd": "({0} & {1})",
     "Or": "({0} | {1})",
@@ -274,6 +277,38 @@ def _constant(literal: Any) -> str:
     return repr(literal)
 
 
+def _basic_subscript(attributes: dict[str, Any]) -> str:
+    """Spell the planner's exact axis selections as ordinary basic indexing."""
+    axes = attributes["basic_index_axes"]
+    shape = attributes.get("basic_index_source_shape")
+    if not axes or shape is None or len(shape) != len(axes):
+        raise MaterializationError("Indexed requires one selector per declared axis")
+    selectors = []
+    for extent, (positions, drop) in zip(shape, axes):
+        positions = tuple(positions)
+        if any(i < 0 or i >= extent for i in positions):
+            raise MaterializationError("Indexed position outside its source axis")
+        if drop:
+            if len(positions) != 1:
+                raise MaterializationError("Indexed scalar selector requires one position")
+            selectors.append(str(positions[0]))
+        elif not positions:
+            selectors.append(":0")
+        else:
+            start = positions[0]
+            step = positions[1] - start if len(positions) > 1 else 1
+            stop = positions[-1] + step
+            # An explicit negative stop counts from the end in Python.
+            stop = None if step < 0 and stop < 0 else stop
+            if not step or tuple(range(extent)[slice(start, stop, step)]) != positions:
+                raise MaterializationError("Indexed axis is not a basic slice")
+            if step == 1 and len(positions) == extent:
+                selectors.append(":")
+            else:
+                selectors.append(f"{start}:{'' if stop is None else stop}:{step}")
+    return ", ".join(selectors)
+
+
 class _BodyMaterializer:
     """One SSA function's single block, as Python statements."""
 
@@ -354,6 +389,28 @@ class _BodyMaterializer:
         operation = str(instruction.op)
         attributes = instruction.attributes or {}
         result = instruction.res
+
+        if operation in {"string_token", "StringToken"}:
+            # Same signed token as the SSA evaluator. The equation's text
+            # is source evidence, not the value read by integer consumers.
+            token = attributes.get("token")
+            if token is None:
+                from .string_table import string_token
+
+                text = attributes.get("text")
+                if not isinstance(text, str):
+                    raise MaterializationError("string_token requires an exact token or text")
+                token = string_token(text)
+            self.assign(result, _constant(int(token)))
+            self._mark_constant(result, constant=True)
+            return
+
+        if operation == "Indexed" and "basic_index_axes" in attributes:
+            if len(instruction.args) != 1:
+                raise MaterializationError("Indexed has both static axes and extra operands")
+            base = self.operand(instruction.args[0])
+            self.assign(result, f"{base}[{_basic_subscript(attributes)}]")
+            return
 
         if operation in {"Const", "const"}:
             # Mirror ``ssa_reference_evaluator``'s own precedence exactly: a
@@ -745,6 +802,17 @@ class _BodyMaterializer:
             # Python call is the same sequence, split only by whether the
             # class or the first operand is the receiver.
             operands = [self.operand(argument) for argument in instruction.args]
+            # The planner's stack carries each component as a separate
+            # operand. AbstractTensor.stack takes a single sequence.
+            if tensor_operation == "stack" and "dim" in attributes:
+                operands = ["[" + ", ".join(operands) + "]", f"dim={int(attributes['dim'])}"]
+            elif tensor_operation == "sum" and len(operands) == 1:
+                # A trailing einsum contracts one dimension. Omitting dim
+                # here collapsed the entire batch to a single scalar.
+                operands.extend(
+                    f"{key}={_constant(attributes[key])}"
+                    for key in ("dim", "axis", "keepdim", "keepdims") if key in attributes
+                )
             if TENSOR_CALL_FORMS[tensor_operation]:
                 call = (
                     f"{_TENSOR_RECEIVER}.{tensor_operation}"
