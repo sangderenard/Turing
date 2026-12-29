@@ -41,7 +41,8 @@ function openForm() {
   byId("create-panel").hidden = false;
   byId("new-ticket").textContent = "Report issue";
   syncLeaveWarning();
-  byId("title").focus();
+  // While sending, Title is disabled and Send ticket remains focusable.
+  byId(sending ? "send" : "title").focus();
 }
 
 const validPeople = people => Array.isArray(people) &&
