@@ -215,11 +215,14 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     label.htmlFor = "ticket-status"; select.id = "ticket-status";
     for (const value of statuses) { const option = el("option", value); option.value = value; select.append(option); }
     select.value = ticket.status;
+    const noteHelp = el("p", "Saved notes are part of the ticket history. The ticket owner, site administrators and assigned operators can read them. Leave out passwords, session tokens and other secrets.");
+    noteHelp.id = "update-note-help"; noteHelp.className = "muted";
     const noteLabel = el("label", "Investigation or resolution note"), note = document.createElement("textarea");
     noteLabel.htmlFor = "update-note"; note.id = "update-note"; note.maxLength = 4000; note.rows = 4; note.required = true;
+    note.setAttribute("aria-describedby", noteHelp.id);
     const save = el("button", "Save status and note"); save.type = "submit";
     const feedback = el("p", "Resolving preserves the report and its history; it does not delete the ticket."); feedback.setAttribute("role", "status");
-    form.append(label, select, noteLabel, note, save, feedback);
+    form.append(label, select, noteHelp, noteLabel, note, save, feedback);
     const checkboxes = [];
     let updating = false, assigning = false, currentTeamDraft = null;
     form.onsubmit = async event => {
