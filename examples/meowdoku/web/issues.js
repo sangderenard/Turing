@@ -618,6 +618,7 @@ try {
     const detailAtStartup = detailGeneration, submissionAtStartup = submissionGeneration;
     // Apply the one-time request before the visitor can cancel or move focus.
     if (params.get("new") === "1") openForm();
+    status("Loading tickets…");
     await load();
     // A later selection or submission takes priority over the initial link.
     const id = params.get("id");
