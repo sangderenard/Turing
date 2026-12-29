@@ -23,7 +23,7 @@ async function request(path, body, readRetry = "Refresh and try again.") {
         const message = "The server sent an unreadable answer";
         throw new Error(readRetry ? `${message}. ${readRetry}` : message);
       }
-      if (path === "/api/issues") throw new Error("Could not read the submission result. Retry here without changing the report or reloading");
+      if (path === "/api/issues") throw new Error("Could not read the submission result");
       throw new Error("Could not read the save result");
     }
     result = {};
@@ -526,7 +526,7 @@ byId("create-form").onsubmit = async event => {
     byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
     addressWarning = consumeNewFlag();
-  } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
+  } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. To reuse the same submission key, select Send ticket again without changing the report or reloading this page. Resubmitting after a reload could create a duplicate.`; return; }
   finally {
     sending = false; syncLeaveWarning();
     byId("send").removeAttribute("aria-disabled");
