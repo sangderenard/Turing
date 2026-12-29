@@ -231,11 +231,13 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
       if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
       updating = true;
+      feedback.textContent = "Saving status and note…";
       syncLeaveWarning();
       // Keep both Save buttons focusable for retry. The submit guards prevent concurrent saves.
       save.setAttribute("aria-disabled", "true"); select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
+        feedback.textContent = "Status and note saved.";
         if (generation === detailGeneration) await show(id, null, { checkboxes, readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
@@ -298,6 +300,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           event.preventDefault(); if (assigning || saveTeam.disabled) return;
           if (updating) { teamFeedback.textContent = "Wait for the status save to finish, then save your ticket team."; return; }
           assigning = true;
+          teamFeedback.textContent = "Saving ticket team…";
           syncLeaveWarning();
           saveTeam.setAttribute("aria-disabled", "true");
           for (const checkbox of checkboxes) checkbox.disabled = true;
@@ -306,6 +309,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
               operator_ids: checkboxes.filter(item => item.checked).map(item => Number(item.value)),
               version: ticket.version,
             });
+            teamFeedback.textContent = "Ticket team saved.";
             if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
             await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
