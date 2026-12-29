@@ -149,9 +149,9 @@ def test_cross_and_trailing_contraction_regions_keep_the_batch(target, tmp_path)
     from src.compiler.extraction_contract import ExtractionContract
     from src.compiler.identity_concordance import concordance_report
 
-    source = """import numpy as np
+    source = """import numpy as arrays
 def f(x, y):
-    return np.cross(x, y), np.einsum("j,ij->i", x, y), np.einsum("ij,ij->i", y, y)
+    return arrays.cross(x, y), arrays.einsum("j,ij->i", x, y), arrays.einsum("ij,ij->i", y, y)
 """
     data = {"x": np.array([3., 4., 5.]), "y": np.arange(384.).reshape(128, 3)}
     contract = ExtractionContract(CONTRACT).with_program_abi({
@@ -192,6 +192,10 @@ def f(x, y):
     tree, skipped = materialize_ir_module(module, tensor_vocabulary=True)
     # The Python materializer handles the numerical regions separately.
     assert not (set(skipped) - {entry})
+    assert all(
+        not (isinstance(node, ast.Name) and node.id in {"arrays", "numpy"})
+        for node in ast.walk(tree)
+    )
     ns = {"AbstractTensor": AbstractTensor}
     exec(compile(tree, "<tensor geometry>", "exec"), ns)
     values = {parameters[k]: NumPyTensorOperations.tensor(v) for k, v in data.items()}

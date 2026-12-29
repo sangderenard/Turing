@@ -7751,9 +7751,8 @@ def _build_shell_hierarchy_plan(
                 if (
                     operation == "einsum"
                     and str(role) == "arg:0"
-                    and (node_data.get("attributes") or {}).get(
-                        "static_python_reference"
-                    ) in {"np.einsum", "numpy.einsum"}
+                    and (node_data.get("attributes") or {}).get("tensor_geometry")
+                    == "trailing_contraction"
                     and isinstance(_constant_value(parent_data), str)
                     and planned_descriptor(int(node_id)) is not None
                 ):
@@ -13400,8 +13399,8 @@ def _dispatch_metadata_rule(graph: Any, node_id: int) -> Any:
             str(data.get("op") or node_type) == "einsum"
             and str(role) == "arg:0"
             and isinstance(contract_value, str)
-            and (data.get("attributes") or {}).get("static_python_reference")
-                in {"np.einsum", "numpy.einsum"}
+            and (data.get("attributes") or {}).get("tensor_geometry")
+            == "trailing_contraction"
             and _tensor_descriptor(graph, int(node_id)) is not None
         ):
             continue
@@ -30090,11 +30089,14 @@ def _tensor_descriptor_rule(
         or attributes.get("static_python_reference")
         or ""
     )
-    if scalar_cast_identity in {"np.cross", "numpy.cross", "np.einsum", "numpy.einsum"}:
-        from .hierarchical_plan import static_numpy_cross_shape, static_trailing_einsum_shape
+    geometry = attributes.get("tensor_geometry")
+    if geometry in {"trailing_vector_cross", "trailing_contraction"}:
+        from .hierarchical_plan import (
+            static_trailing_cross_shape, static_trailing_einsum_shape, trailing_einsum_rank,
+        )
 
         roles = {str(role): int(parent) for parent, role in data.get("parents", ())}
-        is_cross = scalar_cast_identity.endswith(".cross")
+        is_cross = geometry == "trailing_vector_cross"
         expected = {"arg:0", "arg:1"} if is_cross else {"arg:0", "arg:1", "arg:2"}
         if set(roles) == expected:
             first, second = ("arg:0", "arg:1") if is_cross else ("arg:1", "arg:2")
@@ -30102,18 +30104,34 @@ def _tensor_descriptor_rule(
                           for role in (first, second))
             if all(side is not None
                    and side.get("dtype") == "float64"
-                   and descriptor_states_a_shape(side)
-                   and side.get("metadata_state") != "dynamic"
+                   and _descriptor_states_tensor_contract(side)
                    for side in sides):
                 shapes = [tuple(side.get("shape", ())) for side in sides]
-                if is_cross:
-                    result_shape = static_numpy_cross_shape(*shapes)
+                ranks = [int(side.get("rank", len(shape)))
+                         for side, shape in zip(sides, shapes, strict=True)]
+                dynamic = [side.get("metadata_state") == "dynamic" for side in sides]
+                equation = None if is_cross else graph.G.nodes[roles["arg:0"]].get("constant")
+                if not any(dynamic):
+                    result_shape = (static_trailing_cross_shape(*shapes) if is_cross
+                                    else static_trailing_einsum_shape(equation, *shapes))
+                    if result_shape is not None:
+                        return {"shape": result_shape, "dtype": "float64",
+                                "rank": len(result_shape)}
                 else:
-                    equation = graph.G.nodes[roles["arg:0"]].get("constant")
-                    result_shape = static_trailing_einsum_shape(equation, *shapes)
-                if result_shape is not None:
-                    return {"shape": result_shape, "dtype": "float64",
-                            "rank": len(result_shape)}
+                    # One known three-vector is sufficient for cross to retain
+                    # its vector axis. Two unknown widths can both be two and
+                    # therefore cannot prove the result rank by themselves.
+                    rank = trailing_einsum_rank(equation, *ranks) if not is_cross else None
+                    if is_cross and min(ranks) > 0:
+                        tails = [tuple(side.get("sequence_row_shape") or ())
+                                 if runtime else shape
+                                 for side, runtime, shape in zip(sides, dynamic, shapes, strict=True)]
+                        if any(tail and tail[-1] == 3 for tail in tails):
+                            rank = max(ranks)
+                    if rank is not None:
+                        return {"shape": (), "dtype": "float64", "rank": rank,
+                                **({"metadata_state": "dynamic"} if rank else {}),
+                                **({"sequence_row_shape": (3,)} if is_cross and rank == 2 else {})}
     scalar_cast_dtype = {
         "builtins.bool": "bool", "bool": "bool",
         "builtins.float": "float64", "float": "float64",
@@ -32404,6 +32422,8 @@ def _tensor_descriptor_rule(
                             == 1 + len(tuple(row))
                         ):
                             return (None, *map(int, row))
+                        if _runtime_sized_descriptor(side):
+                            return (None,) * int(side["rank"])
                         return None
 
                     stated = [_stated_extents(side) for side in sides]
