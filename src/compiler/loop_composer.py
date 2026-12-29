@@ -1354,7 +1354,7 @@ def exact_zip_projected_iterable_bindings(
         or ""
     )
     if identity not in {"zip", "builtins.zip"} or not isinstance(
-        loop_expression, ast.For,
+        loop_expression, (ast.For, ast.comprehension),
     ) or not isinstance(loop_expression.target, (ast.Tuple, ast.List)):
         return ()
     numbered_sources: dict[int, int] = {}
@@ -5530,13 +5530,18 @@ class LoopComposer:
                         continue
                     target_dependents.add(successor)
                     pending.append(successor)
+            # Lowered expressions can contribute nodes with no authored AST
+            # occurrence of their own. Their exact dependencies still place
+            # them in the expression body of this comprehension.
+            element_dependencies = {
+                int(member)
+                for root in element_roots
+                for member in nx.ancestors(graph.G, int(root))
+            }
             body_nodes = tuple(dict.fromkeys((
                 *element_roots,
-                *(
-                    member
-                    for member in element_nodes
-                    if int(member) in target_dependents
-                ),
+                *(member for member in element_nodes if int(member) in target_dependents),
+                *sorted(element_dependencies & target_dependents),
             )))
         if body_nodes:
             original_position = {
@@ -7359,6 +7364,26 @@ def analyze_shader_loop_reductions(
         )
         if not iterable_extent_ids and iterable_extent_id is not None:
             iterable_extent_ids = (int(iterable_extent_id),)
+        # A static zip column still uses the shared runtime induction, but
+        # its storage and extent come from the literal rather than from a
+        # made-up span formal. Other columns keep their live lengths.
+        from .concorded_literals import literal
+        from .string_table import string_token
+
+        closed_string_columns = {}
+        for source_id, target_id, name, column in projected_iterable_bindings:
+            if column is not None or loop.iterable_constant is not None:
+                continue
+            items, _cells = literal(graph, source_id)
+            if type(items) is tuple and items and all(type(item) is str for item in items):
+                closed_string_columns[source_id, target_id, name] = tuple(map(string_token, items))
+        closed_lengths = {
+            source_id: len(items) for (source_id, _target_id, _name), items in closed_string_columns.items()
+        }
+        projected_iterable_bindings = tuple(
+            binding for binding in projected_iterable_bindings
+            if binding[:3] not in closed_string_columns
+        )
         dynamic_bounds = tuple(
             (
                 name,
@@ -8741,7 +8766,8 @@ def analyze_shader_loop_reductions(
                     )
                     else (
                         "min(" + ", ".join(
-                            f"__iterable_extent_{source_id}__"
+                            str(closed_lengths[source_id]) if source_id in closed_lengths
+                            else f"__iterable_extent_{source_id}__"
                             for source_id in iterable_extent_ids
                         ) + ")"
                         if len(iterable_extent_ids) > 1
@@ -8855,6 +8881,8 @@ def analyze_shader_loop_reductions(
                     )
                     else (),
                     static_iterable_bindings=tuple(
+                        (*binding, items) for binding, items in closed_string_columns.items()
+                    ) + (tuple(
                         (
                             int(loop.iterable_node),
                             int(target_id),
@@ -8883,7 +8911,7 @@ def analyze_shader_loop_reductions(
                         and bool(loop.target_bindings)
                         and loop.iterable_constant is not None
                     )
-                    else (),
+                    else ()),
                     collection_bindings=(
                         ()
                         if loop.iteration_outputs

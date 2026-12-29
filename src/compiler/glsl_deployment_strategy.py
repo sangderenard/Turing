@@ -103,6 +103,7 @@ from .concordance_declarations import (
     CALLSITE_FOLD_LITERAL as _CALLSITE_FOLD_LITERAL,
     CALLSITE_FOLD_REMOVE_NODE as _CALLSITE_FOLD_REMOVE_NODE,
     CALLSITE_FOLD_REPLACE_ALIAS as _CALLSITE_FOLD_REPLACE_ALIAS,
+    CALLSITE_PROJECT_RECORD_FIELD as _CALLSITE_PROJECT_RECORD_FIELD,
     DISPATCH_STORE as _DISPATCH_STORE_TRANSFORM,
     PROJECTION_TO_LEAF as _PROJECTION_TO_LEAF,
     REGION_BOUNDARY_INPUT as _REGION_BOUNDARY_INPUT,
@@ -25960,7 +25961,7 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
         return None
 
     for loop_id, loop_data in G.nodes(data=True):
-        if not isinstance(loop_data.get("expr_obj"), ast.For):
+        if not isinstance(loop_data.get("expr_obj"), (ast.For, ast.comprehension)):
             continue
         target_bindings = tuple(dict(
             (loop_data.get("attributes") or {}).get("loop_target_bindings")
@@ -26066,6 +26067,22 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
                     continue
                 source_descriptor = _tensor_descriptor(graph, int(source_id))
                 if not isinstance(source_descriptor, Mapping):
+                    attributes = G.nodes[int(source_id)].get("attributes") or {}
+                    annotation = attributes.get("sequence_element_annotation_cell")
+                    dtype = {
+                        "builtins.float": "float64", "builtins.int": "int64", "builtins.bool": "bool",
+                    }.get(attributes.get("sequence_element_class_ref"))
+                    if annotation is None or dtype is None:
+                        continue
+                    scalar = {"shape": (), "dtype": dtype, "rank": 0}
+                    record_shape_transformation(
+                        scope, ("iterable_element", int(source_id)), scope, int(target_id),
+                        stage="projected_iterable_type", operation="projected_iterable_element",
+                        source_state=scalar, target_state=scalar, role="element",
+                        source_cells=(annotation, operands(graph, int(loop_id))[1],
+                                      operands(graph, iterable_nodes[0])[1]),
+                    )
+                    posted += 1
                     continue
                 source_rank = int(source_descriptor.get(
                     "rank", len(tuple(source_descriptor.get("shape") or ())),
@@ -32080,6 +32097,13 @@ def _tensor_descriptor_rule(
                             "rank": len(settled),
                         }
         expression = data.get("expr_obj")
+        if (isinstance(expression, ast.Compare) and len(expression.ops) == 1
+                and isinstance(expression.ops[0], (ast.Is, ast.IsNot))
+                and any(isinstance(arm, ast.Constant) and arm.value is None
+                        for arm in (expression.left, *expression.comparators))):
+            # Presence is a test of the value's identity, even if the
+            # present arm is a tensor. It never broadcasts its payload.
+            return {"shape": (), "dtype": "bool", "rank": 0}
         variadic_builtin_selector = bool(
             operation in {"min", "max"}
             and isinstance(expression, ast.Call)
@@ -35163,14 +35187,12 @@ def _fold_callsite_structural_values(
             return None
         return str(fact[0])
 
-    def declared_record_field(
-        owner_fact: Any, attribute: str,
-    ) -> Any:
+    def declared_record_schema(owner_fact: Any) -> Mapping[str, Any] | None:
         if not (
             isinstance(owner_fact, _ProgramABIValueFact)
             and owner_fact.storage == "record"
         ):
-            return unresolved
+            return None
         candidate_records = [
             *(graph.G.graph.get("parameter_record_abi") or {}).values(),
             *dict(
@@ -35182,9 +35204,11 @@ def _fold_callsite_structural_values(
             for record in candidate_records
             if str(record.get("identity") or "") == owner_fact.python_type
         }.values())
-        if len(matching_records) != 1:
-            return unresolved
-        field = dict(matching_records[0].get("fields") or {}).get(attribute)
+        return matching_records[0] if len(matching_records) == 1 else None
+
+    def declared_record_field(owner_fact: Any, attribute: str) -> Any:
+        record = declared_record_schema(owner_fact)
+        field = None if record is None else (record.get("fields") or {}).get(attribute)
         if field is None:
             return unresolved
         if field.get("constant"):
@@ -36586,6 +36610,18 @@ def _fold_callsite_structural_values(
                     return field_fact
         if name == "getattr" and len(arguments) >= 2:
             attribute = values[1]
+            if not isinstance(attribute, str):
+                if (
+                    len(arguments) in {2, 3}
+                    and (data.get("attributes") or {}).get("extraction_identity") == "builtins.getattr"
+                    and isinstance(values[0], _ProgramABIValueFact)
+                    and values[0].storage == "record"
+                ):
+                    return select_declared_record_attribute(
+                        graph, int(node_id), arguments[0], arguments[1], values[0],
+                        arguments[2] if len(arguments) == 3 else None,
+                    )
+                return unresolved
             if isinstance(attribute, str) and not attribute.startswith("_"):
                 fixed = descriptor_attribute(arguments[0], attribute)
                 if fixed is not unresolved:
@@ -36881,6 +36917,207 @@ def _fold_callsite_structural_values(
         except (TypeError, ValueError, OverflowError):
             return unresolved
         return unresolved
+
+    def select_declared_record_attribute(graph, node, receiver, selector, owner_fact, default):
+        """Lower a closed iterable of field names as exact record projections."""
+        from .concordance_declarations import (
+            CLASS_DECLARATION, CLASS_FIELD_DECLARATION, SOURCE_ACTIVITY_BINDING,
+            SOURCE_CLOSED_ATTRIBUTE_NAMES, SOURCE_LITERAL_VALUE,
+        )
+        from .concorded_literals import literal
+        from .control_activity import binding as activity_binding
+        from .identity_concordance import Derived, Mode
+        from .loop_composer import exact_zip_projected_iterable_bindings
+        from .process_graph_facts import local_operands
+        from .string_table import string_token
+        from ..common.tensors.topological_reducer import (
+            node_identity_cell, post_derived_node_identity,
+        )
+
+        nonlocal abi_published, topology_changed
+        data = graph.G.nodes[node]
+        expression = data.get("expr_obj")
+        record = declared_record_schema(owner_fact)
+        if record is None:
+            return unresolved
+        record_fields = record.get("fields") or {}
+        class_row = record.get("source_record_view_schema")
+        if class_row is None:
+            class_rows = tuple(row for row in fold_book.page(CLASS_DECLARATION).rows()
+                               if owner_fact.python_type in {str(row[1]), f"{row[0]}.{row[1]}"})
+            if len(class_rows) != 1:
+                return unresolved
+            class_row, = class_rows
+        class_row = tuple(class_row)
+        if default is not None:
+            # The fallback is an eagerly evaluated Python argument. A bound
+            # literal can be used by the missing arm without moving effects.
+            default_value, default_proof = literal(graph, default)
+            if not default_proof:
+                return unresolved
+        else:
+            default_proof = ()
+        source = None
+        for loop_id, loop in graph.G.nodes.items():
+            bindings = (loop.get("attributes") or {}).get("loop_target_bindings") or {}
+            if selector not in bindings.values():
+                continue
+            incoming, loop_operands = local_operands(graph, loop_id)
+            iterables = tuple(parent for parent, role in incoming if role in {"iter", "iterable"})
+            if len(iterables) != 1:
+                return unresolved
+            iterable, = iterables
+            loop_expression = loop.get("expr_obj")
+            if not isinstance(loop_expression, (ast.For, ast.comprehension)):
+                return unresolved
+            domain_bindings = exact_zip_projected_iterable_bindings(
+                graph, loop_id, iterable, bindings.items(), "",
+            )
+            sources = tuple(parent for parent, target, _index, part in domain_bindings
+                            if target == selector and part is None)
+            if len(sources) != 1:
+                return unresolved
+            source, = sources
+            # A wholly static zip already binds each selected name to a
+            # literal during evaporation. Only the retained runtime zip
+            # needs a token compare for the constant column.
+            if all(type(literal(graph, parent)[0]) is tuple
+                   for parent, _target, _index, _part in domain_bindings):
+                return unresolved
+            break
+        if source is None:
+            return unresolved
+        keys, key_proof = literal(graph, source)
+        if type(keys) is not tuple or not keys or not all(type(key) is str for key in keys):
+            return unresolved
+        tokens = {key: string_token(key) for key in dict.fromkeys(keys)}
+        if len(set(tokens.values())) != len(tokens):
+            return unresolved
+        fields = {}
+        missing_proof = ()
+        closed_names = fold_book.page(SOURCE_CLOSED_ATTRIBUTE_NAMES).latest(class_row)
+        for key in tokens:
+            # The selected arm is identified by the receiver record's schema.
+            # Never take another class's field merely because the name matches.
+            field = fold_book.latest_ref(CLASS_FIELD_DECLARATION, (*class_row, key))
+            if field is not None and isinstance(declared_record_field(owner_fact, key), _ProgramABIValueFact):
+                fields[key] = field
+            elif (field is None and default is not None and closed_names is not None
+                  and key not in record_fields and key not in closed_names and not key.startswith("__")):
+                missing_proof = (fold_book.latest_ref(SOURCE_CLOSED_ATTRIBUTE_NAMES, class_row),)
+            else:
+                # A field may be present in Python and missing only from a
+                # projected ABI. The fallback must not silently replace it.
+                return unresolved
+        if not fields:
+            concordant_literal_sources[node] = (loop_operands, *key_proof, *default_proof, *missing_proof)
+            return default_value
+
+        topology_changed = True
+        abi_published = False
+        scope = graph.G.graph["lexical_read_scope"]
+        causes = tuple(dict.fromkeys((
+            node_identity_cell(graph, node), node_identity_cell(graph, receiver),
+            node_identity_cell(graph, selector), loop_operands, *key_proof, *fields.values(),
+            *default_proof, *missing_proof,
+        )))
+
+        # A member of this exact string tuple uses the resident string-table
+        # token width. Keep its Python class distinct from the physical slot.
+        from .identity_concordance import record_shape_transformation, shape_scope_of
+
+        shape_scope = shape_scope_of(graph)
+        token_shape = {"shape": (), "dtype": "int64", "rank": 0}
+        record_shape_transformation(
+            shape_scope, source, shape_scope, selector,
+            stage="projected_iterable_type", operation="projected_iterable_member",
+            source_state=token_shape, target_state=token_shape,
+            role="string_table_token", source_cells=causes,
+        )
+        points, owner_binding = activity_binding(graph, node, book=fold_book)
+
+        def add(kind, operation, syntax, operands=(), attributes=None, evidence=causes):
+            identifier = next_process_value_id(graph)
+            ast.copy_location(syntax, expression)
+            graph.G.add_node(
+                identifier, type=kind, op=operation, value_id=identifier,
+                expr_obj=syntax, parents=[], children=[], attributes=attributes or {},
+                source_span=data.get("source_span"),
+            )
+            identity = post_derived_node_identity(
+                graph, identifier, evidence, stage=PLANNER_STRUCTURAL_FOLD,
+                canonical_parents=tuple(operands),
+            )
+            if points is not None:
+                fold_book.post(
+                    SOURCE_ACTIVITY_BINDING, (owner_binding.row[0], identity), points,
+                    stage=PLANNER_STRUCTURAL_FOLD,
+                    provenance=Derived((owner_binding, identity, *points)), mode=Mode.CONCORD,
+                )
+            _set_operands(graph, identifier, operands, cause=_CALLSITE_PROJECT_RECORD_FIELD)
+            return identifier, syntax
+
+        arms = []
+        for key, cell in fields.items():
+            field_evidence = (node_identity_cell(graph, receiver), cell)
+            arm = add("GetAttr", "getattr", ast.Attribute(
+                value=copy.deepcopy(expression.args[0]), attr=key, ctx=ast.Load(),
+            ), ((receiver, "value"),), {"attribute": key, "field_declaration_cell": cell},
+                evidence=field_evidence)
+            arms.append(arm)
+        if missing_proof:
+            selected, selected_ast = default, copy.deepcopy(expression.args[2])
+            comparisons = len(arms)
+        else:
+            selected, selected_ast = arms[-1]
+            comparisons = len(arms) - 1
+        if comparisons == 0:
+            project_record_attribute(node, receiver, next(iter(fields)))
+            data["attributes"]["field_declaration_cell"] = next(iter(fields.values()))
+            return unresolved
+        for ordinal in range(comparisons - 1, -1, -1):
+            key = tuple(fields)[ordinal]
+            token = tokens[key]
+            key_id, key_ast = add("Constant", "const", ast.Constant(value=token),
+                                  attributes={"value": token})
+            graph.G.nodes[key_id]["tensor"] = token_shape
+            key_cell = node_identity_cell(graph, key_id)
+            fold_book.post(
+                SOURCE_LITERAL_VALUE, (scope, key_id), token, stage=PLANNER_STRUCTURAL_FOLD,
+                provenance=Derived((key_cell, *key_proof)), mode=Mode.CONCORD,
+            )
+            comparison, comparison_ast = add("equal", "equal", ast.Compare(
+                left=copy.deepcopy(expression.args[1]), ops=[ast.Eq()], comparators=[key_ast],
+            ), ((selector, "lhs"), (key_id, "rhs")))
+            field, field_ast = arms[ordinal]
+            conditional = ast.copy_location(
+                ast.IfExp(test=comparison_ast, body=field_ast, orelse=selected_ast), expression,
+            )
+            parents = ((comparison, "test"), (field, "body"), (selected, "orelse"))
+            if ordinal:
+                selected, selected_ast = add("IfExp", "IfExp", conditional, parents)
+            else:
+                data.update(type="IfExp", op="IfExp", expr_obj=conditional,
+                            authored_expr_obj=expression, attributes={})
+                _set_operands(graph, node, parents, cause=_CALLSITE_PROJECT_RECORD_FIELD)
+        return unresolved
+
+    def project_record_attribute(node_id: int, receiver_id: int, attribute: str) -> None:
+        nonlocal abi_published
+        data = graph.G.nodes[node_id]
+        expression = data["expr_obj"]
+        data.setdefault("authored_expr_obj", expression)
+        data.update(type="GetAttr", op="getattr", expr_obj=ast.copy_location(
+            ast.Attribute(value=expression.args[0], attr=attribute, ctx=ast.Load()), expression,
+        ))
+        attributes = data.setdefault("attributes", {})
+        for key in ("extraction_identity", "extraction_contract", "extraction_action",
+                    "extraction_rule", "extraction_classification", "static_python_reference",
+                    "source_python_identity_row", "backend_intrinsic_candidate"):
+            attributes.pop(key, None)
+        attributes["attribute"] = attribute
+        _set_operands(graph, node_id, [(receiver_id, "value")], cause=_CALLSITE_PROJECT_RECORD_FIELD)
+        abi_published = False
 
     def replace(node_id: int, value: Any) -> None:
         nonlocal topology_changed, abi_published

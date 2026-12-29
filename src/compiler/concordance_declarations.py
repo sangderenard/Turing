@@ -813,6 +813,11 @@ SOURCE_MUTEX_BINDING = declare_page("source_mutex_binding", (
 CLASS_DECLARATION = declare_page("class_declaration", (
     RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
 ), ClassFact)
+# A complete source class with literal slots and ordinary attribute lookup.
+# A partial physical record layout cannot establish that an attribute is absent.
+SOURCE_CLOSED_ATTRIBUTE_NAMES = declare_page("source_closed_attribute_names", (
+    RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
+), tuple)
 CLASS_SUBTYPE = declare_page("class_subtype", (
     RowField("derived_identity", K.NAME),
     RowField("base_identity", K.NAME),
@@ -3361,6 +3366,7 @@ SCALAR_INTRINSIC_RECEIVER = declare_transform("scalar_intrinsic_receiver", 1)
 CALLSITE_FOLD_REMOVE_NODE = declare_transform("callsite_fold_remove_node", 1)
 CALLSITE_FOLD_REPLACE_ALIAS = declare_transform("callsite_fold_replace_alias", 1)
 CALLSITE_FOLD_LITERAL = declare_transform("callsite_fold_literal", 1)
+CALLSITE_PROJECT_RECORD_FIELD = declare_transform("callsite_project_record_field", 1)
 REGION_BOUNDARY_INPUT = declare_transform("region_boundary_input", 1)
 UNBROADCAST_CHAIN = declare_transform("unbroadcast_chain", 1)
 LOOP_BODY_CLONE = declare_transform("loop_body_clone", 1)

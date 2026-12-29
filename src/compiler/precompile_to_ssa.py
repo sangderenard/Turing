@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import copy
 import logging
 import math
@@ -17213,6 +17214,11 @@ class _ControlSSABuilder(TiledObject):
                 },
             )
             return tag
+        source_tags = dict(
+            source_fact.get("tags", ())
+            if isinstance(source_fact, Mapping)
+            else getattr(source_fact, "tags", ())
+        ) or dict(source_accounting.get("native_type_tags", ()))
         source_tag = self.native_value_type_tags.get(int(value_id))
         if source_tag is None and source_accounting.get(
             "native_type_tag_value_id"
@@ -17247,10 +17253,10 @@ class _ControlSSABuilder(TiledObject):
                 and len(material_source) == 1
             ):
                 present_token = self.constant_value(
-                    int(target_tags[material_source[0]]), presence,
+                    int(source_tags[material_source[0]]), presence,
                 )
                 absent_token = self.constant_value(
-                    int(target_tags["builtins.NoneType"]), presence,
+                    int(source_tags["builtins.NoneType"]), presence,
                 )
                 source_tag = self.fresh_value(
                     dtype="int64", transform=CONTROL_EXPRESSION,
@@ -17267,11 +17273,6 @@ class _ControlSSABuilder(TiledObject):
                 self.native_value_type_tags[int(value_id)] = source_tag
         if source_tag is None:
             return None
-        source_tags = dict(
-            source_fact.get("tags", ())
-            if isinstance(source_fact, Mapping)
-            else getattr(source_fact, "tags", ())
-        ) or dict(source_accounting.get("native_type_tags", ()))
         if (
             source_alternatives == target_alternatives
             and source_tags == target_tags
@@ -17740,6 +17741,23 @@ class _ControlSSABuilder(TiledObject):
             mode=Mode.REVISE,
         )
 
+    @contextmanager
+    def _before_union_edge(self, block_name: str):
+        previous = self.current
+        edge = self.blocks[block_name]
+        self.current = edge
+        terminator = (
+            edge.instrs.pop() if edge.instrs and edge.instrs[-1].op in {
+                Handler.Br.value, Handler.CondBr.value, Handler.Ret.value,
+            } else None
+        )
+        try:
+            yield
+        finally:
+            if terminator is not None:
+                edge.instrs.append(terminator)
+            self.current = previous
+
     def merge_native_type_tags(
         self,
         result_source_id: int,
@@ -17767,19 +17785,15 @@ class _ControlSSABuilder(TiledObject):
             return None
         publication_id = int(result.id)
         incoming_tags_list = []
-        merge_block = self.current
         for value_id, block_name in zip(
             incoming_source_ids, incoming_blocks, strict=True,
         ):
-            # Exact arms and tag-table remaps emit constants/comparisons.
-            # A Phi consumes each of those on its predecessor edge, so the
-            # companion computation belongs in that predecessor, not in the
-            # merge block beside the Phi which reads it.
-            self.current = self.blocks[str(block_name)]
-            incoming_tags_list.append(
-                self.native_type_tag_for(int(value_id), fact)
-            )
-        self.current = merge_block
+            # The companion tag is consumed on its predecessor edge. Emit
+            # the conversion before that edge's terminator.
+            with self._before_union_edge(str(block_name)):
+                incoming_tags_list.append(
+                    self.native_type_tag_for(int(value_id), fact)
+                )
         incoming_tags = tuple(incoming_tags_list)
         if any(value is None for value in incoming_tags):
             raise ValueError(
@@ -17891,33 +17905,8 @@ class _ControlSSABuilder(TiledObject):
                         if isinstance(source_fact, Mapping)
                         else getattr(source_fact, "alternatives", ())
                     )
-                    prior = self.current
-                    self.current = self.blocks[str(block_name)]
-                    if identity not in source_alternatives:
-                        handle = self.fresh_value(
-                            dtype="int64", transform=CONTROL_CONST,
-                            operands=(self._canonical_cell(int(source_id)),),
-                        )
-                        self.emit(
-                            Handler.Const, [], handle,
-                            attributes={
-                                "value": 0,
-                                "native_value_union_inactive_arm": identity,
-                            },
-                        )
-                    else:
-                        retained_sequence = (
-                            self.native_value_union_sequence_ids.get(
-                                int(source_id), {}
-                            ).get(identity)
-                        )
-                        resident_id = self._concorded_resident(int(source_id))
-                        if (
-                            retained_sequence is None
-                            and resident_id in self.sequence_descriptors
-                        ):
-                            retained_sequence = resident_id
-                        if retained_sequence is not None:
+                    with self._before_union_edge(str(block_name)):
+                        if identity not in source_alternatives:
                             handle = self.fresh_value(
                                 dtype="int64", transform=CONTROL_CONST,
                                 operands=(self._canonical_cell(int(source_id)),),
@@ -17925,39 +17914,62 @@ class _ControlSSABuilder(TiledObject):
                             self.emit(
                                 Handler.Const, [], handle,
                                 attributes={
-                                    "value": int(retained_sequence),
-                                    "native_sequence_descriptor_handle_for": int(
-                                        source_id
-                                    ),
-                                    "native_value_union_alternative": identity,
+                                    "value": 0,
+                                    "native_value_union_inactive_arm": identity,
                                 },
                             )
                         else:
-                            source_handle = (
-                                self.external_values.get(int(source_id))
-                                or self.ssa_value_objects.get(int(source_id))
-                                or self.external_value(int(source_id))
+                            retained_sequence = (
+                                self.native_value_union_sequence_ids.get(
+                                    int(source_id), {}
+                                ).get(identity)
                             )
-                            if str(source_handle.dtype) == "int64" and not tuple(
-                                source_handle.shape or ()
+                            resident_id = self._concorded_resident(int(source_id))
+                            if (
+                                retained_sequence is None
+                                and resident_id in self.sequence_descriptors
                             ):
-                                handle = source_handle
-                            else:
+                                retained_sequence = resident_id
+                            if retained_sequence is not None:
                                 handle = self.fresh_value(
-                                    dtype="int64", transform=CONTROL_CAST,
-                                    operands=(source_handle,),
+                                    dtype="int64", transform=CONTROL_CONST,
+                                    operands=(self._canonical_cell(int(source_id)),),
                                 )
                                 self.emit(
-                                    Handler.Cast, [source_handle], handle,
+                                    Handler.Const, [], handle,
                                     attributes={
-                                        "binding": (
-                                            "native_sequence_descriptor_handle"
+                                        "value": int(retained_sequence),
+                                        "native_sequence_descriptor_handle_for": int(
+                                            source_id
                                         ),
-                                        "source_value_id": int(source_id),
                                         "native_value_union_alternative": identity,
                                     },
                                 )
-                    self.current = prior
+                            else:
+                                source_handle = (
+                                    self.external_values.get(int(source_id))
+                                    or self.ssa_value_objects.get(int(source_id))
+                                    or self.external_value(int(source_id))
+                                )
+                                if str(source_handle.dtype) == "int64" and not tuple(
+                                    source_handle.shape or ()
+                                ):
+                                    handle = source_handle
+                                else:
+                                    handle = self.fresh_value(
+                                        dtype="int64", transform=CONTROL_CAST,
+                                        operands=(source_handle,),
+                                    )
+                                    self.emit(
+                                        Handler.Cast, [source_handle], handle,
+                                        attributes={
+                                            "binding": (
+                                                "native_sequence_descriptor_handle"
+                                            ),
+                                            "source_value_id": int(source_id),
+                                            "native_value_union_alternative": identity,
+                                        },
+                                    )
                     incoming_handles.append(handle)
                 retained_result = pending_payloads.get(identity)
                 merged_handle = (
@@ -18014,22 +18026,20 @@ class _ControlSSABuilder(TiledObject):
                             source_value = self.external_value(int(source_id))
                         source_payloads = (source_value,)
                     else:
-                        prior = self.current
-                        self.current = self.blocks[str(block_name)]
-                        inactive = self.fresh_value(
-                            dtype=str(arm.dtype or "unknown"),
-                            shape=tuple(arm.shape or ()),
-                            transform=CONTROL_CONST,
-                            operands=(self._canonical_cell(int(source_id)),),
-                        )
-                        self.emit(
-                            Handler.Const, [], inactive,
-                            attributes={
-                                "value": 0,
-                                "native_value_union_inactive_arm": identity,
-                            },
-                        )
-                        self.current = prior
+                        with self._before_union_edge(str(block_name)):
+                            inactive = self.fresh_value(
+                                dtype=str(arm.dtype or "unknown"),
+                                shape=tuple(arm.shape or ()),
+                                transform=CONTROL_CONST,
+                                operands=(self._canonical_cell(int(source_id)),),
+                            )
+                            self.emit(
+                                Handler.Const, [], inactive,
+                                attributes={
+                                    "value": 0,
+                                    "native_value_union_inactive_arm": identity,
+                                },
+                            )
                         source_payloads = (inactive,)
                 if len(source_payloads) != 1:
                     raise ValueError(
@@ -24365,20 +24375,6 @@ class _ControlSSABuilder(TiledObject):
             restored_values[int(target_id)] = self.external_values.get(
                 int(target_id)
             )
-            aggregate = self.fresh_value(
-                dtype="ssa.aggregate", transform=CONTROL_CONST,
-                operands=(int(iterable_id), loop_cell),
-            )
-            self.emit(
-                Handler.Const,
-                [],
-                aggregate,
-                attributes={
-                    "value": tuple(values),
-                    "binding": "static_iterable",
-                    "source_value_id": int(iterable_id),
-                },
-            )
             # Program: ``for v in src`` with ``src`` specialized to the
             # caller's literal ``[2, 3]`` (scratch c_h7).  Wrong record: the
             # element had no region meta, so its row posted ``unknown`` while
@@ -24451,6 +24447,29 @@ class _ControlSSABuilder(TiledObject):
                 )
             else:
                 static_descriptor_cell = None
+            aggregate = self.fresh_value(
+                dtype=static_element_dtype or "ssa.aggregate",
+                shape=(len(values),) if static_element_dtype else (),
+                transform=CONTROL_CONST,
+                operands=(int(iterable_id), loop_cell, static_descriptor_cell),
+                physical=(
+                    {"physical_dtype": static_element_dtype, "storage": "span", "rank": 1}
+                    if static_element_dtype else None
+                ),
+            )
+            aggregate.accounting.update(self._posted_physical_accounting(
+                aggregate, ("physical_dtype", "program_abi_storage", "program_abi_rank"),
+            ))
+            self.emit(
+                Handler.Const,
+                [],
+                aggregate,
+                attributes={
+                    "value": tuple(values),
+                    "binding": "static_iterable",
+                    "source_value_id": int(iterable_id),
+                },
+            )
             self.indexed_load(
                 aggregate,
                 induction,

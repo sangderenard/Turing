@@ -2031,6 +2031,39 @@ def class_schema_identity(definition):
     )
 
 
+def _closed_class_attribute_names(definition):
+    """Read the complete namespace of a plain class with literal slots."""
+    if definition.bases or definition.keywords or definition.decorator_list:
+        return None
+    namespace = {}
+    for member in definition.body:
+        if isinstance(member, ast.Assign) and all(isinstance(t, ast.Name) for t in member.targets):
+            bindings = ((target.id, member.value) for target in member.targets)
+        elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+            bindings = ((member.target.id, member.value),)
+        elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bindings = ((member.name, None),)
+        elif isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant):
+            continue
+        else:
+            return None
+        namespace.update(bindings)
+    if namespace.keys() & {"__getattr__", "__getattribute__"}:
+        return None
+    slot_value = namespace.get("__slots__")
+    if isinstance(slot_value, ast.Constant) and type(slot_value.value) is str:
+        slots = (slot_value.value,)
+    elif isinstance(slot_value, (ast.List, ast.Tuple)) and all(
+        isinstance(item, ast.Constant) and type(item.value) is str for item in slot_value.elts
+    ):
+        slots = tuple(item.value for item in slot_value.elts)
+    else:
+        return None
+    if "__dict__" in slots or any(name.startswith("__") and not name.endswith("__") for name in slots):
+        return None
+    return tuple(sorted(set(namespace) | set(slots)))
+
+
 def _class_schema_from_ast(definition, *, carried_declarations=False):
     """Record only class syntax already being ingested by ``ProcessGraph``.
 
@@ -2050,7 +2083,8 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
 
     from ...compiler.concordance_declarations import (
         CLASS_DECLARATION, CLASS_FIELD_DECLARATION, CLASS_METHOD_DECLARATION,
-        SOURCE_ENUM_GLYPH_TABLE, SOURCE_SPAN, ClassFact, FieldFact, INGESTION,
+        SOURCE_CLOSED_ATTRIBUTE_NAMES, SOURCE_ENUM_GLYPH_TABLE, SOURCE_SPAN,
+        ClassFact, FieldFact, INGESTION,
         MethodFact, SourceEnumGlyphTable, SourceEnumMember,
     )
     from ...compiler.identity_concordance import (
@@ -2205,12 +2239,20 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
         for source, _stage in book.edges_into(incumbent_class)
         if source.page == SOURCE_SPAN
     } == {authored_place(class_span)}
-    book.post(
+    class_cell = book.post(
         CLASS_DECLARATION, declaration_row,
         class_fact,
         stage=INGESTION, provenance=Derived((class_span,)),
         mode=Mode.CONCORD,
     )
+    if not carried_declarations and not schema["declaration_fragment"]:
+        closed_names = _closed_class_attribute_names(definition)
+        if closed_names is not None:
+            book.post(
+                SOURCE_CLOSED_ATTRIBUTE_NAMES, declaration_row, closed_names,
+                stage=INGESTION, provenance=Derived((class_cell, class_span)),
+                mode=Mode.CONCORD,
+            )
     declaration_cells = []
     for attribute in attributes:
         name = attribute["name"]
