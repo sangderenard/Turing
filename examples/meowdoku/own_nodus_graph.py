@@ -9,6 +9,7 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import closing
+from pathlib import Path
 
 
 FEED = "/api/nodus/own-graph"
@@ -102,6 +103,50 @@ def _number(value):
     return value
 
 
+def _prediction(body, canvases, wires):
+    required = {"sample", "learned", "edges"}
+    if not isinstance(body, dict) or not required <= body.keys() or body.keys() - required - {"wires"}:
+        raise ValueError("Invalid prediction reading")
+    learned = []
+    for node in _list(body["learned"], MAX_TABLES):
+        if not isinstance(node, list) or len(node) != 2:
+            raise ValueError("Invalid learned node address")
+        canvas = _int(node[0], 0, len(canvases) - 1)
+        learned.append((canvas, _int(node[1], 0, len(canvases[canvas]["tables"]) - 1)))
+    known = set(learned)
+    if len(known) != len(learned) or not known:
+        raise ValueError("Missing or duplicate learned nodes")
+    losses = {}
+    for item in _list(body["edges"], 16000):
+        if not isinstance(item, list) or len(item) != 3:
+            raise ValueError("Invalid prediction edge reading")
+        canvas = _int(item[0], 0, len(canvases) - 1)
+        edges = canvases[canvas]["edges"]
+        index = _int(item[1], 0, len(edges) - 1)
+        begin, end, *_ = edges[index]
+        if (canvas, begin) not in known or (canvas, end) not in known or (canvas, index) in losses:
+            raise ValueError("Prediction loss does not identify a unique learned edge")
+        losses[canvas, index] = _number(item[2])
+    reading = {"sample": _int(body["sample"]), "learned": [list(node) for node in learned],
+               "edges": [[canvas, edge, loss] for (canvas, edge), loss in losses.items()]}
+    if "wires" in body:
+        wire_by_index = {wire[7]: wire for wire in wires}
+        wire_losses = {}
+        for item in _list(body["wires"], len(wires)):
+            if not isinstance(item, list) or len(item) != 2:
+                raise ValueError("Invalid prediction wire reading")
+            index = _int(item[0])
+            wire = wire_by_index.get(index)
+            if wire is None or index in wire_losses:
+                raise ValueError("Prediction loss does not identify a unique wire")
+            a, begin, b, end, *_ = wire
+            if (a, begin) not in known or (b, end) not in known:
+                raise ValueError("Prediction wire must connect two learned nodes")
+            wire_losses[index] = _number(item[1])
+        reading["wires"] = [[index, loss] for index, loss in wire_losses.items()]
+    return reading
+
+
 def _label(value):
     if not isinstance(value, str) or len(value) > 512 or any(ord(c) < 32 for c in value):
         raise ValueError("Invalid graph label")
@@ -166,6 +211,8 @@ def _graph(body):
     graph = {"id": _label(body.get("id", "my-graph")), "label": _label(body.get("label", "My graph")),
              "ticks": _int(body.get("ticks", 0)), "run": _number(body.get("run", 0)), "status": "complete",
              "canvases": result, "wires": wires}
+    if "prediction" in body:
+        graph["prediction"] = _prediction(body["prediction"], result, wires)
     if "play" in body:
         play = body["play"]
         modes = ("shaders", "text")
@@ -385,4 +432,5 @@ def viewer(port, instance=None, registrations=(), launch_profiles=(), *, meowdok
                  f'}}catch(error){{output.textContent=error.message;button.disabled=false;}}}};</script>').encode()
     bar = b'<div id="bar">'
     page = page.replace(bar, _PLAY_CONTROLS + bar + menu, 1)
-    return page
+    overlay = Path(__file__).with_name("web").joinpath("nodus-prediction-view.js").read_bytes()
+    return page.replace(b"</body>", b"<script>" + overlay + b"</script></body>", 1)

@@ -174,6 +174,40 @@ def test_new_starts_only_a_provisioned_private_instance(monkeypatch, tmp_path):
         assert rows == [("my-blank", "start", probe.user_id)]
 
 
+def test_prediction_contains_only_measured_learned_edges(tmp_path):
+    body = snapshot("learned clone")
+    body["canvases"][0]["tables"] += [{"name": "Second stage"}, {"name": "Reference stage"}]
+    body["canvases"][0]["edges"] = [[0, 1, 2, 0], [1, 2, 2, 0]]
+    reading = {"sample": 13, "learned": [[0, 0], [0, 1]], "edges": [[0, 0, 0.04]]}
+    body["prediction"] = reading
+    path = tmp_path / "readings.sqlite"
+    instance = "9" * 32
+    own.register(path, "owner", instance, "Clone")
+    assert own.publish_instance(path, "owner", instance, body)
+    assert own.reading(path, "owner", instance)["prediction"] == reading
+    for edges in ([[0, 1, 0.05]], [[0, 0, float("nan")]], [[0, 0, 0.1], [0, 0, 0.2]]):
+        body["prediction"] = {**reading, "edges": edges}
+        with pytest.raises(ValueError):
+            own._graph(body)
+
+
+def test_prediction_uses_cross_canvas_wire_id():
+    body = snapshot("learned clone")
+    body["canvases"][0]["tables"][0]["kids"] = [1]
+    body["canvases"].append({"id": 1, "tables": [{"name": "Child stage"}], "edges": []})
+    body["wires"] = [[0, 0, 1, 0, 2, 0, None, 17, 1]]
+    reading = {"sample": 19, "learned": [[0, 0], [1, 0]], "edges": [], "wires": [[17, 0.015]]}
+    body["prediction"] = reading
+    assert own._graph(body)["prediction"] == reading
+    for wires in ([[0, 0.015]], [[17, 1], [17, 2]], [[17, float("inf")]]):
+        body["prediction"] = {**reading, "wires": wires}
+        with pytest.raises(ValueError):
+            own._graph(body)
+    body["prediction"] = {**reading, "learned": [[0, 0]]}
+    with pytest.raises(ValueError):
+        own._graph(body)
+
+
 def test_signed_in_publisher_gets_only_its_own_snapshot(monkeypatch):
     monkeypatch.setattr(server.authz_mod, "capabilities", lambda principal, policy: frozenset({"view_site"}))
     with DispatchProbe(role="member", username="graph-owner") as probe:

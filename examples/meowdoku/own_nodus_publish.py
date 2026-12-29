@@ -55,7 +55,7 @@ class Publisher:
     def register(self):
         self._post(REGISTER, {"instance": self.instance, "label": self.label}, 201)
 
-    def publish(self, local_port):
+    def publish(self, local_port, *, prediction=None):
         if not 1024 <= local_port <= 65535:
             raise ValueError("Expected a local graph page port")
         local = f"http://127.0.0.1:{local_port}/api/graph"
@@ -63,7 +63,10 @@ class Publisher:
             body = response.read(MAX_BYTES + 1)
         if len(body) > MAX_BYTES:
             raise ValueError("Local graph is too large")
-        snapshot = _graph(json.loads(body))
+        reading = json.loads(body)
+        if prediction is not None:
+            reading["prediction"] = prediction(reading)
+        snapshot = _graph(reading)
         # A graph reading alone grants no access to the host's player or narrator.
         snapshot.pop("play", None)
         if self.play_port is not None:
