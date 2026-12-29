@@ -47,9 +47,17 @@ active fused units. The rollback also restored the original builder
 environment. The service log is srv/state/logs/posed-triangle-20261228-221730.log
 and the direct compiler refusal is in F:/scratch/posed-fuse/row6.log.
 
+I missed Turing commit 7ef239ddc of December 22. It already lowers proved
+NumPy cross products and trailing einsum contractions through tensor SSA.
+The installed posed_row_6.pyabi declares two byte inputs. Its run function
+calls np.cross on two unpack results. The refusal names captures 2 and 3
+and result 4 with no recorded dtype. The existing descriptor rule in
+glsl_deployment_strategy.py requires proved operand shapes and float64
+types. The refusal alone does not say where those facts were lost.
+
 The next investigation belongs in the existing NumPy-to-AbstractTensor
-special cases. Trace the actual row's first unresolved value and its
-storage and control evidence. Keep the Windows loader failure separate.
+special cases. Trace those two operands through unpack and the concordance
+before changing any rule. Keep the Windows loader failure separate.
 Verify the unchanged graph Python through the canonical compiler and show
 which regions the compiler admitted before claiming general fusion.
 
