@@ -31,6 +31,7 @@ from typing import Any, Optional
 
 from ...common.tensors.operator_catalog import (
     CANONICAL_ABSTRACT_TENSOR_OPERATORS,
+    NUMPY_BINARY_ALIASES,
     REDUCTION_AND_LINALG_OPERATORS,
     canonical_operator_name,
 )
@@ -814,6 +815,7 @@ def expand_ellipsis_subscripts(tree: ast.AST) -> ast.AST:
 
 def tensor_operation_name(
     node: Any, *, frontend_aliases: frozenset[str] = frozenset(),
+    numpy_aliases: frozenset[str] = frozenset(),
 ) -> Optional[str]:
     """Canonical tensor-op name for a call node, else ``None``.
 
@@ -831,7 +833,17 @@ def tensor_operation_name(
         name = func.id
     else:
         return None
-    canonical = canonical_operator_name(name)
+    # Posed Triangle's np.multiply reached SSA as an external call with
+    # no result dtype. Only a proved NumPy import and the two-input ufunc
+    # contract identify the existing binary tensor operation. In particular
+    # a third positional out buffer, masks and casts are different programs.
+    binary_alias = (
+        name in NUMPY_BINARY_ALIASES and isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name) and func.value.id in numpy_aliases
+        and len(node.args) == 2 and not node.keywords
+        and not any(isinstance(arg, ast.Starred) for arg in node.args)
+    )
+    canonical = NUMPY_BINARY_ALIASES[name] if binary_alias else canonical_operator_name(name)
     if canonical in CANONICAL_ABSTRACT_TENSOR_OPERATORS:
         # Canonicalize the call at the ingestion seam itself.  In particular,
         # a frontend-qualified constructor has already become ``Tensor(...)``
@@ -860,7 +872,7 @@ def tensor_operation_name(
             # or lowered through the AbstractTensor vocabulary and the
             # concrete package never survives into ProcessGraph/SSA.
             node._abstract_tensor_frontend_reference = canonical
-            if canonical == "tensor":
+            if canonical == "tensor" or binary_alias:
                 replacement = ast.copy_location(
                     ast.Name(id=canonical, ctx=ast.Load()), func,
                 )

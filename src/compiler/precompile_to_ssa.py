@@ -32630,11 +32630,24 @@ def lower_control_sections_to_ssa(
         print(f"DEBUG-REGION-WATERMARK {control_name}: known_max={max(known_value_ids)}",
               file=sys.stderr, flush=True)
     from .work_contract import active_contract
+    # A planned einsum product was minted under control_name and later
+    # re-created without its physical span under control_name@control:N.
+    # Allocate the control's own scope before expansion so the region and
+    # its minter read and write a single SSA_VALUE cell. Each specialization
+    # still receives a distinct serial from the same identity book.
+    from .identity_concordance import current_identity_book
+
+    _control_label, _control_serial = current_identity_book().mint_scope(
+        f"control:{control_name}"
+    )
+    tensor_shape_concordance_scope = (
+        f"{control_name}@control:{_control_serial}"
+    )
     expanded_plan_regions = (
         expand_plan_regions(
             hierarchy_plan,
             first_free_value_id=max(known_value_ids) + 1,
-            function_scope=control_name,
+            function_scope=tensor_shape_concordance_scope,
             lexical_read_scope=lexical_read_scope,
             shape_scope=shape_scope,
             resident_limit=active_contract().ssa_resident_regions,
@@ -33334,19 +33347,6 @@ def lower_control_sections_to_ssa(
 
     control_value_concordance = current_identity_book().page(
         "control_value_concordance"
-    )
-    # A source method can be lowered more than once while specializations are
-    # assembled.  Its authored value ids repeat, while the physical metadata
-    # ids minted by each lowering do not.  Scope tensor rows to this exact
-    # control instance so one lowering cannot read another's shape address.
-    # The scope is numbered by the book (``scope_registry``), so each
-    # lowering of one method owns distinct rows and the rows carry no
-    # process object id (census 75, section 8).
-    _control_label, _control_serial = current_identity_book().mint_scope(
-        f"control:{control_name}"
-    )
-    tensor_shape_concordance_scope = (
-        f"{control_name}@control:{_control_serial}"
     )
     # Row ``(control scope, value id)`` -> the dtype the control program
     # declares for a uniform it reads (loop-bound leaves are ints).  One

@@ -272,6 +272,13 @@ HOST_BOUNDARY_OPERATORS = frozenset(
 
 # Public compatibility spellings are retained at graph boundaries and resolve
 # to one canonical operation before backend planning.
+# NumPy ufunc spellings, not aliases for arbitrary methods or user functions.
+# Both source readers use the same existing AbstractTensor binary operations.
+NUMPY_BINARY_ALIASES = {
+    "divide": "truediv", "subtract": "sub", "multiply": "mul",
+    "bitwise_and": "bitand",
+}
+
 OPERATOR_ALIASES = {
     # Frontend tensor constructors lose their library qualifier at AST
     # ingestion.  ``Tensor(...)`` is the public constructor spelling left by

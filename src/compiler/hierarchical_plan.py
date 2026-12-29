@@ -990,10 +990,22 @@ def plan_region_to_ssa_instrs(
                 or _function_root_cell(book, function_scope)
             )
         component_shape = tuple(result.shape if shape is None else shape)
+        # For einsum("j,ij->i", x, y) the product has the proved broadcast
+        # shape (128, 3) even though the reduction returns (128,). The mint
+        # recorded that product's shape but left its physical span absent.
+        # Only the static tensor decompositions supply an explicit component
+        # shape here. An omitted shape carries no new storage evidence.
+        physical = None
+        if shape is not None:
+            physical = {
+                "physical_dtype": result.dtype,
+                "storage": "span" if component_shape else "scalar",
+                "rank": len(component_shape),
+            }
         value_id = _mint_ssa_id(
             book, function_scope, FRESH_LIKE, (source,),
             dtype=result.dtype, shape=component_shape,
-            stage=PLANNER_HIERARCHY,
+            stage=PLANNER_HIERARCHY, physical=physical,
         )
         made = SSAValue(
             value_id,
