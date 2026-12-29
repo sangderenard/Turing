@@ -565,6 +565,13 @@ function showSignIn() {
   byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
   byId("signin").hidden = false;
   const account = byId("account-content");
+  // Expiry hides Resume draft. Warn without revealing whether a draft exists.
+  if (!account.hidden) {
+    const warning = el("span", " Leaving this page to sign in will discard any unsaved changes.");
+    warning.id = "signin-warning";
+    byId("signin").append(warning);
+    byId("signin-link").setAttribute("aria-describedby", warning.id);
+  }
   const moveFocus = account.contains(document.activeElement);
   account.hidden = true;
   if (moveFocus) byId("signin-link").focus();
