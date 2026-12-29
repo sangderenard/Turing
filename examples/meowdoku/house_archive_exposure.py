@@ -91,7 +91,7 @@ def expose_take(*, exporter, archive, take, first, count, camera_package, owner,
                 seconds, resolution, fps, card, capacity_bytes, shutter=None, sweeps_per_second=60,
                 progressive_stills=False, motion=None):
     """Render consecutive stills from one retained take and commit the clip to its card."""
-    from examples.meowdoku.house_camera_exposure import _studio_gpu_render, camera_from_package, capture_geometry
+    from examples.meowdoku.house_camera_exposure import _studio_render, camera_from_package, capture_geometry
     from examples.meowdoku.house_camera_media import save_mode, store_capture
     from examples.meowdoku.marble_photo import _display_metadata, _retonemap_linear, retouch_settings
     from src.common.tensors.abstraction import AbstractTensor
@@ -166,8 +166,8 @@ def expose_take(*, exporter, archive, take, first, count, camera_package, owner,
                         named_sources = states
                     else:
                         optical_frames = [(0., seconds, states)]
-                status = _studio_gpu_render(camera, triangles, ids, pbr, seconds, png, named_sources=named_sources,
-                                            filament_frames=optical_frames, sweeps_per_second=sweeps_per_second)
+                status = _studio_render(camera, triangles, ids, pbr, seconds, png, named_sources=named_sources,
+                                        filament_frames=optical_frames, sweeps_per_second=sweeps_per_second)
                 if status.get('state') != 'complete' or not status.get('sensor_sites'):
                     raise RuntimeError(f'Archived exposure {ordinal} did not complete')
                 linear_path = png.with_suffix('.npz')

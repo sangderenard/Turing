@@ -381,17 +381,21 @@ def _sky_boundary(elevation, azimuth):
     return np.maximum(sky, 0.), np.array([math.sin(azimuth), 0., math.cos(azimuth)], np.float32)
 
 
-def _studio_gpu_render(camera, triangles, ids, pbr, seconds, output, *, named_sources=(), filament_frames=(),
-                       sweeps_per_second=60, camera_visible=False, flash_material=None, flash_interval=None,
-                       sky_boundary=None):
+def _studio_render(camera, triangles, ids, pbr, seconds, output, *, named_sources=(), filament_frames=(),
+                   sweeps_per_second=60, camera_visible=False, flash_material=None, flash_interval=None,
+                   sky_boundary=None, estimator='gpu-caustic', emitter_budget=32768):
     from camera_designer.marble_preview_worker import run
 
     camera = {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in camera.items()}
+    if estimator == 'native-t5':
+        camera.setdefault('optical_mode', 'analytical')
+        if camera['optical_mode'] != 'analytical' or sky_boundary is not None:
+            raise ValueError('The native House exposure requires analytical optics without a sky boundary')
     config = dict(camera=camera, camera_visible=camera_visible, transport='fixed:3',
-                  surface_transport='studio-pbr-mixture-v1', camera_estimator='gpu-caustic',
+                  surface_transport='studio-pbr-mixture-v1', camera_estimator=estimator,
                   max_bounces=4,
                   fixtures=dict(pbr=pbr.ravel().tolist()),
-                  emitter_sampling=dict(version=1, seed=42, ray_budget=32768, refresh_each_sweep=False))
+                  emitter_sampling=dict(version=1, seed=42, ray_budget=emitter_budget, refresh_each_sweep=False))
     if named_sources:
         config['fixtures']['emitter_profiles'] = dict(version=1, records=named_sources)
     if filament_frames:
@@ -419,8 +423,13 @@ def _studio_gpu_render(camera, triangles, ids, pbr, seconds, output, *, named_so
                  fixture_vertices=np.asarray(triangles, np.float32), fixture_material_ids=np.asarray(ids, np.int32),
                  **sky)
         status = run(payload, config_path, scratch / 'exposure', seconds=seconds, packaged_house=True)
+        if estimator == 'native-t5':
+            slices = status.get('native_t5_slices')
+            if not slices or any(item.get('sensor_roots') != 0 and
+                                 (not item.get('overflow') or any(item['overflow'].values())) for item in slices):
+                raise RuntimeError('Native T5 exposure lacks a clean overflow receipt')
         if not status.get('image'):
-            raise RuntimeError(f'Studio GPU exposure returned no photo: {status.get("state")}')
+            raise RuntimeError(f'Studio {estimator} exposure returned no photo: {status.get("state")}')
         output.write_bytes((scratch / 'exposure' / status['image']).read_bytes())
         if status.get('hdr'):
             hdr = scratch / 'exposure' / status['hdr']
@@ -435,7 +444,7 @@ def studio_gpu_photo(options):
     if aim is not None:
         camera['target_m'] = aim
     camera['resolution'] = options.resolution
-    status = _studio_gpu_render(camera, triangles, ids, pbr, options.seconds, options.output)
+    status = _studio_render(camera, triangles, ids, pbr, options.seconds, options.output)
     return dict(camera=options.camera, board=board, subject=options.subject, triangles=len(triangles),
                 emitters=emitters, estimator='marble-studio-gpu', status=status)
 
@@ -500,6 +509,25 @@ def _live_studio_photo(packet, *, return_hdr):
         if words[0] != 1346914640. or not (width > 0 and height > 0) or (
                 count != end and not (floor_shot or player_view)):
             raise ValueError('Malformed House shutter order')
+        estimator = os.environ.get('NODUS_HOUSE_SPECTRAL_ESTIMATOR', 'gpu-caustic')
+        resolution_setting = os.environ.get('NODUS_HOUSE_SPECTRAL_RESOLUTION')
+        emitter_budget = 32768
+        if estimator == 'native-t5':
+            budget_setting = os.environ.get('NODUS_HOUSE_SPECTRAL_EMITTER_BUDGET')
+            if not resolution_setting or not budget_setting or player_preset:
+                raise ValueError('Native House exposure needs explicit sensor and emitter budgets and no player preset')
+            resolution = int(resolution_setting)
+            emitter_budget = int(budget_setting)
+            if not 1 <= resolution <= 4096:
+                raise ValueError('Unsupported native Spectral sensor resolution')
+            if not 128 <= emitter_budget <= 65536:
+                raise ValueError('Unsupported native Spectral emitter budget')
+        elif estimator == 'gpu-caustic':
+            resolution = player_preset[0] if player_preset else int('512' if resolution_setting is None else resolution_setting)
+            if resolution not in (128, 256, 512, 768, 1024, 2048, 4096):
+                raise ValueError('Unsupported Spectral sensor resolution')
+        else:
+            raise ValueError(f'Unsupported House Spectral estimator: {estimator}')
         order = dict(parts=words[39:first_stand].astype(int).reshape(-1, 2), subject=words[21:37].reshape(4, 4),
                      stands={int(row[0]): row[1:].reshape(4, 4) for row in words[first_stand:end].reshape(-1, 17)})
         capture = packet[8 + count * 8:].decode('utf-8')
@@ -530,9 +558,6 @@ def _live_studio_photo(packet, *, return_hdr):
             _filament_schedule(timeline, named_sources, source_groups, visible_subset=player_view)
             if timeline else []
         )
-        resolution = player_preset[0] if player_preset else int(os.environ.get('NODUS_HOUSE_SPECTRAL_RESOLUTION', '512'))
-        if resolution not in (128, 256, 512, 768, 1024, 2048, 4096):
-            raise ValueError('Unsupported Spectral sensor resolution')
         aspect = width / height
         field = math.tan(math.radians(float(words[13])) / 2) * max(1., aspect)
         camera.update(eye_m=eye, target_m=eye + direction,
@@ -605,16 +630,17 @@ def _live_studio_photo(packet, *, return_hdr):
             print(f'[spectral shutter] rendering ticket {ticket} at {resolution}, floor={floor_shot}, shoe={shoe}', flush=True)
         with TemporaryDirectory() as temp:
             output = Path(temp) / 'spectral.png'
-            status = _studio_gpu_render(camera, triangles, ids, pbr, seconds, output, named_sources=named_sources,
-                                        filament_frames=optical_frames,
-                                        camera_visible=os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1',
-                                        flash_material=flash_material, flash_interval=flash_interval,
-                                        sky_boundary=sky_boundary)
+            status = _studio_render(camera, triangles, ids, pbr, seconds, output, named_sources=named_sources,
+                                    filament_frames=optical_frames,
+                                    camera_visible=os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1',
+                                    flash_material=flash_material, flash_interval=flash_interval,
+                                    sky_boundary=sky_boundary, estimator=estimator, emitter_budget=emitter_budget)
             if status.get('state') != 'complete' or not status.get('sensor_sites'):
                 raise RuntimeError(f'Spectral exposure did not finish: {status.get("state")}')
             crop_w = min(resolution, max(1, round(resolution * aspect)))
             crop_h = min(resolution, max(1, round(resolution / aspect)))
-            metadata = dict(ticket=ticket, camera=owner, board=board, estimator='marble-studio-gpu',
+            metadata = dict(ticket=ticket, camera=owner, board=board,
+                            estimator='marble-studio-gpu' if estimator == 'gpu-caustic' else estimator,
                             triangles=len(triangles), emitters=emitters, width=crop_w, height=crop_h,
                             lamps={name: dict(profile=profile, emission_gain=gain)
                                    for name, (profile, gain) in levels.items()},
