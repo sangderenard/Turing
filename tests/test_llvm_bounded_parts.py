@@ -228,3 +228,67 @@ def test_any_cut_position_gives_the_same_results(tmp_path, bound):
     x, y, s = next(inputs())
     for native, parts in zip(run(whole, x, y, s), run(divided, x, y, s)):
         assert native.tobytes() == parts.tobytes()
+
+
+def _compile_and_run(tmp_path, name, law_of, shapes, values, *, bound=None):
+    contract = active_contract()
+    if bound is not None:
+        contract = replace(contract, graph_region_node_limit=bound)
+    with scoped_work_contract(contract):
+        program = SSATensorProgram(name)
+        bindings = {
+            key: SSATensorOperations.input(program, shape)
+            for key, shape in shapes.items()
+        }
+        with program.activate():
+            produced = law_of(*(bindings[key] for key in shapes))
+        forward = compile_native_graph_forward(
+            produced, bindings=bindings, source=SOURCE, name=name,
+            directory=tmp_path / name,
+        )
+    ids = forward.input_value_ids
+    execution = prepare_artifact_execution(forward.artifact, {
+        ids[key]: np.array(value, dtype=np.float64) for key, value in values.items()
+    })
+    execution.run()
+    return forward, [np.asarray(execution.buffers[value_id])
+                     for value_id in forward.output_value_ids]
+
+
+def test_a_literal_read_in_a_later_part_keeps_its_data(tmp_path):
+    """A (32, 1) literal built from one scalar Const per row, divided into
+    parts: rows whose Const was emitted in an earlier part were read in a
+    later one as buffer slots nothing wrote (32 rows: 21 nonzero)."""
+
+    rows = 32
+
+    def column_law(x):
+        column = type(x).tensor([[float(row + 1)] for row in range(rows)])
+        return (column * x,)
+
+    forward, (result,) = _compile_and_run(
+        tmp_path, "literal_across_parts", column_law, {"x": (2,)},
+        {"x": [2.0, 3.0]}, bound=8,
+    )
+    assert len(forward.artifact.linked_llvm) > 1
+    expected = np.arange(1, rows + 1, dtype=np.float64)[:, None] * np.array([2.0, 3.0])
+    np.testing.assert_array_equal(result.reshape(rows, 2), expected)
+
+
+def test_a_view_of_a_literal_reads_the_literal(tmp_path):
+    """``k.unsqueeze(0) + row.unsqueeze(0)``: the view aliased the Const's id,
+    which then got a runtime slot nothing wrote, and the sum was ``row``."""
+
+    constant = [5.0, 1.0, 2.0, 3.0]
+
+    def view_law(row):
+        k = type(row).tensor(constant)
+        return (k.unsqueeze(0) + row.unsqueeze(0),)
+
+    _forward, (result,) = _compile_and_run(
+        tmp_path, "literal_view", view_law, {"row": (4,)},
+        {"row": [100.0, 200.0, 300.0, 400.0]},
+    )
+    np.testing.assert_array_equal(
+        result.reshape(1, 4), (np.array(constant) + [100.0, 200.0, 300.0, 400.0])[None, :],
+    )

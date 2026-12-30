@@ -164,6 +164,8 @@
         "C:/dev/Powershell/srv/python/python.exe",
         "--cron",
         "cron:7201:C:/dev/Powershell/srv/state/jobs/cron",
+        "--fuse-itself",
+        "C:/dev/Powershell/srv/state/jobs/nodus-compile/auto-fuse-nodus-0c89dbe4",
         "--nodus-root",
         "C:/dev/Powershell/nodus",
         "--cron",
@@ -195,7 +197,7 @@
       ],
       "leases": [],
       "nodus": {
-        "tool": "C:/dev/Powershell/srv/state/products/nodus-native/d486e62b-graph-88d1ad190f71/frontend_shell.exe",
+        "tool": "F:/nogodsnomasters/srv/state/products/nodus-native/0c89dbe4-graph-policy-af60eb77d8f6/frontend_shell.exe",
         "native": true,
         "canvas": "build/meowdoku/canvas/messenger.canvas",
         "acquire": [
@@ -207,13 +209,18 @@
         ],
         "rate": 60,
         "console_port": 47612,
-        "dll": "C:/dev/Powershell/nodus/build-service/Release/nodus_headless.dll",
+        "dll": "F:/nogodsnomasters/srv/state/products/nodus-native/0c89dbe4-graph-policy-af60eb77d8f6/nodus_headless.dll",
         "path_prepend": [
           "C:/dev/Powershell/srv/python/Lib/site-packages/torch/lib",
           "C:/dev/Powershell/nodus/build-service/Release"
         ]
       },
       "env": {
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": "C:/dev/Powershell/srv/state/jobs/nodus-compile/auto-fuse-nodus-0c89dbe4",
+        "GIT_CONFIG_KEY_1": "safe.directory",
+        "GIT_CONFIG_VALUE_1": "F:/nogodsnomasters/srv/state/jobs/nodus-compile/auto-fuse-nodus-0c89dbe4",
         "NODUS_EXEC_ROWS": "C:/dev/Powershell/turing/examples/meowdoku/deploy/exec_rows.txt",
         "NODUS_EXEC_CORE_ROOTS": "C:/dev/Powershell",
         "NODUS_EXEC_WORK_ROOTS": "C:/dev/Powershell/srv/state/content/users"

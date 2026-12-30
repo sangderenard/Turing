@@ -1503,6 +1503,22 @@ def _build_backward_rule_process_graph() -> ProcessGraph:
             source_cells=source_cells,
         )
     reduce_abstract_tensor_topology(graph)
+    # Program: the VJP of ``x*x + y*y + z*z`` over ``p[:, 0..2]``. Wrong
+    # record: index_adjoint's exception-lowered body holds a process operation
+    # (turing.exception_none), and partitioning asked SOURCE_CONTROL_OPERATOR
+    # for it; the registry graph had never been given control IR, so the
+    # specialization fork read through to nothing ("process operation did not
+    # become control IR at ingestion"). Rule: this graph is ingested as the
+    # public source compiler ingests a reduced graph (lower_ast_source_to_ssa
+    # after topology reduction), in the same order.
+    from .lock_box import ingest_mutex_bindings
+    from .thread_table import ingest_thread_table
+    from .source_control_ir import ingest_source_control_ir
+    from .thread_regions import ingest_thread_regions
+    ingest_mutex_bindings(graph)
+    ingest_thread_table(graph)
+    ingest_source_control_ir(graph)
+    ingest_thread_regions(graph)
     missing = tuple(
         opname
         for opname in BACKWARD_RULES
@@ -2360,6 +2376,16 @@ def _broadcast_shape(*shapes: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(result)
 
 
+def _numeric_literal(literal: Any) -> bool:
+    """True when every leaf of ``literal`` is a bool, int or float."""
+
+    if isinstance(literal, (bool, int, float)):
+        return True
+    if isinstance(literal, (tuple, list)):
+        return all(_numeric_literal(item) for item in literal)
+    return False
+
+
 def _annotate_numeric_metadata(graph: ProcessGraph) -> None:
     """Propagate AbstractTensor shape/dtype facts through generated nodes."""
 
@@ -2381,7 +2407,17 @@ def _annotate_numeric_metadata(graph: ProcessGraph) -> None:
             literal = data.get(
                 "constant", (data.get("attributes") or {}).get("values"),
             )
-            if literal is None or isinstance(literal, (str, bytes)):
+            # Program: the VJP of ``p[:, 0]``, whose backward call is
+            # ``bw_slice(g, x, slices)`` with ``slices`` the literal
+            # ``(slice(0, 4, 1), slice(None))``.  Wrong record: that tuple
+            # is no number either, but only None/str/bytes were excluded, so
+            # it took the float64 rank-0 default below; index_adjoint's
+            # ``_advanced(index)`` then joined an AbstractTensor "scalar
+            # float64" arm against ``_advanced(item)``'s reference arm
+            # ("native union alternative has conflicting physical
+            # ProgramABI").  Rule: a literal with any leaf that is no number
+            # (a slice, Ellipsis, None, a string) has no numeric descriptor.
+            if not _numeric_literal(literal):
                 continue
             if isinstance(literal, (bool, int, float)):
                 data["tensor"] = {

@@ -107,7 +107,12 @@ try {
             $stageNodus = $true
         }
     }
-    if ($oldPins['spectral-analyzer'] -ne $pins['spectral-analyzer']) {
+    # The compiled kernels carry over while what they are built from (csrc/CMakeLists.txt: csrc and third_party/fftfree) is
+    # the same in both commits. Any change there needs a new build first.
+    $spectralInputs = @(foreach ($commit in $oldPins['spectral-analyzer'], $pins['spectral-analyzer']) {
+        (Invoke-Checked 'git' @('-C', $policy.repositories['spectral-analyzer'].path, 'ls-tree', $commit, '--', 'csrc', 'third_party/fftfree')) -join "`n"
+    })
+    if (-not $spectralInputs[0] -or $spectralInputs[0] -cne $spectralInputs[1]) {
         throw 'Prepare the native Spectral extension from the new default before reusing it in a release.'
     }
 

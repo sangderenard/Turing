@@ -649,6 +649,55 @@ def _region_calls(block) -> list:
     ]
 
 
+def _straight_line_region(region: Function) -> Function | None:
+    """The region as one entry block, when its blocks form one straight chain.
+
+    An outlined deployment lane (``deployment_outlining``) keeps its body
+    block and ends in a return block reached by an unconditional ``Br``.
+    Control there has exactly one path, so it is the same per-invocation body
+    as a single entry block. Anything else -- a conditional branch, a Phi, a
+    block reached twice or never, a return before the end -- gives ``None``,
+    and the caller refuses with its named shortfall.
+    """
+
+    from ..transmogrifier.ssa import BasicBlock
+
+    if set(region.blocks) == {"entry"}:
+        return region
+    ordered: list[str] = []
+    name = next(iter(region.blocks), None)
+    while name is not None:
+        if name in ordered or name not in region.blocks:
+            return None
+        ordered.append(name)
+        block = region.blocks[name]
+        name = None
+        for position, instruction in enumerate(block.instrs):
+            op = str(instruction.op)
+            if op in ("Br", "br"):
+                if position != len(block.instrs) - 1:
+                    return None
+                name = str(instruction.attributes.get("target") or "")
+            elif op in ("CondBr", "Switch", "Phi"):
+                return None
+    if len(ordered) != len(region.blocks):
+        return None
+    instructions = [
+        instruction
+        for block_name in ordered
+        for instruction in region.blocks[block_name].instrs
+        if str(instruction.op) not in ("Br", "br")
+    ]
+    returns = [item for item in instructions if str(item.op) == "Ret"]
+    if len(returns) != 1 or instructions[-1] is not returns[0]:
+        return None
+    return Function(
+        region.name, list(region.args),
+        {"entry": BasicBlock("entry", instructions)},
+        metadata=dict(region.metadata),
+    )
+
+
 def _fuse_loop_body(wrapper: Function, module: IRModule):
     """One straight-line region equal to the wrapper's whole loop body.
 
@@ -708,7 +757,8 @@ def _fuse_loop_body(wrapper: Function, module: IRModule):
                 return f"loop body calls {callee!r}, which this module does not define"
             if callee in callees:
                 return f"loop body calls {callee!r} twice; its values would collide"
-            if set(region.blocks) != {"entry"}:
+            region = _straight_line_region(region)
+            if region is None:
                 return f"planned region {callee!r} is not one straight-line entry block"
             if len(region.args) != len(instruction.args):
                 return (
@@ -845,12 +895,14 @@ def emit_ssa_module_to_glsl_compute(
         )
     )
 
-    if set(region.blocks) != {"entry"}:
+    straight = _straight_line_region(region)
+    if straight is None:
         return refuse(
             "control",
             f"planned region {region_name!r} is not one straight-line entry "
             "block; per-invocation inlining requires exactly that shape",
         )
+    region = straight
     if len(call.args) != len(region.args):
         return refuse(
             "Call",
@@ -960,6 +1012,35 @@ def emit_ssa_module_to_glsl_compute(
         held for held in formal_ids
         if held not in gep_bases and held != index_formal_id
     ]
+    # A scalar formal whose actual is a wrapper CONSTANT is baked as a
+    # literal, by the same rule as a constant trip count: the value is in
+    # the program, so nothing has to feed it. Left as a scalar feed it would
+    # read whatever the host packs -- 0.0 when the host, rightly, feeds only
+    # the wrapper's formals -- and change the result without a shortfall.
+    wrapper_constants: dict[int, Any] = {}
+    for block in wrapper.blocks.values():
+        for instruction in block.instrs:
+            if str(instruction.op) == "Const" and instruction.res is not None:
+                held = instruction.attributes.get(
+                    "constant", instruction.attributes.get("value")
+                )
+                if isinstance(held, (int, float)) and not isinstance(held, bool):
+                    wrapper_constants[int(instruction.res.id)] = held
+    formal_actuals = {
+        int(formal.id): (formal, int(actual.id))
+        for formal, actual in zip(region.args, call.args)
+    }
+    baked_formals: dict[int, str] = {}
+    for held in scalar_formals:
+        formal, actual_id = formal_actuals[held]
+        constant = wrapper_constants.get(actual_id)
+        if constant is None:
+            continue
+        baked_formals[held] = (
+            str(int(constant)) if _is_int(formal.dtype)
+            else _double_literal(float(constant))
+        )
+    scalar_formals = [held for held in scalar_formals if held not in baked_formals]
     for held in array_formals:
         formal = next(v for v in region.args if int(v.id) == held)
         if str(_settled_dtype(formal.dtype, formal.id, "array formal dtype")).casefold() not in ("float64", "double"):
@@ -991,6 +1072,7 @@ def emit_ssa_module_to_glsl_compute(
     # compilers reject ``precise const``, and const adds nothing the shader
     # needs, so precision-section locals are plain ``precise <type>``.
     expressions: dict[int, str] = {index_formal_id: "element"}
+    expressions.update(baked_formals)
     for held in scalar_formals:
         expressions[held] = f"feed.scalars[{scalar_slot[held]}]"
     # GEP results are not values, they are (buffer, flat index) bindings;

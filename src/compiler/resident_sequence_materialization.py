@@ -122,6 +122,19 @@ def _source_glyph_sequence_materializations(
         int(data.get("value_id", node_id)): (int(node_id), data)
         for node_id, data in graph_obj.nodes(data=True)
     }
+    returned = {
+        int(value) for slots in (graph_obj.graph.get("return_slot_values") or {}).values()
+        for value in slots if value is not None
+    }
+    live_members: set[int] = set()
+    dead_folded_members: set[int] = set()
+    for value_id, (node_id, data) in nodes_by_value.items():
+        attributes = data.get("attributes") or {}
+        members = tuple(map(int, attributes.get("aggregate_leaf_value_ids") or ()))
+        if graph_obj.out_degree(node_id) or value_id in returned:
+            live_members.update(members)
+        elif attributes.get("structural_specialization"):
+            dead_folded_members.update(members)
     page = book.page(SOURCE_GLYPH_SEQUENCE)
     # A specialized graph retains authored/base scopes as historical
     # read-through while its JoinedStr node names the exact copy-local row.
@@ -170,6 +183,13 @@ def _source_glyph_sequence_materializations(
             and int(fact.components[0].component_value_id) == joined_id
         )
         if literal_alternate:
+            # A folded structural aggregate can retain its member identities
+            # after its last consumer is eliminated (for example membership
+            # of ord in (None, 2, 'fro')). These identities do not request
+            # storage for an unused literal in the callee's native frame.
+            if (joined_id in dead_folded_members and joined_id not in live_members
+                    and joined_id not in returned and graph_obj.out_degree(node_id) == 0):
+                continue
             if (
                 len(fact.components) != 1
                 or str(fact.components[0].kind) != "literal"
@@ -5625,6 +5645,7 @@ def _list_rows_born_by_outer_display(
                     node_of_outer[outer],
                     (position << 16) | (1 + int(item.display_member[1])),
                 ),
+                display_row_position=(position, 1 + int(item.display_member[1])),
             ))
     rewritten = []
     for item in mutations:
@@ -5644,6 +5665,7 @@ def _list_rows_born_by_outer_display(
                     display_member=(
                         node_of_outer[outer], position << 16,
                     ),
+                    display_row_position=(position, 0),
                 ))
                 rewritten.extend(row_appends.get(inner, ()))
     return tuple(rewritten)

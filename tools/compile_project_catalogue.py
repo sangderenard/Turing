@@ -26,6 +26,7 @@ from src.compiler.project_compilation_product import (
     compile_resolved_process_graph_plan,
     compile_resolved_process_graph_unit,
     process_memory_bytes,
+    publish_native_interface_cuts,
     publish_process_graph_subdivision_plan,
 )
 
@@ -216,6 +217,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--interface-tiles", action="store_true",
                         help="partitioned-source: compile native objects and import bodyless callee interfaces")
+    parser.add_argument("--publish-llvm-cuts", metavar="SOURCE_MODULE",
+                        help="publish verified LLVM callable cuts for this importable authored module")
     parser.add_argument("--compose-ssa", action="store_true",
                         help="partitioned-source: grow enclosures by composing completed SSA interiors")
     parser.add_argument("--max-tile-nodes", type=int, default=4096,
@@ -410,6 +413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "products": [item.to_mapping() for item in activations],
         }, sort_keys=True), flush=True)
 
+    if arguments.publish_llvm_cuts and not arguments.interface_tiles:
+        parser.error("--publish-llvm-cuts requires --interface-tiles")
     if arguments.interface_tiles and not arguments.partitioned_source:
         parser.error("--interface-tiles requires --partitioned-source")
     if arguments.compose_ssa and (not arguments.partitioned_source or arguments.interface_tiles):
@@ -428,6 +433,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_unit_source_nodes=arguments.max_tile_nodes,
             interface_tiles=arguments.interface_tiles,
             ssa_composition=arguments.compose_ssa,
+            source_options=({"source_module": arguments.publish_llvm_cuts}
+                            if arguments.publish_llvm_cuts else None),
             max_total_resident_bytes=(
                 10 * 1024 ** 3 if arguments.max_total_gb is None
                 else int(arguments.max_total_gb * 1024 ** 3)
@@ -440,10 +447,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      else int(arguments.max_worker_gb * 1024 ** 3)),
             progress=lambda event: print(json.dumps(event, sort_keys=True), flush=True),
         )
-        print(json.dumps({"counts": manifest["counts"],
-                          "concurrent_workers_peak": manifest["concurrent_workers_peak"],
-                          "manifest": str(arguments.output.resolve() / "product/manifest.json")},
-                         sort_keys=True), flush=True)
+        result = {"counts": manifest["counts"],
+                  "concurrent_workers_peak": manifest["concurrent_workers_peak"],
+                  "manifest": str(arguments.output.resolve() / "product/manifest.json")}
+        if arguments.publish_llvm_cuts:
+            cuts_root = arguments.output / "native-cuts"
+            cuts = publish_native_interface_cuts(
+                arguments.source, arguments.publish_llvm_cuts,
+                arguments.output / "product", cuts_root,
+            )
+            result["llvm_cuts"] = str(cuts_root.resolve() / "cuts.json")
+            result["selected_llvm_cuts"] = cuts["selected_llvm_cuts"]
+        print(json.dumps(result, sort_keys=True), flush=True)
         return 1 if manifest["counts"]["failed"] or manifest["counts"]["partial"] else 0
 
     if arguments.creep_project:

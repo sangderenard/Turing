@@ -220,6 +220,106 @@ _POOL_DECLARATIONS = (
 )
 
 
+def _c_string_literal(text: str) -> str:
+    """``text`` as one C string literal, byte for byte."""
+
+    pieces = []
+    for byte in text.encode("utf-8"):
+        character = chr(byte)
+        if character == "\\":
+            pieces.append("\\\\")
+        elif character == '"':
+            pieces.append('\\"')
+        elif character == "\n":
+            pieces.append("\\n\"\n    \"")
+        elif 32 <= byte < 127:
+            pieces.append(character)
+        else:
+            pieces.append(f"\\{byte:03o}")
+    return '"' + "".join(pieces) + '"'
+
+
+def _gl_lane_dispatch_lines(
+    lane: Any, uid: str, argument_addresses: Mapping[int, str],
+    scalar_expressions: Mapping[int, str | None],
+    bounds: tuple[str, str, str], exit_label: str,
+) -> tuple[str, ...] | str:
+    """The deploy-site block that dispatches ``lane`` on the GPU.
+
+    Returns the C lines, or the reason the site cannot feed the lane. The
+    block jumps to the loop exit when the results are in the host buffers;
+    otherwise control falls through to the pool and the serial loop.
+    """
+
+    shader = lane.shader
+    start, stop, step = bounds
+    buffer_count = len(shader.buffer_order)
+    addresses = []
+    for value_id in shader.buffer_order:
+        address = argument_addresses.get(int(value_id))
+        if address is None:
+            return f"buffer %t{value_id} has no address at the deploy site"
+        addresses.append(f"(void *)({address})")
+    scalar_ids = list(shader.scalar_order)
+    header = 0
+    if shader.baked_count is None:
+        # The shader's feed starts with uint element_count, then a pad; the
+        # count is the trip count this site computes, not a fed double.
+        scalar_ids = scalar_ids[1:]
+        header = 1
+    scalars = []
+    for value_id in scalar_ids:
+        expression = scalar_expressions.get(int(value_id))
+        if expression is None:
+            return f"scalar %t{value_id} is unavailable at the deploy site"
+        scalars.append(expression)
+    written = set(map(int, shader.written_buffers))
+    slots = header + len(scalars)
+    lines = [
+        "        {",
+        "        long long turing_gl_total = 0;",
+        f"        if ((long long)({step}) > 0) turing_gl_total = "
+        f"((long long)({stop}) - (long long)({start}) + (long long)({step}) - 1) "
+        f"/ (long long)({step});",
+    ]
+    if buffer_count:
+        lines.extend((
+            f"        void *turing_gl_buffers[{buffer_count}] = {{ "
+            + ", ".join(addresses) + " };",
+            f"        static const size_t turing_gl_bytes[{buffer_count}] = {{ "
+            + ", ".join(f"{int(elements) * 8}u" for elements in lane.buffer_elements)
+            + " };",
+            f"        static const unsigned char turing_gl_written[{buffer_count}] = {{ "
+            + ", ".join(
+                "1" if int(value_id) in written else "0"
+                for value_id in shader.buffer_order
+            ) + " };",
+        ))
+    if slots:
+        lines.append(
+            f"        union {{ double d[{slots}]; uint32_t u[2]; }} turing_gl_feed;"
+        )
+        if header:
+            lines.append(
+                "        turing_gl_feed.u[0] = (uint32_t)turing_gl_total; "
+                "turing_gl_feed.u[1] = 0u;"
+            )
+        lines.extend(
+            f"        turing_gl_feed.d[{header + position}] = (double)({expression});"
+            for position, expression in enumerate(scalars)
+        )
+    lines.extend((
+        "        if (turing_gl_total > 0 && turing_gl_lane_dispatch("
+        f"&turing_gl_lane_{uid}, {buffer_count}, "
+        + ("turing_gl_buffers, turing_gl_bytes, turing_gl_written, "
+           if buffer_count else "NULL, NULL, NULL, ")
+        + ("&turing_gl_feed, sizeof turing_gl_feed, " if slots else "NULL, 0u, ")
+        + f"(unsigned long long)turing_gl_total) == 0) goto {exit_label};",
+        "        }",
+    ))
+    return tuple(lines)
+
+
 _BINARY = {
     "Add": "+", "Sub": "-", "Mul": "*", "Div": "/",
 }
@@ -1457,6 +1557,10 @@ class CModuleArtifact:
     pool_required: bool = False
     thread_runtime_required: bool = False
     pooled_regions: tuple[tuple[str, int], ...] = ()
+    #: ``compute_lane.ComputeLane`` of every lane this artifact dispatches
+    #: on the GPU from its own context; compile() then links
+    #: turing_gl_lane.c and loads SDL2 at run time.
+    gl_lanes: tuple[Any, ...] = ()
     #: LLVM pieces this module calls as externs: (symbol, llvm_ir).  Each is
     #: written beside the C source and handed to the same compiler
     #: invocation, so the piece is linked exactly as it was emitted.
@@ -1642,6 +1746,28 @@ class CModuleArtifact:
                 pool_sources.append(str(destination / "turing_thread_table.c"))
             if sys.platform != "win32":
                 flags = (*flags, "-pthread")
+        if self.gl_lanes:
+            from src.common.tensors.accelerator_backends.gl_context import (
+                _OwnedSDLContext,
+            )
+            gl_home = (
+                Path(__file__).resolve().parent.parent
+                / "common" / "tensors" / "accelerator_backends" / "c_backend"
+            )
+            for gl_name in ("turing_gl_lane.c", "turing_gl_lane.h"):
+                (destination / gl_name).write_text(
+                    (gl_home / gl_name).read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+            pool_sources.append(str(destination / "turing_gl_lane.c"))
+            # The SDL2 this artifact loads at run time is the one the Python
+            # GL backend finds, fixed into the build.
+            sdl_library = _OwnedSDLContext._find_sdl2().replace("\\", "/")
+            flags = (*flags, f'-DTURING_SDL2_LIBRARY="{sdl_library}"')
+            if sys.platform == "win32":
+                flags = (*flags, "-lopengl32")
+            else:
+                flags = (*flags, "-pthread", "-ldl")
         pieces: list[tuple[str, str, Any]] = []
         for object_path, digest in self.linked_objects:
             import hashlib
@@ -2498,8 +2624,13 @@ def emit_ssa_module_to_c(
     native_sections: Mapping[str, Any] | None = None,
     deployment_cores: int | None = None,
     cuda_device: bool = False,
+    gl_lanes: bool = False,
 ) -> CModuleArtifact:
     """Emit ``function_name`` and its call closure as one C module.
+
+    ``gl_lanes``: every outlined lane whose ``compute_lane.ComputeLane`` is
+    GL-ready is dispatched as a GL compute shader from the artifact's own
+    OpenGL context, ahead of the worker pool and the serial loop.
 
     ``batch``: the cells per column the host declares for this entry; payload
     of the entry's API_CONTRACT row (the contract has no declared column
@@ -3319,6 +3450,9 @@ def emit_ssa_module_to_c(
             (module.metadata or {}).get("deployment_outlines", {}).items()
         )
     }
+    from .compute_lane import compute_lanes
+    lane_records = compute_lanes(module) if gl_lanes else {}
+    gl_dispatched_lanes: list[Any] = []
 
     for fn in reachable:
         function = module.functions[fn]
@@ -8034,6 +8168,27 @@ def emit_ssa_module_to_c(
                     step_scalar = scalar_operand(step_value)
                     if None in (start_scalar, stop_scalar, step_scalar):
                         continue
+                    gl_lane = lane_records.get((str(fn), int(outline_record.region_id)))
+                    if gl_lane is not None and gl_lane.gl_ready:
+                        gl_lines = _gl_lane_dispatch_lines(
+                            gl_lane, uid, argument_addresses,
+                            {value_id: scalar_operand(values_by_id[value_id])
+                             if value_id in values_by_id else None
+                             for value_id in gl_lane.shader.scalar_order},
+                            (start_scalar, stop_scalar, step_scalar),
+                            _c_label(outline_record.exit_block),
+                        )
+                        if isinstance(gl_lines, str):
+                            body.append(f"        /* GL lane {uid} not dispatched: {gl_lines} */")
+                        else:
+                            deployment_support.append(
+                                f"static turing_gl_lane turing_gl_lane_{uid} = {{ "
+                                f"{_c_string_literal(gl_lane.outline.outline_name)}, "
+                                f"{_c_string_literal(gl_lane.shader.source)}, "
+                                f"{int(gl_lane.shader.local_size)}u, 0u, 0 }};"
+                            )
+                            body.extend(gl_lines)
+                            gl_dispatched_lanes.append(gl_lane)
                     from .deployment_lowering import select_deployment_strategy
                     deployment_choice = select_deployment_strategy(
                         backend='c', execution_class='thread-workers', join_mode='barrier',
@@ -9889,6 +10044,7 @@ def emit_ssa_module_to_c(
             _POOL_DECLARATIONS
             if pooled_regions or effect_guard_used[0] else ()
         ),
+        *(('#include "turing_gl_lane.h"',) if gl_dispatched_lanes else ()),
         *deployment_support,
         *thread_support,
         "",
@@ -10036,6 +10192,7 @@ def emit_ssa_module_to_c(
         pool_required=bool(pooled_regions) or effect_guard_used[0],
         thread_runtime_required=thread_runtime_required,
         pooled_regions=tuple(pooled_regions),
+        gl_lanes=tuple(gl_dispatched_lanes),
         emission=(
             None if emission is None
             else ArtifactEmission(

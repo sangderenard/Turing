@@ -3229,6 +3229,23 @@ class _ControlSSABuilder(TiledObject):
             )
             seed_arms = tuple(getattr(seed_abi, "physical_alternatives", ()))
             seed_sources: tuple[Ref, ...] = ()
+            token_specialization = None
+            if (
+                len(seed_arms) == 1 and seed_arms[0].identity == "builtins.str"
+                and seed_arms[0].storage == "span" and seed_arms[0].dtype == "int64"
+                and not value.shape and value_id not in declared_sequence_ids
+                and value.dtype in {None, "", "unknown", "int64"}
+            ):
+                from .concordance_declarations import PLANNER_SPECIALIZATION_PAGE, SpecializationFact
+
+                special = self._book().latest_ref(
+                    PLANNER_SPECIALIZATION_PAGE, (self.lexical_read_scope, str(name)),
+                )
+                fact = None if special is None else self._book().page(special.page).cell(
+                    special.row, special.column,
+                )
+                if isinstance(fact, SpecializationFact) and isinstance(fact.value, str):
+                    token_specialization = special
             # Program: linalg._masked_pivot_rows(M, k, pivot_mask) reached
             # from _lu_decompose_inplace's ``for k in range(n)``.  Wrong
             # record: the region meta spelled the unannotated ``k`` as the
@@ -3248,7 +3265,16 @@ class _ControlSSABuilder(TiledObject):
                 and int(seed_arms[0].rank or 0) == 0
                 and str(seed_arms[0].dtype) in {"int8", "int16", "int32", "int64"}
             )
-            if widthless_int_seed or (
+            if token_specialization is not None:
+                # The exact call-site string is passed as an interned scalar
+                # token. A generic string's glyph span is a different ABI.
+                value.dtype = "int64"
+                seed_sources = (token_specialization, *seed_arms[0].source_cells)
+                self._revise_value(
+                    value, self._canonical_cell(value_id), seed_abi_cell, *seed_sources,
+                    physical={"physical_dtype": "int64", "storage": "scalar", "rank": 0},
+                )
+            elif widthless_int_seed or (
                 str(value.dtype or "unknown") in {"", "unknown"}
                 and len(seed_arms) == 1
                 and seed_arms[0].storage == "span"
@@ -3798,6 +3824,38 @@ class _ControlSSABuilder(TiledObject):
                 collect_static_sequence_capacities(block.callee)
 
         collect_static_sequence_capacities(program.root)
+        # Program: ``AbstractTensor.tensor([[1, 1, 1], [-1, -1, 1]],
+        # dtype="float64")`` (YoungMan ``define_offsets``).  Wrong record: the
+        # display's resident arena got its rows only from a consumer's static
+        # shape; an int display cast to float64 is read by a cast region
+        # that takes its extent at run time, so nothing bounded the FIXED
+        # arena and LLVM refused it as dynamic-growth-unavailable.  Rule: a
+        # sequence whose every growing effect is a member of an authored
+        # display (``display_member``, read from its SOURCE_AGGREGATE_LAYOUT
+        # birth) holds exactly its display's rows, since each display clears
+        # the arena before its members.  This bound is read as the exact
+        # producer extent (``sequence_outer_extent``), so displays of
+        # different lengths bound nothing.
+        display_rows: dict[int, dict[int, set[int]]] = {}
+        unbounded_displays: set[int] = set()
+        for mutation in control_mutations:
+            sequence_id = int(mutation.sequence_value_id)
+            if (mutation.display_member is not None
+                    and str(mutation.operator) in {"append", "add"}
+                    and str(mutation.argument_kind) in {"value", "row"}
+                    and mutation.display_row_position is None):
+                node_id, ordinal = map(int, mutation.display_member)
+                display_rows.setdefault(sequence_id, {}).setdefault(
+                    node_id, set()).add(ordinal)
+            elif str(mutation.operator) != "clear":
+                unbounded_displays.add(sequence_id)
+        for sequence_id, displays in display_rows.items():
+            counts = {len(ordinals) for ordinals in displays.values()}
+            if (sequence_id in unbounded_displays
+                    or sequence_id in static_sequence_capacities
+                    or len(counts) != 1):
+                continue
+            static_sequence_capacities[sequence_id] = next(iter(counts))
         self.static_sequence_capacities = static_sequence_capacities
 
         # A list merged from branches is declared (it has a contract and
@@ -9642,6 +9700,7 @@ class _ControlSSABuilder(TiledObject):
 
     def _value_cell(
         self, value: SSAValue, *cells: Any, stage: Any = None,
+        physical: Any = KEEP_PHYSICAL,
     ) -> Ref:
         """The ``ssa_value`` cell of ``value``.
 
@@ -9700,7 +9759,9 @@ class _ControlSSABuilder(TiledObject):
             _declared = _optional_payload_contract_physical(
                 book, value, *sources,
             )
-        if _declared:
+        if physical is not KEEP_PHYSICAL:
+            fact = rebuilt_ssa_value_fact(fact, value.dtype, value.shape, fact.origin, physical)
+        elif _declared:
             fact = replace(fact, **_declared[0])
             sources = (*sources, _declared[1])
         ref = book.post(
@@ -9909,7 +9970,7 @@ class _ControlSSABuilder(TiledObject):
         row = (self._scope(), int(value.id))
         previous = book.latest_ref(SSA_VALUE, row)
         if previous is None:
-            return self._value_cell(value, *cells, stage=stage)
+            return self._value_cell(value, *cells, stage=stage, physical=physical)
         recorded = book.pages[SSA_VALUE.name].cells.get((row, previous.column))
         origin = getattr(recorded, "origin", SSAValueOrigin.ADOPTED_GRAPH_ID)
         # Rule: a rebuilt fact carries its physical fields (KEEP by default).
@@ -31717,7 +31778,14 @@ def _materialize_control_constants(
             else KEEP_PHYSICAL
         )
         publication_sources = tuple(dict.fromkeys((
-            *sources, materialization_cell,
+            # An operand's type ABI can prove a literal (the tensor span
+            # proves x.dim()), but it does not describe the literal itself.
+            # Keep that evidence on the materialization and only project
+            # the result's own type ABI directly onto its SSA value.
+            *(source for source in sources if (
+                source.page != VALUE_TYPE_ABI or int(source.row[-1]) == value_id
+            )),
+            materialization_cell,
         )))
         if book.latest_ref(SSA_VALUE, _row) is None:
             book.post(
@@ -31749,6 +31817,24 @@ def _materialize_control_constants(
         argument for argument in function.args
         if int(argument.id) not in materialized
     ]
+    # A materialized scalar that replaced a formal owns all scalar operand
+    # occurrences of that identity. A call may still hold the former ABI
+    # object (e.g. an optional dim with a tag removed from the signature).
+    scalar_types = (type(None), bool, int, float, complex, str, bytes)
+    scalar_formals = {
+        int(item.res.id): item.res for item in materializations
+        if int(item.res.id) in argument_ids and not item.res.shape
+        and type(constant_values[int(item.res.id)]) in scalar_types
+    }
+    if scalar_formals:
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                instruction.args = [
+                    scalar_formals.get(int(operand.id), operand)
+                    if not operand.shape and not (operand.accounting or {}).get("ssa_storage_view")
+                    else operand
+                    for operand in instruction.args
+                ]
     return function
 
 
@@ -36737,6 +36823,7 @@ def lower_control_sections_to_ssa(
                     # that already declares ``sequence`` keeps it; ``span``
                     # is posted only where nothing declared a kind.
                     from .ssa_record_return_state import (
+                        _NATIVE_SCALAR_FIELD_DTYPES as _ARENA_FIXED_WIDTH,
                         function_scope_of as _formal_row_scope,
                     )
                     _posted_arena = _control_book.latest_ref(
@@ -36773,9 +36860,25 @@ def lower_control_sections_to_ssa(
                         shape=tuple(argument.shape or ()),
                         stage=CONTROL_SSA_REGION,
                         sources=_descriptor_cells, book=_control_book,
+                        # Program: ``AbstractTensor.tensor([[1, 1, 1],
+                        # [-1, -1, 1]], dtype="float64")`` (YoungMan
+                        # ``define_offsets``).  Wrong record: the arena
+                        # formal's row posted span and rank but no physical
+                        # dtype, so the selected int64-to-double cast found
+                        # its source row's element type unstated and refused
+                        # it.  Rule: the arena's element layout is the same
+                        # descriptor's column dtype that typed the formal
+                        # above; a caller-owned (not heap) arena of a
+                        # fixed-width column states it on the row.
                         physical={
                             "storage": _arena_formal_storage,
                             "rank": 1 + len(row_shape),
+                            **(
+                                {"physical_dtype": _column_dtype}
+                                if descriptor.heap_owner_value_id is None
+                                and _column_dtype in _ARENA_FIXED_WIDTH
+                                else {}
+                            ),
                         },
                     )
                     _formal_fact = (

@@ -7844,14 +7844,34 @@ def propagate_repository_ssa_call_metadata(
                     return None
                 return fact if isinstance(fact, _EdgeSSAFact) else None
 
-            _cited_source = _cited_value_fact(source_value_cell)
-            if _cited_source is not None and isinstance(_cited_source.rank, int):
-                live_source_shape = tuple(_cited_source.shape or ())
-                source_rank = int(_cited_source.rank)
-            _cited_target = _cited_value_fact(target_value_cell)
-            if _cited_target is not None and isinstance(_cited_target.rank, int):
-                target_shape = tuple(_cited_target.shape or ())
-                target_rank = int(_cited_target.rank)
+            # Program: YoungMan ``configure_geometry`` reads ``edge_pairs``,
+            # a literal int64 list-of-pairs tensor whose resident root is
+            # sequence 95.  Wrong record: region capture rebinding gives the
+            # caller a ``(6, 2)`` view occurrence of 95 beside its two
+            # ``()`` handle occurrences, and the posted ``ssa_value`` row of
+            # 95 states ``()`` with no physical rank.  The rank guard below
+            # skipped that row, so the view occurrence re-posted the shared
+            # reverse edge in the same pass with no new cause.  Rule: a
+            # posted row also governs an occurrence that contradicts its
+            # shape; with no posted rank, the posted shape states the rank.
+            def _posted_geometry(fact: Any, shape: tuple, rank: int) -> tuple:
+                if fact is None:
+                    return shape, rank
+                posted = tuple(fact.shape or ())
+                if isinstance(fact.rank, int):
+                    return posted, int(fact.rank)
+                if posted != shape:
+                    return posted, len(posted)
+                return shape, rank
+
+            live_source_shape, source_rank = _posted_geometry(
+                _cited_value_fact(source_value_cell),
+                live_source_shape, source_rank,
+            )
+            target_shape, target_rank = _posted_geometry(
+                _cited_value_fact(target_value_cell),
+                target_shape, target_rank,
+            )
             # Program: arange -> shape-preserving cast -> sum.  The sum
             # region's input formal has a dynamic tensor descriptor and its
             # SSA_VALUE row posts span rank 1, but one region-feed occurrence
@@ -16778,6 +16798,30 @@ def lower_tensor_calls_to_repository_ssa(
                             outer_extent = sequence_outer_extent(sequence)
                             if outer_extent is not None:
                                 result.shape = (outer_extent, *row_shape)
+                        # Program: ``AbstractTensor.tensor([[1, 1, 1],
+                        # [-1, -1, 1]], dtype="float64")``.  Wrong record:
+                        # only the identity view published the proven rows
+                        # on the column itself; a cast registered the int64
+                        # column as a dynamic input whose element count no
+                        # caller supplies (the entry asked the harness for
+                        # it).  Rule: a column whose sequence has an exact
+                        # producer extent, read whole by a result of that
+                        # extent, has that extent whatever dtype its tensor
+                        # is materialized in.
+                        outer_extent = sequence_outer_extent(sequence)
+                        if (
+                            outer_extent is not None
+                            and not tuple(source.shape or ())
+                            and tensor_table.by_id(int(source.id)) is None
+                            and tuple(result.shape or ())
+                            == (outer_extent, *row_shape)
+                        ):
+                            source.shape = (outer_extent, *row_shape)
+                            source.accounting = {
+                                **dict(source.accounting or {}),
+                                "sequence_id": int(sequence.sequence_id),
+                                "sequence_row_shape": row_shape,
+                            }
                     requested_dtype = str(
                         _attribute(instruction.attributes, "dtype", "target_dtype")
                         if operation == "to_dtype"
@@ -18495,11 +18539,23 @@ def lower_tensor_calls_to_repository_ssa(
                             # metadata from crossing the next region call.
                             # The existing dynamic descriptor is the source
                             # of the output's geometry; only dtype changes.
+                            # Program: ``AbstractTensor.tensor([[1, 1, 1],
+                            # ...], dtype="float64")`` in a method (YoungMan
+                            # ``define_offsets``).  Wrong record: the source
+                            # is the literal's flat rank-1 int64 arena, the
+                            # result's descriptor is static (4, 3); copying
+                            # the source's dynamic geometry made the result
+                            # rank 1 and the next region's static (4, 3)
+                            # formal refused it.  Rule: the source geometry
+                            # is adopted only by a result with no static
+                            # descriptor; a static result keeps its own
+                            # geometry and the kernel still writes ``count``.
                             live_source = tensor_table.by_id(int(source.id))
                             live_result = tensor_table.by_id(int(result.id))
                             if (
                                 live_source is not None
                                 and live_result is not None
+                                and live_result.metadata_state != "static"
                                 and live_source.metadata_state == "dynamic"
                                 and all(
                                     getattr(live_source, key) is not None
@@ -19489,7 +19545,16 @@ def lower_tensor_calls_to_repository_ssa(
                             )
                             prefix.append(code_def)
                         reduction_output = result
-                        if output_rank and has_private_region_result(result):
+                        # A result the planner proved static has compile-time
+                        # storage. Only a runtime extent takes an owned heap
+                        # carrier, whose descriptor needs that runtime extent
+                        # (holodeck_contact_row: rests.max(dim=0, keepdim=True)
+                        # after a loop is 1x1 whatever the loop carries).
+                        if (
+                            output_rank
+                            and not static_result
+                            and has_private_region_result(result)
+                        ):
                             # weighted_native_probe sum27 has a runtime axis-zero
                             # result count. The authored float64 sum and the
                             # reduce_dim_double output formal agree; its
