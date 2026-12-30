@@ -19489,7 +19489,16 @@ def lower_tensor_calls_to_repository_ssa(
                             )
                             prefix.append(code_def)
                         reduction_output = result
-                        if output_rank and has_private_region_result(result):
+                        # A result the planner proved static has compile-time
+                        # storage. Only a runtime extent takes an owned heap
+                        # carrier, whose descriptor needs that runtime extent
+                        # (holodeck_contact_row: rests.max(dim=0, keepdim=True)
+                        # after a loop is 1x1 whatever the loop carries).
+                        if (
+                            output_rank
+                            and not static_result
+                            and has_private_region_result(result)
+                        ):
                             # weighted_native_probe sum27 has a runtime axis-zero
                             # result count. The authored float64 sum and the
                             # reduce_dim_double output formal agree; its
