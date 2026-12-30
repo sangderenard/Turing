@@ -28,7 +28,8 @@ def test_the_default_and_body_argument_lists_are_unchanged_and_the_pose_lists_ex
     assert state == F.STATE + F.POSE_STATE
     assert arguments == state + F.CONSTANTS + F.UNIFORMS + F.POSE_UNIFORMS
     assert outputs[:len(state)] == tuple(f"{name}_next" for name in state) and outputs[len(state):] == F.OUTPUTS[len(F.STATE):]
-    assert len(F.POSE_UNIFORMS) == 9 * len(F.SPECIES)
+    assert len(F.POSE_UNIFORMS) == 9 * len(F.SPECIES) + 1 and F.POSE_UNIFORMS[-1] == "settle_spring"
+    assert F.POSE_STATE == F.QUAT_STATE + F.ANCHOR_STATE
 
 
 def test_an_inertia_shape_must_be_a_symmetric_positive_definite_tensor_per_species():
@@ -84,7 +85,7 @@ def _one_cube_on_the_floor(tilt_degrees: float, hulls, **overrides) -> tuple[dic
     depth = float(-columns["grav_y"]) / float(columns["omega"]) ** 2              # where ONE wall's spring (omega^2 m) carries the weight
     height = -min((rotation @ vertex)[1] for vertex in CUBE) * radius - depth
     columns.update(x=np.array([0.0, 0.0]), y=np.array([height, 0.0]), z=np.array([0.0, 0.0]), age=np.array([100.0, 0.0]),
-                   qz=np.array([quaternion[2], 0.0]), qw=np.array([quaternion[3], 0.0]))
+                   qz=np.array([quaternion[2], 0.0]), qw=np.array([quaternion[3], 0.0]), sy=np.array([height, 0.0]))
     return columns, radius
 
 
@@ -127,6 +128,7 @@ def _row_on_the_floor(columns: dict, n: int) -> dict:
     columns["age"] = 100.0 + 0.0 * k
     if "qw" in columns:
         columns["qw"] = 1.0 + 0.0 * k
+        columns["settle_spring"] = np.float64(0.0)          # the spring off: the pose law's motion is then the plain law's, exactly
         for s in range(len(F.SPECIES)):                      # the sphere's shape as the EXACT double the sphere law multiplies by
             for i in range(3):
                 columns[f"inertia_{i}{i}_{s}"] = np.float64(F.SPHERE_INERTIA)
@@ -144,7 +146,7 @@ def test_the_spheres_tensor_gives_the_sphere_law_while_the_quaternion_turns():
         scale = float(np.max(np.abs(plain[name]))) + 1.0e-30
         assert float(np.max(np.abs(plain[name] - posed[name]))) <= 1.0e-12 * scale, name
     assert abs(float(plain["ke"][0]) - float(posed["ke"][0])) <= 1.0e-12 * float(plain["ke"][0])
-    length = np.sqrt(sum(posed[name] ** 2 for name in F.POSE_STATE))
+    length = np.sqrt(sum(posed[name] ** 2 for name in F.QUAT_STATE))
     assert np.max(np.abs(length - 1.0)) < 1.0e-14                            # unit quaternions
     assert np.max(posed["qw"]) < 0.9999                                      # every grain has turned from (0, 0, 0, 1)
 
@@ -161,7 +163,7 @@ def test_a_free_grain_with_unequal_moments_keeps_its_world_angular_momentum_whil
     piece = F.make_piece(2, active=1, pose=True)
 
     def momentum(state):
-        rotation = np.array([[float(c) for c in row] for row in _rotation(tuple(state[name][0] for name in F.POSE_STATE))])
+        rotation = np.array([[float(c) for c in row] for row in _rotation(tuple(state[name][0] for name in F.QUAT_STATE))])
         spin = np.array([float(state[name][0]) for name in ("wx", "wy", "wz")])
         return rotation @ shape @ rotation.T @ spin, spin
 
@@ -170,7 +172,7 @@ def test_a_free_grain_with_unequal_moments_keeps_its_world_angular_momentum_whil
     after, spin_after = momentum(out)
     assert np.linalg.norm(after - before) <= 1.0e-13 * np.linalg.norm(before)
     assert np.linalg.norm(spin_after - spin_before) > 1.0                    # the spin vector precesses: it is not held fixed
-    assert abs(np.sqrt(sum(float(out[name][0]) ** 2 for name in F.POSE_STATE)) - 1.0) < 1.0e-14
+    assert abs(np.sqrt(sum(float(out[name][0]) ** 2 for name in F.QUAT_STATE)) - 1.0) < 1.0e-14
     assert float(out["x"][0]) == 0.0 and float(out["y"][0]) == height and float(out["vy"][0]) == 0.0      # it touched nothing
     parked = tuple(name for name in F.STATE if name != "age") + F.POSE_STATE                              # (every id's age advances)
     assert all(float(out[name][1]) == 0.0 for name in parked), {name: float(out[name][1]) for name in parked}   # the parked id stays the zero state
@@ -202,8 +204,10 @@ def _two_cubes(placements, gravity=True):
         columns[name] = np.array([p[1][k] for p in placements])
     for k, name in enumerate(("wx", "wy", "wz")):
         columns[name] = np.array([p[2][k] for p in placements])
-    for k, name in enumerate(F.POSE_STATE):
+    for k, name in enumerate(F.QUAT_STATE):
         columns[name] = np.array([p[3][k] for p in placements])
+    for k, name in enumerate(F.ANCHOR_STATE):                 # each anchor where its grain is placed
+        columns[name] = np.array([p[0][k] for p in placements])
     columns["age"] = np.array([100.0, 100.0])
     return columns, float(columns["r0"])
 
@@ -228,7 +232,7 @@ def test_two_hulls_colliding_in_free_space_keep_their_momentum_and_lose_energy()
         for i in range(2):
             p = np.array([float(state[k][i]) for k in ("x", "y", "z")]); v = np.array([float(state[k][i]) for k in ("vx", "vy", "vz")])
             w = np.array([float(state[k][i]) for k in ("wx", "wy", "wz")])
-            rotation = np.array([[float(c) for c in row] for row in _rotation(tuple(float(state[k][i]) for k in F.POSE_STATE))])
+            rotation = np.array([[float(c) for c in row] for row in _rotation(tuple(float(state[k][i]) for k in F.QUAT_STATE))])
             linear += mass * v
             angular += mass * np.cross(p, v) + mass * radius ** 2 * (rotation @ shape @ rotation.T) @ w
         return linear, angular

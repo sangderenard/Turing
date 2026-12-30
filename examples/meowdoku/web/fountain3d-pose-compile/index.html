@@ -18,7 +18,11 @@
 comes first, then the shader module, then one compute pipeline per dispatch, each timed. If the tab crashes, the last line written before
 the crash is kept on this device and shown next time.</p>
 <button id="pose">Compile the hull law (60 MB)</button>
+<button id="split">Hull law, one module per pass</button>
 <button id="flat">Compile the flat law (4.8 MB)</button>
+<p>"One module per pass" cuts the same shader at its entry points: every pass is self-contained (the two binding declarations, then one
+<code>@compute</code> function), so each becomes its own small module with the binding header. It shows whether every pipeline was paying for the
+whole 60 MB module.</p>
 <pre id="log">ready</pre>
 <script type="module">
 const out = document.getElementById('log');
@@ -34,8 +38,44 @@ const say = (text, cls) => {
 };
 const products = {
   pose: './fountain3d_pose_256.wgsl',
+  split: './fountain3d_pose_256.wgsl',
   flat: '../fountain3d_flat_small.wgsl',
 };
+// Each pass of the generated program is one top-level `@compute` function after the shared binding declarations.
+function splitPasses(source) {
+  const parts = source.split(/\n(?=@compute)/);
+  const header = parts[0];
+  return parts.slice(1).map((body) => ({entry: body.match(/fn\s+([A-Za-z_][A-Za-z0-9_]*)/)[1], code: header + '\n' + body}));
+}
+async function runSplit(device, source) {
+  const passes = splitPasses(source);
+  say(`${passes.length} passes, one module each`);
+  let total = 0, slowest = ['', 0];
+  for (let k = 0; k < passes.length; k++) {
+    const start = performance.now();
+    say(`pass ${k + 1}/${passes.length} ${passes[k].entry} (${(passes[k].code.length / 1e6).toFixed(2)} MB) ...`);
+    device.pushErrorScope('validation');
+    const module = device.createShaderModule({code: passes[k].code});
+    const compiled = await module.getCompilationInfo();
+    const errors = compiled.messages.filter((m) => m.type === 'error');
+    try {
+      await device.createComputePipelineAsync({layout: 'auto', compute: {module, entryPoint: passes[k].entry}});
+    } catch (error) {
+      say(`pass ${passes[k].entry} failed after ${((performance.now() - start) / 1000).toFixed(1)} s: ${error.message}`, 'bad');
+      return;
+    }
+    const scoped = await device.popErrorScope();
+    if (errors.length || scoped) {
+      say(`pass ${passes[k].entry}: ${errors.length ? `line ${errors[0].lineNum}: ${errors[0].message}` : scoped.message}`, 'bad');
+      return;
+    }
+    const seconds = (performance.now() - start) / 1000;
+    total += seconds;
+    if (seconds > slowest[1]) slowest = [passes[k].entry, seconds];
+    out.lastChild.textContent = `\npass ${k + 1}/${passes.length} ${passes[k].entry} (${(passes[k].code.length / 1e6).toFixed(2)} MB): ${seconds.toFixed(2)} s`;
+  }
+  say(`all ${passes.length} passes compiled as their own modules: ${total.toFixed(1)} s in all, slowest ${slowest[0]} ${slowest[1].toFixed(1)} s`, 'good');
+}
 async function run(which) {
   out.textContent = `${which}: ${navigator.userAgent}`;
   if (!navigator.gpu) { say('no navigator.gpu: this browser has no WebGPU', 'bad'); return; }
@@ -54,6 +94,7 @@ async function run(which) {
   if (!response.ok) { say(`download failed: ${response.status}`, 'bad'); return; }
   const source = await response.text();
   say(`downloaded ${(source.length / 1e6).toFixed(2)} MB in ${((performance.now() - t) / 1000).toFixed(1)} s`);
+  if (which === 'split') { await runSplit(device, source); device.destroy(); return; }
   const entries = [...source.matchAll(/@compute[^\n]*\n?\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]);
   say(`${entries.length} compute entry points`);
   t = performance.now();

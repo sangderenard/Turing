@@ -326,9 +326,23 @@ BODY_OUTPUTS = tuple(f"{s}_next" for s in STATE + BODY_STATE) + ("cr", "cg", "cb
 #: radius``).  A grain's own tensor is the shape times its own mass and current radius squared, so it follows the size jitter and a swelling grain as
 #: the sphere's does, and needs no length or mass scale between a saved object's units and the law's.  The torque update is
 #: ``w += R inverse(I_body) R^T torque dt`` and the quaternion is turned by ``studio_rigid_dynamics.advance_orientation``, which keeps the world angular
-#: momentum as the body frame rotates.  CONTACTS ARE STILL THE SPHERE'S in this variant: the hull's faces and edges do not enter ``_contact`` yet.
-POSE_STATE = ("qx", "qy", "qz", "qw")
-POSE_UNIFORMS = tuple(f"inertia_{i}{j}_{s}" for s in range(len(SPECIES)) for i in range(3) for j in range(3))
+#: momentum as the body frame rotates.  With ``hulls`` a species meets the walls and other grains with its hull (``hull_pair_table``).
+#: THE SETTLE SPRING (the owner, 2026-12-30: "a brownean+settle spring like a confined brownean"; the confinement is the static pressure
+#: of what the grain rests on).  Each grain also carries an ANCHOR ``sx sy sz``, a point in the world.  A spring of the contact's
+#: stiffness (``omega^2 m``, damped at the grain's ``zeta``) pulls the grain toward it, its part along the summed contact push removed (it
+#: never holds a grain up off what it rests on), and its pull capped at the grip the contacts are not already spending: the sum of
+#: ``mu x`` each contact's normal force less the friction each already applies (so a sliding grain feels its kinetic friction, not twice
+#: it).  Past the cap the anchor slides after the grain, kept at the cap's stretch: a free or flowing grain drags its anchor with it and
+#: feels nothing; a resting one is held still, where the friction alone (a slip-speed damper) lets it creep under any sideways load.  With
+#: ``temp`` > 0 a held grain's Langevin jitter is confined to that well, and a kick past the grip moves the anchor (the grain hops).  The
+#: anchor RIDES WITH THE SUPPORTS: each step it moves by the velocity of what the grain is pressed against (the grain's own less its mean
+#: velocity relative to its contacts, weighted by their normal forces), and the dashpot damps that relative velocity, so a grain on a
+#: moving support is carried, and two grains pressed together in mid-air hold each other with equal and opposite springs (their momentum
+#: is kept).  It holds position, not turn.
+QUAT_STATE = ("qx", "qy", "qz", "qw")
+ANCHOR_STATE = ("sx", "sy", "sz")
+POSE_STATE = QUAT_STATE + ANCHOR_STATE
+POSE_UNIFORMS = tuple(f"inertia_{i}{j}_{s}" for s in range(len(SPECIES)) for i in range(3) for j in range(3)) + ("settle_spring",)
 SPHERE_INERTIA = 0.4
 
 
@@ -431,6 +445,7 @@ def pose_uniforms(shapes=None) -> dict[str, float]:
         for i in range(3):
             for j in range(3):
                 out[f"inertia_{i}{j}_{s}"] = float(tensor[i, j])
+    out["settle_spring"] = 1.0                                   # the settle spring on (0 is exactly off: the pose law's motion is the plain law's)
     return out
 
 
@@ -988,7 +1003,7 @@ FOUNTAIN_SCALES = ContactScales(vref=VREF, wref=WREF, hertz_ref=HERTZ_REF, coh_r
 
 
 def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omega, mu, zeta, roll, radius, hertz, coh, *, dt, scales,
-                  other=None, other_spin=None):
+                  other=None, other_spin=None, tally=None, tally_velocity=None):
     """Force (3) and torque about the centre (3) on a RIGID BODY from one contact at the point ``arm`` from its centre of mass: ``_contact``,
     the same law, at a lever arm.  ``reach`` is the point's overlap, ``n`` the unit normal pointing at the body, ``velocity`` and ``spin`` the
     body's (relative to the other side), ``turn_inverse`` its inverse inertia in the world frame.
@@ -1044,13 +1059,14 @@ def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omeg
     force, couple = _contact(reach, valid, n, point_velocity,
                              (zero, zero, zero), wrel, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
                              radius, radius, hertz, coh, dt=dt, scales=scales, tangent_mass=tangent_mass,
-                             roll_inertia=1.0 / (turning + 1.0e-30))
+                             roll_inertia=1.0 / (turning + 1.0e-30), tally=tally,
+                             tally_velocity=velocity if tally_velocity is None else tally_velocity, tally_arm=arm)
     lever = _cross(arm, force)
     return force, (lever[0] + couple[0], lever[1] + couple[1], lever[2] + couple[2])
 
 
 def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radius, reff, rbar, hertz, coh, split=False, *, dt=DT,
-             scales=FOUNTAIN_SCALES, tangent_mass=None, roll_inertia=None):
+             scales=FOUNTAIN_SCALES, tangent_mass=None, roll_inertia=None, tally=None, tally_velocity=None, tally_arm=None):
     """Force (3-vector) and torque (3-vector) on the particle from one contact.  ``dl`` is the signed overlap (> 0
     touching), ``valid`` the weight of the contact (0 or 1 for a pair; a wall's share), ``n`` the unit normal pointing at
     THIS particle, ``vr`` its velocity relative to the other body, ``spin_slip`` = (r_i w_i + r_j w_j) x n, ``wrel`` =
@@ -1064,7 +1080,11 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
 
     The two limits need the mass the slip moves and the moment the relative spin turns.  Left out they are a SPHERE PAIR's: ``m_eff / 3.5``
     (a sphere's contact point slides 3.5x as fast per unit tangential impulse as its centre) and ``0.4 m_eff rbar^2``.  ``point_contact``
-    gives a rigid body's own: ``tangent_mass`` the point's effective mass along the slip, ``roll_inertia`` the moment about the spin axis."""
+    gives a rigid body's own: ``tangent_mass`` the point's effective mass along the slip, ``roll_inertia`` the moment about the spin axis.
+    ``tally`` (the pose variant's settle spring): a list of twelve sums this contact adds to: ``mu`` times its normal force N, N along
+    ``n`` (three components), the size of the friction it applies, N times the grain's centre velocity relative to the other side
+    (``tally_velocity``, default ``vr``; three components), N, and N times the contact point's arm from the centre (``tally_arm``,
+    default ``-radius n``, a sphere's; three components)."""
     vn = _dot(vr, n)
     cn = 2.0 * zeta * (kn * m_eff).sqrt()
     over = dl.clamp(0.0, 1.0e9)
@@ -1086,6 +1106,16 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
         stick = (scales.friction_share / dt) * tangent_mass * vtn
     ft_mag = coulomb - (coulomb - stick).clamp(0.0, 1.0e30)
     ft = (-(ft_mag / vtn) * vt[0], -(ft_mag / vtn) * vt[1], -(ft_mag / vtn) * vt[2])
+    if tally is not None:
+        moving = vr if tally_velocity is None else tally_velocity
+        lever = tuple(-radius * n[k] for k in range(3)) if tally_arm is None else tally_arm
+        tally[0] = tally[0] + mu * rep
+        for k in range(3):
+            tally[1 + k] = tally[1 + k] + rep * n[k]
+            tally[5 + k] = tally[5 + k] + rep * moving[k]
+            tally[9 + k] = tally[9 + k] + rep * lever[k]
+        tally[4] = tally[4] + ft_mag
+        tally[8] = tally[8] + rep
     tq_f = _cross(n, ft)
     # rolling resistance
     wn = _dot(wrel, n)
@@ -1372,7 +1402,11 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         a = dict(zip(names, args))
         x, y, z, vx, vy, vz, wx, wy, wz, age, rs = (a[k] for k in STATE)
         if pose:
-            quat = tuple(a[k] for k in POSE_STATE)
+            quat = tuple(a[k] for k in QUAT_STATE)
+            anchor = tuple(a[k] for k in ANCHOR_STATE)
+            tally = [x * 0.0 for _ in range(12)]      # the settle spring's sums (see ``_contact``)
+        else:
+            tally = None
         pid, ir, ig, ib = (a[k] for k in CONSTANTS)
         half, nozzle_y, bar_half, cols, rows, lays, cell, dh, bar_z = (a[k] for k in ("half", "nozzle_y", "bar_half", "cols", "rows", "lays", "cell", "dh", "bar_z"))
         emit_rate, k_run, spread, nozzle_speed = a["emit_rate"], a["k_run"], a["spread"], a["nozzle_speed"]
@@ -1642,7 +1676,7 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                         own_hull.append(hull_body(species_weights(pid), quat, (x, y, z), radius)
                                         + (_world_inverse_inertia(quat, inverse_own),))
                     points_i, faces_i, carries_i, turn_i = own_hull[0]
-                    qj = tuple(a[k].index_select(0, j) for k in POSE_STATE)
+                    qj = tuple(a[k].index_select(0, j) for k in QUAT_STATE)
                     centre_j = (xj, yj, zj)
                     points_j, faces_j, carries_j = hull_body(species_weights(j), qj, centre_j, rj)
                     mj1, mj2, mj3 = masks(_mix(j, 1237.0, 5.0))
@@ -1662,7 +1696,8 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                         bounded = _cap(reach, 6.0 * rbar_p)               # the walls' saturating overlap, so padding never overflows
                         force_p, torque_p = point_contact(bounded, weight, n_vec, relative, (wx, wy, wz), arm_i, mass, turn_i, omega, mu_p,
                                                           zeta_p, roll_p, rbar_p, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES,
-                                                          other=(1.0 / mj, arm_j, turn_j), other_spin=wj)
+                                                          other=(1.0 / mj, arm_j, turn_j), other_spin=wj, tally=tally,
+                                                          tally_velocity=(vx - vxj, vy - vyj, vz - vzj))   # centres: equal and opposite
                         blk[2] = blk[2] + as_float(reach > 0.0) * weight
                         for k in range(3):
                             f_[k] = f_[k] + force_p[k]
@@ -1723,7 +1758,7 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                     sphere_pair = sphere_pair * (1.0 - carries_i) * (1.0 - carries_j)
                 force, torque = _contact(radius + rj - dist, sphere_pair, nrm, vr, spin_slip, wrel, kn, m_eff,
                                          (mu * muj).sqrt(), (zeta * zetaj).sqrt(), (roll * rollj).sqrt(), radius,
-                                         radius * rj / (radius + rj), 0.5 * (radius + rj), hertz, coh, dt=dt)
+                                         radius * rj / (radius + rj), 0.5 * (radius + rj), hertz, coh, dt=dt, tally=tally)
                 blk[2] = blk[2] + as_float(radius + rj - dist > 0.0) * sphere_pair                     # a real contact closes the surface
                 for k in range(3):
                     f_[k] = f_[k] + force[k]
@@ -1799,14 +1834,14 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                     # law at a lever arm, the one writer Studio's rigid subject uses too.  Forces sum; the integrator integrates.
                     reach = dl - radius - _dot(n_vec, arm)
                     force_v, torque_v = point_contact(reach, valid * carried, n_vec, vr, sp, arm, mass, turn_inverse, omega, mu, zeta, roll,
-                                                      radius, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES)
+                                                      radius, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES, tally=tally)
                     blk[2] = blk[2] + as_float(reach.clamp(0.0, 1.0e9) * valid * carried > 0.0)
                     for k in range(3):
                         f_[k] = f_[k] + force_v[k]
                         q_[k] = q_[k] + torque_v[k]
                 valid = valid * sphere_share
             res = _contact(dl, valid, n_vec, vr, _cross((radius * sp[0], radius * sp[1], radius * sp[2]), n_vec),
-                           sp, kw, mass, mu, zeta, roll, radius, radius, radius, hertz, coh, split, dt=dt)
+                           sp, kw, mass, mu, zeta, roll, radius, radius, radius, hertz, coh, split, dt=dt, tally=tally)
             force, torque = res[0], res[1]
             blk[2] = blk[2] + as_float(dl.clamp(0.0, 1.0e9) * valid > 0.0)               # a wall touching the grain closes its surface too
             for k in range(3):
@@ -1980,6 +2015,39 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         shake_x = -_cap(-_cap(a["case_acc_x"], shake_cap), shake_cap)
         shake_y = -_cap(-_cap(a["case_acc_y"], shake_cap), shake_cap)
         shake_z = -_cap(-_cap(a["case_acc_z"], shake_cap), shake_cap)
+        if pose:
+            # ---- THE SETTLE SPRING (see ``POSE_STATE``): the grain against its anchor, in the plane across its summed contact push,
+            # its pull (spring and dashpot together) capped at the grip its contacts are not already spending as friction.
+            push_size = (tally[1] * tally[1] + tally[2] * tally[2] + tally[3] * tally[3] + 1.0e-30).sqrt()
+            across = tuple(tally[1 + k] * (1.0 / push_size) for k in range(3))
+            stretch = (x - anchor[0], y - anchor[1], z - anchor[2])
+            stretch_n = _dot(stretch, across)
+            stretch = tuple(stretch[k] - stretch_n * across[k] for k in range(3))
+            # the grain's velocity relative to what it is pressed against (each contact's relative velocity weighted by its normal
+            # force): the dashpot damps that, and the anchor rides with the supports, so a moving support carries a held grain and the
+            # two springs of a pair in contact are equal and opposite
+            relative = tuple(tally[5 + k] * (1.0 / (tally[8] + 1.0e-30)) for k in range(3))
+            velocity_n = _dot(relative, across)
+            sliding = tuple(relative[k] - velocity_n * across[k] for k in range(3))
+            dashpot = 2.0 * zeta * omega * mass
+            pull = tuple(-kw * stretch[k] - dashpot * sliding[k] for k in range(3))
+            pull_size = (_dot(pull, pull) + 1.0e-30).sqrt()
+            grip = (tally[0] - tally[4]).clamp(0.0, 1.0e30)
+            held = _cap(grip * (1.0 / pull_size), 1.0)                       # 1 while the grip holds; past it the pull is cut to the grip
+            # it acts where friction acts, at the contacts: their mean point (weighted by the normal forces), so the spring also turns the
+            # grain, and a pair's two springs, equal and opposite at the same point, keep the pair's angular momentum too
+            contact_arm = tuple(tally[9 + k] * (1.0 / (tally[8] + 1.0e-30)) for k in range(3))
+            applied = tuple(live * a["settle_spring"] * held * pull[k] for k in range(3))
+            twist = _cross(contact_arm, applied)
+            for k in range(3):
+                f_[k] = f_[k] + applied[k]
+                q_[k] = q_[k] + twist[k]
+            # past the grip the anchor slides after the grain, kept at the stretch the grip can hold
+            stretch_size = (_dot(stretch, stretch) + 1.0e-30).sqrt()
+            kept_stretch = _cap(grip * (1.0 / kw), stretch_size) * (1.0 / stretch_size)
+            settled = tuple((x, y, z)[k] - stretch[k] * kept_stretch + ((vx, vy, vz)[k] - relative[k]) * dt for k in range(3))
+            anchor_next = tuple(AbstractTensor.where(place > 0.5, (x0, y0, z0)[k], AbstractTensor.where(live > 0.5, settled[k], anchor[k]))
+                                for k in range(3))
         vx_a = (vx + live * (f_[0] / mass + grav[0] * buoy + fict_x - shake_x * buoy) * dt) * damp
         vy_a = (vy + live * (f_[1] / mass + grav[1] * buoy + fict_y - shake_y * buoy) * dt) * damp
         turn = (case_omega * dt) * -2.0
@@ -2128,10 +2196,10 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             om2 = om1 - _sgn(om1) * mag * (1.0 / inertia_b)
             th1 = a["bth"] + om2 * dt
             th2 = th1 - TAU * (th1 * (1.0 / TAU) + 0.5).floor()
-            return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next if pose else ()) + (
+            return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next + anchor_next if pose else ()) + (
                 th2, om2, cr, cg, cb, radius, act,
                 ke, v2, c_nan, c_out, c_parked, c_live, c_drop, c_out_x, c_out_y, c_out_z, c_sdf, th2, om2, tau_c)
-        return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next if pose else ()) + (
+        return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next + anchor_next if pose else ()) + (
             cr, cg, cb, radius, act,
             ke, v2, c_nan, c_out, c_parked, c_live, c_drop, c_out_x, c_out_y, c_out_z, c_sdf)
 
