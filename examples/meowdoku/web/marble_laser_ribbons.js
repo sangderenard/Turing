@@ -69,7 +69,7 @@ export function buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
     if(Math.max(...raw)<=0)continue;
     const attenuation=segment.strength/segment.source_beta;
     if(!(attenuation>0))continue;
-    const width=Math.max(.001/unitM,(emitter?.beamDiameterM??.0035)/unitM*
+    const width=Math.max(.001/unitM,((baked?undefined:emitter.beamDiameterM)??.0035)/unitM*
       Math.sqrt(Math.min(4,attenuation)))*1.2;
     const midpoint=start.map((v,i)=>(v+end[i])/2);
     const towardEye=cameraEye===null?null:unit(cameraEye.map((v,i)=>v-midpoint[i]));
