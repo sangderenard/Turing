@@ -56547,9 +56547,19 @@ def _class_surface_ssa_program(
                     argument, record_ids, consumed_ids,
                 )
             }
+            # Program: ``AbstractTensor.norm(x, dim=1)`` (YoungMan
+            # ``configure_geometry``), ``ord: Union[int, str] = 2`` omitted.
+            # Wrong record: the folded ``ord`` lost its tag here but kept its
+            # per-arm payload formals, which no call operand binds ("native
+            # union call requires exact per-alternative physical frame
+            # binding ... arm 'builtins.int'").  Rule: a union's payload
+            # formals are companions of the same subject as its tag; a
+            # subject retired as a folded literal retires them too.
             for argument in callee.args:
                 accounting = argument.accounting or {}
                 tagged = accounting.get("native_type_tag_for_value_id")
+                if tagged is None and _is_call_bound_union_payload_formal(argument):
+                    tagged = accounting.get("native_value_union_source_id")
                 if (tagged in constant_ids and tagged not in consumed_ids | output_ids
                         and int(argument.id) not in consumed_ids | output_ids):
                     removable.add(int(argument.id))
