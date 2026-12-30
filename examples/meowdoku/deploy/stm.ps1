@@ -21,6 +21,9 @@ The home folder's stm.ps1 only forwards to this file in the live turing checkout
   start     bring it back after stop: Apache and its stack, then the tunnel
   full      backup, then publish (Oracle included), then shows the table and asks before restarting this machine
   llama     explicitly enable and restart the hosted Llama runner (its scheduled task)
+  nodus     every Nodus program on this PC, whoever started it (Stop-NodusInstance.ps1); no elevation needed for your own:
+              nodus                    what runs, numbered
+              nodus stop <which>       that number, every one with that name in it, or all (never Meowdoku's own)
   agents    re-register the agent ticks (Start-AgentDay.ps1 -Register)
   agent     external API agents declared on /operator-control.html (Install-ExternalAgent.ps1):
               agent list               what is declared, installed or withdrawn
@@ -34,9 +37,9 @@ merge takes -MoveIdentical: an untracked file in a live tree that is identical t
 agent wrote it there, then committed it through review) is moved to <state>\backups\untracked-<repo>-<time>\ and the
 fast-forward goes on (Update-LiveCheckouts.ps1 -MoveIdenticalUntracked). A file that differs still blocks.
 #>
-param([Parameter(Position = 0)][ValidateSet('status', 'backup', 'stage', 'merge', 'publish', 'restart', 'stop', 'start', 'full', 'llama', 'agents', 'agent', 'help')]
+param([Parameter(Position = 0)][ValidateSet('status', 'backup', 'stage', 'merge', 'publish', 'restart', 'stop', 'start', 'full', 'llama', 'nodus', 'agents', 'agent', 'help')]
       [string]$Command = 'help',
-      [Parameter(Position = 1)][ValidateSet('list', 'install', 'key', 'run', 'withdraw')][string]$Action = 'list',
+      [Parameter(Position = 1)][ValidateSet('list', 'install', 'key', 'run', 'withdraw', 'stop')][string]$Action = 'list',
       [Parameter(Position = 2)][string]$Name = '',
       [switch]$Force, [switch]$MoveIdentical, [switch]$NoOracle)
 $Move = @(if ($MoveIdentical) { 'MoveIdenticalUntracked' })
@@ -224,6 +227,11 @@ switch ($Command) {
         Stop-ScheduledTask -TaskName 'SpeakToMe hosted llama' -ErrorAction SilentlyContinue
         Step 'Start-HostedLlm.ps1' @('Run')
         Step 'Start-HostedLlm.ps1' @('Status')
+    }
+    'nodus'   {
+        if ($Action -notin 'list', 'stop') { throw 'stm nodus, or stm nodus stop <number, name or all>' }
+        if ($Action -eq 'stop' -and -not $Name) { throw 'which one: stm nodus stop <number, name or all>' }
+        & (Join-Path $Deploy 'Stop-NodusInstance.ps1') -Stop $Name | Out-Host
     }
     'agents'  { Step 'Start-AgentDay.ps1' @('Register') }
     'agent'   {
