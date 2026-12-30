@@ -81,7 +81,10 @@ def reconstruct_exposure(exposure, profile):
     sensor, protected = reconstruct_sensor(raw, exposure["linear_denoise_replicates"],
                                           exposure["linear_denoise_variance"])
     matrix = np.asarray(profile["sensor_to_linear_srgb"], dtype=np.float64)
+    stored = exposure["linear_srgb_exposure"]
+    if stored.shape != raw.shape:
+        raise ValueError("Stored linear sRGB frame shape differs from the sensor frame")
     if (matrix.shape != (3, 3) or not np.isfinite(matrix).all()
-            or not np.allclose(raw @ matrix.T, exposure["linear_srgb_exposure"], rtol=2e-6, atol=1e-10)):
+            or not np.allclose(raw @ matrix.T, stored, rtol=2e-6, atol=1e-10)):
         raise ValueError("HDR sensor uncertainty uses a different color profile")
     return sensor @ matrix.T, {"version": VERSION, "protected_highlights": int(protected.sum())}
