@@ -2953,6 +2953,35 @@ def _ast_definition_bindings(value, definition=None):
                 if name in module_bindings
             }
         )
+        # Program: YoungMan's map cache, ``with open(file_path, 'wb') as f:``
+        # inside ``YoungManAlgorithm._save_map``.  Wrong record: a method of a
+        # discovered class is seeded from these class bindings, which held
+        # module globals only, so ``open`` resolved to nothing, carried no
+        # extraction receipt, and the pickle scope kept its ``With`` (refused
+        # as MissingResourceControlTopology).  Rule: a method's global name
+        # falls back to builtins, as Python resolves it and as the function
+        # branch above binds it; the builtins are the ones each method's own
+        # code (nested code objects included) names, never the module's.
+        for member in vars(value).values():
+            function = getattr(member, "__func__", member)
+            if not inspect.isfunction(function):
+                continue
+            used = set(inspect.getclosurevars(function).builtins)
+            pending_code = [function.__code__]
+            while pending_code:
+                code = pending_code.pop()
+                for constant in code.co_consts:
+                    if isinstance(constant, types.CodeType):
+                        used.update(map(str, constant.co_names))
+                        pending_code.append(constant)
+            function_globals = getattr(function, "__globals__", {})
+            for name in sorted(used):
+                if (
+                    name not in bindings
+                    and name not in function_globals
+                    and name in vars(builtins)
+                ):
+                    bindings[name] = vars(builtins)[name]
     return bindings
 
 
