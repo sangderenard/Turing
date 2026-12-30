@@ -266,6 +266,9 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           throw new Error(incompleteTeam);
         }
         const count = el("p", `${assigned.size} of ${limit} operator slots used`);
+        const teamHelp = el("p", "Saving replaces the ticket team with the checked operators. Unchecked operators leave the team. Assigned operators can read the report and its history and update the ticket.");
+        teamHelp.id = "team-access-help";
+        teamForm.append(teamHelp);
         const teamFeedback = el("p", "Check every operator who should work this ticket.");
         teamFeedback.setAttribute("role", "status");
         for (const person of roster.operators) {
@@ -294,6 +297,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           return true;
         };
         const saveTeam = el("button", "Save ticket team"); saveTeam.type = "submit";
+        saveTeam.setAttribute("aria-describedby", teamHelp.id);
         saveTeam.disabled = roster.operators.length === 0;
         teamForm.append(count, saveTeam, teamFeedback);
         teamForm.onsubmit = async event => {
