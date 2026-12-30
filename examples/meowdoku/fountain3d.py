@@ -328,8 +328,9 @@ BODY_OUTPUTS = tuple(f"{s}_next" for s in STATE + BODY_STATE) + ("cr", "cg", "cb
 #: ``w += R inverse(I_body) R^T torque dt`` and the quaternion is turned by ``studio_rigid_dynamics.advance_orientation``, which keeps the world angular
 #: momentum as the body frame rotates.  With ``hulls`` a species meets the walls and other grains with its hull (``hull_pair_table``).
 #: THE SETTLE SPRING (the owner, 2026-12-30: "a brownean+settle spring like a confined brownean"; the confinement is the static pressure
-#: of what the grain rests on).  Each grain also carries an ANCHOR ``sx sy sz``, a point in the world.  A spring of the contact's
-#: stiffness (``omega^2 m``, damped at the grain's ``zeta``) pulls the grain toward it, its part along the summed contact push removed (it
+#: of what the grain rests on).  Each grain also carries an ANCHOR ``sx sy sz``, a point in the world.  A spring of its CONTACTS' stiffness
+#: (``omega^2 m_eff`` and damping ``2 zeta omega m_eff``, each contact's effective mass and damping ratio weighted by its normal force) pulls
+#: the grain toward it, its part along the summed contact push removed (it
 #: never holds a grain up off what it rests on), and its pull capped at the grip the contacts are not already spending: the sum of
 #: ``mu x`` each contact's normal force less the friction each already applies (so a sliding grain feels its kinetic friction, not twice
 #: it).  Past the cap the anchor slides after the grain, kept at the cap's stretch: a free or flowing grain drags its anchor with it and
@@ -338,7 +339,8 @@ BODY_OUTPUTS = tuple(f"{s}_next" for s in STATE + BODY_STATE) + ("cr", "cg", "cb
 #: anchor RIDES WITH THE SUPPORTS: each step it moves by the velocity of what the grain is pressed against (the grain's own less its mean
 #: velocity relative to its contacts, weighted by their normal forces), and the dashpot damps that relative velocity, so a grain on a
 #: moving support is carried, and two grains pressed together in mid-air hold each other with equal and opposite springs (their momentum
-#: is kept).  It holds position, not turn.
+#: is kept, whatever their masses).  A grain touching several others pulls toward ONE anchor, with no exact counterpart in each of them:
+#: a free-floating cluster of three or more keeps its momentum only within its grip.  It holds position, not turn.
 QUAT_STATE = ("qx", "qy", "qz", "qw")
 ANCHOR_STATE = ("sx", "sy", "sz")
 POSE_STATE = QUAT_STATE + ANCHOR_STATE
@@ -1002,6 +1004,31 @@ class ContactScales(NamedTuple):
 FOUNTAIN_SCALES = ContactScales(vref=VREF, wref=WREF, hertz_ref=HERTZ_REF, coh_range=COH_RANGE, friction_share=FRICTION_SHARE, gravity=G)
 
 
+def _axis_index(like, count):
+    """The entries 0 .. count - 1 of a leading axis as a (count, 1) column on ``like``'s backend.  COMPUTED (arange), never an array
+    literal: on 2026-12-30 the native lane lost the data of literals longer than ~17 elements (a 108-row literal read as zeros, so the
+    slot axis found no neighbour), and a view of a literal read as zeros; reported to the compiler lane."""
+    return AbstractTensor.arange(0.0, float(count), 1.0, cls=type(like)).reshape((count, 1))
+
+
+def _axis_values(index, values):
+    """Python floats as a column along the axis ``index`` (``_axis_index``): each a scalar times the exact one-hot of its entry, so no
+    array literal enters the program (see ``_axis_index``)."""
+    column = index * 0.0
+    for entry, value in enumerate(values):
+        if value != 0.0:
+            column = column + float(value) * as_float((index - float(entry)).abs() < 0.5)
+    return column
+
+
+def _over_axis(value, mask):
+    """A value of one candidate per entry of a leading axis (``mask``'s shape (entries, n)) summed over that axis.  A value that does
+    not vary along the axis counts once per entry, as a loop over the entries would add it."""
+    if len(value.shape) < len(mask.shape):
+        value = value + mask * 0.0
+    return value.sum(dim=0)
+
+
 def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omega, mu, zeta, roll, radius, hertz, coh, *, dt, scales,
                   other=None, other_spin=None, tally=None, tally_velocity=None):
     """Force (3) and torque about the centre (3) on a RIGID BODY from one contact at the point ``arm`` from its centre of mass: ``_contact``,
@@ -1081,10 +1108,12 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     The two limits need the mass the slip moves and the moment the relative spin turns.  Left out they are a SPHERE PAIR's: ``m_eff / 3.5``
     (a sphere's contact point slides 3.5x as fast per unit tangential impulse as its centre) and ``0.4 m_eff rbar^2``.  ``point_contact``
     gives a rigid body's own: ``tangent_mass`` the point's effective mass along the slip, ``roll_inertia`` the moment about the spin axis.
-    ``tally`` (the pose variant's settle spring): a list of twelve sums this contact adds to: ``mu`` times its normal force N, N along
+    ``tally`` (the pose variant's settle spring): a list of fourteen sums this contact adds to: ``mu`` times its normal force N, N along
     ``n`` (three components), the size of the friction it applies, N times the grain's centre velocity relative to the other side
-    (``tally_velocity``, default ``vr``; three components), N, and N times the contact point's arm from the centre (``tally_arm``,
-    default ``-radius n``, a sphere's; three components)."""
+    (``tally_velocity``, default ``vr``; three components), N, N times the contact point's arm from the centre (``tally_arm``,
+    default ``-radius n``, a sphere's; three components), N times the contact's effective mass ``m_eff``, and N times ``zeta m_eff``.
+    The last two are the CONTACT's, the same number in both lanes of a pair, so a pair's two settle springs are equal and opposite
+    whatever the grains' masses (codex, review 14dc6d8e: each grain's own mass made them unequal)."""
     vn = _dot(vr, n)
     cn = 2.0 * zeta * (kn * m_eff).sqrt()
     over = dl.clamp(0.0, 1.0e9)
@@ -1116,6 +1145,8 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
             tally[9 + k] = tally[9 + k] + rep * lever[k]
         tally[4] = tally[4] + ft_mag
         tally[8] = tally[8] + rep
+        tally[12] = tally[12] + rep * m_eff
+        tally[13] = tally[13] + rep * zeta * m_eff
     tq_f = _cross(n, ft)
     # rolling resistance
     wn = _dot(wrel, n)
@@ -1397,6 +1428,8 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         # Studio's rigid pose arithmetic, used as it is (one writer of a quaternion step and of a rotated tensor).
         from meowdoku.studio_rigid_dynamics import _inverse3, _matvec, _rotation, _world_inverse_inertia, advance_orientation
 
+    slot_axis = bool(pose)                 # the pose law (native): the slot axis; the flat law keeps one slot per WGSL invocation
+
     def fountain_step(*args):
         """One fixed step of every particle (see the module docstring)."""
         a = dict(zip(names, args))
@@ -1404,7 +1437,7 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         if pose:
             quat = tuple(a[k] for k in QUAT_STATE)
             anchor = tuple(a[k] for k in ANCHOR_STATE)
-            tally = [x * 0.0 for _ in range(12)]      # the settle spring's sums (see ``_contact``)
+            tally = [x * 0.0 for _ in range(14)]      # the settle spring's sums (see ``_contact``)
         else:
             tally = None
         pid, ir, ig, ib = (a[k] for k in CONSTANTS)
@@ -1608,161 +1641,197 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                 low = AbstractTensor.where(value < low, value, low)
             return high, low
 
+        runs = []                           # the SLOT AXIS: each run's (lo, hi, ok), walked together after the nine searches
+
         def walk(lo, hi, ok):
-            """The particle-particle contacts of one run: forces from the neighbours' state."""
+            """The particle-particle contacts of one run: forces from the neighbours' state.  Per slot (the flat law, whose
+            WGSL lane holds one slot per invocation), or, with the SLOT AXIS (the pose law), recorded for ``walk_slots``."""
             if not own:
                 own.append(current(pid, species(pid)))
-            radius, density, mass, mu, zeta, roll, _r0 = own[0]
             # candidates beyond the walk's reach (``k_run``) are DROPPED contacts: counted (the law's dropped output), never silent
             blk[1] = blk[1] + (hi - lo - k_run).clamp(0.0, 1.0e9) * ok * searching
+            if slot_axis:
+                runs.append((lo, hi, ok))
+                return
             for slot in range(K_RUN_MAX):
                 idx = lo + float(slot)
-                valid = as_float(idx < hi) * ok * searching * as_float(k_run > float(slot) + 0.5)
-                j = ki.index_select(0, idx.clamp(0.0, top))
-                valid = valid * as_float((j - pid).abs() > 0.5)
-                if spring_slots:
-                    # Nodes within one grain are joined by its graph, not by
-                    # the fountain's sphere-sphere grain contact law.
-                    same_grain = as_float((a["spring_group"] - a["spring_group"].index_select(0, j)).abs() < 0.5)
-                    valid = valid * (1.0 - same_grain)
-                vyj = vy.index_select(0, j)
-                armed_j = as_float(vyj < ARMED * 0.5)                           # an armed neighbour is a slot, not a body
-                xj = x.index_select(0, j)
-                yj = y.index_select(0, j)
-                zj = z.index_select(0, j)
-                vxj = vx.index_select(0, j)
-                vzj = vz.index_select(0, j)
-                wj = (wx.index_select(0, j), wy.index_select(0, j), wz.index_select(0, j))
-                rj, _dj, mj, muj, zetaj, rollj, _rj0 = current(j, species(j))
-                # coincident centres (two ids at one point) have no contact normal; they are pushed apart
-                # along a direction fixed by the ids (antisymmetric, so equal and opposite) instead of
-                # dividing a zero separation
-                same = as_float((x - xj).abs() + (y - yj).abs() + (z - zj).abs() < 1.0e-9)
-                side = as_float(pid > j) - as_float(pid < j)
-                dx = x - xj + same * side * 1.0e-4
-                dyy = y - yj
-                dzz = z - zj
-                dist = (dx * dx + dyy * dyy + dzz * dzz + 1.0e-12).sqrt()
-                # an armed id is emitted only into a CLEAR slot: no live neighbour, at the position it moves to this
-                # step, within the contact distance (plus EMIT_MARGIN): the grain is placed overlapping nothing
-                nxt_x = x - (xj + vxj * dt)
-                nxt_y = y - (yj + vyj * dt)
-                nxt_z = z - (zj + vzj * dt)
-                blk[0] = blk[0] + pending * valid * (1.0 - armed_j) * as_float(
-                    radius + rj + EMIT_MARGIN - (nxt_x * nxt_x + nxt_y * nxt_y + nxt_z * nxt_z + 1.0e-12).sqrt() > 0.0)
-                # ... and not into the slot of a LOWER armed id that is within contact distance of this slot (the lower
-                # id goes first; both are stationary, so the slots' own distance decides)
-                blk[0] = blk[0] + pending * valid * armed_j * as_float(j < pid) * as_float(radius + rj + EMIT_MARGIN - dist > 0.0)
-                nrm = (dx / dist, dyy / dist, dzz / dist)
-                m_eff = mass * mj / (mass + mj)
-                kn = omega * omega * m_eff
-                vr = (vx - vxj, vy - vyj, vz - vzj)
-                sp_sum = (radius * wx + rj * wj[0], radius * wy + rj * wj[1], radius * wz + rj * wj[2])
-                spin_slip = _cross(sp_sum, nrm)
-                wrel = (wx - wj[0], wy - wj[1], wz - wj[2])
-                sphere_pair = valid * (1.0 - armed_j)
-                if hull_pairs is not None:
-                    # ---- GRAIN PAIRS WITH HULLS (one hull per species; the owner, 2026-12-01 and 2026-12-29).  Every contact is
-                    # ``point_contact``: the same contact law at a point of each body, the pair's effective mass at that point, forces on
-                    # THIS id only (the neighbour's lane writes the equal and opposite ones).  Branch-free: every case is evaluated for every
-                    # slot and weighted by the two species' hull flags, so native, wasm and WGSL run one program.
-                    #   hull-hull:   each of this hull's vertices against the neighbour's face planes, and each of the neighbour's vertices
-                    #                against this hull's planes (a vertex inside leaves by the nearest face).  Two edges that cross with no
-                    #                vertex inside give no contact (no edge-edge test: the owner asked for "very very dumb" collision).
-                    #   hull-sphere: the sphere's centre against the hull's planes, the sphere's radius as the overlap's offset.
-                    #   sphere-sphere: the fountain's own contact below, unchanged.
-                    if not own_hull:
-                        _shape, _tensor, inverse_own = own_pose_values()
-                        own_hull.append(hull_body(species_weights(pid), quat, (x, y, z), radius)
-                                        + (_world_inverse_inertia(quat, inverse_own),))
-                    points_i, faces_i, carries_i, turn_i = own_hull[0]
-                    qj = tuple(a[k].index_select(0, j) for k in QUAT_STATE)
-                    centre_j = (xj, yj, zj)
-                    points_j, faces_j, carries_j = hull_body(species_weights(j), qj, centre_j, rj)
-                    mj1, mj2, mj3 = masks(_mix(j, 1237.0, 5.0))
-                    shape_j = tuple(tuple(pick(table(f"inertia_{r_}{c_}_"), mj1, mj2, mj3) for c_ in range(3)) for r_ in range(3))
-                    mr2_j = mj * rj * rj
-                    turn_j = _world_inverse_inertia(qj, tuple(tuple(value / mr2_j for value in row) for row in _inverse3(shape_j)))
-                    live_pair = valid * (1.0 - armed_j)
-                    mu_p, zeta_p, roll_p = (mu * muj).sqrt(), (zeta * zetaj).sqrt(), (roll * rollj).sqrt()
-                    rbar_p = 0.5 * (radius + rj)
+                slot_contacts(idx, as_float(idx < hi) * ok * searching * as_float(k_run > float(slot) + 0.5))
 
-                    def pair_point(reach, weight, n_vec, point):
-                        """One contact at ``point``: force along ``n_vec`` (unit, pointing at this id), overlap ``reach``."""
-                        arm_i = tuple(point[c] - (x, y, z)[c] for c in range(3))
-                        arm_j = tuple(point[c] - centre_j[c] for c in range(3))
-                        swing_j = _cross(wj, arm_j)
-                        relative = (vx - vxj - swing_j[0], vy - vyj - swing_j[1], vz - vzj - swing_j[2])
-                        bounded = _cap(reach, 6.0 * rbar_p)               # the walls' saturating overlap, so padding never overflows
-                        force_p, torque_p = point_contact(bounded, weight, n_vec, relative, (wx, wy, wz), arm_i, mass, turn_i, omega, mu_p,
-                                                          zeta_p, roll_p, rbar_p, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES,
-                                                          other=(1.0 / mj, arm_j, turn_j), other_spin=wj, tally=tally,
-                                                          tally_velocity=(vx - vxj, vy - vyj, vz - vzj))   # centres: equal and opposite
-                        blk[2] = blk[2] + as_float(reach > 0.0) * weight
-                        for k in range(3):
-                            f_[k] = f_[k] + force_p[k]
-                            q_[k] = q_[k] + torque_p[k]
+        def walk_slots():
+            """THE SLOT AXIS (owner, 2026-12-30: "use abstract tensor and use tensors and vectorize it"): the nine runs' K_RUN_MAX
+            candidates as one leading axis of 9 x K_RUN_MAX slots, shape (slots, n).  This id's own values, shape (n,), broadcast
+            against it, so the contact law below is written once and traced once, not once per slot; every sum over the slots is
+            one reduction.  Slot s is run s // K_RUN_MAX, candidate s % K_RUN_MAX, the per-slot form's order."""
+            slot = _axis_index(x, len(runs) * K_RUN_MAX)
+            run = (slot * (1.0 / K_RUN_MAX)).floor()
+            candidate = slot - run * float(K_RUN_MAX)
+            lo_s = hi_s = ok_s = None
+            for r, (lo, hi, ok) in enumerate(runs):
+                one = as_float((run - float(r)).abs() < 0.5)
+                lo_s, hi_s, ok_s = ((one * lo, one * hi, one * ok) if lo_s is None
+                                    else (lo_s + one * lo, hi_s + one * hi, ok_s + one * ok))
+            idx = lo_s + candidate
+            slot_contacts(idx, as_float(idx < hi_s) * ok_s * searching * as_float(k_run > candidate + 0.5))
 
-                    # HULL-HULL.  The contact normal is the separating-axis test's over the face normals of BOTH hulls (no edge-edge
-                    # axes): the axis of least overlap, turned to point at this id.  Every vertex of either hull that lies inside the
-                    # other (within a skin of HULL_CONTACT_SKIN mean radii) is a contact, its overlap measured ALONG that normal.
-                    # Measured on the first form (each vertex leaving by its nearest face): a cube set flush on a cube fell straight
-                    # through it, because its corners lie on the lower cube's side planes and so had zero overlap at every depth.
-                    # The axes are visited lower id's faces first, so both lanes of a pair choose the same axis on a tie and their
-                    # forces stay equal and opposite.
-                    lower_is_self = pid < j
-                    first = [(tuple(AbstractTensor.where(lower_is_self, own_n[c], other_n[c]) for c in range(3)),
-                              AbstractTensor.where(lower_is_self, own_p, other_p))
-                             for (own_n, _o1, own_p), (other_n, _o2, other_p) in zip(faces_i, faces_j)]
-                    second = [(tuple(AbstractTensor.where(lower_is_self, other_n[c], own_n[c]) for c in range(3)),
-                               AbstractTensor.where(lower_is_self, other_p, own_p))
-                              for (own_n, _o1, own_p), (other_n, _o2, other_p) in zip(faces_i, faces_j)]
-                    least, axis = None, None
-                    for candidate, real in first + second:
-                        along_i = [_dot(candidate, point) for point, _p in points_i]
-                        along_j = [_dot(candidate, point) for point, _p in points_j]
-                        high_i, low_i = extent(along_i, points_i)
-                        high_j, low_j = extent(along_j, points_j)
-                        overlap = AbstractTensor.where(high_i - low_j < high_j - low_i, high_i - low_j, high_j - low_i)
-                        overlap = AbstractTensor.where(real > 0.5, overlap, zero + 1.0e30)     # a padding plane is no axis
-                        if least is None:
-                            least, axis = overlap, candidate
-                        else:
-                            take = overlap < least
-                            least = AbstractTensor.where(take, overlap, least)
-                            axis = tuple(AbstractTensor.where(take, candidate[c], axis[c]) for c in range(3))
-                    toward = _dot(axis, (x - xj, y - yj, z - zj)) < 0.0
-                    normal = tuple(AbstractTensor.where(toward, zero - axis[c], axis[c]) for c in range(3))
-                    both = live_pair * carries_i * carries_j * as_float(least > 0.0)
-                    skin = HULL_CONTACT_SKIN * rbar_p
-                    # Each contact pushes along the normal of the FACE it presses: the neighbour's face best aligned with the axis for this
-                    # hull's vertices, this hull's face best aligned against it for the neighbour's vertices.  Measured on the form that pushed
-                    # every contact along the axis itself: a cube resting on a cube tilted 0.59 degrees, the axis became its own tilted bottom
-                    # face, and its corners on the lower cube's flat top were pushed sideways at 0.0103 of their load (sin 0.59 deg): it crept
-                    # at 1 mm/s.
-                    press_j = facing(faces_j, normal)
-                    press_i = facing(faces_i, tuple(zero - v for v in normal))
-                    for point, present in points_i:                    # this hull's vertices inside the neighbour's: out through its face
-                        inside, _face = nearest_face(point, faces_j)
-                        pair_point(press_j[1] - _dot(press_j[0], point), both * present * as_float(inside <= skin), press_j[0], point)
-                    for point, present in points_j:                    # the neighbour's vertices inside this hull: this id is pushed off them
-                        inside, _face = nearest_face(point, faces_i)
-                        pair_point(press_i[1] - _dot(press_i[0], point), both * present * as_float(inside <= skin),
-                                   tuple(zero - v for v in press_i[0]), point)
-                    depth, outward = nearest_face(centre_j, faces_i)  # a sphere neighbour against this hull
-                    pair_point(rj - depth, live_pair * carries_i * (1.0 - carries_j), tuple(zero - v for v in outward),
-                               tuple(centre_j[c] - outward[c] * depth for c in range(3)))
-                    depth, outward = nearest_face((x, y, z), faces_j)  # this sphere against a hull neighbour
-                    pair_point(radius - depth, live_pair * (1.0 - carries_i) * carries_j, outward,
-                               tuple((x, y, z)[c] - outward[c] * depth for c in range(3)))
-                    sphere_pair = sphere_pair * (1.0 - carries_i) * (1.0 - carries_j)
-                force, torque = _contact(radius + rj - dist, sphere_pair, nrm, vr, spin_slip, wrel, kn, m_eff,
-                                         (mu * muj).sqrt(), (zeta * zetaj).sqrt(), (roll * rollj).sqrt(), radius,
-                                         radius * rj / (radius + rj), 0.5 * (radius + rj), hertz, coh, dt=dt, tally=tally)
-                blk[2] = blk[2] + as_float(radius + rj - dist > 0.0) * sphere_pair                     # a real contact closes the surface
-                for k in range(3):
-                    f_[k] = f_[k] + force[k]
-                    q_[k] = q_[k] + torque[k]
+        def slot_contacts(idx, valid):
+            """The contacts of the candidates at sorted positions ``idx`` (one slot, shape (n,), or the slot axis, (slots, n)), masked by
+            ``valid``: forces, torques and counts summed into this id's accumulators."""
+            radius, density, mass, mu, zeta, roll, _r0 = own[0]
+
+            def total(value):
+                """A per-candidate value summed over the slot axis (the per-slot form adds it as it is)."""
+                return _over_axis(value, valid) if slot_axis else value
+
+            slot_tally = None if tally is None else ([0.0] * len(tally) if slot_axis else tally)
+            j = ki.index_select(0, idx.clamp(0.0, top))
+            valid = valid * as_float((j - pid).abs() > 0.5)
+            if spring_slots:
+                # Nodes within one grain are joined by its graph, not by
+                # the fountain's sphere-sphere grain contact law.
+                same_grain = as_float((a["spring_group"] - a["spring_group"].index_select(0, j)).abs() < 0.5)
+                valid = valid * (1.0 - same_grain)
+            vyj = vy.index_select(0, j)
+            armed_j = as_float(vyj < ARMED * 0.5)                           # an armed neighbour is a slot, not a body
+            xj = x.index_select(0, j)
+            yj = y.index_select(0, j)
+            zj = z.index_select(0, j)
+            vxj = vx.index_select(0, j)
+            vzj = vz.index_select(0, j)
+            wj = (wx.index_select(0, j), wy.index_select(0, j), wz.index_select(0, j))
+            rj, _dj, mj, muj, zetaj, rollj, _rj0 = current(j, species(j))
+            # coincident centres (two ids at one point) have no contact normal; they are pushed apart
+            # along a direction fixed by the ids (antisymmetric, so equal and opposite) instead of
+            # dividing a zero separation
+            same = as_float((x - xj).abs() + (y - yj).abs() + (z - zj).abs() < 1.0e-9)
+            side = as_float(pid > j) - as_float(pid < j)
+            dx = x - xj + same * side * 1.0e-4
+            dyy = y - yj
+            dzz = z - zj
+            dist = (dx * dx + dyy * dyy + dzz * dzz + 1.0e-12).sqrt()
+            # an armed id is emitted only into a CLEAR slot: no live neighbour, at the position it moves to this
+            # step, within the contact distance (plus EMIT_MARGIN): the grain is placed overlapping nothing
+            nxt_x = x - (xj + vxj * dt)
+            nxt_y = y - (yj + vyj * dt)
+            nxt_z = z - (zj + vzj * dt)
+            blk[0] = blk[0] + total(pending * valid * (1.0 - armed_j) * as_float(
+                radius + rj + EMIT_MARGIN - (nxt_x * nxt_x + nxt_y * nxt_y + nxt_z * nxt_z + 1.0e-12).sqrt() > 0.0))
+            # ... and not into the slot of a LOWER armed id that is within contact distance of this slot (the lower
+            # id goes first; both are stationary, so the slots' own distance decides)
+            blk[0] = blk[0] + total(pending * valid * armed_j * as_float(j < pid) * as_float(radius + rj + EMIT_MARGIN - dist > 0.0))
+            nrm = (dx / dist, dyy / dist, dzz / dist)
+            m_eff = mass * mj / (mass + mj)
+            kn = omega * omega * m_eff
+            vr = (vx - vxj, vy - vyj, vz - vzj)
+            sp_sum = (radius * wx + rj * wj[0], radius * wy + rj * wj[1], radius * wz + rj * wj[2])
+            spin_slip = _cross(sp_sum, nrm)
+            wrel = (wx - wj[0], wy - wj[1], wz - wj[2])
+            sphere_pair = valid * (1.0 - armed_j)
+            if hull_pairs is not None:
+                # ---- GRAIN PAIRS WITH HULLS (one hull per species; the owner, 2026-12-01 and 2026-12-29).  Every contact is
+                # ``point_contact``: the same contact law at a point of each body, the pair's effective mass at that point, forces on
+                # THIS id only (the neighbour's lane writes the equal and opposite ones).  Branch-free: every case is evaluated for every
+                # slot and weighted by the two species' hull flags (the pose law walks the slot axis: native only, not WGSL).
+                #   hull-hull:   each of this hull's vertices against the neighbour's face planes, and each of the neighbour's vertices
+                #                against this hull's planes (a vertex inside leaves by the nearest face).  Two edges that cross with no
+                #                vertex inside give no contact (no edge-edge test: the owner asked for "very very dumb" collision).
+                #   hull-sphere: the sphere's centre against the hull's planes, the sphere's radius as the overlap's offset.
+                #   sphere-sphere: the fountain's own contact below, unchanged.
+                if not own_hull:
+                    _shape, _tensor, inverse_own = own_pose_values()
+                    own_hull.append(hull_body(species_weights(pid), quat, (x, y, z), radius)
+                                    + (_world_inverse_inertia(quat, inverse_own),))
+                points_i, faces_i, carries_i, turn_i = own_hull[0]
+                qj = tuple(a[k].index_select(0, j) for k in QUAT_STATE)
+                centre_j = (xj, yj, zj)
+                points_j, faces_j, carries_j = hull_body(species_weights(j), qj, centre_j, rj)
+                mj1, mj2, mj3 = masks(_mix(j, 1237.0, 5.0))
+                shape_j = tuple(tuple(pick(table(f"inertia_{r_}{c_}_"), mj1, mj2, mj3) for c_ in range(3)) for r_ in range(3))
+                mr2_j = mj * rj * rj
+                turn_j = _world_inverse_inertia(qj, tuple(tuple(value / mr2_j for value in row) for row in _inverse3(shape_j)))
+                live_pair = valid * (1.0 - armed_j)
+                mu_p, zeta_p, roll_p = (mu * muj).sqrt(), (zeta * zetaj).sqrt(), (roll * rollj).sqrt()
+                rbar_p = 0.5 * (radius + rj)
+
+                def pair_point(reach, weight, n_vec, point):
+                    """One contact at ``point``: force along ``n_vec`` (unit, pointing at this id), overlap ``reach``."""
+                    arm_i = tuple(point[c] - (x, y, z)[c] for c in range(3))
+                    arm_j = tuple(point[c] - centre_j[c] for c in range(3))
+                    swing_j = _cross(wj, arm_j)
+                    relative = (vx - vxj - swing_j[0], vy - vyj - swing_j[1], vz - vzj - swing_j[2])
+                    bounded = _cap(reach, 6.0 * rbar_p)               # the walls' saturating overlap, so padding never overflows
+                    force_p, torque_p = point_contact(bounded, weight, n_vec, relative, (wx, wy, wz), arm_i, mass, turn_i, omega, mu_p,
+                                                      zeta_p, roll_p, rbar_p, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES,
+                                                      other=(1.0 / mj, arm_j, turn_j), other_spin=wj, tally=slot_tally,
+                                                      tally_velocity=(vx - vxj, vy - vyj, vz - vzj))   # centres: equal and opposite
+                    blk[2] = blk[2] + total(as_float(reach > 0.0) * weight)
+                    for k in range(3):
+                        f_[k] = f_[k] + total(force_p[k])
+                        q_[k] = q_[k] + total(torque_p[k])
+
+                # HULL-HULL.  The contact normal is the separating-axis test's over the face normals of BOTH hulls (no edge-edge
+                # axes): the axis of least overlap, turned to point at this id.  Every vertex of either hull that lies inside the
+                # other (within a skin of HULL_CONTACT_SKIN mean radii) is a contact, its overlap measured ALONG that normal.
+                # Measured on the first form (each vertex leaving by its nearest face): a cube set flush on a cube fell straight
+                # through it, because its corners lie on the lower cube's side planes and so had zero overlap at every depth.
+                # The axes are visited lower id's faces first, so both lanes of a pair choose the same axis on a tie and their
+                # forces stay equal and opposite.
+                lower_is_self = pid < j
+                first = [(tuple(AbstractTensor.where(lower_is_self, own_n[c], other_n[c]) for c in range(3)),
+                          AbstractTensor.where(lower_is_self, own_p, other_p))
+                         for (own_n, _o1, own_p), (other_n, _o2, other_p) in zip(faces_i, faces_j)]
+                second = [(tuple(AbstractTensor.where(lower_is_self, other_n[c], own_n[c]) for c in range(3)),
+                           AbstractTensor.where(lower_is_self, other_p, own_p))
+                          for (own_n, _o1, own_p), (other_n, _o2, other_p) in zip(faces_i, faces_j)]
+                least, axis = None, None
+                for candidate, real in first + second:
+                    along_i = [_dot(candidate, point) for point, _p in points_i]
+                    along_j = [_dot(candidate, point) for point, _p in points_j]
+                    high_i, low_i = extent(along_i, points_i)
+                    high_j, low_j = extent(along_j, points_j)
+                    overlap = AbstractTensor.where(high_i - low_j < high_j - low_i, high_i - low_j, high_j - low_i)
+                    overlap = AbstractTensor.where(real > 0.5, overlap, zero + 1.0e30)     # a padding plane is no axis
+                    if least is None:
+                        least, axis = overlap, candidate
+                    else:
+                        take = overlap < least
+                        least = AbstractTensor.where(take, overlap, least)
+                        axis = tuple(AbstractTensor.where(take, candidate[c], axis[c]) for c in range(3))
+                toward = _dot(axis, (x - xj, y - yj, z - zj)) < 0.0
+                normal = tuple(AbstractTensor.where(toward, zero - axis[c], axis[c]) for c in range(3))
+                both = live_pair * carries_i * carries_j * as_float(least > 0.0)
+                skin = HULL_CONTACT_SKIN * rbar_p
+                # Each contact pushes along the normal of the FACE it presses: the neighbour's face best aligned with the axis for this
+                # hull's vertices, this hull's face best aligned against it for the neighbour's vertices.  Measured on the form that pushed
+                # every contact along the axis itself: a cube resting on a cube tilted 0.59 degrees, the axis became its own tilted bottom
+                # face, and its corners on the lower cube's flat top were pushed sideways at 0.0103 of their load (sin 0.59 deg): it crept
+                # at 1 mm/s.
+                press_j = facing(faces_j, normal)
+                press_i = facing(faces_i, tuple(zero - v for v in normal))
+                for point, present in points_i:                    # this hull's vertices inside the neighbour's: out through its face
+                    inside, _face = nearest_face(point, faces_j)
+                    pair_point(press_j[1] - _dot(press_j[0], point), both * present * as_float(inside <= skin), press_j[0], point)
+                for point, present in points_j:                    # the neighbour's vertices inside this hull: this id is pushed off them
+                    inside, _face = nearest_face(point, faces_i)
+                    pair_point(press_i[1] - _dot(press_i[0], point), both * present * as_float(inside <= skin),
+                               tuple(zero - v for v in press_i[0]), point)
+                depth, outward = nearest_face(centre_j, faces_i)  # a sphere neighbour against this hull
+                pair_point(rj - depth, live_pair * carries_i * (1.0 - carries_j), tuple(zero - v for v in outward),
+                           tuple(centre_j[c] - outward[c] * depth for c in range(3)))
+                depth, outward = nearest_face((x, y, z), faces_j)  # this sphere against a hull neighbour
+                pair_point(radius - depth, live_pair * (1.0 - carries_i) * carries_j, outward,
+                           tuple((x, y, z)[c] - outward[c] * depth for c in range(3)))
+                sphere_pair = sphere_pair * (1.0 - carries_i) * (1.0 - carries_j)
+            force, torque = _contact(radius + rj - dist, sphere_pair, nrm, vr, spin_slip, wrel, kn, m_eff,
+                                     (mu * muj).sqrt(), (zeta * zetaj).sqrt(), (roll * rollj).sqrt(), radius,
+                                     radius * rj / (radius + rj), 0.5 * (radius + rj), hertz, coh, dt=dt, tally=slot_tally)
+            blk[2] = blk[2] + total(as_float(radius + rj - dist > 0.0) * sphere_pair)              # a real contact closes the surface
+            for k in range(3):
+                f_[k] = f_[k] + total(force[k])
+                q_[k] = q_[k] + total(torque[k])
+            if slot_axis and tally is not None:
+                for k, value in enumerate(slot_tally):
+                    if not isinstance(value, float):
+                        tally[k] = tally[k] + total(value)
 
         if pair_contacts:
             for dz in (-1.0, 0.0, 1.0):
@@ -1789,6 +1858,8 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                             hi = AbstractTensor.where(run_live * (1.0 - below) > 0.5, mid, hi)
                         ends.append(lo)
                     walk(ends[0], ends[1], ok)
+            if slot_axis:
+                walk_slots()
         blocked, dropped, _contacts = blk
         radius, density, mass, mu, zeta, roll, radius0 = own[0]
         if pose:
@@ -1805,21 +1876,27 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         # through the depth: the contact is with the nearest point of the segment, in the x-y plane); a segment's two
         # ends carry half a wall each where it meets the next segment (or is a free end), so a vertex is one wall
         kw = omega * omega * mass
-        hull_arms = []                      # (the WORLD lever arm of one hull vertex, the weight of its species), for the species that carry a hull
+        hull_arm = None                     # THE CORNER AXIS: every hull vertex of every species, shape (corners, n): its WORLD lever arm
+        hull_carried = None                 # ... and the weight of its species (1 for this id's species, 0 for the others)
         sphere_share = None                 # with hulls: 1 for an id whose species stays a sphere, 0 for one that carries a hull
         if hulls is not None:
             rotation = _rotation(quat)
             turn_inverse = _world_inverse_inertia(quat, inverse_body)          # inverse(I_world): what a force at a lever arm turns the body by
             h1, h2, h3 = masks(_mix(pid, 1237.0, 5.0))
             of_species = (1.0 - h1 - h2 - h3, h1, h2, h3)
+            corners = [(s, vertex) for s, hull in enumerate(hulls) if hull is not None for vertex in hull]
             carried_any = zero
             for s, hull in enumerate(hulls):
-                if hull is None:
-                    continue
-                carried_any = carried_any + of_species[s]
-                for vertex in hull:          # body coordinates in grain radii -> the world arm at this id's orientation and CURRENT radius
-                    hull_arms.append((tuple(_dot(rotation[k], vertex) * radius for k in range(3)), of_species[s]))
+                if hull is not None:
+                    carried_any = carried_any + of_species[s]
             sphere_share = 1.0 - carried_any
+            corner = _axis_index(x, len(corners))
+            local = [_axis_values(corner, [float(vertex[c]) for _s, vertex in corners]) for c in range(3)]
+            # body coordinates in grain radii -> the world arm at this id's orientation and CURRENT radius, every corner at once
+            hull_arm = tuple((rotation[k][0] * local[0] + rotation[k][1] * local[1] + rotation[k][2] * local[2]) * radius for k in range(3))
+            for s in sorted({s for s, _v in corners}):
+                one = _axis_values(corner, [1.0 if owner == s else 0.0 for owner, _v in corners])
+                hull_carried = one * of_species[s] if hull_carried is None else hull_carried + one * of_species[s]
 
         def wall(dl, valid, n_vec, vel=None, spin=None, split=False):
             """The contact against a wall at rest -- or, with ``vel`` (the wall's surface velocity at the grain, subtracted) and ``spin`` (the grain's spin
@@ -1827,18 +1904,24 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             vr = (vx, vy, vz) if vel is None else (vx - vel[0], vy - vel[1], vz - vel[2])
             sp = w_self if spin is None else spin
             if sphere_share is not None:
-                # ---- a species with a HULL meets this wall with its hull's vertices (below), not with its sphere
-                for arm, carried in hull_arms:
-                    # The wall is the plane through the grain that ``dl`` and ``n_vec`` describe: the centre is ``radius - dl`` from it, so
-                    # the vertex at lever arm ``arm`` overlaps it by ``dl - radius - n . arm``.  Its contact is ``point_contact``: the SAME
-                    # law at a lever arm, the one writer Studio's rigid subject uses too.  Forces sum; the integrator integrates.
-                    reach = dl - radius - _dot(n_vec, arm)
-                    force_v, torque_v = point_contact(reach, valid * carried, n_vec, vr, sp, arm, mass, turn_inverse, omega, mu, zeta, roll,
-                                                      radius, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES, tally=tally)
-                    blk[2] = blk[2] + as_float(reach.clamp(0.0, 1.0e9) * valid * carried > 0.0)
-                    for k in range(3):
-                        f_[k] = f_[k] + force_v[k]
-                        q_[k] = q_[k] + torque_v[k]
+                # ---- a species with a HULL meets this wall with its hull's vertices (below), not with its sphere.
+                # The wall is the plane through the grain that ``dl`` and ``n_vec`` describe: the centre is ``radius - dl`` from it, so
+                # the vertex at lever arm ``arm`` overlaps it by ``dl - radius - n . arm``.  Its contact is ``point_contact``: the SAME
+                # law at a lever arm, the one writer Studio's rigid subject uses too, evaluated ONCE over the corner axis; forces sum over
+                # it; the integrator integrates.
+                reach = dl - radius - _dot(n_vec, hull_arm)
+                weight = valid * hull_carried
+                corner_tally = None if tally is None else [0.0] * len(tally)
+                force_v, torque_v = point_contact(reach, weight, n_vec, vr, sp, hull_arm, mass, turn_inverse, omega, mu, zeta, roll,
+                                                  radius, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES, tally=corner_tally)
+                blk[2] = blk[2] + as_float(reach.clamp(0.0, 1.0e9) * weight > 0.0).sum(dim=0)
+                for k in range(3):
+                    f_[k] = f_[k] + _over_axis(force_v[k], weight)
+                    q_[k] = q_[k] + _over_axis(torque_v[k], weight)
+                if tally is not None:
+                    for k, value in enumerate(corner_tally):
+                        if not isinstance(value, float):
+                            tally[k] = tally[k] + _over_axis(value, weight)
                 valid = valid * sphere_share
             res = _contact(dl, valid, n_vec, vr, _cross((radius * sp[0], radius * sp[1], radius * sp[2]), n_vec),
                            sp, kw, mass, mu, zeta, roll, radius, radius, radius, hertz, coh, split, dt=dt, tally=tally)
@@ -2029,8 +2112,12 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             relative = tuple(tally[5 + k] * (1.0 / (tally[8] + 1.0e-30)) for k in range(3))
             velocity_n = _dot(relative, across)
             sliding = tuple(relative[k] - velocity_n * across[k] for k in range(3))
-            dashpot = 2.0 * zeta * omega * mass
-            pull = tuple(-kw * stretch[k] - dashpot * sliding[k] for k in range(3))
+            # stiffness and damping are the CONTACTS' (their effective masses and damping ratios, weighted by the normal forces), not
+            # this grain's own: a pair's two springs then match, so an isolated pair keeps its momentum whatever its masses
+            pressed = 1.0 / (tally[8] + 1.0e-30)
+            k_settle = omega * omega * tally[12] * pressed
+            dashpot = 2.0 * omega * tally[13] * pressed
+            pull = tuple(-k_settle * stretch[k] - dashpot * sliding[k] for k in range(3))
             pull_size = (_dot(pull, pull) + 1.0e-30).sqrt()
             grip = (tally[0] - tally[4]).clamp(0.0, 1.0e30)
             held = _cap(grip * (1.0 / pull_size), 1.0)                       # 1 while the grip holds; past it the pull is cut to the grip
@@ -2044,10 +2131,12 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                 q_[k] = q_[k] + twist[k]
             # past the grip the anchor slides after the grain, kept at the stretch the grip can hold
             stretch_size = (_dot(stretch, stretch) + 1.0e-30).sqrt()
-            kept_stretch = _cap(grip * (1.0 / kw), stretch_size) * (1.0 / stretch_size)
-            settled = tuple((x, y, z)[k] - stretch[k] * kept_stretch + ((vx, vy, vz)[k] - relative[k]) * dt for k in range(3))
-            anchor_next = tuple(AbstractTensor.where(place > 0.5, (x0, y0, z0)[k], AbstractTensor.where(live > 0.5, settled[k], anchor[k]))
-                                for k in range(3))
+            kept_stretch = _cap(grip * (1.0 / (k_settle + 1.0e-30)), stretch_size) * (1.0 / stretch_size)
+            # the stretch the next step starts from: the kept stretch advanced by the contacts' relative velocity.  The anchor is set from
+            # the grain's NEW position below, so the stretch advances by exactly that, opposite in the two lanes of a pair.  (Advanced by the
+            # grain's velocity at the step's start, the anchor lagged the position by (v_next - v) dt = a dt^2, which differs between two
+            # grains of different masses: an isolated unequal pair leaked 1e-4 of its momentum, measured compiled, 2026-12-30.)
+            stretch_next = tuple(stretch[k] * kept_stretch + relative[k] * dt for k in range(3))
         vx_a = (vx + live * (f_[0] / mass + grav[0] * buoy + fict_x - shake_x * buoy) * dt) * damp
         vy_a = (vy + live * (f_[1] / mass + grav[1] * buoy + fict_y - shake_y * buoy) * dt) * damp
         turn = (case_omega * dt) * -2.0
@@ -2094,6 +2183,10 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         xn = AbstractTensor.where(place > 0.5, x0, x + live * vxn * dt)
         yn = AbstractTensor.where(place > 0.5, y0, y + live * vyn * dt)
         zn = AbstractTensor.where(place > 0.5, z0, z + live * vzn * dt)
+        if pose:
+            anchor_next = tuple(AbstractTensor.where(place > 0.5, (x0, y0, z0)[k],
+                                                     AbstractTensor.where(live > 0.5, (xn, yn, zn)[k] - stretch_next[k], anchor[k]))
+                                for k in range(3))
         age_next = age + dt
         # ---- ORBEEZ: a swelling species takes up solvent through its OPEN surface.  A grain's surface is closed by what it touches (the
         # grains and walls in contact, ``FULL_COORDINATION`` closing it entirely), so its radius grows at ``swell`` x its initial radius per
