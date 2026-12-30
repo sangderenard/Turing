@@ -265,3 +265,54 @@ def test_a_hull_set_flush_on_another_is_carried_by_it():
 def radius_half():
     """Half the edge of the test cube (its circumradius is the grain radius ``r0``)."""
     return float(F.initial_columns(2, mix=1.0)["r0"]) / np.sqrt(3.0)
+
+
+@pytest.mark.parametrize("sphere", [0, 1])
+@pytest.mark.parametrize("offset", [(.76, .74, 0), (.9, 0, 0), (.72, .54, 0), (.3, .6, .6)],
+                         ids=["gap", "face", "edge", "corner"])
+def test_sphere_against_rotated_finite_cube(sphere, offset):
+    """The plane foot can miss the face. Check both lanes and the point's effective mass."""
+    a = 1.0 / np.sqrt(3.0)
+    turn = _turn((0, 0, 1), np.arctan2(4, 3))
+    rotation = np.array([[.6, -.8, 0], [.8, .6, 0], [0, 0, 1]])
+    rest = ((0., 0., 0.),) * 3 + (turn,)
+    columns, radius = _two_cubes((rest, rest), gravity=False)
+    # Hashes for ids 0 and 1 fall on opposite sides of the equal weight split.
+    ids = F.AbstractTensor.get_tensor(np.arange(2, dtype=np.float64))
+    draws = F._mix(ids, 1237.0, 5.0).numpy()
+    assert float(draws[0]) < .5 < float(draws[1])
+    for s in range(len(F.SPECIES)):
+        columns[f"wt{s}"] = np.float64(s < 2)
+    hulls = [CUBE, CUBE, None, None]
+    hulls[sphere] = None
+    piece = F.make_piece(2, active=2, pose=True, hulls=hulls)
+    mid = .5 * float(columns["rows"]) * float(columns["cell"])
+    centre = np.where(np.array(offset) > 0, a, 0.) + offset
+    for name, component in zip(("x", "y", "z"), rotation @ centre, strict=True):
+        columns[name][:] = mid if name == "y" else 0.
+        columns[name][sphere] += radius * component
+    out = F.run_frames(piece, columns, 1)
+    velocity = np.array([out[k] for k in ("vx", "vy", "vz")]).T
+    assert float(out["n_nan"][0]) == 0.0
+    np.testing.assert_allclose(velocity.sum(axis=0), 0., atol=1e-12)
+
+    def sphere_velocity(closest):
+        # Linear law at rest, equal masses. Only the cube has a moment arm.
+        delta = centre - closest
+        distance = np.linalg.norm(delta)
+        normal = delta / distance
+        lever = np.cross(closest, normal)
+        inverse = 2.0 + lever @ lever / CUBE_SHAPE[0, 0]
+        speed = F.DT * float(columns["omega"])**2 * radius * max(0., 1. - distance) / inverse
+        return speed * (rotation @ normal)
+
+    expected = sphere_velocity(np.clip(centre, -a, a))
+    # Until 89ffe282 lands, accept only the known infinite-plane result as an
+    # expected failure. Either tied plane can win at the corner.
+    if not np.allclose(velocity[sphere], expected, rtol=2e-5, atol=1e-7):
+        for axis in np.flatnonzero(np.array(offset) == max(offset)):
+            foot = centre.copy()
+            foot[axis] = a
+            if np.allclose(velocity[sphere], sphere_velocity(foot), rtol=2e-5, atol=1e-7):
+                pytest.xfail("89ffe282: sphere projected beyond the finite face")
+    np.testing.assert_allclose(velocity[sphere], expected, rtol=2e-5, atol=1e-7)
