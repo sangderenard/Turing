@@ -1,0 +1,5 @@
+# 2026-12-26 Spectral GPU shutter in the running House test instance
+
+The front camera head's Spectral order stays on the graph. Its request includes the Photo Desk order and its stand poses, the firing head index, and resolved Studio lamp levels. The worker uses the saved House mesh and PBR records, with the shutter's stand and subject transforms applied. The selected path uses Marble Studio GPU spectral transport without a Phong fallback. Additional live geometry and material revisions outside those shutter inputs are not captured by this export.
+
+The first native host timed out while the asynchronous worker was finishing. A longer run returned the RGB from Spectral to the camera head and then to the album. The album frame matches the worker PNG pixel for pixel. It is a 512 x 188 crop of a 512 x 512 sensor exposure at fixed wavelengths 450, 550 and 650 nm. Ticket 1 completed after 30.078 seconds of exposure, with 2,949,120 sensor sites and 623,648 forward ray jobs. The graph trace showed the Spectral request and response ports and no Phong shutter event. The active shared House was not switched.
