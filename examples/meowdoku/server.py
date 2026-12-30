@@ -3353,10 +3353,11 @@ def make_handler(sessions: Sessions):
                 db.close()
 
         def _nodus_post(self, path: str) -> None:
-            if path == "/api/nodus/action":
+            if path in ("/api/nodus/action", "/api/nodus/graph-policy"):
                 if not self._require("account_manage"):
                     return
-                if not self._require("nodus_edit"):
+                # The graph page's controls are the administrator's own; editing a canvas also needs the nodus group.
+                if path == "/api/nodus/action" and not self._require("nodus_edit"):
                     return
                 expected_origin = ("https://" if self._is_secure() else "http://") + self.headers.get("Host", "")
                 if self.headers.get("Origin") not in (None, expected_origin) or self.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -3365,6 +3366,8 @@ def make_handler(sessions: Sessions):
                 if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
                     return self._json({"error": "JSON only"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                 body = self._body_json(4096)
+                if path == "/api/nodus/graph-policy":
+                    return self._nodus_graph_policy(body) if body is not None else None
                 return self._nodus_action(body) if body is not None else None
             if path != "/api/nodus/share":
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
@@ -3384,6 +3387,21 @@ def make_handler(sessions: Sessions):
             try:
                 return self._json(nodus_mod.share(db, sessions.state, sessions.accounts_db, self._principal().user_id,
                                                   body.get("instance") or None, body.get("to"), body.get("note", "")))
+            except nodus_mod.NodusError as error:
+                return self._json({"error": error.message}, error.status)
+            finally:
+                db.close()
+
+        # The graph page's administrator controls: fusing and encapsidation, on any instance the page shows.
+        def _nodus_graph_policy(self, body: dict) -> None:
+            if not isinstance(body, dict) or set(body) != {"order"}:
+                return self._json({"error": "expected order"}, HTTPStatus.BAD_REQUEST)
+            try:
+                db = self._nodus_db()
+            except Exception:
+                return self._json({"error": "the supervisor records are unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            try:
+                return self._json(nodus_mod.graph_policy(db, sessions.state, body["order"]))
             except nodus_mod.NodusError as error:
                 return self._json({"error": error.message}, error.status)
             finally:

@@ -72,6 +72,7 @@ def ui_frame(port: int, region: dict | None = None) -> bytes:
 
 # The port of the graph page's own row (--serve-graph in deploy/instances.json; Apache sends the page there itself).
 GRAPH_PAGE_PORT = 47650
+GRAPH_PAGE_INSTANCE = "nodus-messenger"          # the instance that serves it, and looks at the linked ones
 
 
 def edge_samples(port: int, columns: str = "256", have: str = "") -> tuple[int, bytes, str]:
@@ -144,7 +145,7 @@ class ConsoleClient:
         self.name = parts[2] if len(parts) > 2 else None
         self._token = ""
 
-    def action(self, body: dict) -> dict:
+    def action(self, body: dict, reply_most: int = 4096) -> dict:
         if not self._actions:
             raise NodusError("this console connection is read-only", 403)
         payload = json.dumps(body, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -161,7 +162,7 @@ class ConsoleClient:
             if len(parts) != 3 or parts[:2] != ["JSON", "ACTION"]:
                 raise NodusError("the console sent an unexpected action reply", 502)
             size = int(parts[2])
-            if not 0 <= size <= 4096:
+            if not 0 <= size <= reply_most:
                 raise NodusError("the console action reply is too large", 502)
             result = json.loads(self._file.read(size))
             if not isinstance(result, dict):
@@ -379,6 +380,22 @@ def ui_action(db, paths, name, body: dict, *, cache=CACHE, timeout=TIMEOUT) -> d
         raise NodusError(result["error"], 409 if result["error"] == "canvas revision changed" else 400)
     cache.invalidate_instance(where["name"])
     return _result(where["name"], result)
+
+
+def graph_policy(db, paths, order, *, timeout=TIMEOUT) -> dict:
+    """One order about how the instance of the graph page, or one linked to it, fuses and encapsidates itself.
+
+    The words of an order are in Nodus's include/instance_policy.h; none names a file or a program. The answer comes at
+    once: for a linked instance it is the order's number, and a later order asks how that stands. Nothing waits.
+    """
+    if not isinstance(order, str) or not 1 <= len(order.encode("utf-8")) <= 3000 or any(ord(c) < 32 and c != "\n" for c in order):
+        raise NodusError("an order is 1 to 3000 bytes of plain lines", 400)
+    where = locate(db, paths, GRAPH_PAGE_INSTANCE)
+    with ConsoleClient(where["host"], where["port"], _read_token(where["token_path"]), timeout, actions=True) as client:
+        result = client.action({"op": "instance_policy", "order": order}, reply_most=2 * 1024 * 1024)
+    if "error" in result:
+        raise NodusError(str(result["error"]), 400)
+    return {"done": result.get("handled") is True, "said": str(result.get("said") or "")}
 
 
 # ---- the generic identity graph ---------------------------------------------------------------------------------------------------
