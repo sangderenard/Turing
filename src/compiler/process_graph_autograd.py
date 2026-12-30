@@ -41,6 +41,7 @@ _GRAPH_ADJOINT_RULE_ALIASES = {
     "select": "where",
     "flatten": "reshape",
     "identity": "clone",
+    "swapaxes": "transpose",
 }
 
 
@@ -387,7 +388,9 @@ def abstract_tensor_program_to_process_graph(
         post_program_value(
             int(result.id), instruction.op, callee, result.shape, result.dtype,
         )
-        if callee == "matmul_double":
+        if callee in {"matmul_double", "batched_matmul_indexed_double"}:
+            # The batched kernel's offsets and extents are that same operation's
+            # broadcast routing; ``matmul``'s rule reads it off the shapes.
             operation, parents = "matmul", (int(args[0].id), int(args[1].id))
         elif callee == "fill_double":
             operation, parents = "const", ()
@@ -1550,11 +1553,15 @@ def _metadata_argument(
         "index": ("index", "idx", "slices"),
         "slices": ("slices", "index", "idx"),
         "new_shape": ("new_shape", "shape"),
-        "perm": ("perm", "order"),
+        "perm": ("perm", "order", "dims"),
     }
     for candidate in aliases.get(name, (name,)):
         if candidate in attributes:
             return True, copy.deepcopy(attributes[candidate])
+    if name == "inverse":
+        known, order = _metadata_argument("perm", attributes)
+        if known:
+            return True, tuple(map(tuple(order).index, range(len(order))))
     return False, None
 
 
@@ -2436,7 +2443,10 @@ def _annotate_numeric_metadata(graph: ProcessGraph) -> None:
             shape = tuple(attrs.get("shape") or ())
         elif op in {"transpose", "swapaxes", "permute"} and parent_shapes:
             shape = parent_shapes[0]
-            if len(shape) >= 2:
+            known, order = _metadata_argument("perm", attrs)
+            if known and len(order) == len(shape):
+                shape = tuple(shape[int(axis)] for axis in order)
+            elif len(shape) >= 2:
                 shape = (*shape[:-2], shape[-1], shape[-2])
         elif op in {"matmul", "mm"} and len(parent_shapes) == 2:
             left, right = parent_shapes

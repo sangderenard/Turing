@@ -38649,6 +38649,28 @@ def _fold_callsite_structural_values(
                         "shape": result_shape,
                         "dtype": source_descriptor["dtype"],
                     }
+            if tensor_candidate == "permute":
+                # BACKWARD_RULES["permute"], ``AbstractTensor.permute(g, order)``:
+                # the operand's axes in the order the call states, its dtype kept.
+                source_descriptor = next((
+                    fold_descriptor(int(parent))
+                    for parent, role in (data.get("parents") or ())
+                    if str(role) in {"operand", "arg:0", "value"}
+                    and fold_descriptor(int(parent)) is not None
+                ), None)
+                order = next((
+                    known[int(parent)]
+                    for parent, role in (data.get("parents") or ())
+                    if str(role) in {"dims", "arg:1", "kw:dims"}
+                    and isinstance(known.get(int(parent)), (list, tuple))
+                ), None)
+                if source_descriptor is not None and order is not None:
+                    source_shape = tuple(source_descriptor["shape"])
+                    if sorted(order) == list(range(len(source_shape))):
+                        data["tensor"] = {
+                            "shape": tuple(source_shape[axis] for axis in order),
+                            "dtype": source_descriptor["dtype"],
+                        }
             if tensor_candidate in {"matmul", "mm"}:
                 operand_descriptors = tuple(
                     descriptor
