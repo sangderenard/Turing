@@ -1361,8 +1361,6 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                     or "live" in value or participation or receive_light_field
                     or config.get("camera_estimator") == "native-t5"):
                 raise PhotoError("Sampling controls need a fixed-three Studio area-light exposure")
-            if manifold and not config.get("boundary_media"):
-                raise PhotoError("Faceted manifold NEE needs authored dielectric boundaries")
             config["direct_lighting_mis"] = mis
             if manifold:
                 config["manifold_nee"] = manifold
@@ -1531,6 +1529,9 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
             # Only immutable, digest-covered optical definitions enter preflight.
             # Spectral validates spectrum/units and projects to its native n/k.
             config["optical_media"] = saved["design"]["optical_media"]
+    # _config checks the request; only here are the saved design's own verified boundaries known.
+    if config.get("manifold_nee") and boundary_media is None:
+        raise PhotoError("Faceted manifold NEE needs authored dielectric boundaries")
     from .marble_spheres import saved_analytic_spheres, preflight_triangle_budget
     try:
         spheres = saved_analytic_spheres(saved, positions.reshape(count, 3, 3), ids, pbr, config)
