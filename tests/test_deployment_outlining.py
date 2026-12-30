@@ -226,3 +226,54 @@ def test_compiled_pooled_loop_matches_serial_numerics(tmp_path, outlined):
     np.testing.assert_allclose(
         np.asarray(execution.buffers[0]).reshape(-1), initial + 1.0,
     )
+
+
+def test_eligible_lane_emits_gl_compute_with_its_constants_baked():
+    """An ELIGIBLE outlined lane is the wrapper-plus-region shape the GL
+    compute lane takes: its body and return blocks are one straight path,
+    and the wrapper's constant addend is a literal, not an unfed scalar."""
+    from src.compiler.deployment_compute_selection import select_compute_lanes
+    from src.compiler.ssa_glsl_compute_backend import (
+        emit_ssa_module_to_glsl_compute,
+    )
+
+    module = _loop_module()
+    outline_independent_iteration_lanes(module)
+    verdict, = select_compute_lanes(module).verdicts
+    assert verdict.eligible, verdict.reasons
+    artifact = emit_ssa_module_to_glsl_compute(module, "pooled_fill_root")
+    assert not artifact.shortfalls, artifact.shortfalls
+    assert artifact.baked_count == EXTENT
+    assert artifact.scalar_order == ()
+    assert "1.0lf" in artifact.source
+
+
+def test_eligible_lane_on_the_gpu_matches_the_compiled_serial_loop(tmp_path):
+    from src.common.tensors.accelerator_backends.gl_context import (
+        GLContextUnavailable, require_gl_context,
+    )
+    from src.compiler.ssa_glsl_compute_backend import (
+        emit_ssa_module_to_glsl_compute,
+    )
+
+    try:
+        require_gl_context(min_version=(4, 3))
+    except GLContextUnavailable as exc:
+        pytest.skip(f"no OpenGL 4.3+ compute context: {exc}")
+    initial = (np.arange(EXTENT) * 10.0 + 0.125).astype(np.float64)
+    serial = emit_ssa_module_to_c(_loop_module(), "pooled_fill_root")
+    serial.compile(tmp_path / "serial")
+    expected = np.asarray(
+        serial.prepare_execution({0: initial.copy()}).run().buffers[0]
+    ).reshape(-1)
+
+    module = _loop_module()
+    outline_independent_iteration_lanes(module)
+    artifact = emit_ssa_module_to_glsl_compute(module, "pooled_fill_root")
+    execution = artifact.prepare_execution({0: initial.copy()})
+    try:
+        execution.run()
+        observed = np.asarray(execution.buffers[0]).reshape(-1).copy()
+    finally:
+        execution.close()
+    np.testing.assert_array_equal(observed, expected)
