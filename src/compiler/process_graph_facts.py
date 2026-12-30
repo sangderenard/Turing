@@ -1,4 +1,6 @@
 """Authoritative process-graph edge readers and their single-writer publication."""
+import ast
+
 from .concordance_declarations import PROCESS_GRAPH_OPERANDS, OPERAND_POSITION
 from .identity_concordance import Derived, Mode, current_identity_book
 
@@ -36,6 +38,43 @@ def operands(graph, node):
     if cell is None:
         raise ValueError(f'process node {node} has no concorded operand graph')
     return book.page(PROCESS_GRAPH_OPERANDS).cell(cell.row, cell.column), cell
+
+
+def is_direct_method_reference(graph, value_id):
+    """Whether an attribute is solely the callee spelling of its authored call."""
+    from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell
+
+    target = graph.G
+    data = target.nodes[value_id]
+    attributes = data.get("attributes") or {}
+    expression = data.get("expr_obj")
+    method = attributes.get("method_ref")
+    if (method is None or not isinstance(expression, ast.Attribute)
+            or attributes.get("first_class_function_ref") is not None):
+        return False
+    consumers = tuple(target.successors(value_id))
+    if len(consumers) != 1:
+        return False
+    call_id, = consumers
+    call_data = target.nodes[call_id]
+    call = call_data.get("expr_obj")
+    call_attributes = call_data.get("attributes") or {}
+    if (not isinstance(call, ast.Call)
+            or call_attributes.get("callee_ref", call_attributes.get("method_ref")) != method):
+        return False
+    if any(value_id in values for values in (target.graph.get("identity_table") or {}).values()):
+        return False
+    if any(value_id in (values or ()) for values in (target.graph.get("return_slot_values") or {}).values()):
+        return False
+    attribute_use = _occurrence_cell(graph, expression)
+    if attribute_use is None or attribute_use != _occurrence_cell(graph, call.func):
+        return False
+    reference = node_identity_cell(graph, value_id)
+    try:
+        edges, _ = operands(graph, call_id)
+    except ValueError:
+        return False
+    return tuple(role for identity, role in edges if identity == reference) == ("callee",)
 
 
 def local_value(graph, identity):

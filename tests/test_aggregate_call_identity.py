@@ -33,11 +33,14 @@ from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
 from src.compiler.hierarchical_plan import PlanCall, PlanClosure
 from src.compiler.process_graph_value_ids import next_process_value_id
 from src.compiler.concordance_declarations import (
+    CALLSITE_RETURN_MEMBER,
+    RETURN_SITE_SLOT,
     SOURCE_AGGREGATE_LAYOUT,
     SourceAggregateLayout,
 )
 from src.compiler.identity_concordance import (
     begin_identity_book,
+    current_identity_book,
     end_identity_book,
 )
 from src.compiler.project_compilation_product import (
@@ -156,6 +159,54 @@ def _flat_calls(items):
             yield item
         elif isinstance(item, PlanClosure):
             yield from _flat_calls(item.items)
+
+
+def test_forwarded_tuple_keeps_each_return_member_receipt(monkeypatch):
+    class PlannedProduct(Exception):
+        pass
+
+    original = planner._publish_callsite_return_members
+
+    def check_publication(caller, call, descriptors, kind, return_cells=()):
+        changed = original(caller, call, descriptors, kind, return_cells)
+        if caller.G.graph.get('function_name') != 'tick' or len(descriptors) != 5:
+            return changed
+        book = current_identity_book()
+        page = book.page(CALLSITE_RETURN_MEMBER)
+        scope = caller.G.graph['lexical_read_scope']
+        leaves = caller.G.nodes[call]['attributes']['aggregate_leaf_value_ids']
+        outer = []
+        for ordinal, leaf in enumerate(leaves):
+            row = (scope, call, ordinal, leaf)
+            cell = book.latest_ref(CALLSITE_RETURN_MEMBER, row)
+            causes = {cause for cause, _ in book.edges_into(cell)}
+            source, = (cause for cause in causes if cause.page == CALLSITE_RETURN_MEMBER)
+            assert source.row[2] == ordinal
+            assert any(cause.page == RETURN_SITE_SLOT for cause in causes)
+            assert page.cell(source.row, source.column) == page.latest(row)
+            outer.append(page.latest(row)[:3])
+        assert outer == [
+            ((2, 3), 'float64', 2),
+            ((), 'float64', 0),
+            ((2, 3), 'int64', 2),
+            ((2, 3), 'float64', 2),
+            ((2, 3), 'float64', 2),
+        ]
+        raise PlannedProduct
+
+    monkeypatch.setattr(planner, '_publish_callsite_return_members', check_publication)
+    with pytest.raises(PlannedProduct):
+        _lower('''
+def make_product(array):
+    return array.copy(), array.sum(), array.astype("int64"), array + 1.0, array * 2.0
+
+def forward_product(array):
+    return make_product(array)
+
+def tick(array):
+    copied, total, integer, shifted, transposed = forward_product(array)
+    return copied, total, integer, shifted, transposed
+''', 'forwarded_product', {'array': np.zeros((2, 3))})
 
 
 def test_singleton_call_result_preserves_tensor_member_natively(tmp_path):

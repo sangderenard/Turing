@@ -15,16 +15,9 @@ from .identity_concordance import Derived, Mode, current_identity_book
 from ..transmogrifier.function_table import function_address_identity
 
 
-def source_constructor_declaration(book, class_cell):
-    """Read the class declaration that proved a source construction."""
+def source_value_class_declaration(book, class_cell):
+    """Read the unique declaration in a value's class proof."""
     if class_cell is None or class_cell.page != SOURCE_VALUE_CLASS:
-        return None
-    fact = book.page(SOURCE_VALUE_CLASS).cell(class_cell.row, class_cell.column)
-    if (
-        not isinstance(fact, tuple)
-        or len(fact) != 3
-        or fact[2] != 'source class construction'
-    ):
         return None
     declarations = set()
     pending = [class_cell]
@@ -40,6 +33,16 @@ def source_constructor_declaration(book, class_cell):
             elif stage == CANONICAL_RELABEL and source.page == SOURCE_VALUE_CLASS:
                 pending.append(source)
     return next(iter(declarations)) if len(declarations) == 1 else None
+
+
+def source_constructor_declaration(book, class_cell):
+    """Read the class declaration that proved a source construction."""
+    if class_cell is None or class_cell.page != SOURCE_VALUE_CLASS:
+        return None
+    fact = book.page(SOURCE_VALUE_CLASS).cell(class_cell.row, class_cell.column)
+    if not isinstance(fact, tuple) or len(fact) != 3 or fact[2] != 'source class construction':
+        return None
+    return source_value_class_declaration(book, class_cell)
 
 
 def candidate_constructor_field_demands(function_table, *, book):
@@ -169,12 +172,12 @@ def constructor_initializer(caller, scope, call_id, by_scope, *, book):
     """The ``__init__`` a source class Call runs, and the cells that prove it.
 
     A Call whose SOURCE_VALUE_CLASS is a ``source class construction`` of
-    class C, whose only callee operand is C's Name, where C declares
+    class C, whose static target is C's Name, where C declares
     ``__init__`` with a ``self`` receiver and no ``__new__``, runs that
     ``__init__`` (FunctionTable entry by its authored identity, at its
     published FUNCTION_ADDRESS).  Returns ``(entry, init_scope, (call_cell,
     class_cell, class_declaration, method_declaration, address, operand,
-    callee_cell))`` or None.
+    *callee_cells))`` or None.
     """
     from ..common.tensors.topological_reducer import node_identity_cell
 
@@ -220,13 +223,21 @@ def constructor_initializer(caller, scope, call_id, by_scope, *, book):
             operand.row, operand.column)
         if role == 'callee'
     )
-    if (len(callees) != 1 or callees[0].row[0] != call_cell.row[0]
-            or not isinstance(expression.func, ast.Name)
+    if (not isinstance(expression.func, ast.Name)
             or expression.func.id != class_name
             or call_cell.row[-1] != int(call_id)):
         return None
+    if callees:
+        if len(callees) != 1 or callees[0].row[0] != call_cell.row[0]:
+            return None
+    elif (data.get('attributes') or {}).get('class_ref') != class_name:
+        # Static class resolution can discharge an imported Name operand
+        # before canonicalization. Its exact class declaration still reaches
+        # this Call through SOURCE_VALUE_CLASS, and class_ref marks this as a
+        # class call whose target is no longer a runtime operand.
+        return None
     return init_entry, init_scope, (
-        call_cell, class_cell, class_decl, method, address, operand, callees[0])
+        call_cell, class_cell, class_decl, method, address, operand, *callees)
 
 
 def candidate_constructor_receiver_aliases(function_table, *, book):
@@ -240,8 +251,8 @@ def candidate_constructor_receiver_aliases(function_table, *, book):
     joined ``__init__``'s ``self`` to the constructed value and the
     single-write transfer stopped at ``__init__`` (define_offsets region
     value 80 had no settled dtype).  Rule: a Call whose value class is a
-    ``source class construction`` of class C, whose only callee operand is
-    C's Name, where C declares ``__init__`` (and no ``__new__``) with a
+    ``source class construction`` of class C with C's Name as its static
+    target, where C declares ``__init__`` (and no ``__new__``) with a
     ``self`` receiver whose memory contract is the caller's record alias,
     posts SOURCE_CALL_OBJECT_ALIAS (caller, Call, __init__, self) with the
     Call's own value as the actual: the object ``__init__`` receives as
@@ -272,7 +283,7 @@ def candidate_constructor_receiver_aliases(function_table, *, book):
             if constructed is None:
                 continue
             init_entry, init_scope, cells = constructed
-            call_cell, class_cell, class_decl, method, address, operand, callee = cells
+            call_cell, class_cell, class_decl, method, address, operand, *callees = cells
             self_id, self_cell, self_binding = _initializer_self_binding(
                 init_entry, book=book)
             if self_binding is None:
@@ -297,7 +308,7 @@ def candidate_constructor_receiver_aliases(function_table, *, book):
             row = (scope, call_id, init_scope, int(self_id))
             fact = (call_cell, self_binding, memory, class_cell, class_decl)
             causes = (call_cell, self_cell, self_binding, memory, class_cell,
-                      class_decl, method, address, operand, callee)
+                      class_decl, method, address, operand, *callees)
             yield row, fact, causes
 
 

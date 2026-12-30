@@ -323,6 +323,18 @@ def ingest_graph_activity(graph, scope, *, stage):
 
 def bind_activity(identity, scope, occurrence):
     book = current_identity_book()
+    # Program: backward_registry.index_adjoint's ``for item in index:``.
+    # Wrong record: the reducer lowered the body's ``item is Ellipsis or
+    # isinstance(item, slice)`` after the For's ingestion cell derived from
+    # its SOURCE_SPAN, so post_source_span REVISED that row; the activity
+    # graph was written for the revision and the join here looked for points
+    # at the For's original cell, found none, and the loop had no control
+    # ownership ("loop exit state has no ingested control ownership").
+    # Rule: a span revision is the same row -- the row is the construct, the
+    # fact is what it says now -- so an occurrence binds the activity of its
+    # row's current revision.
+    if occurrence is not None and occurrence.page == SOURCE_SPAN:
+        occurrence = book.latest_ref(SOURCE_SPAN, occurrence.row) or occurrence
     enter = book.latest_ref(SOURCE_ACTIVITY_NODE, (scope, occurrence, 'enter'))
     leave = book.latest_ref(SOURCE_ACTIVITY_NODE, (scope, occurrence, 'exit'))
     if enter is None or leave is None:

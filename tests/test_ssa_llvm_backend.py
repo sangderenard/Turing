@@ -51,6 +51,28 @@ def _native_scalar_buffers(artifact, values):
     return buffers, pointers, extents
 
 
+def test_scalar_i64_tensor_predicate_keeps_integer_and_bool_storage(tmp_path):
+    count = SSAValue(0, "int64", ())
+    complete = SSAValue(1, "bool", ())
+    function = Function("cache_count", [count], {
+        "entry": BasicBlock("entry", [
+            Instr("Call", [count], complete, attributes={
+                "callee": "binary_scalar_double", "tensor_operation": "equal",
+                "right_scalar": 11.0,
+            }),
+            Instr("Ret", [complete], None),
+        ]),
+    })
+    artifact = emit_ssa_function_to_llvm(IRModule({function.name: function}), function.name)
+    assert artifact.shortfalls == ()
+    assert "icmp eq i64" in artifact.llvm_ir
+    assert "call void @binary_scalar_double" not in artifact.llvm_ir
+    compile_artifact(artifact, directory=tmp_path)
+    for value in (10, 11, 12, 2 ** 55 + 11):
+        result = prepare_artifact_execution(artifact, {count.id: np.int64(value)}).run()
+        assert result.buffers[complete.id].item() == (value == 11)
+
+
 def test_static_span_select_writes_every_lane(tmp_path):
     """A static Precision limb select must fill its whole span."""
     mask = SSAValue(0, "bool", (4,))
@@ -654,6 +676,26 @@ SPAN_FIELD = {
 }
 
 
+def test_repository_call_emits_scalar_string_constant_as_token(tmp_path):
+    from src.compiler.string_table import string_token
+
+    token = SSAValue(1, "int64")
+    callee = Function("callee", [], {"entry": BasicBlock("entry", [
+        Instr("Const", [], token, attributes={"value": "tetrahedron"}),
+        Instr("Ret", [token], None),
+    ])})
+    result = SSAValue(1, "int64")
+    root = Function("root", [], {"entry": BasicBlock("entry", [
+        Instr("Call", [], result, attributes={"callee": "callee"}),
+        Instr("Ret", [result], None),
+    ])})
+    artifact = emit_ssa_function_to_llvm(IRModule({"root": root, "callee": callee}), "root")
+    assert artifact.complete, artifact.shortfalls
+    native = compile_artifact(artifact, directory=tmp_path)
+    execution = prepare_artifact_execution(native, {}).run()
+    assert int(execution.buffers[result.id]) == string_token("tetrahedron")
+
+
 def test_span_extent_resolves_through_the_internal_call_frame(tmp_path):
     """A region addresses a span it did not receive from the public boundary.
 
@@ -890,3 +932,33 @@ def test_scalar_phi_captures_a_value_before_its_selected_slot_is_reused(tmp_path
     result = prepare_artifact_execution(native, {slot.id: input_slot}).run()
     assert int(result.buffers[slot.id]) == 31
     assert int(result.buffers[selected.id]) == 17
+
+
+def test_public_llvm_scalar_tensor_constructor_keeps_explicit_dtype(tmp_path):
+    from src.common.tensors.abstraction import AbstractTensor
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from src.compiler.project_compilation_product import DEFAULT_PROJECT_EXTRACTION_CONTRACT
+
+    module, outputs, exports = lower_ast_source_to_ssa(
+        '''def vertex_count(count: int):
+    return AbstractTensor.get_tensor(count, dtype="float64", device="cpu")
+''', 'vertex_count',
+        python_bindings={'AbstractTensor': AbstractTensor},
+        runtime_closure_only=True,
+        extraction_contract=DEFAULT_PROJECT_EXTRACTION_CONTRACT,
+        progress_bars=False,
+    )
+    export, = exports
+    source, = module.functions[export].args
+    result, = outputs[export]
+    assert (source.dtype, source.shape) == ('int64', ())
+    assert (result.dtype, result.shape) == ('float64', ())
+    artifact = emit_ssa_function_to_llvm(module, export)
+    assert artifact.complete, artifact.shortfalls
+    native = compile_artifact(artifact, directory=tmp_path)
+    for count in (4, -7, 2**52 + 3):
+        expected = AbstractTensor.get_tensor(count, dtype='float64', device='cpu').numpy()
+        execution = prepare_artifact_execution(native, {source.id: np.int64(count)}).run()
+        actual = execution.buffers[result.id]
+        assert actual.dtype == expected.dtype
+        np.testing.assert_array_equal(actual, expected)

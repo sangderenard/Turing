@@ -53,16 +53,15 @@ def test_native_tree_installs_inner_then_replaces_it_with_outer(tmp_path, monkey
     )
     registry = tmp_path / "registry.json"
     monkeypatch.setenv(runtime.COMPILER_BOOTSTRAP_REGISTRY_ENV, str(registry))
-    manifest = products.compile_resolved_process_graph_plan(
+    planned_names = [unit["qualified_names"] for unit in planned["plan"]["units"]]
+    inner_index = planned_names.index(["outer.<locals>.inner"])
+    inner_unit = tmp_path / "inner-unit"
+    products.compile_resolved_process_graph_unit(
         planned["resolved_process_graph"], planned["process_graph_unit_plan"],
-        tmp_path / "growth/product", max_stage_units=1, jobs=1,
+        inner_index, inner_unit,
     )
-    inner = manifest["units"][0]
-    assert inner["qualified_names"] == ["outer.<locals>.inner"]
     child_root = tmp_path / "inner-product"
-    result = products.publish_native_interface_product(
-        source, module.__name__, tmp_path / "growth/product/units" / f'unit_{inner["unit_index"]:03d}', child_root,
-    )
+    result = products.publish_native_interface_product(source, module.__name__, inner_unit, child_root)
     assert result["automatic_native_verification"][0]["status"] == "verified", result
     runtime.publish_compiler_bootstrap_products([child_root], registry_path=registry)
     state = trees.initialize_registered_source_tree(registry)
@@ -97,17 +96,29 @@ assert list(s['trees'][0]['selected_cuts']) == ['outer.<locals>.inner']
 print('fresh-process native cut: passed')
 ''', str(registry)], capture_output=True, text=True, timeout=20)
     assert child.returncode == 0, child.stdout + child.stderr
-    manifest = products.compile_resolved_process_graph_plan(
+    outer_index = planned_names.index(["outer"])
+    outer_unit = tmp_path / "outer-unit"
+    products.compile_resolved_process_graph_unit(
         planned["resolved_process_graph"], planned["process_graph_unit_plan"],
-        tmp_path / "growth/product", max_stage_units=1, jobs=1,
+        outer_index, outer_unit, linked_units={inner_index: inner_unit},
     )
-    outer = next(unit for unit in manifest["units"] if unit["qualified_names"] == ["outer"])
     outer_root = tmp_path / "outer-product"
-    result = products.publish_native_interface_product(
-        source, module.__name__, tmp_path / "growth/product/units" / f'unit_{outer["unit_index"]:03d}', outer_root,
-    )
+    result = products.publish_native_interface_product(source, module.__name__, outer_unit, outer_root)
     assert result["automatic_native_verification"][0]["status"] == "verified", result
     runtime.publish_compiler_bootstrap_products([child_root, outer_root], registry_path=registry)
+    descriptor_adapter = runtime._ACTIVATION_ADAPTERS["descriptor-call-v1"]
+
+    def refuse_enclosure(product, qualified_name):
+        if qualified_name == "outer":
+            raise ValueError("outer cut refused on replay")
+        return descriptor_adapter(product, qualified_name)
+
+    with monkeypatch.context() as scoped:
+        scoped.setitem(runtime._ACTIVATION_ADAPTERS, "descriptor-call-v1", refuse_enclosure)
+        state = trees.initialize_registered_source_tree(registry)
+        assert list(state["trees"][0]["selected_cuts"]) == ["outer.<locals>.inner"]
+        assert [record["qualified_name"] for record in state["activation_refusals"]] == ["outer"]
+        assert module.outer(21.0) == 129.0
     state = trees.initialize_registered_source_tree(registry)
     assert list(state["trees"][0]["selected_cuts"]) == ["outer"]
     assert (str(child_root), "outer.<locals>.inner") not in runtime._ACTIVE_DEPLOYMENTS

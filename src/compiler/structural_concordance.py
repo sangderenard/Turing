@@ -79,6 +79,40 @@ def return_slot_structure(scope, site, slot, *, book=None):
     return book.page(STRUCTURAL_VALUE).cell(cell.row, cell.column), cell
 
 
+def forwarded_return_member_cells(graph, call_id):
+    """Read the ordered member proofs of the call returned by this wrapper."""
+    from .concordance_declarations import CALLSITE_RETURN_MEMBER
+    from .ssa_record_return_state import live_return_slot_values, return_site_cells
+
+    metadata = graph.G.graph
+    scope = metadata.get("lexical_read_scope")
+    kinds = set((metadata.get("return_container_kinds") or {}).values())
+    sites = tuple(return_site_cells(metadata).values())
+    returned = tuple(live_return_slot_values(graph))
+    if (scope is None or kinds != {"value"} or not sites
+            or len(returned) != len(sites) or set(returned) != {call_id}):
+        return None
+    node = graph.G.nodes[call_id]
+    attributes = node.get("attributes") or {}
+    kind = attributes.get("authored_return_container")
+    leaves = tuple(attributes.get("aggregate_leaf_value_ids") or ())
+    descriptors = tuple(attributes.get("tensor_output_descriptors") or ())
+    if (kind not in {"tuple", "list"} or not leaves
+            or len(set(leaves)) != len(leaves) or len(leaves) != len(descriptors)
+            or any(leaf not in graph.G for leaf in leaves)):
+        return None
+    book = current_identity_book()
+    value = int(node.get("value_id", call_id))
+    slots = tuple(book.latest_ref(RETURN_SITE_SLOT, (scope, site, 0)) for site in sites)
+    members = tuple(
+        book.latest_ref(CALLSITE_RETURN_MEMBER, (scope, value, index, int(leaf)))
+        for index, leaf in enumerate(leaves)
+    )
+    if any(cell is None for cell in (*members, *slots)):
+        return None
+    return kind, tuple((member, *slots) for member in members)
+
+
 def _ssa_physical_view(read, scope, value_id, fact, shape_scope=None, active=(),
                        storage_scope=None):
     """The current physical view of existing concordance authorities.

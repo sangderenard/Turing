@@ -2,7 +2,10 @@
 deployment section owns it (VRAM loaders and shaders for numeric sections)."""
 import ast
 
-from src.compiler.ast_control_normalization import _filter_torch_device_placement
+from src.compiler.ast_control_normalization import (
+    _filter_torch_device_placement,
+    _project_placement_field_writes,
+)
 
 
 def _filtered(source: str) -> tuple[str, tuple]:
@@ -44,3 +47,56 @@ def test_what_is_not_placement_is_left_as_authored():
     )
     text, receipts = _filtered(source)
     assert text == ast.unparse(ast.parse(source)) and receipts == ()
+
+
+def test_placement_field_projection_uses_complete_class_and_preserves_runtime_reads():
+    constructor = """\
+class Geometry:
+    def __init__(self, target="cpu"):
+        self.target = target
+"""
+    placement = """\
+    def offsets(self, data):
+        return AbstractTensor.tensor(data, device=self.target)
+"""
+    runtime = """\
+    def host_target(self):
+        return self.target
+"""
+    tree = ast.parse(constructor)
+    assert not _project_placement_field_writes(tree, constructor + placement + runtime)
+    assert "self.target = target" in ast.unparse(tree)
+
+    receipts = _project_placement_field_writes(tree, constructor + placement)
+    assert [(item["class"], item["field"], item["parameter"]) for item in receipts] == [
+        ("Geometry", "target", "target"),
+    ]
+    assert "self.target = target" not in ast.unparse(tree)
+
+
+def test_placement_field_projection_keeps_declared_and_external_fields():
+    source = """\
+class Geometry:
+    def __init__(self, target="cpu"):
+        self.target = target
+    def offsets(self, data):
+        return AbstractTensor.tensor(data, device=self.target)
+"""
+    tree = ast.parse(source)
+    assert not _project_placement_field_writes(tree, source, abi_records=("Geometry",))
+    external = source + "\ndef read(geometry):\n    return geometry.target\n"
+    assert not _project_placement_field_writes(tree, external)
+    assert "self.target = target" in ast.unparse(tree)
+
+
+def test_nested_selector_does_not_prove_placement_only_storage():
+    source = """\
+class Geometry:
+    def __init__(self, target="cpu"):
+        self.target = target
+    def offsets(self, data):
+        return AbstractTensor.tensor(data, device=choose(self.target))
+"""
+    tree = ast.parse(source)
+    assert not _project_placement_field_writes(tree, source)
+    assert "self.target = target" in ast.unparse(tree)

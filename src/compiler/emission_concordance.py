@@ -273,25 +273,21 @@ def linked_piece_text_sources(
 ) -> tuple:
     """The cause of a linked LLVM piece's ``text`` in ``book``: its build
     book's ``(piece, LLVM_MODULE, MODULE_TEXT)`` row when that row records
-    this exact text (same digest), cited by IMPORTED_CELL receipt; else
+    this exact text (same digest), or its verified object declaration,
+    cited by IMPORTED_CELL receipt; else
     ``(None,)`` (no cause, refused by the post that reads it)."""
 
     if book is None or owner_book is None:
         return (None,)
-    owner_row = (str(piece), Backend.LLVM_MODULE, ArtifactPart.MODULE_TEXT)
-    owner_ref = owner_book.latest_ref(EMISSION_ARTIFACT, owner_row)
-    owner_fact = (
-        None if owner_ref is None
-        else owner_book.page(EMISSION_ARTIFACT).cell(
-            owner_ref.row, owner_ref.column,
-        )
-    )
-    if not (
-        isinstance(owner_fact, ArtifactFact)
-        and owner_fact.sha256 == _sha256(text)[0]
-    ):
-        return (None,)
-    return (book.import_cell(owner_book, owner_ref, artifact_sha256),)
+    for part in (ArtifactPart.MODULE_TEXT, ArtifactPart.PIECE_DECLARATION):
+        owner_row = (str(piece), Backend.LLVM_MODULE, part)
+        owner_ref = owner_book.latest_ref(EMISSION_ARTIFACT, owner_row)
+        if owner_ref is None:
+            continue
+        owner_fact = owner_book.page(EMISSION_ARTIFACT).cell(owner_ref.row, owner_ref.column)
+        if isinstance(owner_fact, ArtifactFact) and owner_fact.sha256 == _sha256(text)[0]:
+            return (book.import_cell(owner_book, owner_ref, artifact_sha256),)
+    return (None,)
 
 
 def call_demands(

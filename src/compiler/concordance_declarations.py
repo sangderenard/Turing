@@ -3623,6 +3623,7 @@ class ArtifactPart(Enum):
     MODULE_TEXT = "module_text"
     SOURCE_FILE = "source_file"
     PIECE_FILE = "piece_file"
+    PIECE_DECLARATION = "piece_declaration"
     COMPILE_COMMAND = "compile_command"
     LIBRARY = "library"
     BINARY = "binary"
