@@ -47,7 +47,9 @@ async function run(which) {
     maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
     maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
     maxBufferSize: adapter.limits.maxBufferSize}});
-  device.lost.then((lost) => say(`device lost: ${lost.reason} ${lost.message}`, 'bad'));
+  device.lost.then((lost) => {
+    if (lost.reason !== 'destroyed') say(`device lost: ${lost.reason} ${lost.message}`, 'bad');
+  });
   device.addEventListener('uncapturederror', (event) => say(`uncaptured error: ${event.error.message}`, 'bad'));
   let t = performance.now();
   const response = await fetch(products[which], {cache: 'no-store'});
@@ -55,6 +57,11 @@ async function run(which) {
   const source = await response.text();
   say(`downloaded ${(source.length / 1e6).toFixed(2)} MB in ${((performance.now() - t) / 1000).toFixed(1)} s`);
   const entries = [...source.matchAll(/@compute[^\n]*\n?\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]);
+  if (!entries.length) {
+    say('No compute entry points found in the downloaded shader. Check the WGSL file.', 'bad');
+    device.destroy();
+    return;
+  }
   say(`${entries.length} compute entry points`);
   t = performance.now();
   device.pushErrorScope('validation');
