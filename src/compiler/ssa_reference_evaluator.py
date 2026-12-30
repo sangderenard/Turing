@@ -1019,8 +1019,21 @@ class SSAReferenceEvaluator:
             return
 
         if operation in _BINARY:
-            left = self._operand(values, instruction.args[0])
-            right = self._operand(values, instruction.args[1])
+            left_operand = instruction.args[0]
+            left = self._operand(values, left_operand)
+            attributes = instruction.attributes or {}
+            if len(instruction.args) == 1 and attributes.get("right_scalar") is not None:
+                right = attributes["right_scalar"]
+                # A normalized integral literal remains exact in the scalar
+                # int64 equality contract, including for large left operands.
+                if (operation == "Eq" and not left_operand.shape and left_operand.dtype == "int64"
+                        and type(right) in (int, float) and -(2 ** 53) < right < 2 ** 53
+                        and right == int(right)):
+                    right = int(right)
+                if attributes.get("reverse"):
+                    left, right = right, left
+            else:
+                right = self._operand(values, instruction.args[1])
             # A source int shift consumes a signed count. NumPy's shift
             # ufunc returns zero for a negative count on this scalar ABI.
             if (operation in {"Shl", "Shr"} and python_int_operation(instruction)

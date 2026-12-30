@@ -1436,6 +1436,33 @@ def test_structural_boolean_fold_returns_selected_operand(operator, left, right,
     assert process.nodes[2]['attributes']['value'] == expected
 
 
+@pytest.mark.parametrize('operator,left,expected', [
+    ('in', 2, True), ('in', 1, False),
+    ('not in', 'fro', False), ('not in', 1, True),
+])
+def test_structural_membership_folds_exact_literal_tuple(operator, left, expected):
+    from src.compiler.concordance_declarations import SOURCE_CONTROL_SPECIALIZATION
+    from src.compiler.identity_concordance import current_identity_book
+
+    graph = ProcessGraph(materialize_memory=False)
+    graph.build_from_ast(
+        f'def member():\n'
+        f'    if {left!r} {operator} (None, 2, "fro"):\n'
+        '        return 17\n'
+        '    return 29\n',
+        resolve_unresolved_parents=True,
+        pursuit_roots=('member',),
+    )
+    reduce_abstract_tensor_topology(graph)
+    function = graph.function_table.entry('member').graph
+    _fold_callsite_structural_values(function)
+
+    scope = function.G.graph['lexical_read_scope']
+    page = current_identity_book().page(SOURCE_CONTROL_SPECIALIZATION)
+    decision, = (page.latest(row) for row in page.scope_rows(scope))
+    assert decision['selected_role'] == ('body' if expected else 'orelse')
+
+
 @pytest.mark.parametrize('operator,constant', [('and', False), ('or', True)])
 def test_later_boolean_constant_cannot_erase_unknown_operand(operator, constant):
     from types import SimpleNamespace

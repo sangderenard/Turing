@@ -7,7 +7,9 @@ import pytest
 
 from src.common.tensors.fused_ir import Meta
 from src.compiler.concordance_declarations import (
-    CANONICAL_VALUE, INGESTION, INGEST_SOURCE, SSA_VALUE, VALUE_TYPE_ABI,
+    BindingFact, CANONICAL_VALUE, INGESTION, INGEST_SOURCE, NAME_BINDING,
+    PLANNER_SPECIALIZATION_PAGE, SpecializationFact, SpecializationSource,
+    SSA_VALUE, VALUE_TYPE_ABI,
     ValueTypeABIAlternative, ValueTypeABIFact,
 )
 from src.compiler.control_source import ControlProgram, SequenceBlock
@@ -19,9 +21,12 @@ from src.compiler.precompile_to_ssa import lower_control_program_to_ssa
 from src.compiler.ssa_record_return_state import function_scope_of
 
 
-@pytest.mark.parametrize("abi_shape", ((), (-1,)), ids=("empty", "dynamic"))
-def test_singleton_span_seed_refuses_erased_physical_fields(abi_shape):
-    book, token = begin_identity_book()
+@pytest.mark.parametrize(
+    ("abi_shape", "token"), (((), False), ((-1,), False), ((-1,), True)),
+    ids=("empty", "dynamic", "specialized-string-token"),
+)
+def test_singleton_span_seed_refuses_erased_physical_fields(abi_shape, token, monkeypatch):
+    book, book_token = begin_identity_book()
     try:
         lexical = ("seed_span_audit", 0)
         canonical = book.post(
@@ -29,8 +34,18 @@ def test_singleton_span_seed_refuses_erased_physical_fields(abi_shape):
             stage=INGESTION, provenance=Novel(INGEST_SOURCE, ()),
             mode=Mode.CONCORD,
         )
+        if token:
+            book.post(
+                NAME_BINDING, (lexical, "octets", 0), BindingFact(2, True, (), ""),
+                stage=INGESTION, provenance=Derived((canonical,)), mode=Mode.CONCORD,
+            )
+            book.post(
+                PLANNER_SPECIALIZATION_PAGE, (lexical, "octets"),
+                SpecializationFact("tetrahedron", SpecializationSource.LITERAL),
+                stage=INGESTION, provenance=Derived((canonical,)), mode=Mode.REVISE,
+            )
         arm = ValueTypeABIAlternative(
-            "AbstractTensor", "span", "int64", abi_shape, 1,
+            "builtins.str" if token else "AbstractTensor", "span", "int64", abi_shape, 1,
             (("program_abi", "octets"),), (canonical,),
             metadata_state="dynamic",
         )
@@ -56,26 +71,25 @@ def test_singleton_span_seed_refuses_erased_physical_fields(abi_shape):
         assert findings(module) == []
         cell = book.latest_ref(SSA_VALUE, (function_scope_of(function), 2))
         original = book.page(SSA_VALUE).cell(cell.row, cell.column)
-        book.page(SSA_VALUE).cells[(cell.row, cell.column)] = replace(
-            original, physical_dtype=None, storage=None, rank=None,
-        )
-        assert [finding.kind for finding in findings(module)] == [
-            "singleton-span-parameter-seed-disagreement"]
-        book.page(SSA_VALUE).cells[(cell.row, cell.column)] = original
-        book.page(SSA_VALUE).cells[(cell.row, cell.column)] = replace(
-            original, shape=(2,),
-        )
-        assert [finding.kind for finding in findings(module)] == [
-            "singleton-span-parameter-seed-disagreement"]
-        book.page(SSA_VALUE).cells[(cell.row, cell.column)] = original
+        assert (original.storage, original.rank) == (("scalar", 0) if token else ("span", 1))
+
+        def check_corrupted_read(ref, replacement):
+            page = book.page(ref.page)
+            read = page.cell
+            with monkeypatch.context() as changes:
+                changes.setattr(page, "cell", lambda row, column:
+                                replacement if (row, column) == (ref.row, ref.column) else read(row, column))
+                assert [finding.kind for finding in findings(module)] == [
+                    "singleton-span-parameter-seed-disagreement"]
+
+        check_corrupted_read(cell, replace(original, physical_dtype=None, storage=None, rank=None))
+        check_corrupted_read(cell, replace(original, shape=(2,)))
         recorded_abi = book.page(VALUE_TYPE_ABI).cell(
             abi_cell.row, abi_cell.column)
-        book.page(VALUE_TYPE_ABI).cells[(abi_cell.row, abi_cell.column)] = replace(
+        check_corrupted_read(abi_cell, replace(
             recorded_abi, physical_alternatives=(replace(
                 arm, source_cells=(Ref(CANONICAL_VALUE, (lexical, 999), 0),),
             ),),
-        )
-        assert [finding.kind for finding in findings(module)] == [
-            "singleton-span-parameter-seed-disagreement"]
+        ))
     finally:
-        end_identity_book(token)
+        end_identity_book(book_token)

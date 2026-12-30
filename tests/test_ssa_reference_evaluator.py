@@ -97,6 +97,27 @@ def test_authored_integer_shift_rejects_a_negative_count(operation, expected):
         evaluator.run("shift", {0: 6, 1: -1})
 
 
+@pytest.mark.parametrize(("operation", "value", "literal", "reverse", "expected"), [
+    ("equal", 11, 11.0, False, True),
+    ("equal", 10, 11.0, False, False),
+    ("sub", 3, 11.0, True, 8.0),
+])
+def test_binary_tensor_instruction_reads_its_inline_scalar(operation, value, literal, reverse, expected):
+    from src.transmogrifier.ssa import BasicBlock, Function, Instr, IRModule, SSAValue
+
+    operand = SSAValue(0, dtype="int64" if operation == "equal" else "float64")
+    result = SSAValue(1, dtype="bool" if operation == "equal" else "float64")
+    computation = Instr("Call", [operand], result, attributes={
+        "callee": "binary_scalar_double", "tensor_operation": operation,
+        "right_scalar": literal, "reverse": reverse,
+    })
+    function = Function("scalar", [operand], {"entry": BasicBlock("entry", [
+        computation, Instr("Ret", [result], None),
+    ])})
+    evaluator = SSAReferenceEvaluator(IRModule({"scalar": function}))
+    assert evaluator.run("scalar", {0: value}).returned == (expected,)
+
+
 def test_scalar_bit_shift_uses_the_planners_canonical_spelling():
     from src.transmogrifier.ssa import BasicBlock, Function, Instr, SSAValue
 

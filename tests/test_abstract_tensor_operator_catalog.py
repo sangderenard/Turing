@@ -246,3 +246,41 @@ def f(x, fail):
     namespace = {}
     exec(source, namespace)
     np.testing.assert_array_equal(execution.buffers[output.id], namespace["f"](values, False))
+
+
+def test_norm_specialization_materializes_dim_and_rank_with_concordant_abi(tmp_path):
+    from src.common.tensors.linalg import norm
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from tests.test_runtime_sized_spans import BASE_CONTRACT, _run
+
+    source = """from src.common.tensors import AbstractTensor
+def norm_case(v):
+    return AbstractTensor.norm(v, dim=1)
+"""
+    contract = ExtractionContract(BASE_CONTRACT).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "norm_case", "parameter": "v", "storage": "span",
+             "rank": 2, "dtype": "float64", "shape": [2, 3],
+             "python_type": "AbstractTensor"},
+        ],
+    })
+    module, outputs, (entry,) = lower_ast_source_to_ssa(
+        source, "norm_case", extraction_contract=contract,
+        tensor_code_references={"norm": norm}, progress_bars=False,
+    )
+    result, = outputs[entry]
+    assert result.dtype == "float64"
+    assert result.shape == (2,)
+    parameter = dict(module.functions[entry].metadata["parameter_names"])["v"]
+    matrix = np.array([[3.0, 4.0, 0.0], [-2.0, 1.0, 2.0]])
+    _, execution = _run("llvm", module, entry, {parameter: matrix}, tmp_path)
+    np.testing.assert_array_equal(execution.buffers[result.id], np.array([5.0, 3.0]))
+    assert any(
+        "__norm__specialized_" in function.name
+        and {1, 2} <= {
+            value for _, value in function.metadata.get("authored_constant_values", ())
+            if type(value) is int
+        }
+        for function in module.functions.values()
+    )

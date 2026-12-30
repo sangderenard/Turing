@@ -1788,6 +1788,24 @@ def _kernel_signature(symbol: str) -> tuple[str, tuple[str, ...]]:
     return returns, arguments
 
 
+def _scalar_i64_equality_literal(instruction: _Any, symbol: str) -> int | None:
+    """An exact integer predicate cannot use the double tensor storage ABI."""
+    result = instruction.res
+    if (symbol != "binary_scalar_double" or instruction.attributes.get("tensor_operation") != "equal"
+            or len(instruction.args) != 1 or result is None
+            or result.shape or _value_llvm_type(result) != "i1"):
+        return None
+    operand = instruction.args[0]
+    literal = instruction.attributes.get("right_scalar")
+    # The tensor IR may have normalized the literal through a double. Inside
+    # this range an integral value still identifies the exact authored integer.
+    if (operand.shape or operand.dtype != "int64" or _value_llvm_type(operand) != "i64"
+            or type(literal) not in (int, float) or not -(2 ** 53) < literal < 2 ** 53
+            or literal != int(literal)):
+        return None
+    return int(literal)
+
+
 def _double_literal(value: _Any) -> str:
     bits = _struct.unpack(">Q", _struct.pack(">d", float(value)))[0]
     return f"0x{bits:016X}"
@@ -3951,6 +3969,18 @@ def _emit_repository_call_module(
                             "a contiguous sequence-address use",
                         ))
                         continue
+                if isinstance(payload, str):
+                    if (_value_llvm_type(result) != "i64" or _declared_span_rank(result)
+                            or tuple(result.shape or ())):
+                        shortfalls.append(LLVMEmissionShortfall(
+                            name, operation, "a string constant needs a scalar i64 token slot",
+                        ))
+                        continue
+                    # Repository scalar string constants and explicit
+                    # string_token instructions share the native token ABI.
+                    from .string_table import string_token
+
+                    payload = string_token(payload)
                 # A tuple payload is an aggregate constant: one element per
                 # payload item, of the result's own element type, in storage
                 # sized by the payload -- the C lane's rule.  Writing every
@@ -4940,6 +4970,15 @@ def _emit_repository_call_module(
                     kernels_used.add(symbol)
                     continue
                 tensor_operation = instruction.attributes.get("tensor_operation")
+                exact_literal = _scalar_i64_equality_literal(instruction, symbol)
+                if exact_literal is not None:
+                    integer = load_as(instruction.args[0], "i64", f"scalar.eq.{tag}")
+                    comparison = f"%scalar.eq.result.{tag}"
+                    body.extend((
+                        f"  {comparison} = icmp eq i64 {integer}, {exact_literal}",
+                        f"  store i1 {comparison}, ptr {pointer(result)}, align 1",
+                    ))
+                    continue
                 if (
                     instruction.res is not None
                     and tensor_operation is not None
@@ -5037,6 +5076,12 @@ def _emit_repository_call_module(
                             name,
                             symbol,
                             "semantic scalar binary call has an invalid operand layout",
+                        ))
+                        continue
+                    if _value_llvm_type(array_argument) != "double" or _value_llvm_type(result) != "double":
+                        shortfalls.append(LLVMEmissionShortfall(
+                            name, symbol,
+                            "double tensor kernel requires double input and output storage",
                         ))
                         continue
                     source = pointer(array_argument)
@@ -9217,6 +9262,8 @@ def emit_ssa_function_to_llvm(
             buffer_shapes=tuple(piece["buffer_shapes"]),
             buffer_dtypes=tuple(piece["buffer_dtypes"]),
             buffer_element_dtypes=tuple(piece.get("buffer_element_dtypes", ())),
+            buffer_ranks=tuple(piece.get("buffer_ranks", ())),
+            buffer_roles=tuple(piece.get("buffer_roles", ())),
             extent_order=tuple(piece["extent_order"]), shortfalls=(),
             build_target=artifact_build_target,
             linked_objects=tuple(piece["linked_objects"]),
@@ -9502,6 +9549,17 @@ def emit_ssa_function_to_llvm(
             c_tensor_opcode,
         )
 
+        exact_literal = _scalar_i64_equality_literal(instruction, symbol)
+        if exact_literal is not None:
+            result_id = int(instruction.res.id)
+            operand = as_type(int(instruction.args[0].id), "i64", f"scalar.eq.{result_id}")
+            if operand is None:
+                return "integer predicate has no scalar i64 operand"
+            comparison = f"%scalar.eq.{result_id}"
+            lines.append(f"  {comparison} = icmp eq i64 {operand}, {exact_literal}")
+            scalars[result_id] = (comparison, "i1")
+            return ""
+
         opcode = c_tensor_opcode(str(tensor_operation))
         if opcode is None:
             return f"no C tensor opcode for {tensor_operation!r}"
@@ -9566,6 +9624,8 @@ def emit_ssa_function_to_llvm(
                     )
         if array_argument is None or scalar_rendering is None:
             return "semantic scalar binary call has an invalid operand layout"
+        if _value_llvm_type(array_argument) != "double" or _value_llvm_type(instruction.res) != "double":
+            return "double tensor kernel requires double input and output storage"
         source = buffer(int(array_argument.id))
         lines.append(
             f"  call void @binary_scalar_double(ptr {source}, "
@@ -10754,9 +10814,13 @@ def compile_artifact(
         # definition file makes the artifact's canonical entry identity an
         # explicit input to the same link, independent of auto-export policy.
         export_definition = build_dir / f"{artifact.name}.def"
+        exports = [artifact.name, artifact.release_entry_name]
+        if artifact.external_slots:
+            exports.extend((f"{artifact.name}__bind_external",
+                            f"{artifact.name}__external_fault_take"))
         export_definition.write_text(
             "EXPORTS\n" + "".join(
-                f"    {symbol}\n" for symbol in (artifact.name, artifact.release_entry_name)
+                f"    {symbol}\n" for symbol in exports
                 if symbol is not None
             ), encoding="utf-8",
         )

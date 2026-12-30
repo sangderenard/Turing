@@ -2495,6 +2495,7 @@ def _known_parameter_memory_contracts(
     annotation_owner = (
         tuple(definition_span.row[:2]) if definition_span is not None else None
     )
+    receiver = method_receiver_formal(definition) if method_owner is not None else None
     book = current_identity_book()
     for index, name in enumerate(parameter_names):
         if name in static_parameter_names:
@@ -2514,7 +2515,22 @@ def _known_parameter_memory_contracts(
                 if parent.page == CLASS_DECLARATION
                 and parent.row == (annotation_owner[0], annotation_text)
             ), None)
-        if any(value is kind for kind in (list, set, dict, tuple)):
+        if index == 0 and name == receiver and declared_class_cell is None:
+            storage_by_name[name] = ParameterStorage.RECORD
+            # Pursuit may already bind the host class to self. The receiver
+            # contract still needs the authored method and class cells to
+            # prove aliasing across calls (including constructor calls).
+            if source_evidence is not None and annotation_owner is not None:
+                method_cell = book.latest_ref(
+                    CLASS_METHOD_DECLARATION,
+                    (annotation_owner[0], str(method_owner), str(definition.name)),
+                )
+                owner_class_cell = book.latest_ref(
+                    CLASS_DECLARATION, (annotation_owner[0], str(method_owner)),
+                )
+                if method_cell is not None and owner_class_cell is not None:
+                    source_evidence[name] = (method_cell, owner_class_cell)
+        elif any(value is kind for kind in (list, set, dict, tuple)):
             storage_by_name[name] = ParameterStorage.TABLE
         elif inspect.isclass(value) and value not in (
             int, float, bool, complex, str, bytes,
@@ -2533,25 +2549,6 @@ def _known_parameter_memory_contracts(
                 source_evidence[name] = (annotation_cell, declared_class_cell)
         elif index == 0 and method_owner is not None:
             storage_by_name[name] = ParameterStorage.RECORD
-            # Program: the AbstractTensor YoungMan, whose ``__init__`` writes
-            # ``self.precision`` and then calls methods on ``self`` that read
-            # it.  Wrong record: the receiver's RECORD/ALIAS contract had no
-            # evidence, so it was never posted and no call could prove that
-            # ``self`` is the caller's object.  Rule: a method's receiver is
-            # proven by the method's declaration in its class (Python binds
-            # the instance there); that declaration and the class declaration
-            # stand where an annotation stands for an annotated record.
-            if (source_evidence is not None and annotation_owner is not None
-                    and method_receiver_formal(definition) == name):
-                method_cell = book.latest_ref(
-                    CLASS_METHOD_DECLARATION,
-                    (annotation_owner[0], str(method_owner), str(definition.name)),
-                )
-                owner_class_cell = book.latest_ref(
-                    CLASS_DECLARATION, (annotation_owner[0], str(method_owner)),
-                )
-                if method_cell is not None and owner_class_cell is not None:
-                    source_evidence[name] = (method_cell, owner_class_cell)
     if not storage_by_name:
         return ()
     return tuple(
@@ -33169,8 +33166,9 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
         independent typing channel.
         """
 
+        from ...compiler.process_graph_facts import is_direct_method_reference
         from ...compiler.source_constructor_field_demand import (
-            constructor_initializer, source_constructor_declaration,
+            constructor_initializer, source_value_class_declaration,
         )
 
         entries = {
@@ -33324,6 +33322,13 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                 callee_ref = call_attributes.get(
                     "callee_ref", call_attributes.get("method_ref")
                 )
+                if (
+                    callee_ref is not None
+                    and is_direct_method_reference(caller_entry.graph, int(call_id))
+                ):
+                    # The attribute is the authored call's callee edge.
+                    # A second reach row has no invocation or frame binding.
+                    continue
                 # Program: ``Holder(geometry="tetrahedron", ...)`` whose
                 # ``__init__`` passes ``geometry`` on to ``self._load`` ->
                 # ``_configure`` -> ``configure_geometry``.  Wrong record: a class
@@ -34108,15 +34113,15 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                     )
                     if receiver_declarations:
                         annotation_cell = receiver_declarations[0]
-                    constructed_declaration = source_constructor_declaration(
+                    actual_declaration = source_value_class_declaration(
                         binding_book, actual_class_cell,
                     )
                     class_declarations = tuple(
                         source for source in memory_sources
                         if source.page == CLASS_DECLARATION
                         and (
-                            source == constructed_declaration
-                            if constructed_declaration is not None
+                            source == actual_declaration
+                            if actual_declaration is not None
                             else source.row == (caller_scope[0], concorded[0])
                         )
                         and (source in annotation_sources or any(

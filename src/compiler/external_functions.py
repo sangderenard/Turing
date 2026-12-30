@@ -287,6 +287,7 @@ class ExternalSlotABI:
     extent_order: tuple[tuple[int, str, int | None], ...]
     llvm_ir: str = ""
     library_path: Any = None
+    buffer_element_dtypes: tuple[str, ...] = ()
 
 
 @dataclass(eq=False)
@@ -399,6 +400,7 @@ def declare_external(name: str, signature: ExternalSignature, *,
             buffer_dtypes=tuple(str(d) for d in (artifact.buffer_dtypes or ())),
             buffer_shapes=tuple(tuple(s) for s in artifact.buffer_shapes),
             extent_order=tuple(artifact.extent_order),
+            buffer_element_dtypes=tuple(artifact.buffer_element_dtypes or ()),
         )
         return ExternalFunction(
             name=name, signature=signature, artifact=abi,
@@ -413,6 +415,12 @@ def declare_external(name: str, signature: ExternalSignature, *,
             implementation=implementation, derivative=derivative,
             identity=identity, batch=int(getattr(piece, "batch", 1)),
             external=external or name,
+        )
+    if (signature.result_dtype != "float64"
+            or any(dtype != "float64" for dtype in signature.argument_dtypes)):
+        raise ValueError(
+            f"external {name!r}: a Python-backed slot requires a float64 "
+            "signature or a compiler-issued native piece with its own ABI"
         )
     if any(tuple(shape) != tuple(signature.result_shape)
            for shape in signature.argument_shapes):
@@ -449,6 +457,7 @@ def declare_external(name: str, signature: ExternalSignature, *,
         name=f"turing_external_{name}",
         buffer_order=order,
         buffer_dtypes=("double",) * len(order),
+        buffer_element_dtypes=("float64",) * len(order),
         buffer_shapes=(*signature.argument_shapes, tuple(signature.result_shape)),
         extent_order=((output_id, "numel", None),),
     )

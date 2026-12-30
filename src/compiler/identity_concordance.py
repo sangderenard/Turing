@@ -3583,6 +3583,7 @@ class CorrelationTable:
         from .concordance_declarations import CANONICAL_VALUE as _CANONICAL_VALUE
         from .source_constructor_field_demand import (
             candidate_constructor_receiver_aliases, source_constructor_declaration,
+            source_value_class_declaration,
         )
         table = getattr(module, "function_table", None)
         constructed = {} if table is None else {
@@ -3663,7 +3664,7 @@ class CorrelationTable:
                 and tuple(source.row[:2]) == tuple(declaration.row)
                 for source in memory_sources
             )
-            actual_declaration = source_constructor_declaration(book, actual_class)
+            actual_declaration = source_value_class_declaration(book, actual_class)
             valid = (
                 binding in sources
                 and all(cell in sources for cell in (
@@ -11125,7 +11126,8 @@ class CorrelationTable:
                     or not all(isinstance(v, bool) for v in contract.get("read_only_arguments", {}).values())
                     or not set(piece.get("buffer_order", ())).issubset(ids)
                     or any(tuple(contract.get(key, ())) != tuple(piece.get(key, ()))
-                           for key in ("buffer_order", "extent_order", "buffer_shapes", "buffer_dtypes", "linked_objects"))
+                           for key in ("buffer_order", "extent_order", "buffer_shapes", "buffer_dtypes",
+                                       "buffer_element_dtypes", "buffer_ranks", "buffer_roles", "linked_objects"))
                     or contract.get("native_symbol") != piece.get("symbol")
                     or not piece.get("linked_objects")
                     or not contract.get("ssa_artifact_sha256")):
@@ -11981,6 +11983,7 @@ class CorrelationTable:
         """
         from .concordance_declarations import (
             BindingKind, CANONICAL_VALUE, CONTROL_VALUE_BINDING,
+            NAME_BINDING, PLANNER_SPECIALIZATION_PAGE, SpecializationFact,
             SSA_VALUE, SSAValueFact, VALUE_TYPE_ABI, ValueTypeABIFact,
         )
         from .ssa_record_return_state import function_scope_of
@@ -12039,14 +12042,30 @@ class CorrelationTable:
                                   if source.page in (CANONICAL_VALUE,
                                                      INGESTION_VALUE)
                                   and source.row == abi_cell.row)
+                token_sources = set()
+                if arm.identity == "builtins.str" and arm.dtype == "int64" and not formal.shape:
+                    parameter_names = {
+                        source.row[1] for source in binding_causes
+                        if source.page == NAME_BINDING
+                        and source.row[0] == abi_cell.row[0] and source.row[2] == 0
+                    }
+                    for source in binding_causes:
+                        if (source.page != PLANNER_SPECIALIZATION_PAGE
+                                or source.row[0] != abi_cell.row[0]
+                                or source.row[1] not in parameter_names):
+                            continue
+                        specialization = book.page(source.page).cell(source.row, source.column)
+                        if isinstance(specialization, SpecializationFact) and isinstance(specialization.value, str):
+                            token_sources.add(source)
+                expected_storage, expected_rank = ("scalar", 0) if token_sources else ("span", arm.rank)
                 valid = (
                     len(canonical) == 1
                     and value_cell is not None and value_cell.row == row
                     and isinstance(value_fact, SSAValueFact)
                     and value_fact.dtype == arm.dtype
                     and value_fact.physical_dtype == arm.dtype
-                    and value_fact.storage == "span"
-                    and value_fact.rank == arm.rank
+                    and value_fact.storage == expected_storage
+                    and value_fact.rank == expected_rank
                     # The ABI's dynamic (-1,) extent is a contract marker;
                     # the SSA display may remain ().  _contract_physical
                     # admits only dtype, storage and rank from this arm.
@@ -12054,6 +12073,7 @@ class CorrelationTable:
                     and bool(arm.source_cells)
                     and abi_cell in value_causes
                     and canonical[0] in value_causes
+                    and token_sources <= value_causes
                     and all(source in abi_causes
                             for source in arm.source_cells)
                 )
@@ -16133,9 +16153,27 @@ class CorrelationTable:
                     if layout is None or layout.name != dtype:
                         valid = False
                         break
+                    # A copied literal cites its prior literal cell. Follow
+                    # only exact read-scope copies to the identity that
+                    # originally proved it.
+                    origin = literal_cell
+                    seen = set()
+                    while origin not in seen:
+                        seen.add(origin)
+                        copies = [
+                            source for source, stage in book.edges_into(origin)
+                            if stage.name == "read_scope_fork"
+                            and source.page == origin.page
+                            and source.row[1:] == origin.row[1:]
+                            and book.page(source.page).cell(source.row, source.column)
+                            == book.page(origin.page).cell(origin.row, origin.column)
+                        ]
+                        if len(copies) != 1:
+                            break
+                        origin = copies[0]
                     if _canonical_identity_base(book, parent) not in {
                         _canonical_identity_base(book, source)
-                        for source, _stage in book.edges_into(literal_cell)
+                        for source, _stage in book.edges_into(origin)
                         if source.page == parent.page
                     }:
                         valid = False

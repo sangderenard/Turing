@@ -101,6 +101,7 @@ from .ast_control_normalization import (
     _normalize_direct_tail_recursion as _normalize_direct_tail_recursion,
     _normalize_none_default_assignments as _normalize_none_default_assignments,
     _filter_torch_device_placement as _filter_torch_device_placement,
+    _project_placement_field_writes as _project_placement_field_writes,
     _filter_gradient_tracking_marks as _filter_gradient_tracking_marks,
     _read_compiled_region_markers as _read_compiled_region_markers,
     _wash_tensor_rectangular_literal as _wash_tensor_rectangular_literal,
@@ -1394,7 +1395,147 @@ def _retained_parameter_identity(
     return history[0] if history else None
 
 
-def _drop_unused_private_sequences(function: Any, sequence_table: Any) -> int:
+def _retire_absent_private_record_sequences(
+    function: Any, sequence_table: Any, record_table: Any, source_graphs: Mapping[str, Any],
+    native_functions: Mapping[str, Any],
+) -> None:
+    """Remove a phantom arena for a local constructor field proved absent.
+
+    A class-wide mapping shape can reach a constructor copy that only writes
+    None. If no resident use survives in the root, that copy has no mapping
+    columns to type. Retire its record view before ordinary arena pruning.
+    """
+    if sequence_table is None or record_table is None:
+        return
+    from .concordance_declarations import RECORD_DESCRIPTOR, SEQUENCE_DESCRIPTOR, TABLE_REGISTRATION
+    from .concorded_literals import literal_from_identity
+    from .identity_concordance import current_identity_book
+    from .ir_sequence_tables import _sequence_descriptor_identity_ids
+
+    book = current_identity_book()
+    formals = {int(value.id): value for value in function.args}
+    public_records = {
+        int(value_id) for key in ("parameter_names", "named_outputs")
+        for _, value_id in function.metadata.get(key, ())
+    } | {
+        int(field.record_id)
+        for record in record_table.records.values() for field in record.fields
+        if field.record_id is not None
+    }
+    used_values = public_records | {
+        int(value.id)
+        for block in function.blocks.values()
+        for instruction in block.instrs
+        for value in (*instruction.args, instruction.res)
+        if value is not None
+    }
+
+    def record_handle_escapes(record_id):
+        # Constructor and method calls may still carry the conceptual
+        # handle alongside separately bound field cells. Follow that exact
+        # argument position through native calls. An opaque call, memory
+        # use or return can observe the whole record and prevents pruning.
+        pending = [(function, record_id, False)]
+        seen = set()
+        while pending:
+            owner, handle, address = pending.pop()
+            key = (str(owner.name), handle, address)
+            if key in seen:
+                continue
+            seen.add(key)
+            for block in owner.blocks.values():
+                for instruction in block.instrs:
+                    positions = [position for position, value in enumerate(instruction.args)
+                                 if int(value.id) == handle]
+                    if not positions:
+                        continue
+                    operation = str(instruction.op).casefold()
+                    # Scalar fields use the record's own address arena.
+                    # The absent sequence's columns are separate formals,
+                    # so these scalar loads and stores keep their offsets.
+                    if operation == "getelementptr" and positions == [0] and instruction.res is not None:
+                        pending.append((owner, int(instruction.res.id), True))
+                        continue
+                    if address and operation == "store" and positions == [1]:
+                        continue
+                    if (address and operation == "load" and positions == [0]
+                            and instruction.res is not None
+                            and instruction.res.dtype not in {None, "ptr", "opaque_ref"}):
+                        continue
+                    callee = native_functions.get(str(instruction.attributes.get("callee") or ""))
+                    if (operation != "call" or callee is None
+                            or max(positions) >= len(callee.args)):
+                        return True
+                    pending.extend(
+                        (callee, int(callee.args[position].id), address) for position in positions
+                    )
+        return False
+
+    for record_id, record in tuple(record_table.records.items()):
+        if int(record_id) in public_records:
+            continue
+        absent_fields = {}
+        for field in record.fields:
+            if field.sequence_id is None:
+                continue
+            sequence = sequence_table.by_id(field.sequence_id)
+            if (
+                sequence is None or sequence.heap_owner_value_id is not None
+                or sequence.child_pools or not sequence.column_dtypes
+                or any(dtype != "unknown" for dtype in sequence.column_dtypes)
+            ):
+                continue
+            members = set(map(int, _sequence_descriptor_identity_ids(sequence)))
+            if members & used_values or not members <= formals.keys():
+                continue
+            accounting = [(formals[member].accounting or {}) for member in members]
+            owners = {info.get("linked_call_frame_storage") for info in accounting}
+            if (len(owners) != 1 or any(
+                    info.get("constructor_callsite_id") != int(record_id)
+                    or info.get("program_abi_parameter") for info in accounting
+            )):
+                continue
+            constructor = source_graphs.get(next(iter(owners)))
+            if constructor is None or constructor.graph.get("function_name") != "__init__":
+                continue
+            if constructor.graph.get("parameter_record_abi"):
+                continue
+            writes = [
+                (node, data) for node, data in constructor.nodes(data=True)
+                if str(data.get("op") or data.get("type") or "").casefold() == "setattr"
+                and (data.get("attributes") or {}).get("attribute") == field.name
+            ]
+            if len(writes) != 1:
+                continue
+            write_id, write = writes[0]
+            parents = dict((role, node) for node, role in write.get("parents") or ())
+            receiver = constructor.nodes.get(parents.get("object"), {})
+            if (receiver.get("attributes") or {}).get("binding_name") != _graph_receiver_formal(constructor):
+                continue
+            value_cell = _frame_graph_cell(constructor, parents.get("value"))
+            write_cell = _frame_graph_cell(constructor, write_id)
+            if value_cell is None or write_cell is None:
+                continue
+            literal, causes = literal_from_identity(book, value_cell)
+            if literal is None and causes:
+                absent_fields[field.name] = _frame_cells(
+                    write_cell, *causes,
+                    _frame_table_cell(sequence_table, field.sequence_id, SEQUENCE_DESCRIPTOR),
+                )
+        if absent_fields and not record_handle_escapes(int(record_id)):
+            record_table.records.assign(
+                int(record_id), replace(record, fields=tuple(
+                    field for field in record.fields if field.name not in absent_fields
+                )),
+                sources=_frame_cells(
+                    _frame_table_cell(record_table, record_id, RECORD_DESCRIPTOR),
+                    *(cell for causes in absent_fields.values() for cell in causes),
+                ),
+                stage=TABLE_REGISTRATION,
+            )
+
+
+def _drop_unused_private_sequences(function: Any, sequence_table: Any, record_table: Any = None) -> int:
     """Remove compiler-owned sequence arenas with no semantic consumer.
 
     Lowering initializes every local sequence length defensively. That store
@@ -1422,6 +1563,15 @@ def _drop_unused_private_sequences(function: Any, sequence_table: Any) -> int:
         for argument in getattr(function, "args", ())
         if (argument.accounting or {}).get("program_abi_parameter")
     )
+    if record_table is not None:
+        # A resident record field reads the sequence descriptor even if no
+        # instruction consumes the arena directly in this function.
+        public_ids.update(
+            int(field.sequence_id)
+            for record in record_table.records.values()
+            for field in record.fields
+            if field.sequence_id is not None
+        )
     removed_ids: set[int] = set()
     removed_addresses: set[int] = set()
     removed_sequences: list[int] = []
@@ -18337,6 +18487,11 @@ def _install_external_reference_calls(control: Any, graph: Any, dispatch_subgrap
         if isinstance(block, SequenceMutationBlock):
             mutation = block.mutation
             if mutation.display_member is not None:
+                row_position = mutation.display_row_position
+                if row_position is not None:
+                    row, local_step = row_position
+                    point = activity.member_position(mutation.display_member[0], row)
+                    return (*point[:2], local_step)
                 return activity.member_position(*mutation.display_member)
             owner = _sequence_mutation_owner_id(mutation)
             phase = ('enter' if mutation.operator == 'clear' and activity.kind(owner)
@@ -51889,25 +52044,22 @@ def _class_surface_ssa_program(
                     one) and the constructor call node, carrying the physical
                     fields that value's own row records.
                     """
-                    source = (
-                        None if old_id is None
-                        else constructor_values.get(int(old_id))
-                    )
+                    from .structural_concordance import function_value_structure
+
+                    source_cell = _frame_value_cell(constructor, old_id)
+                    structure = None
+                    if source_cell is not None:
+                        structure, source_cell = function_value_structure(
+                            constructor, int(old_id),
+                        )
                     return _frame_mint(
                         caller, CONSTRUCTOR_REMAP,
                         (
-                            None if old_id is None
-                            else _frame_value_cell(constructor, int(old_id)),
+                            source_cell,
                             _frame_graph_cell(caller_graph, int(node_id)),
                         ),
-                        dtype=(
-                            dtype if source is None
-                            else getattr(source, "dtype", None)
-                        ),
-                        shape=(
-                            () if source is None
-                            else tuple(getattr(source, "shape", ()) or ())
-                        ),
+                        dtype=dtype if structure is None else structure.dtype,
+                        shape=() if structure is None else structure.shape,
                         stage=FRAME_LINK,
                         physical=(
                             None if old_id is None
@@ -51916,6 +52068,17 @@ def _class_surface_ssa_program(
                             )
                         ),
                     )
+
+                def constructor_slot_occurrence(old_id, new_id, *, accounting):
+                    source = constructor_values.get(old_id, SSAValue(old_id))
+                    value = clone_value(source, new_id, accounting=accounting)
+                    posted = _posted_ssa_value_fact(caller, new_id)
+                    if posted is not None:
+                        value.dtype, value.shape = posted.dtype, tuple(posted.shape)
+                        value.accounting = _frame_accounting_from_posted(
+                            value.accounting, _frame_physical_fields(caller, new_id),
+                        )
+                    return value
 
                 class_storage_identities = {
                     str(class_identity),
@@ -52235,7 +52398,7 @@ def _class_surface_ssa_program(
                     if new_id in available:
                         continue
                     source = constructor_values.get(old_id, SSAValue(old_id))
-                    value = clone_value(source, new_id, accounting={
+                    value = constructor_slot_occurrence(old_id, new_id, accounting={
                         **_accounting_across_call(
                             getattr(source, "accounting", None), remap,
                             unbound_owner_is_error=True,
@@ -52345,11 +52508,8 @@ def _class_surface_ssa_program(
                                 if old_id not in remap:
                                     new_id = remap_mint(old_id)
                                     remap[old_id] = new_id
-                                    source = constructor_values.get(
-                                        old_id, SSAValue(old_id)
-                                    )
-                                    value = clone_value(
-                                        source,
+                                    value = constructor_slot_occurrence(
+                                        old_id,
                                         new_id,
                                         accounting={
                                             "record_instance": str(class_identity),
@@ -56373,6 +56533,13 @@ def _class_surface_ssa_program(
                 for instruction in block.instrs
                 for argument in instruction.args
             }
+            # A specialized literal formal can leave its private union tag
+            # behind after the last value test folds. Retire that unused tag
+            # before the caller tries to bind the native frame.
+            constant_ids = {
+                int(value_id) for value_id, _value in callee.metadata.get("authored_constant_values", ())
+            }
+            output_ids = {int(value_id) for _name, value_id in callee.metadata.get("named_outputs", ())}
             removable = {
                 int(argument.id)
                 for argument in callee.args
@@ -56380,6 +56547,12 @@ def _class_surface_ssa_program(
                     argument, record_ids, consumed_ids,
                 )
             }
+            for argument in callee.args:
+                accounting = argument.accounting or {}
+                tagged = accounting.get("native_type_tag_for_value_id")
+                if (tagged in constant_ids and tagged not in consumed_ids | output_ids
+                        and int(argument.id) not in consumed_ids | output_ids):
+                    removable.add(int(argument.id))
             if not removable:
                 continue
             callee.args = [
@@ -64795,12 +64968,21 @@ def _class_surface_ssa_program(
             # identity must be minted from the concordance cell of the value
             # it replaces.  A bare global id leaves later type-settlement
             # decisions with no source cell and breaks the identity chain.
+            original = _posted_ssa_value_fact(function, old_id)
+            physical = (
+                _frame_physical_fields(function, old_id)
+                if original is not None
+                and original.dtype == result.dtype
+                and tuple(original.shape) == tuple(result.shape)
+                else None
+            )
             result.id = mint_compiler_value_id(
                 function,
                 FRESHEN,
                 (_frame_value_cell(function, old_id),),
                 dtype=result.dtype,
                 shape=result.shape,
+                physical=physical,
             )
             occupied.add(int(result.id))
             freshened[old_id] = int(result.id)
@@ -68265,8 +68447,14 @@ def _class_surface_ssa_program(
         # Callee signatures and calls were pruned atomically above. Root-only
         # dead arenas have no call consumers and can now be erased directly.
         if str(function.name) not in called_function_names:
+            _retire_absent_private_record_sequences(
+                function, all_sequence_tables.get(str(function.name)),
+                all_record_tables.get(str(function.name)), source_graphs_by_symbol,
+                all_functions,
+            )
             _drop_unused_private_sequences(
-                function, all_sequence_tables.get(str(function.name))
+                function, all_sequence_tables.get(str(function.name)),
+                all_record_tables.get(str(function.name)),
             )
             _drop_unused_root_private_formals(
                 function, all_sequence_tables.get(str(function.name)),
@@ -70061,12 +70249,25 @@ def _lower_resolved_process_graph_deployment(
 
     compile_stage("deployment-select")
     report("ssa-source: selecting complete control/operator deployment")
+    # A complete source entry and an intact divider replay retain the caller
+    # inventory needed to prove a forwarded formal. A catalogue slice or
+    # scoped unit can retain the same formal identities without their callers.
+    graph_metadata = graph.G.graph
+    read_source_formals = (
+        "compilation_unit_input" not in graph_metadata
+        and (
+            (selected_function_references is None and graph_metadata.get("complete_authored_entry"))
+            or (subdivision_request is not None
+                and graph_metadata.get("compilation_unit_identity_book") is not None)
+        )
+    )
     deployment_type = strategize_shell_deployment(
         deployment_graph,
         backend="fortran",
         runtime_closure_only=(runtime_closure_only and not whole_source),
         schedule_preference=schedule_preference,
         _selection_progress=report,
+        _read_source_formals=read_source_formals,
     )
     compile_stage("deployment-instantiate")
     report("ssa-source: instantiating complete control/operator deployment")
@@ -70087,19 +70288,23 @@ def _lower_resolved_process_graph_deployment(
         subdivision_kind = str(
             subdivision_request.get("kind") or "loop-control-owner"
         )
-        requested_regions = tuple(sorted(map(
-            int, subdivision_request.get("region_indices") or (),
-        )))
+        # A request can name the exact loop before its deployment regions
+        # have been assigned. A missing list asks for its own regions;
+        # an explicit list still pins the caller's earlier selection.
+        requested_regions = (
+            tuple(sorted(map(int, subdivision_request["region_indices"] or ())))
+            if "region_indices" in subdivision_request else None
+        )
         requested_names = set(map(
             str, subdivision_request.get("qualified_names") or (),
         ))
         requested_references = tuple(map(
             int, subdivision_request.get("function_references") or (),
         ))
-        if subdivision_kind == "function-shell":
+        if subdivision_kind in {"function-shell", "outside-loop"}:
             if len(requested_references) != 1:
                 raise ValueError(
-                    "function-shell subdivision requires exactly one "
+                    f"{subdivision_kind} subdivision requires exactly one "
                     "function reference"
                 )
             requested_reference = int(requested_references[0])
@@ -70112,7 +70317,7 @@ def _lower_resolved_process_graph_deployment(
                     target = deployment
             if target is None:
                 raise ValueError(
-                    "function-shell subdivision cannot find its selected "
+                    f"{subdivision_kind} subdivision cannot find its selected "
                     f"shell reference {requested_reference}"
                 )
             target_graph = target.process_graph.G
@@ -70121,9 +70326,26 @@ def _lower_resolved_process_graph_deployment(
                 or target_graph.graph.get("function_name")
                 or ""
             )
-            requested_regions = tuple(range(len(target.dispatch_subgraphs)))
+            selected = set(range(len(target.dispatch_subgraphs)))
+            if subdivision_kind == "outside-loop":
+                loop_id = int(subdivision_request["loop_node_id"])
+                owners = tuple(
+                    loop for loop in target.loop_shader_reductions
+                    if int(loop.loop_node_id) == loop_id
+                )
+                if len(owners) != 1:
+                    raise ValueError(f"{target_name} has no unique planned owner for loop {loop_id}")
+                selected.difference_update(map(int, owners[0].region_indices))
+                if requested_regions is not None:
+                    if not set(requested_regions).issubset(selected):
+                        raise ValueError(
+                            f"{target_name} subdivision includes a region in loop {loop_id} "
+                            "or outside the selected function"
+                        )
+                    selected = set(requested_regions)
+            requested_regions = tuple(sorted(selected))
             report(
-                "ssa-source: extracting deterministic function-shell "
+                f"ssa-source: extracting deterministic {subdivision_kind} "
                 f"subdivision {target_name} regions {requested_regions}"
             )
             return {
@@ -70182,19 +70404,20 @@ def _lower_resolved_process_graph_deployment(
             if reduction is None:
                 continue
             owned_regions = set(map(int, reduction.region_indices))
-            if not set(requested_regions).issubset(owned_regions):
+            if requested_regions is not None and not set(requested_regions).issubset(owned_regions):
                 raise ValueError(
                     "subdivision request names regions outside its loop "
                     f"owner: requested={requested_regions!r} "
                     f"owned={tuple(sorted(owned_regions))!r}"
                 )
-            matches.append((target_name, target))
+            region_indices = tuple(sorted(owned_regions)) if requested_regions is None else requested_regions
+            matches.append((target_name, target, region_indices))
         if len(matches) != 1:
             raise ValueError(
                 "subdivision request must resolve exactly one planned shell; "
-                f"matched={tuple(name for name, _target in matches)!r}"
+                f"matched={tuple(name for name, _target, _indices in matches)!r}"
             )
-        target_name, target = matches[0]
+        target_name, target, requested_regions = matches[0]
         report(
             "ssa-source: extracting deterministic subdivision integral "
             f"{target_name} loop {requested_loop} regions {requested_regions}"
@@ -70237,6 +70460,8 @@ def _lower_resolved_process_graph_deployment(
     module.metadata["mapping_child_contract_evidence"] = tuple(
         graph.G.graph.get("mapping_child_contract_evidence") or ()
     )
+    if placement_fields := graph.G.graph.get("source_placement_fields"):
+        module.metadata["source_placement_fields"] = placement_fields
     if linked_source_region_ssa:
         from .precompile_to_ssa import link_verified_source_region_integrals
 
@@ -70265,20 +70490,30 @@ def extract_resolved_process_graph_subdivision_programs(
     references = tuple(map(int, integral.get("function_references") or ()))
     if not references:
         raise ValueError("subdivision integral has no function reference")
-    return _lower_resolved_process_graph_deployment(
-        graph,
-        None,
-        selected_function_references=references,
-        activation_function_references=references,
-        name="subdivision_integral",
-        runtime_closure_only=True,
-        subdivision_request=integral,
-        # Every subdivision is deliberately smaller than its recorded
-        # dependency closure. Calls outside the cut remain authored source;
-        # the child is never allowed to make them implicit native launches.
-        allow_authored_source_callees=True,
-        progress=progress,
-    )
+    from .identity_concordance import begin_identity_book, end_identity_book
+    from .work_contract import active_contract, scoped_work_contract
+
+    # The frozen graph carries its node identities. Open its book for
+    # planning, just as the resolved-unit lowering does for a whole shell.
+    # This path returns region programs, so it has no SSA module to finalize.
+    _, token = begin_identity_book(graph.G.graph.get("compilation_unit_identity_book"))
+    try:
+        contract = graph.G.graph.get("compilation_unit_work_contract") or active_contract()
+        with scoped_work_contract(contract):
+            return _lower_resolved_process_graph_deployment(
+                graph,
+                None,
+                selected_function_references=references,
+                activation_function_references=references,
+                name="subdivision_integral",
+                runtime_closure_only=True,
+                subdivision_request=integral,
+                # Calls outside the cut remain authored source.
+                allow_authored_source_callees=True,
+                progress=progress,
+            )
+    finally:
+        end_identity_book(token)
 
 
 def _lower_resolved_process_graph_unit_to_ssa_impl(
@@ -70383,15 +70618,19 @@ def lower_resolved_process_graph_unit_to_ssa(
 ):
     """Resume the same compiler transaction at a frozen compilation-unit cut."""
 
-    return _run_source_lowering(
-        _lower_resolved_process_graph_unit_to_ssa_impl,
-        graph, function_references,
-        identity_book=graph.G.graph.pop("compilation_unit_identity_book", None),
-        completed_stage_keys=("source-normalisation", "source-closure",
-                              "topology-reduction", "compilation-units"),
-        live_roots=(graph,),
-        **kwargs,
-    )
+    from .work_contract import active_contract, scoped_work_contract
+
+    contract = graph.G.graph.get("compilation_unit_work_contract") or active_contract()
+    with scoped_work_contract(contract):
+        return _run_source_lowering(
+            _lower_resolved_process_graph_unit_to_ssa_impl,
+            graph, function_references,
+            identity_book=graph.G.graph.pop("compilation_unit_identity_book", None),
+            completed_stage_keys=("source-normalisation", "source-closure",
+                                  "topology-reduction", "compilation-units"),
+            live_roots=(graph,),
+            **kwargs,
+        )
 
 
 def _linked_piece_interface_module(piece):
@@ -70514,6 +70753,7 @@ def _lower_ast_source_to_ssa_impl(
     *,
     source_module: str | None = None,
     python_package: str | None = None,
+    complete_authored_source: str | None = None,
     python_bindings: Mapping[str, Any] | None = None,
     external_class_field_aggregate_kinds: Mapping[
         tuple[str, str], str
@@ -70622,6 +70862,10 @@ def _lower_ast_source_to_ssa_impl(
     authored_source_sha256 = hashlib.sha256(
         source.encode("utf-8")
     ).hexdigest()
+    complete_authored_entry = (
+        entrypoint is not None
+        and (complete_authored_source is None or complete_authored_source == source)
+    )
     work_contract = active_contract()
     extraction_policy = extraction_contract
     if extraction_policy is None:
@@ -71811,6 +72055,8 @@ def _lower_ast_source_to_ssa_impl(
                 "buffer_shapes": tuple(piece.artifact.buffer_shapes),
                 "buffer_dtypes": tuple(piece.artifact.buffer_dtypes),
                 "buffer_element_dtypes": tuple(piece.artifact.buffer_element_dtypes),
+                "buffer_ranks": tuple(piece.artifact.buffer_ranks),
+                "buffer_roles": tuple(piece.artifact.buffer_roles),
                 "linked_objects": tuple(getattr(piece.artifact, "linked_objects", ())),
                 "extent_order": tuple(
                     (int(v), str(kind), None if axis is None else int(axis))
@@ -71887,6 +72133,13 @@ def _lower_ast_source_to_ssa_impl(
             "ssa-source: normalized "
             f"{len(none_default_receipts)} scalar None-default guard(s)"
         )
+    placement_fields = _project_placement_field_writes(
+        tree, source if complete_authored_source is None else complete_authored_source,
+        abi_records=(
+            str(identity).rsplit(".", 1)[-1]
+            for identity in extraction_policy.program_abi.records
+        ),
+    )
     device_placement_receipts = list(_filter_torch_device_placement(tree))
     if device_placement_receipts:
         report(
@@ -72266,6 +72519,10 @@ def _lower_ast_source_to_ssa_impl(
     # entries (python_callable=None), so their call results had no SSA producer.
     graph.python_package = python_package
     graph.G.graph["assignment_normalization_receipts"] = assignment_receipts
+    if complete_authored_entry:
+        graph.G.graph["complete_authored_entry"] = True
+    if placement_fields:
+        graph.G.graph["source_placement_fields"] = placement_fields
     if native_object_context is not None:
         from ..transmogrifier.ssa import SSAObjectContext
         if not isinstance(native_object_context, SSAObjectContext):
@@ -73410,6 +73667,9 @@ def _lower_ast_source_to_ssa_impl(
         compilation_unit_plan_sink(compilation_unit_plan.to_mapping())
     if resolved_process_graph_sink is not None:
         from .project_compilation_product import project_process_graph_acceptance
+        # Resumed cuts must see the control policy that owned their nodes.
+        # Extraction has already been settled into the frozen graph.
+        graph.G.graph["compilation_unit_work_contract"] = replace(work_contract, extraction=None)
         graph.G.graph["compilation_unit_identity_book"] = project_process_graph_acceptance(
             graph, (entry.reference.address for entry in graph.function_table if entry.graph is not None),
             book=current_identity_book(),

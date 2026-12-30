@@ -3229,6 +3229,23 @@ class _ControlSSABuilder(TiledObject):
             )
             seed_arms = tuple(getattr(seed_abi, "physical_alternatives", ()))
             seed_sources: tuple[Ref, ...] = ()
+            token_specialization = None
+            if (
+                len(seed_arms) == 1 and seed_arms[0].identity == "builtins.str"
+                and seed_arms[0].storage == "span" and seed_arms[0].dtype == "int64"
+                and not value.shape and value_id not in declared_sequence_ids
+                and value.dtype in {None, "", "unknown", "int64"}
+            ):
+                from .concordance_declarations import PLANNER_SPECIALIZATION_PAGE, SpecializationFact
+
+                special = self._book().latest_ref(
+                    PLANNER_SPECIALIZATION_PAGE, (self.lexical_read_scope, str(name)),
+                )
+                fact = None if special is None else self._book().page(special.page).cell(
+                    special.row, special.column,
+                )
+                if isinstance(fact, SpecializationFact) and isinstance(fact.value, str):
+                    token_specialization = special
             # Program: linalg._masked_pivot_rows(M, k, pivot_mask) reached
             # from _lu_decompose_inplace's ``for k in range(n)``.  Wrong
             # record: the region meta spelled the unannotated ``k`` as the
@@ -3248,7 +3265,16 @@ class _ControlSSABuilder(TiledObject):
                 and int(seed_arms[0].rank or 0) == 0
                 and str(seed_arms[0].dtype) in {"int8", "int16", "int32", "int64"}
             )
-            if widthless_int_seed or (
+            if token_specialization is not None:
+                # The exact call-site string is passed as an interned scalar
+                # token. A generic string's glyph span is a different ABI.
+                value.dtype = "int64"
+                seed_sources = (token_specialization, *seed_arms[0].source_cells)
+                self._revise_value(
+                    value, self._canonical_cell(value_id), seed_abi_cell, *seed_sources,
+                    physical={"physical_dtype": "int64", "storage": "scalar", "rank": 0},
+                )
+            elif widthless_int_seed or (
                 str(value.dtype or "unknown") in {"", "unknown"}
                 and len(seed_arms) == 1
                 and seed_arms[0].storage == "span"
@@ -9642,6 +9668,7 @@ class _ControlSSABuilder(TiledObject):
 
     def _value_cell(
         self, value: SSAValue, *cells: Any, stage: Any = None,
+        physical: Any = KEEP_PHYSICAL,
     ) -> Ref:
         """The ``ssa_value`` cell of ``value``.
 
@@ -9700,7 +9727,9 @@ class _ControlSSABuilder(TiledObject):
             _declared = _optional_payload_contract_physical(
                 book, value, *sources,
             )
-        if _declared:
+        if physical is not KEEP_PHYSICAL:
+            fact = rebuilt_ssa_value_fact(fact, value.dtype, value.shape, fact.origin, physical)
+        elif _declared:
             fact = replace(fact, **_declared[0])
             sources = (*sources, _declared[1])
         ref = book.post(
@@ -9909,7 +9938,7 @@ class _ControlSSABuilder(TiledObject):
         row = (self._scope(), int(value.id))
         previous = book.latest_ref(SSA_VALUE, row)
         if previous is None:
-            return self._value_cell(value, *cells, stage=stage)
+            return self._value_cell(value, *cells, stage=stage, physical=physical)
         recorded = book.pages[SSA_VALUE.name].cells.get((row, previous.column))
         origin = getattr(recorded, "origin", SSAValueOrigin.ADOPTED_GRAPH_ID)
         # Rule: a rebuilt fact carries its physical fields (KEEP by default).
@@ -31717,7 +31746,14 @@ def _materialize_control_constants(
             else KEEP_PHYSICAL
         )
         publication_sources = tuple(dict.fromkeys((
-            *sources, materialization_cell,
+            # An operand's type ABI can prove a literal (the tensor span
+            # proves x.dim()), but it does not describe the literal itself.
+            # Keep that evidence on the materialization and only project
+            # the result's own type ABI directly onto its SSA value.
+            *(source for source in sources if (
+                source.page != VALUE_TYPE_ABI or int(source.row[-1]) == value_id
+            )),
+            materialization_cell,
         )))
         if book.latest_ref(SSA_VALUE, _row) is None:
             book.post(
@@ -31749,6 +31785,24 @@ def _materialize_control_constants(
         argument for argument in function.args
         if int(argument.id) not in materialized
     ]
+    # A materialized scalar that replaced a formal owns all scalar operand
+    # occurrences of that identity. A call may still hold the former ABI
+    # object (e.g. an optional dim with a tag removed from the signature).
+    scalar_types = (type(None), bool, int, float, complex, str, bytes)
+    scalar_formals = {
+        int(item.res.id): item.res for item in materializations
+        if int(item.res.id) in argument_ids and not item.res.shape
+        and type(constant_values[int(item.res.id)]) in scalar_types
+    }
+    if scalar_formals:
+        for block in function.blocks.values():
+            for instruction in block.instrs:
+                instruction.args = [
+                    scalar_formals.get(int(operand.id), operand)
+                    if not operand.shape and not (operand.accounting or {}).get("ssa_storage_view")
+                    else operand
+                    for operand in instruction.args
+                ]
     return function
 
 

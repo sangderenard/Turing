@@ -213,6 +213,57 @@ def test_external_slot_reuses_installed_piece_abi_without_compilation(native_lea
     assert address == ctypes.cast(native_leaf.artifact.entry(), ctypes.c_void_p).value
     assert keep == [native_leaf.artifact] and errors == []
 
+def test_llvm_calls_bound_python_through_the_public_buffer_abi(tmp_path):
+    import math
+
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.external_functions import (
+        ExternalSignature, bind_external_slots, declare_external,
+    )
+    from src.compiler.ssa_llvm_backend import prepare_artifact_execution
+
+    observed = []
+
+    def python_erf(values):
+        observed.append(values.copy())
+        return np.array([math.erf(value) for value in values])
+
+    external = declare_external(
+        "python_erf", ExternalSignature(("float64",), ((3,),), result_shape=(3,)),
+        implementation=python_erf,
+    )
+    module, outputs, exports = lower_ast_source_to_ssa(
+        "def caller(x):\n    y = python_erf(x + 1.25)\n    return y * 2.0\n",
+        "caller", python_bindings={"python_erf": external},
+        extraction_contract=batch_contract("caller", ("x",), 3),
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+        runtime_closure_only=True,
+        progress=lambda _message: None, identity_log_level="summary",
+    )
+    entry, = exports
+    artifact = compile_artifact(emit_ssa_function_to_llvm(module, entry), directory=tmp_path)
+    bind_external_slots(artifact, {"python_erf": python_erf})
+    input_id = dict(module.functions[entry].metadata["parameter_names"])["x"]
+    output, = outputs[entry]
+    values = np.array([-2.0, 0.0, 0.25])
+    execution = prepare_artifact_execution(artifact, {input_id: values}).run()
+
+    assert len(observed) == 1
+    np.testing.assert_array_equal(observed[0], values + 1.25)
+    np.testing.assert_array_equal(
+        execution.buffers[output.id], [2.0 * math.erf(value + 1.25) for value in values],
+    )
+
+def test_python_external_slot_refuses_to_widen_an_integer_signature():
+    from src.compiler.external_functions import ExternalSignature, declare_external
+
+    with pytest.raises(ValueError, match="requires a float64 signature"):
+        declare_external("python_integer", ExternalSignature(
+            ("int64",), ((2,),), result_dtype="int64", result_shape=(2,),
+        ))
+
 
 def _piece_mapping(_extent):
     return {}
