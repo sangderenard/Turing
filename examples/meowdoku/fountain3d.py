@@ -359,6 +359,59 @@ def hull_table(hulls) -> tuple:
     return tuple(table)
 
 
+#: Padding of the fixed-size per-species hull tables: a vertex that is absent (weight 0), and a plane that is never the nearest (its signed
+#: distance n . p - offset is -1e30 for every p).
+_NO_VERTEX = (0.0, 0.0, 0.0, 0.0)
+_NO_PLANE = (0.0, 0.0, 0.0, 1.0e30, 0.0)
+#: How far outside the other hull (in mean radii of the pair) a vertex still counts as inside it.  A corner of a hull set flush on another lies
+#: exactly on the other's side planes; this is the same kind of geometric contact margin Studio's ``convex_triangle_contacts`` keeps
+#: (its ``margin``, 1e-5 m for a 10 mm body).
+HULL_CONTACT_SKIN = 1.0e-3
+
+
+def hull_pair_table(table) -> tuple:
+    """The GRAIN-PAIR geometry of a ``hull_table``: per species its convex hull's vertices ``(x, y, z, 1)`` and its outward face planes
+    ``(nx, ny, nz, offset, 1)`` (unit normal, ``n . p <= offset`` inside; the 1 marks a real plane), both in grain radii and padded to ONE count across the species
+    (``_NO_VERTEX``, ``_NO_PLANE``; a species that stays a sphere is all padding), so every pair is the same branch-free evaluation.
+
+    The hull is the convex envelope of the given vertices (``scipy.spatial.ConvexHull``, as ``studio_scene_prepare`` builds Studio's), and
+    exactly coplanar triangles are one plane (``studio_rigid_collision.convex_contact_features``, its exact f32 rule).  Every vertex must lie
+    within the grain's radius (|v| <= 1): the neighbour grid's cell is the largest grain DIAMETER, so a corner beyond the radius could touch a
+    grain the walk never visits.  Returns ``(vertices, planes, carries)``, ``carries`` 1.0 or 0.0 per species."""
+    from scipy.spatial import ConvexHull
+    from meowdoku.studio_rigid_collision import convex_contact_features
+    per = []
+    for s, hull in enumerate(table):
+        if hull is None:
+            per.append(None)
+            continue
+        points = np.asarray(hull, dtype=np.float64)
+        if float(np.max(np.linalg.norm(points, axis=1))) > 1.0 + 1.0e-6:
+            raise ValueError(f"species {s}: a hull vertex lies beyond the grain radius (|v| > 1); the neighbour grid would miss its contacts")
+        envelope = ConvexHull(points)
+        facets = []
+        for triangle, equation in zip(envelope.simplices, envelope.equations, strict=True):
+            a, b, c = map(int, triangle)
+            if np.dot(np.cross(points[b] - points[a], points[c] - points[a]), equation[:3]) < 0:
+                b, c = c, b
+            facets.append((a, b, c))
+        faces, _edges = convex_contact_features(points.tolist(), facets)
+        planes = []
+        for a, b, c in faces:
+            normal = np.cross(points[b] - points[a], points[c] - points[a])
+            normal = normal / np.linalg.norm(normal)
+            planes.append(tuple(float(v) for v in _f32(np.append(normal, np.dot(normal, points[a])))) + (1.0,))
+        vertices = tuple(tuple(float(v) for v in points[k]) + (1.0,) for k in sorted(set(map(int, envelope.vertices))))
+        per.append((vertices, tuple(planes)))
+    if all(entry is None for entry in per):
+        raise ValueError("hull grain pairs need at least one species with a hull")
+    vertex_count = max(len(entry[0]) for entry in per if entry is not None)
+    plane_count = max(len(entry[1]) for entry in per if entry is not None)
+    vertices = tuple(((entry[0] if entry else ()) + (_NO_VERTEX,) * (vertex_count - len(entry[0] if entry else ()))) for entry in per)
+    planes = tuple(((entry[1] if entry else ()) + (_NO_PLANE,) * (plane_count - len(entry[1] if entry else ()))) for entry in per)
+    return vertices, planes, tuple(0.0 if entry is None else 1.0 for entry in per)
+
+
 def pose_uniforms(shapes=None) -> dict[str, float]:
     """The pose variant's inertia columns as float32-representable values.  ``shapes``: per species one symmetric positive definite 3x3 tensor in
     body coordinates about the centre of mass, divided by the body's mass and its radius squared (a saved Studio object's ``inertiaKgM2 / (massKg *
@@ -934,7 +987,8 @@ class ContactScales(NamedTuple):
 FOUNTAIN_SCALES = ContactScales(vref=VREF, wref=WREF, hertz_ref=HERTZ_REF, coh_range=COH_RANGE, friction_share=FRICTION_SHARE, gravity=G)
 
 
-def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omega, mu, zeta, roll, radius, hertz, coh, *, dt, scales):
+def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omega, mu, zeta, roll, radius, hertz, coh, *, dt, scales,
+                  other_inverse_mass=None, other_spin=None):
     """Force (3) and torque about the centre (3) on a RIGID BODY from one contact at the point ``arm`` from its centre of mass: ``_contact``,
     the same law, at a lever arm.  ``reach`` is the point's overlap, ``n`` the unit normal pointing at the body, ``velocity`` and ``spin`` the
     body's (relative to the other side), ``turn_inverse`` its inverse inertia in the world frame.
@@ -946,13 +1000,22 @@ def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omeg
     dashpots (2 zeta omega dt x 4 = 2.33 > 2 at the fountain's defaults): measured, a cube falling onto its face left the floor with 8x its
     kinetic energy.  With the point's own effective mass those corners are m / 4 each and together carry exactly one wall.
     The force acts AT the point: the torque is ``arm x force``, the NORMAL force's part included (a sphere has none; it is what turns a hull
-    that lands on a corner), plus the law's rolling couple.  The caller sums these and its integrator integrates; nothing here moves state."""
+    that lands on a corner), plus the law's rolling couple.  The caller sums these and its integrator integrates; nothing here moves state.
+
+    AGAINST ANOTHER MOVING BODY (a grain pair): ``velocity`` is this body's centre velocity less the OTHER body's velocity at the same point,
+    ``other_inverse_mass`` the other body's inverse effective mass at that point along ``n`` (``1/m_j + (arm_j x n) . I_j^-1 (arm_j x n)``),
+    which adds to this one's (the pair's reduced mass at the contact, as the sphere pair's ``m_eff``), and ``other_spin`` the other body's spin,
+    subtracted for the rolling resistance.  Left out, the other side is a wall: infinite mass, at rest."""
     zero = reach * 0.0
     swing = _cross(spin, arm)
     lean = _cross(arm, n)
-    point_mass = 1.0 / (1.0 / mass + _dot(lean, (_dot(turn_inverse[0], lean), _dot(turn_inverse[1], lean), _dot(turn_inverse[2], lean))))
+    inverse_mass = 1.0 / mass + _dot(lean, (_dot(turn_inverse[0], lean), _dot(turn_inverse[1], lean), _dot(turn_inverse[2], lean)))
+    if other_inverse_mass is not None:
+        inverse_mass = inverse_mass + other_inverse_mass
+    point_mass = 1.0 / inverse_mass
+    wrel = spin if other_spin is None else (spin[0] - other_spin[0], spin[1] - other_spin[1], spin[2] - other_spin[2])
     force, couple = _contact(reach, valid, n, (velocity[0] + swing[0], velocity[1] + swing[1], velocity[2] + swing[2]),
-                             (zero, zero, zero), spin, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
+                             (zero, zero, zero), wrel, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
                              radius, radius, hertz, coh, dt=dt, scales=scales)
     lever = _cross(arm, force)
     return force, (lever[0] + couple[0], lever[1] + couple[1], lever[2] + couple[2])
@@ -1245,6 +1308,9 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             # lid.  A curved SDF, a scene triangle's finite extent and the hinged body's paddles are not planes; their hull contact is not built.
             raise ValueError("hull contact is built for the flat walls only: hulls need sdf=False, body=False and no environment")
         hulls = hull_table(hulls)
+        hull_pairs = hull_pair_table(hulls) if pair_contacts else None
+    else:
+        hull_pairs = None
     if type(pair_contacts) is not bool or (not pair_contacts and not spring_slots):
         raise ValueError("pair contacts may be disabled only for a spring graph")
     if spring_slots:
@@ -1391,6 +1457,87 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         # reads the sorted cells, so no value is derived in the sort's last dispatch and carried into the next (it would hold a slot)
         if not pair_contacts:
             own.append(current(pid, species(pid)))
+        own_pose = []                       # the pose variant's own tensor (shape, body tensor, its inverse): ONE derivation, for the walk and after it
+        own_hull = []                       # with hull pairs: this id's hull in the world, derived at the first walk (as ``own``)
+
+        def own_pose_values():
+            """This id's inertia shape (its species' I / (m r^2)), its tensor in body coordinates (the shape times its own mass and CURRENT
+            radius squared) and that tensor's inverse."""
+            if not own_pose:
+                radius_, _density, mass_ = own[0][:3]
+                s1, s2, s3 = masks(_mix(pid, 1237.0, 5.0))
+                mr2 = mass_ * radius_ * radius_
+                inertia_shape = tuple(tuple(pick(table(f"inertia_{i}{j}_"), s1, s2, s3) for j in range(3)) for i in range(3))
+                own_pose.append((inertia_shape, tuple(tuple(value * mr2 for value in row) for row in inertia_shape),
+                                 tuple(tuple(value / mr2 for value in row) for row in _inverse3(inertia_shape))))
+            return own_pose[0]
+
+        def species_weights(ident):
+            """The one-hot species weights of an id (1 for its species, 0 for the others): exact selectors."""
+            m1, m2, m3 = masks(_mix(ident, 1237.0, 5.0))
+            return (1.0 - m1 - m2 - m3, m1, m2, m3)
+
+        def select(values, weights):
+            """The value of the species ``weights`` selects, as a sum of one-hot products (exact: 0 x a padding value adds 0)."""
+            total = weights[0] * values[0]
+            for s in range(1, nsp):
+                total = total + weights[s] * values[s]
+            return total
+
+        def hull_body(weights, q, centre, r):
+            """A grain's hull in the world for GRAIN PAIRS (``hull_pair_table``): its vertices ``(point, weight)``, its face planes
+            ``(unit normal, offset, 1 or 0 for padding)`` with ``n . p <= offset`` inside, and 1 if its species carries a hull (0 for a sphere): its species'
+            entries placed by its orientation ``q``, centre and current radius ``r``."""
+            rot = _rotation(q)
+            verts, planes, carries = hull_pairs
+            points = []
+            for k in range(len(verts[0])):
+                local = tuple(select([verts[s][k][c] for s in range(nsp)], weights) for c in range(4))
+                points.append((tuple(centre[c] + _dot(rot[c], local[:3]) * r for c in range(3)), local[3]))
+            faces = []
+            for f in range(len(planes[0])):
+                local = tuple(select([planes[s][f][c] for s in range(nsp)], weights) for c in range(5))
+                normal = tuple(_dot(rot[c], local[:3]) for c in range(3))
+                faces.append((normal, _dot(normal, centre) + local[3] * r, local[4]))
+            return points, faces, select(list(carries), weights)
+
+        def nearest_face(point, faces):
+            """The signed distance of ``point`` from a convex hull's surface (the largest ``n . p - offset``; negative inside) and that
+            face's outward normal: the shallowest way out for a point inside."""
+            depth, normal = None, None
+            for face_normal, offset, _present in faces:
+                d = _dot(face_normal, point) - offset
+                if depth is None:
+                    depth, normal = d, face_normal
+                else:
+                    take = d > depth
+                    depth = AbstractTensor.where(take, d, depth)
+                    normal = tuple(AbstractTensor.where(take, face_normal[c], normal[c]) for c in range(3))
+            return depth, normal
+
+        def facing(faces, direction):
+            """The face (outward normal, offset) of a hull whose normal is closest to ``direction``: the face a contact along it presses.
+            Faces are visited in their table order in every lane, so two lanes of a pair pick the same face."""
+            best, normal, offset = None, None, None
+            for face_normal, face_offset, present in faces:
+                score = AbstractTensor.where(present > 0.5, _dot(face_normal, direction), zero - 2.0)
+                if best is None:
+                    best, normal, offset = score, face_normal, face_offset
+                else:
+                    take = score > best
+                    best = AbstractTensor.where(take, score, best)
+                    normal = tuple(AbstractTensor.where(take, face_normal[c], normal[c]) for c in range(3))
+                    offset = AbstractTensor.where(take, face_offset, offset)
+            return normal, offset
+
+        def extent(values, points):
+            """The largest and smallest of a hull's vertex projections.  A padding vertex sits at the grain's centre, inside its hull, so it
+            is never either extreme and needs no mask."""
+            high = low = values[0]
+            for value in values[1:]:
+                high = AbstractTensor.where(value > high, value, high)
+                low = AbstractTensor.where(value < low, value, low)
+            return high, low
 
         def walk(lo, hi, ok):
             """The particle-particle contacts of one run: forces from the neighbours' state."""
@@ -1444,10 +1591,107 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                 sp_sum = (radius * wx + rj * wj[0], radius * wy + rj * wj[1], radius * wz + rj * wj[2])
                 spin_slip = _cross(sp_sum, nrm)
                 wrel = (wx - wj[0], wy - wj[1], wz - wj[2])
-                force, torque = _contact(radius + rj - dist, valid * (1.0 - armed_j), nrm, vr, spin_slip, wrel, kn, m_eff,
+                sphere_pair = valid * (1.0 - armed_j)
+                if hull_pairs is not None:
+                    # ---- GRAIN PAIRS WITH HULLS (one hull per species; the owner, 2026-12-01 and 2026-12-29).  Every contact is
+                    # ``point_contact``: the same contact law at a point of each body, the pair's effective mass at that point, forces on
+                    # THIS id only (the neighbour's lane writes the equal and opposite ones).  Branch-free: every case is evaluated for every
+                    # slot and weighted by the two species' hull flags, so native, wasm and WGSL run one program.
+                    #   hull-hull:   each of this hull's vertices against the neighbour's face planes, and each of the neighbour's vertices
+                    #                against this hull's planes (a vertex inside leaves by the nearest face).  Two edges that cross with no
+                    #                vertex inside give no contact (no edge-edge test: the owner asked for "very very dumb" collision).
+                    #   hull-sphere: the sphere's centre against the hull's planes, the sphere's radius as the overlap's offset.
+                    #   sphere-sphere: the fountain's own contact below, unchanged.
+                    if not own_hull:
+                        _shape, _tensor, inverse_own = own_pose_values()
+                        own_hull.append(hull_body(species_weights(pid), quat, (x, y, z), radius)
+                                        + (_world_inverse_inertia(quat, inverse_own),))
+                    points_i, faces_i, carries_i, turn_i = own_hull[0]
+                    qj = tuple(a[k].index_select(0, j) for k in POSE_STATE)
+                    centre_j = (xj, yj, zj)
+                    points_j, faces_j, carries_j = hull_body(species_weights(j), qj, centre_j, rj)
+                    mj1, mj2, mj3 = masks(_mix(j, 1237.0, 5.0))
+                    shape_j = tuple(tuple(pick(table(f"inertia_{r_}{c_}_"), mj1, mj2, mj3) for c_ in range(3)) for r_ in range(3))
+                    mr2_j = mj * rj * rj
+                    turn_j = _world_inverse_inertia(qj, tuple(tuple(value / mr2_j for value in row) for row in _inverse3(shape_j)))
+                    live_pair = valid * (1.0 - armed_j)
+                    mu_p, zeta_p, roll_p = (mu * muj).sqrt(), (zeta * zetaj).sqrt(), (roll * rollj).sqrt()
+                    rbar_p = 0.5 * (radius + rj)
+
+                    def pair_point(reach, weight, n_vec, point):
+                        """One contact at ``point``: force along ``n_vec`` (unit, pointing at this id), overlap ``reach``."""
+                        arm_i = tuple(point[c] - (x, y, z)[c] for c in range(3))
+                        arm_j = tuple(point[c] - centre_j[c] for c in range(3))
+                        swing_j = _cross(wj, arm_j)
+                        lean_j = _cross(arm_j, n_vec)
+                        other = 1.0 / mj + _dot(lean_j, _matvec(turn_j, lean_j))
+                        relative = (vx - vxj - swing_j[0], vy - vyj - swing_j[1], vz - vzj - swing_j[2])
+                        bounded = _cap(reach, 6.0 * rbar_p)               # the walls' saturating overlap, so padding never overflows
+                        force_p, torque_p = point_contact(bounded, weight, n_vec, relative, (wx, wy, wz), arm_i, mass, turn_i, omega, mu_p,
+                                                          zeta_p, roll_p, rbar_p, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES,
+                                                          other_inverse_mass=other, other_spin=wj)
+                        blk[2] = blk[2] + as_float(reach > 0.0) * weight
+                        for k in range(3):
+                            f_[k] = f_[k] + force_p[k]
+                            q_[k] = q_[k] + torque_p[k]
+
+                    # HULL-HULL.  The contact normal is the separating-axis test's over the face normals of BOTH hulls (no edge-edge
+                    # axes): the axis of least overlap, turned to point at this id.  Every vertex of either hull that lies inside the
+                    # other (within a skin of HULL_CONTACT_SKIN mean radii) is a contact, its overlap measured ALONG that normal.
+                    # Measured on the first form (each vertex leaving by its nearest face): a cube set flush on a cube fell straight
+                    # through it, because its corners lie on the lower cube's side planes and so had zero overlap at every depth.
+                    # The axes are visited lower id's faces first, so both lanes of a pair choose the same axis on a tie and their
+                    # forces stay equal and opposite.
+                    lower_is_self = pid < j
+                    first = [(tuple(AbstractTensor.where(lower_is_self, own_n[c], other_n[c]) for c in range(3)),
+                              AbstractTensor.where(lower_is_self, own_p, other_p))
+                             for (own_n, _o1, own_p), (other_n, _o2, other_p) in zip(faces_i, faces_j)]
+                    second = [(tuple(AbstractTensor.where(lower_is_self, other_n[c], own_n[c]) for c in range(3)),
+                               AbstractTensor.where(lower_is_self, other_p, own_p))
+                              for (own_n, _o1, own_p), (other_n, _o2, other_p) in zip(faces_i, faces_j)]
+                    least, axis = None, None
+                    for candidate, real in first + second:
+                        along_i = [_dot(candidate, point) for point, _p in points_i]
+                        along_j = [_dot(candidate, point) for point, _p in points_j]
+                        high_i, low_i = extent(along_i, points_i)
+                        high_j, low_j = extent(along_j, points_j)
+                        overlap = AbstractTensor.where(high_i - low_j < high_j - low_i, high_i - low_j, high_j - low_i)
+                        overlap = AbstractTensor.where(real > 0.5, overlap, zero + 1.0e30)     # a padding plane is no axis
+                        if least is None:
+                            least, axis = overlap, candidate
+                        else:
+                            take = overlap < least
+                            least = AbstractTensor.where(take, overlap, least)
+                            axis = tuple(AbstractTensor.where(take, candidate[c], axis[c]) for c in range(3))
+                    toward = _dot(axis, (x - xj, y - yj, z - zj)) < 0.0
+                    normal = tuple(AbstractTensor.where(toward, zero - axis[c], axis[c]) for c in range(3))
+                    both = live_pair * carries_i * carries_j * as_float(least > 0.0)
+                    skin = HULL_CONTACT_SKIN * rbar_p
+                    # Each contact pushes along the normal of the FACE it presses: the neighbour's face best aligned with the axis for this
+                    # hull's vertices, this hull's face best aligned against it for the neighbour's vertices.  Measured on the form that pushed
+                    # every contact along the axis itself: a cube resting on a cube tilted 0.59 degrees, the axis became its own tilted bottom
+                    # face, and its corners on the lower cube's flat top were pushed sideways at 0.0103 of their load (sin 0.59 deg): it crept
+                    # at 1 mm/s.
+                    press_j = facing(faces_j, normal)
+                    press_i = facing(faces_i, tuple(zero - v for v in normal))
+                    for point, present in points_i:                    # this hull's vertices inside the neighbour's: out through its face
+                        inside, _face = nearest_face(point, faces_j)
+                        pair_point(press_j[1] - _dot(press_j[0], point), both * present * as_float(inside <= skin), press_j[0], point)
+                    for point, present in points_j:                    # the neighbour's vertices inside this hull: this id is pushed off them
+                        inside, _face = nearest_face(point, faces_i)
+                        pair_point(press_i[1] - _dot(press_i[0], point), both * present * as_float(inside <= skin),
+                                   tuple(zero - v for v in press_i[0]), point)
+                    depth, outward = nearest_face(centre_j, faces_i)  # a sphere neighbour against this hull
+                    pair_point(rj - depth, live_pair * carries_i * (1.0 - carries_j), tuple(zero - v for v in outward),
+                               tuple(centre_j[c] - outward[c] * depth for c in range(3)))
+                    depth, outward = nearest_face((x, y, z), faces_j)  # this sphere against a hull neighbour
+                    pair_point(radius - depth, live_pair * (1.0 - carries_i) * carries_j, outward,
+                               tuple((x, y, z)[c] - outward[c] * depth for c in range(3)))
+                    sphere_pair = sphere_pair * (1.0 - carries_i) * (1.0 - carries_j)
+                force, torque = _contact(radius + rj - dist, sphere_pair, nrm, vr, spin_slip, wrel, kn, m_eff,
                                          (mu * muj).sqrt(), (zeta * zetaj).sqrt(), (roll * rollj).sqrt(), radius,
                                          radius * rj / (radius + rj), 0.5 * (radius + rj), hertz, coh, dt=dt)
-                blk[2] = blk[2] + as_float(radius + rj - dist > 0.0) * valid * (1.0 - armed_j)         # a real contact closes the surface
+                blk[2] = blk[2] + as_float(radius + rj - dist > 0.0) * sphere_pair                     # a real contact closes the surface
                 for k in range(3):
                     f_[k] = f_[k] + force[k]
                     q_[k] = q_[k] + torque[k]
@@ -1481,11 +1725,7 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         radius, density, mass, mu, zeta, roll, radius0 = own[0]
         if pose:
             # this id's own tensor: its species' shape (I / (m r^2)) times its own mass and CURRENT radius squared, in body coordinates
-            s1, s2, s3 = masks(_mix(pid, 1237.0, 5.0))
-            mr2 = mass * radius * radius
-            inertia_shape = tuple(tuple(pick(table(f"inertia_{i}{j}_"), s1, s2, s3) for j in range(3)) for i in range(3))
-            body_inertia = tuple(tuple(value * mr2 for value in row) for row in inertia_shape)
-            inverse_body = tuple(tuple(value / mr2 for value in row) for row in _inverse3(inertia_shape))
+            inertia_shape, body_inertia, inverse_body = own_pose_values()
             # the ONE scalar left: the rotational thermostat's noise amplitude takes the mean principal moment (exact for a body whose
             # tensor is isotropic: a sphere, a cube, a regular tetrahedron; for unequal moments the spin's temperature is not per axis)
             inertia = (body_inertia[0][0] + body_inertia[1][1] + body_inertia[2][2]) * (1.0 / 3.0)
