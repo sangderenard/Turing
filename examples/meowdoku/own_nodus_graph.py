@@ -198,6 +198,14 @@ def _graph(body):
                 if capsule not in ("dormant", "waking", "running", "failed"):
                     raise ValueError("Invalid console table state")
                 tables[-1]["capsule"] = capsule
+            for marker in ("supercanvasMember", "paused", "python", "pythonCallout", "gpuWork"):
+                if marker in table:
+                    if type(table[marker]) is not bool:
+                        if marker == "supercanvasMember":
+                            raise ValueError("Invalid supercanvas membership")
+                        raise ValueError("Invalid runtime marker")
+                    if table[marker]:
+                        tables[-1][marker] = True
         edges = []
         for edge in _list(canvas.get("edges", []), 16000):
             a, b, ac, bc, *measures = _list(edge, 5)

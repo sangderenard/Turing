@@ -48,6 +48,40 @@ def test_account_graph_keeps_native_console_state(tmp_path, monkeypatch):
         own._graph(data)
 
 
+@pytest.mark.parametrize("marker", ["paused", "python", "pythonCallout", "gpuWork"])
+def test_runtime_marker_survives_both_publication_passes(marker):
+    data = snapshot("probe")
+    table = data["canvases"][0]["tables"][0]
+    table[marker] = True
+    actual = own._graph(own._graph(data))["canvases"][0]["tables"][0]
+    assert actual[marker] is True
+    assert "supercanvasMember" not in actual
+    table[marker] = 1
+    with pytest.raises(ValueError, match="Invalid runtime marker"):
+        own._graph(data)
+
+
+def test_supercanvas_layout_survives_publication_without_renaming_ordinary_holders(tmp_path):
+    data = snapshot("stack")
+    data["canvases"][0]["tables"] = [
+        {"name": "Instance 1", "rows": ["nodus.canvas_row"], "kids": [1], "supercanvasMember": True},
+        {"name": "Instance 2", "rows": ["nodus.canvas_row"], "kids": [2]},
+    ]
+    for i in (1, 2):
+        data["canvases"].append({"id": i, "tables": [{"name": "ROOT", "rows": [], "kids": []}]})
+    database = tmp_path / "instances.sqlite"
+    instance = "74" * 16
+    own.register(database, "owner", instance, "Stack")
+    assert own.publish_instance(database, "owner", instance, own._graph(data))
+    published = own.reading(database, "owner", instance)
+    marked, ordinary = published["canvases"][0]["tables"]
+    assert marked["supercanvasMember"] is True and marked["kids"] == [1]
+    assert "supercanvasMember" not in ordinary and ordinary["kids"] == [2]
+    data["canvases"][0]["tables"][0]["supercanvasMember"] = "true"
+    with pytest.raises(ValueError, match="Invalid supercanvas membership"):
+        own._graph(data)
+
+
 def test_registered_graph_advertises_only_its_available_play_modes(tmp_path):
     path = tmp_path / "graphs.sqlite"
     instance = "43" * 16
