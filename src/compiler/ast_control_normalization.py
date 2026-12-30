@@ -944,6 +944,14 @@ def _declared_abstract_tensor_names(tree: ast.Module) -> frozenset[str]:
         and node.module in _ABSTRACT_TENSOR_MODULES
         for alias in node.names if alias.name == "AbstractTensor"
     }
+    # A pursued definition arrives without its module's imports; source
+    # pursuit stamps on it the names its defining module binds to the
+    # AbstractTensor class object (``_turing_abstract_tensor_names``), as it
+    # does for compiled-region markers.
+    for statement in getattr(tree, "body", ()):
+        imported.update(
+            getattr(statement, "_turing_abstract_tensor_names", None) or ()
+        )
     rebound: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):

@@ -5492,6 +5492,27 @@ def _expand_unresolved_ast_parents(
             }
             if marker_names:
                 source_definition._turing_marker_names = marker_names
+            # Program: YoungMan ``CompositeGeometry.configure_geometry``
+            # pursued from ``from ...young_man_algorithm import
+            # CompositeGeometry``.  Wrong record: the discovered class had no
+            # imports, so the tensor-literal identity wash found no proven
+            # ``AbstractTensor`` spelling and ``AbstractTensor.tensor([(0, 1),
+            # ...])`` stayed a two-column resident arena that tensor
+            # materialization refuses; the same text given as the entry was
+            # washed.  Rule: as for the markers, the definition carries the
+            # names its defining module binds to the AbstractTensor class
+            # object itself (an identity test; never a spelling match).
+            abstraction = sys.modules.get("src.common.tensors.abstraction")
+            abstract_tensor = getattr(abstraction, "AbstractTensor", None)
+            if abstract_tensor is not None:
+                abstract_tensor_names = tuple(sorted(
+                    str(name) for name, value in vars(defining_module).items()
+                    if value is abstract_tensor
+                ))
+                if abstract_tensor_names:
+                    source_definition._turing_abstract_tensor_names = (
+                        abstract_tensor_names
+                    )
         # Program: the bootstrap pursues ``OctetCodebook.train`` from the call
         # ``OctetCodebook.train(...)`` (the method alone, line 2 of its own
         # source), then the class from ``cls(...)`` inside it.  Wrong record:
