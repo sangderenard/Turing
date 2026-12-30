@@ -71,6 +71,35 @@ def _add(graph, node_id, op, parents=(), *, label=None, shape=(1,)):
         graph.G.nodes[parent]["children"].append((node_id, role))
 
 
+def test_backward_registry_loops_and_process_operations_have_ingested_control():
+    """index_adjoint's ``for item in index:`` is rewritten after its For is
+    ingested (the ``or`` in its body is lowered), which revises the For's
+    SOURCE_SPAN row; the loop still owns that row's control activity.  Its
+    exception-lowered process operation has a control IR operator, as a
+    graph the public source compiler ingests does."""
+
+    from src.compiler.control_activity import binding
+    from src.compiler.process_graph_facts import operation
+    from src.compiler.source_control_ir import source_operator
+
+    with reverse_compile_book():
+        graph = _build_backward_rule_process_graph()
+        adjoint, = (entry.graph for entry in graph.function_table
+                    if entry.graph is not None
+                    and entry.graph.G.graph.get("function_name") == "index_adjoint")
+        loops = [int(node) for node, data in adjoint.G.nodes(data=True)
+                 if str(data.get("type")) in {"For", "While"}]
+        assert loops
+        for node in loops:
+            points, _cell = binding(adjoint, node)
+            assert points is not None, node
+        operations = [int(node) for node in adjoint.G
+                      if operation(adjoint, int(node))[0] is not None]
+        assert operations
+        for node in operations:
+            source_operator(adjoint, node)
+
+
 def test_process_graph_adjoint_is_parametric_and_accumulates_shared_uses():
     # loss = (w*x) + (w*x): dw has two independently generated contributions.
     graph = ProcessGraph(materialize_memory=False)

@@ -1503,6 +1503,22 @@ def _build_backward_rule_process_graph() -> ProcessGraph:
             source_cells=source_cells,
         )
     reduce_abstract_tensor_topology(graph)
+    # Program: the VJP of ``x*x + y*y + z*z`` over ``p[:, 0..2]``. Wrong
+    # record: index_adjoint's exception-lowered body holds a process operation
+    # (turing.exception_none), and partitioning asked SOURCE_CONTROL_OPERATOR
+    # for it; the registry graph had never been given control IR, so the
+    # specialization fork read through to nothing ("process operation did not
+    # become control IR at ingestion"). Rule: this graph is ingested as the
+    # public source compiler ingests a reduced graph (lower_ast_source_to_ssa
+    # after topology reduction), in the same order.
+    from .lock_box import ingest_mutex_bindings
+    from .thread_table import ingest_thread_table
+    from .source_control_ir import ingest_source_control_ir
+    from .thread_regions import ingest_thread_regions
+    ingest_mutex_bindings(graph)
+    ingest_thread_table(graph)
+    ingest_source_control_ir(graph)
+    ingest_thread_regions(graph)
     missing = tuple(
         opname
         for opname in BACKWARD_RULES
