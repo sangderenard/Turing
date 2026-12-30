@@ -135,6 +135,32 @@ def test_pickle_and_deepcopy(clone):
     assert page.latest((("fn", 9), 99)) == ("after", 1)
 
 
+def test_exactly_equal_facts_share_one_object_and_near_equal_do_not():
+    from src.compiler.packed_pages import intern_fact
+
+    registry, value, _label, stage, origin = _registry()
+    book = IdentityBook(registry=registry)
+    ref = book.post(value, (("fn", 0), 0), ("seed",), stage=stage,
+                    provenance=Novel(origin, ()), mode=Mode.CONCORD)
+    page = book.page(value)
+    facts = {
+        1: ("shared", 1, ref), 2: ("shared", 1, ref), 3: (0.0, "x"), 4: (-0.0, "x"),
+        5: (1, "y"), 6: (True, "y"), 7: (float("nan"),), 8: (float("nan"),),
+        9: [1, 2], 10: [1, 2], 11: ("shared", 1, ref),
+    }
+    for identity, fact in facts.items():
+        page._stamp((("fn", 1), identity), 0, fact)
+        book.clock[0] += 1
+    stored = {identity: page.latest((("fn", 1), identity)) for identity in facts}
+    assert stored == facts
+    assert stored[1] is stored[2] is stored[11]
+    assert stored[3] is not stored[4] and repr(stored[4][0]) == "-0.0"
+    assert stored[5] is not stored[6] and type(stored[6][0]) is bool
+    assert stored[7] is not stored[8]
+    assert stored[9] is not stored[10]  # mutable: never shared
+    assert intern_fact({}, {"unhashable": 1}) == {"unhashable": 1}
+
+
 def test_spill_writes_records_and_reload_reads_the_same(tmp_path, monkeypatch):
     monkeypatch.setenv("TURING_IDENTITY_SPILL_DIR", str(tmp_path))
     book, _refs, value, label = _book(True)
