@@ -100,6 +100,39 @@ def test_backward_registry_loops_and_process_operations_have_ingested_control():
             source_operator(adjoint, node)
 
 
+def test_structural_index_literal_has_no_numeric_descriptor():
+    """``bw_slice(g, x, slices)`` for ``p[:, 0]``: the generated ``slices``
+    actual is a tuple of slices, no number, so it takes no float64 rank-0
+    tensor descriptor (which made index_adjoint's ``_advanced`` formal join
+    an AbstractTensor scalar arm against its reference arm)."""
+
+    from src.common.tensors.accelerator_backends.ssa_backend import (
+        SSATensorOperations,
+        SSATensorProgram,
+    )
+
+    program = SSATensorProgram("column_read")
+    points = SSATensorOperations.input(program, (4, 3))
+    output = points[:, 0]
+    product = obtain_graph_reverse(
+        output,
+        bindings={"points": points},
+        wrt=(points.data.value.id,),
+        packaging="combined",
+        unit_output_seed=False,
+    )
+    literals = [
+        data for _node, data in product.motion.graph.G.nodes(data=True)
+        if str(data.get("op")) == "const"
+        and isinstance((data.get("attributes") or {}).get("values"), tuple)
+        and any(isinstance(item, slice)
+                for item in data["attributes"]["values"])
+    ]
+    assert literals
+    for data in literals:
+        assert not (data.get("tensor") or {}).get("dtype"), data.get("tensor")
+
+
 def test_process_graph_adjoint_is_parametric_and_accumulates_shared_uses():
     # loss = (w*x) + (w*x): dw has two independently generated contributions.
     graph = ProcessGraph(materialize_memory=False)

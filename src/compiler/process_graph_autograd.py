@@ -2376,6 +2376,16 @@ def _broadcast_shape(*shapes: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(result)
 
 
+def _numeric_literal(literal: Any) -> bool:
+    """True when every leaf of ``literal`` is a bool, int or float."""
+
+    if isinstance(literal, (bool, int, float)):
+        return True
+    if isinstance(literal, (tuple, list)):
+        return all(_numeric_literal(item) for item in literal)
+    return False
+
+
 def _annotate_numeric_metadata(graph: ProcessGraph) -> None:
     """Propagate AbstractTensor shape/dtype facts through generated nodes."""
 
@@ -2397,7 +2407,17 @@ def _annotate_numeric_metadata(graph: ProcessGraph) -> None:
             literal = data.get(
                 "constant", (data.get("attributes") or {}).get("values"),
             )
-            if literal is None or isinstance(literal, (str, bytes)):
+            # Program: the VJP of ``p[:, 0]``, whose backward call is
+            # ``bw_slice(g, x, slices)`` with ``slices`` the literal
+            # ``(slice(0, 4, 1), slice(None))``.  Wrong record: that tuple
+            # is no number either, but only None/str/bytes were excluded, so
+            # it took the float64 rank-0 default below; index_adjoint's
+            # ``_advanced(index)`` then joined an AbstractTensor "scalar
+            # float64" arm against ``_advanced(item)``'s reference arm
+            # ("native union alternative has conflicting physical
+            # ProgramABI").  Rule: a literal with any leaf that is no number
+            # (a slice, Ellipsis, None, a string) has no numeric descriptor.
+            if not _numeric_literal(literal):
                 continue
             if isinstance(literal, (bool, int, float)):
                 data["tensor"] = {
