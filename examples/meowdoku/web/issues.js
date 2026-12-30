@@ -265,7 +265,8 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
             (roster.max_assignees != null && roster.max_assignees !== limit)) {
           throw new Error(incompleteTeam);
         }
-        const count = el("p", `${assigned.size} of ${limit} operator slots used`);
+        const slotLabel = `${limit} operator ${limit === 1 ? "slot" : "slots"}`;
+        const count = el("p", `${assigned.size} of ${slotLabel} used`);
         const teamHelp = el("p", "Saving replaces the ticket team with the checked operators. Unchecked operators leave the team. Assigned operators can read the report and its history and update the ticket.");
         teamHelp.id = "team-access-help";
         teamForm.append(teamHelp);
@@ -276,8 +277,8 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           checkbox.type = "checkbox"; checkbox.value = String(person.id); checkbox.checked = assigned.has(person.id);
           checkbox.onchange = () => {
             const chosen = checkboxes.filter(item => item.checked).length;
-            if (chosen > limit) { checkbox.checked = false; teamFeedback.textContent = `A ticket has at most ${limit} operator slots.`; }
-            count.textContent = `${checkboxes.filter(item => item.checked).length} of ${limit} operator slots used`;
+            if (chosen > limit) { checkbox.checked = false; teamFeedback.textContent = `A ticket has at most ${slotLabel}.`; }
+            count.textContent = `${checkboxes.filter(item => item.checked).length} of ${slotLabel} used`;
           };
           label.append(checkbox, document.createTextNode(person.username));
           teamForm.append(label); checkboxes.push(checkbox);
@@ -292,7 +293,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           const chosen = draft.chosen;
           if (chosen.size > limit || checkboxes.filter(box => chosen.has(Number(box.value))).length !== chosen.size) return false;
           for (const box of checkboxes) box.checked = chosen.has(Number(box.value));
-          count.textContent = `${chosen.size} of ${limit} operator slots used`;
+          count.textContent = `${chosen.size} of ${slotLabel} used`;
           teamFeedback.textContent = "Team changes are still unsaved. Choose Save ticket team to apply them.";
           return true;
         };
