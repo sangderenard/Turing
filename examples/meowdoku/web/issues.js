@@ -194,7 +194,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     (automatic && submission !== submissionGeneration);
   try {
     const { ticket, can_assign, max_assignees } = (await request(`/api/issues/${encodeURIComponent(id)}`, undefined,
-      switching ? "Try selecting that ticket again in the list." : automatic ? null : undefined)) ?? {};
+      switching ? "Try selecting that ticket again in the list." : (automatic || statusDraft || statusSave) ? null : undefined)) ?? {};
     if (superseded()) return;
     if (ticket?.id !== id) throw new Error("The reply did not match the requested ticket. Try opening the ticket again.");
     if (!Number.isSafeInteger(ticket.version) || ticket.version < 1) {
@@ -445,12 +445,12 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       return;
     }
     if (statusDraft) {
-      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
+      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload (${error.message}). ${reopenAdvice}`;
       return;
     }
     const draft = statusSave?.readTeamDraft?.();
     if (draft) {
-      draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
+      draft.feedback.textContent = `Status saved, but the ticket could not reload (${error.message}). ${reopenAdvice}`;
       return;
     }
     activeEditor = null;
