@@ -1087,7 +1087,7 @@ def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omeg
                              (zero, zero, zero), wrel, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
                              radius, radius, hertz, coh, dt=dt, scales=scales, tangent_mass=tangent_mass,
                              roll_inertia=1.0 / (turning + 1.0e-30), tally=tally,
-                             tally_velocity=velocity if tally_velocity is None else tally_velocity, tally_arm=arm)
+                             tally_velocity=point_velocity if tally_velocity is None else tally_velocity, tally_arm=arm)
     lever = _cross(arm, force)
     return force, (lever[0] + couple[0], lever[1] + couple[1], lever[2] + couple[2])
 
@@ -1109,8 +1109,8 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     (a sphere's contact point slides 3.5x as fast per unit tangential impulse as its centre) and ``0.4 m_eff rbar^2``.  ``point_contact``
     gives a rigid body's own: ``tangent_mass`` the point's effective mass along the slip, ``roll_inertia`` the moment about the spin axis.
     ``tally`` (the pose variant's settle spring): a list of fourteen sums this contact adds to: ``mu`` times its normal force N, N along
-    ``n`` (three components), the size of the friction it applies, N times the grain's centre velocity relative to the other side
-    (``tally_velocity``, default ``vr``; three components), N, N times the contact point's arm from the centre (``tally_arm``,
+    ``n`` (three components), the size of the friction it applies, N times the CONTACT POINT's velocity relative to the other side
+    (``tally_velocity``, default ``vr`` less ``spin_slip``; three components), N, N times the contact point's arm from the centre (``tally_arm``,
     default ``-radius n``, a sphere's; three components), N times the contact's effective mass ``m_eff``, and N times ``zeta m_eff``.
     The last two are the CONTACT's, the same number in both lanes of a pair, so a pair's two settle springs are equal and opposite
     whatever the grains' masses (codex, review 14dc6d8e: each grain's own mass made them unequal)."""
@@ -1136,7 +1136,11 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     ft_mag = coulomb - (coulomb - stick).clamp(0.0, 1.0e30)
     ft = (-(ft_mag / vtn) * vt[0], -(ft_mag / vtn) * vt[1], -(ft_mag / vtn) * vt[2])
     if tally is not None:
-        moving = vr if tally_velocity is None else tally_velocity
+        # the CONTACT POINT's velocity relative to the other side (its centre's less the spin's slip): what static friction holds, so
+        # the settle spring follows the point's slip, not the centre's motion.  Measured compiled (eigen, 2026-12-30) with the centre's:
+        # a sphere resting on a cube spun on at -0.2 rad/s for 96 steps, its centre held still while its contact point slid at 1.8
+        # mm/s; the spring, pushing at the contact point against the friction that opposed the slide, cancelled the friction's torque.
+        moving = tuple(vr[k] - spin_slip[k] for k in range(3)) if tally_velocity is None else tally_velocity
         lever = tuple(-radius * n[k] for k in range(3)) if tally_arm is None else tally_arm
         tally[0] = tally[0] + mu * rep
         for k in range(3):
@@ -1761,8 +1765,8 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                     bounded = _cap(reach, 6.0 * rbar_p)               # the walls' saturating overlap, so padding never overflows
                     force_p, torque_p = point_contact(bounded, weight, n_vec, relative, (wx, wy, wz), arm_i, mass, turn_i, omega, mu_p,
                                                       zeta_p, roll_p, rbar_p, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES,
-                                                      other=(1.0 / mj, arm_j, turn_j), other_spin=wj, tally=slot_tally,
-                                                      tally_velocity=(vx - vxj, vy - vyj, vz - vzj))   # centres: equal and opposite
+                                                      other=(1.0 / mj, arm_j, turn_j), other_spin=wj, tally=slot_tally)
+                    # (the settle spring takes the contact point's relative velocity, opposite in the neighbour's lane at the same point)
                     blk[2] = blk[2] + total(as_float(reach > 0.0) * weight)
                     for k in range(3):
                         f_[k] = f_[k] + total(force_p[k])
@@ -2106,7 +2110,7 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             stretch = (x - anchor[0], y - anchor[1], z - anchor[2])
             stretch_n = _dot(stretch, across)
             stretch = tuple(stretch[k] - stretch_n * across[k] for k in range(3))
-            # the grain's velocity relative to what it is pressed against (each contact's relative velocity weighted by its normal
+            # the slip of the grain's contact points relative to what it is pressed against (each contact point's relative velocity weighted by its normal
             # force): the dashpot damps that, and the anchor rides with the supports, so a moving support carries a held grain and the
             # two springs of a pair in contact are equal and opposite
             relative = tuple(tally[5 + k] * (1.0 / (tally[8] + 1.0e-30)) for k in range(3))
