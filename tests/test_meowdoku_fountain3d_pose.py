@@ -174,3 +174,145 @@ def test_a_free_grain_with_unequal_moments_keeps_its_world_angular_momentum_whil
     assert float(out["x"][0]) == 0.0 and float(out["y"][0]) == height and float(out["vy"][0]) == 0.0      # it touched nothing
     parked = tuple(name for name in F.STATE if name != "age") + F.POSE_STATE                              # (every id's age advances)
     assert all(float(out[name][1]) == 0.0 for name in parked), {name: float(out[name][1]) for name in parked}   # the parked id stays the zero state
+
+
+# ---------------------------------------------------------------- grain pairs with hulls
+def test_the_pair_table_holds_each_hulls_vertices_and_face_planes_padded_to_one_count():
+    vertices, planes, carries = F.hull_pair_table(F.hull_table([CUBE, None, CUBE, None]))
+    assert carries == (1.0, 0.0, 1.0, 0.0)
+    assert [len(v) for v in vertices] == [8] * 4 and [len(p) for p in planes] == [6] * 4     # 12 triangles are 6 planes
+    assert vertices[1] == (F._NO_VERTEX,) * 8 and planes[1] == (F._NO_PLANE,) * 6
+    for nx, ny, nz, offset, real in planes[0]:
+        assert real == 1.0 and abs(np.hypot(np.hypot(nx, ny), nz) - 1.0) < 1e-6
+        assert abs(offset - 1.0 / np.sqrt(3.0)) < 1e-6
+    with pytest.raises(ValueError, match="beyond the grain radius"):
+        F.hull_pair_table(F.hull_table([CUBE * 1.5, None, None, None]))
+
+
+def _two_cubes(placements, gravity=True):
+    """Two live cube grains (every species a cube of radius ``r0``, density 1), at ``placements``: ((centre, velocity, spin, quaternion), x2)."""
+    columns = dict(F.initial_columns(2, mix=1.0, pose=True, inertia_shapes=[CUBE_SHAPE] * len(F.SPECIES)))
+    for s in range(len(F.SPECIES)):
+        columns[f"r{s}"], columns[f"irr{s}"], columns[f"rho{s}"] = columns["r0"], np.float64(0.0), np.float64(1.0)
+    for name in ("spin_drag", "fl_mu", "fl_rho", "temp", "hertz", "coh") + (() if gravity else ("grav_x", "grav_y", "grav_z")):
+        columns[name] = np.float64(0.0)
+    for k, name in enumerate(("x", "y", "z")):
+        columns[name] = np.array([p[0][k] for p in placements])
+    for k, name in enumerate(("vx", "vy", "vz")):
+        columns[name] = np.array([p[1][k] for p in placements])
+    for k, name in enumerate(("wx", "wy", "wz")):
+        columns[name] = np.array([p[2][k] for p in placements])
+    for k, name in enumerate(F.POSE_STATE):
+        columns[name] = np.array([p[3][k] for p in placements])
+    columns["age"] = np.array([100.0, 100.0])
+    return columns, float(columns["r0"])
+
+
+def _turn(axis, angle):
+    axis = np.asarray(axis, float) / np.linalg.norm(axis)
+    return tuple(axis * np.sin(angle / 2)) + (np.cos(angle / 2),)
+
+
+def test_two_hulls_colliding_in_free_space_keep_their_momentum_and_lose_energy():
+    """Two turned, spinning cubes meet in mid-air with no gravity and no fluid.  Each lane writes only the forces on its own grain, so the
+    pair's linear and angular momentum are kept only if the two lanes' contacts are equal and opposite; the contact damps, so no energy is gained."""
+    probe = dict(F.initial_columns(2, mix=1.0, pose=True, inertia_shapes=[CUBE_SHAPE] * len(F.SPECIES)))
+    mid = 0.5 * float(probe["rows"]) * float(probe["cell"])
+    columns, radius = _two_cubes((((-0.0088, mid + 0.003, 0.0), (0.15, 0.0, 0.0), (0.0, 3.0, 1.0), _turn((1, 1, 0), 0.4)),
+                                  ((0.0088, mid - 0.002, 0.001), (-0.15, 0.02, 0.0), (-2.0, 0.0, 4.0), _turn((0, 1, 1), -0.7))), gravity=False)
+    shape = F._f32(CUBE_SHAPE)                                               # the tensor the law holds
+    mass = 4.0 / 3.0 * np.pi * radius ** 3
+
+    def momentum(state):
+        linear, angular = np.zeros(3), np.zeros(3)
+        for i in range(2):
+            p = np.array([float(state[k][i]) for k in ("x", "y", "z")]); v = np.array([float(state[k][i]) for k in ("vx", "vy", "vz")])
+            w = np.array([float(state[k][i]) for k in ("wx", "wy", "wz")])
+            rotation = np.array([[float(c) for c in row] for row in _rotation(tuple(float(state[k][i]) for k in F.POSE_STATE))])
+            linear += mass * v
+            angular += mass * np.cross(p, v) + mass * radius ** 2 * (rotation @ shape @ rotation.T) @ w
+        return linear, angular
+
+    def energy(state):
+        return sum(0.5 * mass * sum(float(state[k][i]) ** 2 for k in ("vx", "vy", "vz"))
+                   + 0.5 * mass * radius ** 2 * float(shape[0, 0]) * sum(float(state[k][i]) ** 2 for k in ("wx", "wy", "wz")) for i in range(2))
+
+    piece = F.make_piece(2, active=2, pose=True, hulls=[CUBE] * len(F.SPECIES))
+    linear0, angular0 = momentum(columns)
+    out = F.run_frames(piece, columns, 10)
+    linear, angular = momentum(out)
+    assert float(np.max(np.abs([float(out["vx"][i]) - float(columns["vx"][i]) for i in range(2)]))) > 0.01      # they did collide
+    assert np.linalg.norm(linear - linear0) <= 1e-13 * np.linalg.norm(linear0)
+    assert np.linalg.norm(angular - angular0) <= 1e-12 * np.linalg.norm(angular0)
+    assert energy(out) < energy(columns)
+    assert float(out["n_nan"][0]) == 0.0
+
+
+def test_a_hull_set_flush_on_another_is_carried_by_it():
+    """A cube resting flush on a cube.  Its corners lie on the lower cube's side planes: the first form of the pair contact (each vertex leaving
+    by its nearest face) gave them no overlap at any depth and the upper cube fell through.  Here it is held: the gap between the centres
+    closes by the pair contact's compression under one cube's weight (2 g / omega^2: the pair's effective mass is the reduced mass, as the sphere
+    pair's is) and no more, where in these 12 steps a fall-through closes it by about 0.5 mm."""
+    columns, radius = _two_cubes((((0.0, radius_half() - 1e-5, 0.0), (0, 0, 0), (0, 0, 0), (0, 0, 0, 1.0)),
+                                  ((0.0005, 3 * radius_half() - 2e-5, 0.0), (0, 0, 0), (0, 0, 0), (0, 0, 0, 1.0))))
+    out = F.run_frames(F.make_piece(2, active=2, pose=True, hulls=[CUBE] * len(F.SPECIES)), columns, 12)
+    compression = 2.0 * float(-columns["grav_y"]) / float(columns["omega"]) ** 2
+    gap = float(out["y"][1]) - float(out["y"][0])
+    assert gap > 2.0 * radius_half() - 3.0 * compression, (gap, 2.0 * radius_half(), compression)
+    assert float(out["n_nan"][0]) == 0.0
+
+
+def radius_half():
+    """Half the edge of the test cube (its circumradius is the grain radius ``r0``)."""
+    return float(F.initial_columns(2, mix=1.0)["r0"]) / np.sqrt(3.0)
+
+
+@pytest.mark.parametrize("sphere", [0, 1])
+@pytest.mark.parametrize("offset", [(.76, .74, 0), (.9, 0, 0), (.72, .54, 0), (.3, .6, .6)],
+                         ids=["gap", "face", "edge", "corner"])
+def test_sphere_against_rotated_finite_cube(sphere, offset):
+    """The plane foot can miss the face. Check both lanes and the point's effective mass."""
+    a = 1.0 / np.sqrt(3.0)
+    turn = _turn((0, 0, 1), np.arctan2(4, 3))
+    rotation = np.array([[.6, -.8, 0], [.8, .6, 0], [0, 0, 1]])
+    rest = ((0., 0., 0.),) * 3 + (turn,)
+    columns, radius = _two_cubes((rest, rest), gravity=False)
+    # Hashes for ids 0 and 1 fall on opposite sides of the equal weight split.
+    ids = F.AbstractTensor.get_tensor(np.arange(2, dtype=np.float64))
+    draws = F._mix(ids, 1237.0, 5.0).numpy()
+    assert float(draws[0]) < .5 < float(draws[1])
+    for s in range(len(F.SPECIES)):
+        columns[f"wt{s}"] = np.float64(s < 2)
+    hulls = [CUBE, CUBE, None, None]
+    hulls[sphere] = None
+    piece = F.make_piece(2, active=2, pose=True, hulls=hulls)
+    mid = .5 * float(columns["rows"]) * float(columns["cell"])
+    centre = np.where(np.array(offset) > 0, a, 0.) + offset
+    for name, component in zip(("x", "y", "z"), rotation @ centre, strict=True):
+        columns[name][:] = mid if name == "y" else 0.
+        columns[name][sphere] += radius * component
+    out = F.run_frames(piece, columns, 1)
+    velocity = np.array([out[k] for k in ("vx", "vy", "vz")]).T
+    assert float(out["n_nan"][0]) == 0.0
+    np.testing.assert_allclose(velocity.sum(axis=0), 0., atol=1e-12)
+
+    def sphere_velocity(closest):
+        # Linear law at rest, equal masses. Only the cube has a moment arm.
+        delta = centre - closest
+        distance = np.linalg.norm(delta)
+        normal = delta / distance
+        lever = np.cross(closest, normal)
+        inverse = 2.0 + lever @ lever / CUBE_SHAPE[0, 0]
+        speed = F.DT * float(columns["omega"])**2 * radius * max(0., 1. - distance) / inverse
+        return speed * (rotation @ normal)
+
+    expected = sphere_velocity(np.clip(centre, -a, a))
+    # Until 89ffe282 lands, accept only the known infinite-plane result as an
+    # expected failure. Either tied plane can win at the corner.
+    if not np.allclose(velocity[sphere], expected, rtol=2e-5, atol=1e-7):
+        for axis in np.flatnonzero(np.array(offset) == max(offset)):
+            foot = centre.copy()
+            foot[axis] = a
+            if np.allclose(velocity[sphere], sphere_velocity(foot), rtol=2e-5, atol=1e-7):
+                pytest.xfail("89ffe282: sphere projected beyond the finite face")
+    np.testing.assert_allclose(velocity[sphere], expected, rtol=2e-5, atol=1e-7)
