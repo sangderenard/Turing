@@ -36791,6 +36791,7 @@ def lower_control_sections_to_ssa(
                     # that already declares ``sequence`` keeps it; ``span``
                     # is posted only where nothing declared a kind.
                     from .ssa_record_return_state import (
+                        _NATIVE_SCALAR_FIELD_DTYPES as _ARENA_FIXED_WIDTH,
                         function_scope_of as _formal_row_scope,
                     )
                     _posted_arena = _control_book.latest_ref(
@@ -36827,9 +36828,25 @@ def lower_control_sections_to_ssa(
                         shape=tuple(argument.shape or ()),
                         stage=CONTROL_SSA_REGION,
                         sources=_descriptor_cells, book=_control_book,
+                        # Program: ``AbstractTensor.tensor([[1, 1, 1],
+                        # [-1, -1, 1]], dtype="float64")`` (YoungMan
+                        # ``define_offsets``).  Wrong record: the arena
+                        # formal's row posted span and rank but no physical
+                        # dtype, so the selected int64-to-double cast found
+                        # its source row's element type unstated and refused
+                        # it.  Rule: the arena's element layout is the same
+                        # descriptor's column dtype that typed the formal
+                        # above; a caller-owned (not heap) arena of a
+                        # fixed-width column states it on the row.
                         physical={
                             "storage": _arena_formal_storage,
                             "rank": 1 + len(row_shape),
+                            **(
+                                {"physical_dtype": _column_dtype}
+                                if descriptor.heap_owner_value_id is None
+                                and _column_dtype in _ARENA_FIXED_WIDTH
+                                else {}
+                            ),
                         },
                     )
                     _formal_fact = (

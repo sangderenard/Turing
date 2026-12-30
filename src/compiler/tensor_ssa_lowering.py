@@ -7844,14 +7844,34 @@ def propagate_repository_ssa_call_metadata(
                     return None
                 return fact if isinstance(fact, _EdgeSSAFact) else None
 
-            _cited_source = _cited_value_fact(source_value_cell)
-            if _cited_source is not None and isinstance(_cited_source.rank, int):
-                live_source_shape = tuple(_cited_source.shape or ())
-                source_rank = int(_cited_source.rank)
-            _cited_target = _cited_value_fact(target_value_cell)
-            if _cited_target is not None and isinstance(_cited_target.rank, int):
-                target_shape = tuple(_cited_target.shape or ())
-                target_rank = int(_cited_target.rank)
+            # Program: YoungMan ``configure_geometry`` reads ``edge_pairs``,
+            # a literal int64 list-of-pairs tensor whose resident root is
+            # sequence 95.  Wrong record: region capture rebinding gives the
+            # caller a ``(6, 2)`` view occurrence of 95 beside its two
+            # ``()`` handle occurrences, and the posted ``ssa_value`` row of
+            # 95 states ``()`` with no physical rank.  The rank guard below
+            # skipped that row, so the view occurrence re-posted the shared
+            # reverse edge in the same pass with no new cause.  Rule: a
+            # posted row also governs an occurrence that contradicts its
+            # shape; with no posted rank, the posted shape states the rank.
+            def _posted_geometry(fact: Any, shape: tuple, rank: int) -> tuple:
+                if fact is None:
+                    return shape, rank
+                posted = tuple(fact.shape or ())
+                if isinstance(fact.rank, int):
+                    return posted, int(fact.rank)
+                if posted != shape:
+                    return posted, len(posted)
+                return shape, rank
+
+            live_source_shape, source_rank = _posted_geometry(
+                _cited_value_fact(source_value_cell),
+                live_source_shape, source_rank,
+            )
+            target_shape, target_rank = _posted_geometry(
+                _cited_value_fact(target_value_cell),
+                target_shape, target_rank,
+            )
             # Program: arange -> shape-preserving cast -> sum.  The sum
             # region's input formal has a dynamic tensor descriptor and its
             # SSA_VALUE row posts span rank 1, but one region-feed occurrence
@@ -18495,11 +18515,23 @@ def lower_tensor_calls_to_repository_ssa(
                             # metadata from crossing the next region call.
                             # The existing dynamic descriptor is the source
                             # of the output's geometry; only dtype changes.
+                            # Program: ``AbstractTensor.tensor([[1, 1, 1],
+                            # ...], dtype="float64")`` in a method (YoungMan
+                            # ``define_offsets``).  Wrong record: the source
+                            # is the literal's flat rank-1 int64 arena, the
+                            # result's descriptor is static (4, 3); copying
+                            # the source's dynamic geometry made the result
+                            # rank 1 and the next region's static (4, 3)
+                            # formal refused it.  Rule: the source geometry
+                            # is adopted only by a result with no static
+                            # descriptor; a static result keeps its own
+                            # geometry and the kernel still writes ``count``.
                             live_source = tensor_table.by_id(int(source.id))
                             live_result = tensor_table.by_id(int(result.id))
                             if (
                                 live_source is not None
                                 and live_result is not None
+                                and live_result.metadata_state != "static"
                                 and live_source.metadata_state == "dynamic"
                                 and all(
                                     getattr(live_source, key) is not None

@@ -371,6 +371,53 @@ def test_region_sequence_arena_formal_posts_span_rank():
     assert _physical_findings(module) == []
 
 
+def test_integer_literal_arena_formal_posts_element_dtype_for_float_cast():
+    """``AbstractTensor.tensor(<int literal rows>, dtype="float64")`` in a
+    branch of a method (YoungMan ``define_offsets``).  The region formal of
+    the literal's arena states its int64 element layout, so the selected
+    int64-to-double cast has its source proof; the cast result keeps its
+    static (4, 3) descriptor instead of the arena's flat dynamic geometry,
+    which the next region's static formal refused."""
+    from tests.test_sequence_contract_concordance import (
+        c_backend_repository_ssa_reference,
+    )
+
+    module = _lower(
+        "from src.common.tensors.abstraction import AbstractTensor\n"
+        "class Shape:\n"
+        "    def __init__(self, geometry='tetrahedron'):\n"
+        "        self.geometry = geometry\n"
+        "        self.precision = 'float64'\n"
+        "    def define_offsets(self, density):\n"
+        "        if self.geometry == 'square':\n"
+        "            offsets = AbstractTensor.tensor([[0, 0, 0], [1, 0, 0],"
+        " [1, 1, 0], [0, 1, 0]], dtype=self.precision, device='cpu')\n"
+        "        elif self.geometry == 'tetrahedron':\n"
+        "            offsets = AbstractTensor.tensor([[1, 1, 1], [-1, -1, 1],"
+        " [-1, 1, -1], [1, -1, -1]], dtype=self.precision, device='cpu')\n"
+        "        else:\n"
+        "            raise ValueError(self.geometry)\n"
+        "        offsets /= density\n"
+        "        tile_size = offsets.max(dim=0) - offsets.min(dim=0)\n"
+        "        return offsets - offsets.mean(dim=0), tile_size\n"
+        "def entry():\n"
+        "    return Shape('tetrahedron').define_offsets(1.0)\n",
+        "entry",
+        tensor_ssa_reference=c_backend_repository_ssa_reference(),
+    )
+    book = _book_of(module)
+    seen = 0
+    for function in module.functions.values():
+        for formal in _formals(function, "sequence_row_shape"):
+            if (formal.accounting or {}).get("program_abi_storage") != "span":
+                continue
+            if str(formal.dtype) != "int64":
+                continue
+            assert _fact(book, function, formal).physical_dtype == "int64"
+            seen += 1
+    assert seen
+
+
 # --- site: keyed Tensor lookup --------------------------------------------
 
 
