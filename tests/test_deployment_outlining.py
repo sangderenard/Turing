@@ -277,3 +277,43 @@ def test_eligible_lane_on_the_gpu_matches_the_compiled_serial_loop(tmp_path):
     finally:
         execution.close()
     np.testing.assert_array_equal(observed, expected)
+
+
+def test_compiled_c_dispatches_its_gl_lane_from_its_own_context(tmp_path):
+    """Conventional destination: the C library owns its OpenGL context and
+    runs the eligible lane on the GPU ahead of the pool and the serial
+    loop, with the serial loop's exact result."""
+    import ctypes
+
+    from src.common.tensors.accelerator_backends.gl_context import (
+        GLContextUnavailable, _OwnedSDLContext,
+    )
+
+    try:
+        _OwnedSDLContext._find_sdl2()
+    except GLContextUnavailable as exc:
+        pytest.skip(f"no SDL2 for an owned context: {exc}")
+    initial = (np.arange(EXTENT) * 10.0 + 0.125).astype(np.float64)
+    serial = emit_ssa_module_to_c(_loop_module(), "pooled_fill_root")
+    serial.compile(tmp_path / "serial")
+    expected = np.asarray(
+        serial.prepare_execution({0: initial.copy()}).run().buffers[0]
+    ).reshape(-1)
+
+    module = _loop_module()
+    outline_independent_iteration_lanes(module)
+    artifact = emit_ssa_module_to_c(module, "pooled_fill_root", gl_lanes=True)
+    assert artifact.complete, artifact.shortfalls
+    lane, = artifact.gl_lanes
+    assert lane.gl_ready and lane.buffer_elements == (EXTENT,)
+    artifact.compile(tmp_path / "gl")
+    observed = np.asarray(
+        artifact.prepare_execution({0: initial.copy()}).run().buffers[0]
+    ).reshape(-1)
+    library = ctypes.CDLL(str(artifact.library_path))
+    library.turing_gl_lane_dispatches.restype = ctypes.c_ulonglong
+    library.turing_gl_lane_last_error.restype = ctypes.c_char_p
+    if library.turing_gl_lane_dispatches() == 0:
+        reason = library.turing_gl_lane_last_error().decode()
+        pytest.skip(f"no OpenGL 4.3 fp64 compute device: {reason}")
+    np.testing.assert_array_equal(observed, expected)
