@@ -270,7 +270,9 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         const teamHelp = el("p", "Saving replaces the ticket team with the checked operators. Unchecked operators leave the team. Assigned operators can read the report and its history and update the ticket.");
         teamHelp.id = "team-access-help";
         teamForm.append(teamHelp);
-        const teamFeedback = el("p", "Check every operator who should work this ticket.");
+        const teamFeedback = el("p", roster.operators.length === 0
+          ? "No operators are available to assign. Use Open latest ticket to check again in a new tab."
+          : "Check every operator who should work this ticket.");
         teamFeedback.setAttribute("role", "status");
         for (const person of roster.operators) {
           const label = document.createElement("label"), checkbox = document.createElement("input");
