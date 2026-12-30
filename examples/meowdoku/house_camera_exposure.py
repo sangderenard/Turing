@@ -383,7 +383,8 @@ def _sky_boundary(elevation, azimuth):
 
 def _studio_render(camera, triangles, ids, pbr, seconds, output, *, named_sources=(), filament_frames=(),
                    sweeps_per_second=60, camera_visible=False, flash_material=None, flash_interval=None,
-                   sky_boundary=None, estimator='gpu-caustic', emitter_budget=32768):
+                   sky_boundary=None, estimator='gpu-caustic', emitter_budget=32768,
+                   direct_lighting_mis=False):
     from camera_designer.marble_preview_worker import run
 
     camera = {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in camera.items()}
@@ -396,6 +397,8 @@ def _studio_render(camera, triangles, ids, pbr, seconds, output, *, named_source
                   max_bounces=4,
                   fixtures=dict(pbr=pbr.ravel().tolist()),
                   emitter_sampling=dict(version=1, seed=42, ray_budget=emitter_budget, refresh_each_sweep=False))
+    if direct_lighting_mis:
+        config['direct_lighting_mis'] = True
     if named_sources:
         config['fixtures']['emitter_profiles'] = dict(version=1, records=named_sources)
     if filament_frames:
@@ -486,6 +489,16 @@ def _filament_schedule(timeline, named_sources, source_groups, *, visible_subset
         for (start, states), end in zip(slices, [*(start for start, _ in slices[1:]), duration], strict=True)]
 
 
+def _spectral_sampling_controls(lamp_lines):
+    controls = [row for row in lamp_lines if row[0] == 'spectral_sampling']
+    if not controls:
+        return False, False
+    if len(controls) != 1 or len(controls[0]) != 2 or controls[0][1] not in ('0', '1', '2', '3'):
+        raise ValueError('Invalid firing camera spectral sampling controls')
+    flags = int(controls[0][1])
+    return bool(flags & 1), bool(flags & 2)
+
+
 def _live_studio_photo(packet, *, return_hdr):
     from PIL import Image
 
@@ -534,9 +547,12 @@ def _live_studio_photo(packet, *, return_hdr):
         timed_capture, _, archive_text = capture.partition('archive_slices\n')
         lamp_text, _, timeline = timed_capture.partition('fresnel_slices ')
         lamp_lines = [shlex.split(line) for line in lamp_text.splitlines() if line.strip()]
+        direct_lighting_mis, manifold_nee = _spectral_sampling_controls(lamp_lines)
+        if manifold_nee:
+            raise ValueError('This House geometry export has no authored manifold boundary ownership')
         shoe = next((float(row[1]) for row in lamp_lines if row[0] == 'shoe_sync'), None)
         levels = {group: (profile, float(level)) for group, profile, level in
-                  (row for row in lamp_lines if row[0] != 'shoe_sync')}
+                  (row for row in lamp_lines if row[0] not in ('shoe_sync', 'spectral_sampling'))}
         if floor_shot:
             group = 'photo_studio/underlight/modifier'
             levels[group] = (levels[group][0], 0.)
@@ -634,7 +650,8 @@ def _live_studio_photo(packet, *, return_hdr):
                                     filament_frames=optical_frames,
                                     camera_visible=os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1',
                                     flash_material=flash_material, flash_interval=flash_interval,
-                                    sky_boundary=sky_boundary, estimator=estimator, emitter_budget=emitter_budget)
+                                    sky_boundary=sky_boundary, estimator=estimator, emitter_budget=emitter_budget,
+                                    direct_lighting_mis=direct_lighting_mis)
             if status.get('state') != 'complete' or not status.get('sensor_sites'):
                 raise RuntimeError(f'Spectral exposure did not finish: {status.get("state")}')
             crop_w = min(resolution, max(1, round(resolution * aspect)))
@@ -647,6 +664,8 @@ def _live_studio_photo(packet, *, return_hdr):
                             named_emitters=named_sources,
                             status=status)
             metadata.update(floor_shot=floor_shot, shoe_flash=flash)
+            if direct_lighting_mis:
+                metadata['spectral_sampling'] = {'direct_lighting_mis': True}
             if player_view:
                 metadata['player_shutter_pose'] = dict(eye_m=eye.tolist(), direction=direction.tolist(),
                                                        vertical_fov_degrees=float(words[13]), aspect=aspect)
