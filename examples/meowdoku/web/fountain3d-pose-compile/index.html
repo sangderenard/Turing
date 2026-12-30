@@ -43,12 +43,16 @@ const products = {
 };
 // Each pass of the generated program is one top-level `@compute` function after the shared binding declarations.
 function splitPasses(source) {
-  const parts = source.split(/\n(?=@compute)/);
-  const header = parts[0];
+  const parts = ('\n' + source).split(/\n(?=[ \t]*@compute\b)/);
+  const header = parts[0].slice(1);  // Drop the leading newline used to match a pass at offset zero.
   return parts.slice(1).map((body) => ({entry: body.match(/fn\s+([A-Za-z_][A-Za-z0-9_]*)/)[1], code: header + '\n' + body}));
 }
 async function runSplit(device, source) {
   const passes = splitPasses(source);
+  if (!passes.length) {
+    say('No compute passes found in the downloaded shader. Check the WGSL file.', 'bad');
+    return;
+  }
   say(`${passes.length} passes, one module each`);
   let total = 0, slowest = ['', 0];
   for (let k = 0; k < passes.length; k++) {
