@@ -988,7 +988,7 @@ FOUNTAIN_SCALES = ContactScales(vref=VREF, wref=WREF, hertz_ref=HERTZ_REF, coh_r
 
 
 def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omega, mu, zeta, roll, radius, hertz, coh, *, dt, scales,
-                  other_inverse_mass=None, other_spin=None):
+                  other=None, other_spin=None):
     """Force (3) and torque about the centre (3) on a RIGID BODY from one contact at the point ``arm`` from its centre of mass: ``_contact``,
     the same law, at a lever arm.  ``reach`` is the point's overlap, ``n`` the unit normal pointing at the body, ``velocity`` and ``spin`` the
     body's (relative to the other side), ``turn_inverse`` its inverse inertia in the world frame.
@@ -1003,26 +1003,54 @@ def point_contact(reach, valid, n, velocity, spin, arm, mass, turn_inverse, omeg
     that lands on a corner), plus the law's rolling couple.  The caller sums these and its integrator integrates; nothing here moves state.
 
     AGAINST ANOTHER MOVING BODY (a grain pair): ``velocity`` is this body's centre velocity less the OTHER body's velocity at the same point,
-    ``other_inverse_mass`` the other body's inverse effective mass at that point along ``n`` (``1/m_j + (arm_j x n) . I_j^-1 (arm_j x n)``),
-    which adds to this one's (the pair's reduced mass at the contact, as the sphere pair's ``m_eff``), and ``other_spin`` the other body's spin,
-    subtracted for the rolling resistance.  Left out, the other side is a wall: infinite mass, at rest."""
+    ``other`` = ``(1/m_j, arm_j, I_j^-1)``, the other body's inverse mass, the point's arm from its centre and its world inverse inertia: its
+    inverse effective mass at the point adds to this one's along every direction (the pair's reduced mass at the contact, as the sphere pair's
+    ``m_eff``), and ``other_spin`` the other body's spin, subtracted for the rolling resistance.  Left out, the other side is a wall: infinite
+    mass, at rest.
+
+    FRICTION AND ROLLING get the masses of their own directions, not the normal's: along the slip ``t`` the point has
+    ``1 / (1/m + (arm x t) . I^-1 (arm x t))`` (the same formula as along ``n``), and the relative spin about its tangential axis ``a`` meets
+    the moment ``1 / (a . I^-1 a)`` (both bodies' added in a pair).  A body whose spin and slip are zero gets ``t`` = ``a`` = 0: its full
+    mass and an unbounded moment, both multiplied by a zero slip."""
     zero = reach * 0.0
+
+    def _matvec(matrix, vector):
+        return (_dot(matrix[0], vector), _dot(matrix[1], vector), _dot(matrix[2], vector))
+
+    def inverse_along(direction):
+        """The inverse effective mass of the contact point along ``direction``: this body's, plus the other's in a pair."""
+        lean = _cross(arm, direction)
+        total = 1.0 / mass + _dot(lean, _matvec(turn_inverse, lean))
+        if other is not None:
+            lean_j = _cross(other[1], direction)
+            total = total + other[0] + _dot(lean_j, _matvec(other[2], lean_j))
+        return total
+
     swing = _cross(spin, arm)
-    lean = _cross(arm, n)
-    inverse_mass = 1.0 / mass + _dot(lean, (_dot(turn_inverse[0], lean), _dot(turn_inverse[1], lean), _dot(turn_inverse[2], lean)))
-    if other_inverse_mass is not None:
-        inverse_mass = inverse_mass + other_inverse_mass
-    point_mass = 1.0 / inverse_mass
+    point_velocity = (velocity[0] + swing[0], velocity[1] + swing[1], velocity[2] + swing[2])
+    point_mass = 1.0 / inverse_along(n)
+    along = _dot(point_velocity, n)
+    slip = tuple(point_velocity[k] - along * n[k] for k in range(3))
+    slip_size = (_dot(slip, slip) + 1.0e-20).sqrt()
+    tangent_mass = 1.0 / inverse_along(tuple(slip[k] / slip_size for k in range(3)))
     wrel = spin if other_spin is None else (spin[0] - other_spin[0], spin[1] - other_spin[1], spin[2] - other_spin[2])
-    force, couple = _contact(reach, valid, n, (velocity[0] + swing[0], velocity[1] + swing[1], velocity[2] + swing[2]),
+    about = _dot(wrel, n)
+    roll_axis = tuple(wrel[k] - about * n[k] for k in range(3))
+    roll_size = (_dot(roll_axis, roll_axis) + 1.0e-20).sqrt()
+    axis = tuple(roll_axis[k] / roll_size for k in range(3))
+    turning = _dot(axis, _matvec(turn_inverse, axis))
+    if other is not None:
+        turning = turning + _dot(axis, _matvec(other[2], axis))
+    force, couple = _contact(reach, valid, n, point_velocity,
                              (zero, zero, zero), wrel, omega * omega * point_mass, point_mass, mu, zeta, roll, zero,
-                             radius, radius, hertz, coh, dt=dt, scales=scales)
+                             radius, radius, hertz, coh, dt=dt, scales=scales, tangent_mass=tangent_mass,
+                             roll_inertia=1.0 / (turning + 1.0e-30))
     lever = _cross(arm, force)
     return force, (lever[0] + couple[0], lever[1] + couple[1], lever[2] + couple[2])
 
 
 def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radius, reff, rbar, hertz, coh, split=False, *, dt=DT,
-             scales=FOUNTAIN_SCALES):
+             scales=FOUNTAIN_SCALES, tangent_mass=None, roll_inertia=None):
     """Force (3-vector) and torque (3-vector) on the particle from one contact.  ``dl`` is the signed overlap (> 0
     touching), ``valid`` the weight of the contact (0 or 1 for a pair; a wall's share), ``n`` the unit normal pointing at
     THIS particle, ``vr`` its velocity relative to the other body, ``spin_slip`` = (r_i w_i + r_j w_j) x n, ``wrel`` =
@@ -1032,7 +1060,11 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     radii of overlap; past 4x that the blend stays linear), dashpot of damping ratio ``zeta``, minus an adhesion of
     ``coh`` weights of the pair within COH_RANGE.  Tangential: Coulomb friction limited to a share of the slip per step.
     Rolling: a constant torque against the relative spin, limited the same way.  ``scales``: the law's scaling constants (the fountain's
-    unless a caller in other units gives its own: Studio does, every one of them)."""
+    unless a caller in other units gives its own: Studio does, every one of them).
+
+    The two limits need the mass the slip moves and the moment the relative spin turns.  Left out they are a SPHERE PAIR's: ``m_eff / 3.5``
+    (a sphere's contact point slides 3.5x as fast per unit tangential impulse as its centre) and ``0.4 m_eff rbar^2``.  ``point_contact``
+    gives a rigid body's own: ``tangent_mass`` the point's effective mass along the slip, ``roll_inertia`` the moment about the spin axis."""
     vn = _dot(vr, n)
     cn = 2.0 * zeta * (kn * m_eff).sqrt()
     over = dl.clamp(0.0, 1.0e9)
@@ -1048,7 +1080,10 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     # tanh of the slip speed over VREF, argument clamped (a tanh built from exp(2x) is inf/inf = NaN past ~44 in f32)
     tanh = (vtn * (1.0 / scales.vref)).clamp(0.0, 20.0).tanh()
     coulomb = mu * rep * tanh
-    stick = (scales.friction_share / (3.5 * dt)) * m_eff * vtn          # the most that removes FRICTION_SHARE of the slip in one step
+    if tangent_mass is None:                                            # the most that removes FRICTION_SHARE of the slip in one step
+        stick = (scales.friction_share / (3.5 * dt)) * m_eff * vtn
+    else:
+        stick = (scales.friction_share / dt) * tangent_mass * vtn
     ft_mag = coulomb - (coulomb - stick).clamp(0.0, 1.0e30)
     ft = (-(ft_mag / vtn) * vt[0], -(ft_mag / vtn) * vt[1], -(ft_mag / vtn) * vt[2])
     tq_f = _cross(n, ft)
@@ -1058,7 +1093,7 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     wtn = (_dot(wt, wt) + 1.0e-20).sqrt()
     tanh_r = (wtn * (1.0 / scales.wref)).clamp(0.0, 20.0).tanh()
     r_max = roll * rep * reff * tanh_r
-    r_stick = (scales.friction_share / dt) * (0.4 * m_eff * rbar * rbar) * wtn
+    r_stick = (scales.friction_share / dt) * ((0.4 * m_eff * rbar * rbar) if roll_inertia is None else roll_inertia) * wtn
     r_mag = r_max - (r_max - r_stick).clamp(0.0, 1.0e30)
     force = (fn * n[0] + ft[0], fn * n[1] + ft[1], fn * n[2] + ft[2])
     torque = (-radius * tq_f[0] - (r_mag / wtn) * wt[0], -radius * tq_f[1] - (r_mag / wtn) * wt[1],
@@ -1623,13 +1658,11 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
                         arm_i = tuple(point[c] - (x, y, z)[c] for c in range(3))
                         arm_j = tuple(point[c] - centre_j[c] for c in range(3))
                         swing_j = _cross(wj, arm_j)
-                        lean_j = _cross(arm_j, n_vec)
-                        other = 1.0 / mj + _dot(lean_j, _matvec(turn_j, lean_j))
                         relative = (vx - vxj - swing_j[0], vy - vyj - swing_j[1], vz - vzj - swing_j[2])
                         bounded = _cap(reach, 6.0 * rbar_p)               # the walls' saturating overlap, so padding never overflows
                         force_p, torque_p = point_contact(bounded, weight, n_vec, relative, (wx, wy, wz), arm_i, mass, turn_i, omega, mu_p,
                                                           zeta_p, roll_p, rbar_p, hertz, coh, dt=dt, scales=FOUNTAIN_SCALES,
-                                                          other_inverse_mass=other, other_spin=wj)
+                                                          other=(1.0 / mj, arm_j, turn_j), other_spin=wj)
                         blk[2] = blk[2] + as_float(reach > 0.0) * weight
                         for k in range(3):
                             f_[k] = f_[k] + force_p[k]
