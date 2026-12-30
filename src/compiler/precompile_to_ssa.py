@@ -3824,6 +3824,38 @@ class _ControlSSABuilder(TiledObject):
                 collect_static_sequence_capacities(block.callee)
 
         collect_static_sequence_capacities(program.root)
+        # Program: ``AbstractTensor.tensor([[1, 1, 1], [-1, -1, 1]],
+        # dtype="float64")`` (YoungMan ``define_offsets``).  Wrong record: the
+        # display's resident arena got its rows only from a consumer's static
+        # shape; an int display cast to float64 is read by a cast region
+        # that takes its extent at run time, so nothing bounded the FIXED
+        # arena and LLVM refused it as dynamic-growth-unavailable.  Rule: a
+        # sequence whose every growing effect is a member of an authored
+        # display (``display_member``, read from its SOURCE_AGGREGATE_LAYOUT
+        # birth) holds exactly its display's rows, since each display clears
+        # the arena before its members.  This bound is read as the exact
+        # producer extent (``sequence_outer_extent``), so displays of
+        # different lengths bound nothing.
+        display_rows: dict[int, dict[int, set[int]]] = {}
+        unbounded_displays: set[int] = set()
+        for mutation in control_mutations:
+            sequence_id = int(mutation.sequence_value_id)
+            if (mutation.display_member is not None
+                    and str(mutation.operator) in {"append", "add"}
+                    and str(mutation.argument_kind) in {"value", "row"}
+                    and mutation.display_row_position is None):
+                node_id, ordinal = map(int, mutation.display_member)
+                display_rows.setdefault(sequence_id, {}).setdefault(
+                    node_id, set()).add(ordinal)
+            elif str(mutation.operator) != "clear":
+                unbounded_displays.add(sequence_id)
+        for sequence_id, displays in display_rows.items():
+            counts = {len(ordinals) for ordinals in displays.values()}
+            if (sequence_id in unbounded_displays
+                    or sequence_id in static_sequence_capacities
+                    or len(counts) != 1):
+                continue
+            static_sequence_capacities[sequence_id] = next(iter(counts))
         self.static_sequence_capacities = static_sequence_capacities
 
         # A list merged from branches is declared (it has a contract and

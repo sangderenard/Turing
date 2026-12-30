@@ -16798,6 +16798,30 @@ def lower_tensor_calls_to_repository_ssa(
                             outer_extent = sequence_outer_extent(sequence)
                             if outer_extent is not None:
                                 result.shape = (outer_extent, *row_shape)
+                        # Program: ``AbstractTensor.tensor([[1, 1, 1],
+                        # [-1, -1, 1]], dtype="float64")``.  Wrong record:
+                        # only the identity view published the proven rows
+                        # on the column itself; a cast registered the int64
+                        # column as a dynamic input whose element count no
+                        # caller supplies (the entry asked the harness for
+                        # it).  Rule: a column whose sequence has an exact
+                        # producer extent, read whole by a result of that
+                        # extent, has that extent whatever dtype its tensor
+                        # is materialized in.
+                        outer_extent = sequence_outer_extent(sequence)
+                        if (
+                            outer_extent is not None
+                            and not tuple(source.shape or ())
+                            and tensor_table.by_id(int(source.id)) is None
+                            and tuple(result.shape or ())
+                            == (outer_extent, *row_shape)
+                        ):
+                            source.shape = (outer_extent, *row_shape)
+                            source.accounting = {
+                                **dict(source.accounting or {}),
+                                "sequence_id": int(sequence.sequence_id),
+                                "sequence_row_shape": row_shape,
+                            }
                     requested_dtype = str(
                         _attribute(instruction.attributes, "dtype", "target_dtype")
                         if operation == "to_dtype"
