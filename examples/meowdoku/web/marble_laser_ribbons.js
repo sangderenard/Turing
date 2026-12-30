@@ -39,7 +39,8 @@ export function particulatePreviewHaze(sigma,albedo,depthM,previewGain=1){
 }
 
 /** Phong presentation of completed native T5 segments. Native owns every hit,
- * branch and spectral beta; this only draws a camera-facing volume ribbon. */
+ * branch and spectral beta; this only draws a camera-facing volume ribbon.
+ * A segment from a light bake (export/ribbons.json) brings its wavelength's own color_rgb. */
 export function buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
   {haze=0.25,unitM,rayOriginM,cameraEye=null,asymmetryG=0}={}){
   if(!Number.isFinite(haze)||haze<0||haze>1||
@@ -53,7 +54,8 @@ export function buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
   const vertices=[];
   for(const segment of nativeSegments){
     const emitter=byId.get(segment.laser_id);
-    if(!emitter||!finite3(segment.start_m)||!finite3(segment.end_m)||
+    const baked=segment.color_rgb!==undefined;
+    if(!(emitter||baked)||(baked&&!finite3(segment.color_rgb))||!finite3(segment.start_m)||!finite3(segment.end_m)||
        !Number.isFinite(segment.strength)||segment.strength<0||
        !Number.isFinite(segment.source_beta)||segment.source_beta<=0)
       throw Error('Native laser segment has no placed source or finite amplitude');
@@ -62,12 +64,12 @@ export function buildNativeLaserRibbons(nativeSegments,emitters,pbr,stride,
     const delta=end.map((v,i)=>v-start[i]),length=Math.hypot(...delta);
     if(length<=1e-7)continue;
     const direction=delta.map(v=>v/length);
-    const raw=Array.from(pbr.slice(emitter.materialId*stride+8,emitter.materialId*stride+11));
+    const raw=baked?segment.color_rgb:Array.from(pbr.slice(emitter.materialId*stride+8,emitter.materialId*stride+11));
     if(raw.length!==3||!raw.every(Number.isFinite))throw Error('Native laser material row is incomplete');
     if(Math.max(...raw)<=0)continue;
     const attenuation=segment.strength/segment.source_beta;
     if(!(attenuation>0))continue;
-    const width=Math.max(.001/unitM,(emitter.beamDiameterM??.0035)/unitM*
+    const width=Math.max(.001/unitM,(emitter?.beamDiameterM??.0035)/unitM*
       Math.sqrt(Math.min(4,attenuation)))*1.2;
     const midpoint=start.map((v,i)=>(v+end[i])/2);
     const towardEye=cameraEye===null?null:unit(cameraEye.map((v,i)=>v-midpoint[i]));
