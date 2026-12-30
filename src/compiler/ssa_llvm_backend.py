@@ -9397,6 +9397,9 @@ def emit_ssa_function_to_llvm(
         for argument in instruction.args
     }
     buffer_aliases: dict[int, int] = shared_table.get("buffer_aliases", {})
+    #: value id -> its ``@const.vec`` definition line, shared by every part.
+    constant_globals: dict[int, str] = shared_table.setdefault(
+        "constant_globals", {})
 
     # Plan 100, 4.3: the single-block lane posts each unit beside the lines
     # that hold it, on the module's attached book; the text is untouched.
@@ -9449,6 +9452,32 @@ def emit_ssa_function_to_llvm(
                 raise ValueError("cyclic SSA buffer alias")
             seen.add(value_id)
             value_id = int(buffer_aliases[value_id])
+        # Program: ``k = tensor([5., 1., 2., 3.]); k.unsqueeze(0) + row``.
+        # Wrong record: the view aliased the Const's value id, and this
+        # resolver gave that id a runtime buffer slot; the Const's data lives
+        # in its ``@const.vec`` global, so the slot was never written and the
+        # sum read zeros.  Rule: a value whose storage is a constant global
+        # is that global -- the alias chain ends at its storage, not at a
+        # new slot (as the clone path and call arguments already read it).
+        known = scalars.get(value_id)
+        if known is not None and known[1] == "ptr" and str(known[0]).startswith("@const.vec."):
+            return str(known[0])
+        # Program: a (32, 1) literal assembled from one scalar Const per row
+        # (``tensor([[s + 1.] for s in range(32)])``), in a program the
+        # bounded emission divides into parts.  Wrong record: rows whose
+        # Const was emitted in an earlier part were read in a later one
+        # through the shared buffer table, as slots nothing wrote, and the
+        # literal came out partly or wholly zero (32 rows: 21 nonzero; 64:
+        # none).  Rule: a constant global is the value's storage in every
+        # part that reads it; each part is its own module and the global is
+        # private, so the reading part states the same definition.
+        definition = constant_globals.get(value_id)
+        if definition is not None:
+            symbol = f"@const.vec.{value_id}"
+            if definition not in globals_out:
+                globals_out.append(definition)
+            scalars[value_id] = (symbol, "ptr")
+            return symbol
         if value_id not in buffer_index:
             buffer_index[value_id] = len(buffer_ids)
             buffer_ids.append(value_id)
@@ -9759,6 +9788,7 @@ def emit_ssa_function_to_llvm(
                     globals_out.append(
                         f"{symbol} = private constant [{len(payload)} x {element_type}] [{elements}]"
                     )
+                    constant_globals[result_id] = globals_out[-1]
                     recorder.unit(
                         UnitKind.DECLARATION, globals_out[-1],
                         result=instruction.res, spelling=symbol,
