@@ -36496,11 +36496,17 @@ def _fold_callsite_structural_values(
             # (``x.shape + (1,)``) but never sliced, so ``x.shape[:2] + (1,)``
             # left its reshape unresolved: the reshape kept the source extents
             # and the consuming operation saw incompatible operands.
+            # The constructor's only operands are its bounds.  The tensor
+            # ``slice`` op (``p[:, 0]`` in a graph-native motion graph) has
+            # the same type spelling and no expression, but its operand is
+            # the sliced tensor (role ``arg0``).  Folding it to
+            # ``slice(None)`` turned retained forward views into bare slice
+            # constants that reached LLVM with no address use.
             bounds: dict[str, Any] = {}
             for parent, role in (data.get("parents") or ()):
                 role = str(role)
                 if role not in {"lower", "upper", "step"}:
-                    continue
+                    return unresolved
                 bound = known.get(int(parent), unresolved)
                 if bound is unresolved or isinstance(
                     bound, _ProgramABIValueFact
@@ -38938,6 +38944,58 @@ def _fold_callsite_structural_values(
                             == "int64"
                         ):
                             data["tensor"]["dtype"] = "int64"
+            if (
+                operation == "slice"
+                and (data.get("attributes") or {}).get("slices") is not None
+                and not (data.get("attributes") or {}).get("basic_index_axes")
+            ):
+                # The graph-native tensor view ``p[:, 0:1]``: the reverse's
+                # semantic bridge records the forward ``index_select_double``
+                # as ``slice`` with its index declared in ``slices``
+                # (process_graph_autograd).  ``slice`` and ``basic_index`` are
+                # one normalized index contract; without the contract the op
+                # reached LLVM with no emission.  The index is the node's own
+                # record, read through the shared normalizer, never its
+                # spelling.
+                tensor_parents = [
+                    int(parent) for parent, role in data.get("parents") or ()
+                    if str(role) in {"arg0", "base", "self", "source"}
+                ]
+                source_descriptor = (
+                    fold_descriptor(tensor_parents[0])
+                    if len(tensor_parents) == 1 else None
+                )
+                if source_descriptor is not None and source_descriptor.get(
+                    "shape"
+                ) is not None:
+                    try:
+                        from ..common.tensors.abstraction_methods.indexing import (
+                            normalize_basic_index,
+                        )
+
+                        slice_index = data["attributes"]["slices"]
+                        _axes, result_shape = normalize_basic_index(
+                            tuple(slice_index)
+                            if isinstance(slice_index, (list, tuple))
+                            else slice_index,
+                            tuple(source_descriptor["shape"]),
+                        )
+                    except (IndexError, TypeError, ValueError, NotImplementedError):
+                        result_shape = None
+                    if result_shape is not None:
+                        attributes = dict(data.get("attributes") or {})
+                        attributes["basic_index_axes"] = tuple(
+                            (tuple(map(int, indices)), bool(drop_axis))
+                            for indices, drop_axis in _axes
+                        )
+                        attributes["basic_index_source_shape"] = tuple(
+                            source_descriptor["shape"]
+                        )
+                        data["attributes"] = attributes
+                        data["tensor"] = {
+                            "shape": tuple(result_shape),
+                            "dtype": source_descriptor["dtype"],
+                        }
             if operation in {"indexed", "getitem", "subscript"}:
                 expression = data.get("expr_obj")
                 source_descriptor = None
