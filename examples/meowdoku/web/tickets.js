@@ -56,7 +56,19 @@ async function show(id) {
     const save = el("button", "Save status and note"); save.type = "button"; save.disabled = !canEdit;
     // A disabled button alone does not say why; name the missing permission.
     if (!canEdit) { status.disabled = true; note.readOnly = true; save.title = "Your account may read tickets but not change them (it lacks edit)."; }
-    save.onclick = async () => { try { await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify({ id, status: status.value, note: note.value }) }); message.textContent = "Saved"; await load(); } catch (error) { message.textContent = error.message; } };
+    save.onclick = async () => {
+      if (save.disabled || !canEdit) return;
+      save.disabled = status.disabled = note.readOnly = true;
+      try {
+        await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify({ id, status: status.value, note: note.value }) });
+        message.textContent = "Saved";
+        await load();
+      } catch (error) {
+        message.textContent = error.message;
+      } finally {
+        save.disabled = status.disabled = note.readOnly = !canEdit;
+      }
+    };
     const actions = el("div", "", "actions"); actions.id = "actions"; actions.append(status, save);
     if (!canEdit) actions.append(el("small", "Read only: your account may not change tickets.", "muted"));
     const r = ticket.report || {}, c = r.compute || {}, p = r.particles || {}, phone = r.phone || {}, d = c.diag || {};
