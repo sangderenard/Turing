@@ -6,7 +6,8 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-map-loop` from `1754add9` (includes `4674ceaa`).
+Updated 2026-12-31 on `codex/youngman-map-loop`. Review `0a9b1b89`
+landed as `7462713ad`. The full retry on `dcea190d` includes that landing.
 
 ## Rules of the loop
 
@@ -50,13 +51,15 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | Entry | State |
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran** (attempt g64-e2, 2026-12-30): SSA accepted, LLVM emitted, built and run; all five outputs equal the authored values (offsets (4,3), edge_pairs (6,2), edge lengths 2.828427…) |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Stop 8 reproduced on `1754add9` and cleared in the cache-loop repro. Its next stop is the dictionary store (9). Full retry pending. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Stop 8 reproduced on `1754add9` and cleared on the full retry. Stop 9 is in `configure_geometry`. No accepted SSA or native result. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
-`_PickleTensorPayloadLowerer`, which writes `tensor_payload` (LZ77 + Huffman,
-the repository's own lowerable compression) through shell host calls; it is
-not a Python callout.
+`_PickleTensorPayloadLowerer`. The installed `_tensor_payload_receipt` in
+`src/transmogrifier/graph/python_special_cases.py` declares both codec
+operations as `repository_python` via `shell_io.external_references` and
+`cpython-c-api`. Count them as Python callouts until the codec itself lowers.
+Neither operation ran in these attempts.
 
 ## Forward stops (geometry, then constructor)
 
@@ -70,8 +73,8 @@ not a Python callout.
 | 5 | native union call needs per-alternative frame binding (`norm(x, dim=1)`, `ord: Union[int, str] = 2`) | a folded union subject's payload formals were not retired with its tag | landed |
 | 6 | `dynamic-growth-unavailable: private sequence 69 has no proven capacity` | the display's fixed arena took rows only from a consumer's shape | landed; g64-e2 ran |
 | 7 | `MissingResourceControlTopology` on the map cache `with open(...)` | methods of an imported class were bound to module globals only; `open` resolved to None | 4fb93bfd, `tests/test_class_method_builtin_bindings.py` |
-| 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `Project unchanged display member classes onto their loop binding` (this commit), `tests/test_iterated_display_class.py` |
-| 9 | **open in cache slice**: `IndexedStore` at `maps[map_name] = loaded_map` has no dtype | The slice's region 0 captures (4, 2, 18), records only (2, 4) and refuses output 23. Cause still open. | — |
+| 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
+| 9 | **open**. Region value 20 in `configure_geometry` has no dtype (`clone`). | The network arm survives specialization even though the geometry formal is `"tetrahedron"`. | — |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -82,7 +85,8 @@ readers take the resulting class without a new dtype rule.
 The full float64 refusal is in `F:/scratch/codex-youngman-map-loop/ctor-base`.
 From this checkout run `py -3.11 -u F:/scratch/codex-youngman-map-loop/probe.py slice`
 for the authored cache methods through the first loop, returning the map count.
-The slice went from stop 8 to 9 in 52 s. Neither run reached LLVM.
+The slice reached X10 in 52 s. The full retry in `ctor-69f01e0d` stopped
+at 9 after 1086 s. Neither run reached LLVM.
 
 ## Trainer-card reverse stops
 
@@ -113,6 +117,11 @@ The trainer card's BACKWARD slot is the graph backward of its forward
   twice (`REVISE without a changed source`).
 - X9: two sequential inner loops carrying `y` inside an outer loop:
   `storage_root: no source cell` (reported by the holodeck lane).
+- X10 (originally numbered 9 in the slice receipt at `69f01e0d`). Only the
+  cache slice reached `IndexedStore` at `maps[map_name] = loaded_map`.
+  Region 0 captures (4, 2, 18), records only (2, 4) and refuses output 23.
+  The missing element dtype in the payload load receipt is a separate
+  boundary concern. The cause of this store refusal is still open.
 - A class tuple `(int, np.integer, slice)` folds to `()` when `isinstance`
   cannot be decided.  It is harmless so far, but it is a wrong fact.
 - X2, X3 (literal constant views read wrong natively) were reported by the

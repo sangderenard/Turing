@@ -13,8 +13,10 @@ mutable contents through the structural fold's mutation analysis.
 checks all three member causes, a mixed list and an alias append.
 `py -3.11 tools/audit_identity_concordance.py mapping` before and after
 reported 28 rows, 2 functions, zero findings and zero unsourced facts.
-The cache slice now stops later on the IndexedStore (see stop 9 in
-`docs/YOUNGMAN_COMPILE.md`). No native result for either refusal.
+The cache slice now stops later on the IndexedStore (X10). The full
+retry on dcea190d cleared stop 8 and reached the clone in the network
+arm of configure_geometry (stop 9 in `docs/YOUNGMAN_COMPILE.md`).
+Neither refusal produced a native result.
 
 The reader `tools/hazards_log.py` still rejects the old filename
 `2026-11-30_codex-creature-joystick-drive-contract.md`. Read the newest
