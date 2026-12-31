@@ -6,6 +6,9 @@ let selected = null, rendered = null, canEdit = false, showGeneration = 0;
 // It follows `rendered`, never `selected`: while B is still loading, the detail (and the mark) stay on A.
 function markCurrent() { for (const row of list.querySelectorAll(".row")) { if (row.dataset.id === rendered) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current"); } }
 const el = (tag, text, className) => { const node = document.createElement(tag); node.textContent = text; if (className) node.className = className; return node; };
+const detailMessage = el("span", "");
+detailMessage.setAttribute("role", "status");
+message.after(detailMessage);
 async function request(url, options) {
   const response = await fetch(url, { cache: "no-store", ...options });
   // A proxy error page (502/504 from Apache) or a login redirect is HTML, not JSON.
@@ -35,6 +38,7 @@ async function load() {
 }
 async function show(id) {
   const generation = ++showGeneration;
+  detailMessage.textContent = `Loading ticket ${id}…`;
   try {
     selected = id; const { ticket } = await request(`/api/tickets?id=${encodeURIComponent(id)}`);
     // A later request was made while this one was in flight (A then B, A then B then A, or a Refresh):
@@ -66,8 +70,9 @@ async function show(id) {
     const rawDetails = document.createElement("details"); rawDetails.append(el("summary", "Full state and logs"), raw);
     detail.replaceChildren(heading, meta, facts, logLink, actions, note, rawDetails);
     rendered = id; markCurrent();
+    detailMessage.textContent = "";
     // On failure the detail and the mark stay on the ticket already on screen; only the latest request reports.
-  } catch (error) { if (generation === showGeneration) message.textContent = error.message; }
+  } catch (error) { if (generation === showGeneration) detailMessage.textContent = `Could not load ticket ${id}. ${error.message}`; }
 }
 document.getElementById("refresh").onclick = load;
 load();
