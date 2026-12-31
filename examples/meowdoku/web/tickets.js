@@ -6,6 +6,13 @@ let selected = null, rendered = null, canEdit = false, showGeneration = 0;
 // It follows `rendered`, never `selected`: while B is still loading, the detail (and the mark) stay on A.
 function markCurrent() { for (const row of list.querySelectorAll(".row")) { if (row.dataset.id === rendered) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current"); } }
 const el = (tag, text, className) => { const node = document.createElement(tag); node.textContent = text; if (className) node.className = className; return node; };
+// Refresh or reselection can replace the form while its save is still pending.
+// Keep the draft until POST succeeds, then keep the ticket locked through reload.
+const pendingSaves = new Map();
+let renderedForm;
+function updateForm({ id, status, note, save }) {
+  save.disabled = status.disabled = note.readOnly = !canEdit || pendingSaves.has(id);
+}
 const detailMessage = el("span", "");
 detailMessage.setAttribute("role", "status");
 message.after(detailMessage);
@@ -53,20 +60,26 @@ async function show(id) {
     const note = el("textarea", ticket.handling_note || ""); note.placeholder = "Investigation notes";
     const status = document.createElement("select"); for (const value of ["open", "investigating", "resolved"]) { const opt = el("option", value); opt.value = value; status.append(opt); } status.value = ticket.status;
     note.setAttribute("aria-label", "Investigation notes"); status.setAttribute("aria-label", "Ticket status");
-    const save = el("button", "Save status and note"); save.type = "button"; save.disabled = !canEdit;
+    const save = el("button", "Save status and note"); save.type = "button";
+    const draft = pendingSaves.get(id);
+    if (draft) { status.value = draft.status; note.value = draft.note; }
     // A disabled button alone does not say why; name the missing permission.
-    if (!canEdit) { status.disabled = true; note.readOnly = true; save.title = "Your account may read tickets but not change them (it lacks edit)."; }
+    if (!canEdit) { save.title = "Your account may read tickets but not change them (it lacks edit)."; }
     save.onclick = async () => {
-      if (save.disabled || !canEdit) return;
-      save.disabled = status.disabled = note.readOnly = true;
+      if (save.disabled || !canEdit || pendingSaves.has(id)) return;
+      const payload = { id, status: status.value, note: note.value };
+      pendingSaves.set(id, payload);
+      updateForm(renderedForm);
       try {
-        await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify({ id, status: status.value, note: note.value }) });
+        await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify(payload) });
+        pendingSaves.set(id, null);
         message.textContent = "Saved";
         await load();
       } catch (error) {
         message.textContent = error.message;
       } finally {
-        save.disabled = status.disabled = note.readOnly = !canEdit;
+        pendingSaves.delete(id);
+        if (rendered === id) updateForm(renderedForm);
       }
     };
     const actions = el("div", "", "actions"); actions.id = "actions"; actions.append(status, save);
@@ -85,6 +98,8 @@ async function show(id) {
     const raw = el("pre", JSON.stringify({ report: ticket.report, server_state: ticket.server_state, server_log: ticket.server_log }, null, 2));
     const rawDetails = document.createElement("details"); rawDetails.append(el("summary", "Full state and logs"), raw);
     detail.replaceChildren(heading, meta, facts, logLink, actions, note, rawDetails);
+    renderedForm = { id, status, note, save };
+    updateForm(renderedForm);
     rendered = id; markCurrent();
     detailMessage.textContent = "";
     // On failure the detail and the mark stay on the ticket already on screen; only the latest request reports.
