@@ -16993,6 +16993,42 @@ def _failure_site_frontiers(graph: Any) -> dict[int, list[Any]]:
     return frontiers
 
 
+def _loop_result_order_edges(
+    graph: Any, loop_plans: Iterable[Any],
+) -> frozenset[tuple[int, int]]:
+    """Order a retained loop's whole body before the values it leaves.
+
+    Program: ``side = a[0] ** 0.5 / 3.0``, a loop whose body stores
+    ``side * jx`` and totals ``vx``, then ``b[0] = side * vx``.  Wrong
+    record: the store carries nothing into ``vx``, so no path ran from
+    ``side`` to the loop's result; the reducer fused ``side`` with
+    ``side * vx`` and that one region had to run before the loop (its body
+    reads ``side``) and after it (it reads ``vx``).  Rule: a loop publishes
+    its results only when its last iteration is done, so every body member
+    precedes every ``LoopResult`` of that loop.
+    """
+
+    results: dict[int, list[int]] = {}
+    for node_id, data in graph.G.nodes(data=True):
+        if str(data.get("type")) != "LoopResult":
+            continue
+        loop_id = (data.get("attributes") or {}).get("loop_id")
+        if loop_id is not None:
+            results.setdefault(int(loop_id), []).append(int(node_id))
+    edges = set()
+    for plan in loop_plans:
+        for result in results.get(int(plan.loop.node_id), ()):
+            after = nx.descendants(graph.G, result)
+            edges.update(
+                (int(member), result)
+                for member in plan.loop.body_nodes
+                if int(member) in graph.G
+                and int(member) != result
+                and int(member) not in after
+            )
+    return frozenset(edges)
+
+
 def _host_callback_order_edges(graph: Any) -> frozenset[tuple[int, int]]:
     """Order host callbacks as their source does.
 
@@ -48331,6 +48367,7 @@ def strategize_shell_deployment(
             extra_dependency_edges=(
                 *closure_edges, *_sequence_effect_read_edges(graph),
                 *_host_callback_order_edges(graph),
+                *_loop_result_order_edges(graph, loop_plans),
             ),
             fusible_node_ids=_shader_fusible_node_ids(
                 graph, executable_nodes,
