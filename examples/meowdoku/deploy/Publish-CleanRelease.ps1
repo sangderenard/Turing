@@ -31,6 +31,23 @@ function Get-LaunchSetting($Instance, [string]$Flag) {
     return $Instance.args[$index + 1]
 }
 
+# The prepared Windows kernel whose recorded sources are exactly $Inputs, or a refusal. It is put down as the staged
+# Nodus builds are: <products>/spectral-staged/next.json names a record folder holding stage.json and the module.
+function Get-PreparedSpectral([string]$Products, [string]$Inputs) {
+    $refusal = 'Prepare the native Spectral extension from the new default before reusing it in a release.'
+    $treeDir = Join-Path $Products 'spectral-staged'
+    $pointer = Join-Path $treeDir 'next.json'
+    if (-not (Test-Path -LiteralPath $pointer -PathType Leaf)) { throw $refusal }
+    $recordDir = Join-Path $treeDir (Read-Json $pointer).record
+    $stage = Read-Json (Join-Path $recordDir 'stage.json')
+    if (($stage.inputs -join "`n") -cne $Inputs) {
+        throw "$refusal The prepared one in $recordDir was built from other sources."
+    }
+    $module = Join-Path $recordDir $stage.name
+    if ((Get-Digest $module) -cne $stage.sha256) { throw "The prepared Spectral kernel does not match its receipt: $module" }
+    return Get-Item -LiteralPath $module
+}
+
 function Format-PublishPath([string]$Path) {
     $Path.Replace('\', '/')
 }
@@ -108,13 +125,17 @@ try {
         }
     }
     # The compiled kernels carry over while what they are built from (csrc/CMakeLists.txt: csrc and third_party/fftfree) is
-    # the same in both commits. Any change there needs a new build first.
+    # the same in both commits. Any change there needs a module prepared from the new sources (Get-PreparedSpectral).
     $spectralInputs = @(foreach ($commit in $oldPins['spectral-analyzer'], $pins['spectral-analyzer']) {
         (Invoke-Checked 'git' @('-C', $policy.repositories['spectral-analyzer'].path, 'ls-tree', $commit, '--', 'csrc', 'third_party/fftfree')) -join "`n"
     })
-    if (-not $spectralInputs[0] -or $spectralInputs[0] -cne $spectralInputs[1]) {
-        throw 'Prepare the native Spectral extension from the new default before reusing it in a release.'
-    }
+    if (-not $spectralInputs[1]) { throw 'The new Spectral default has no native sources.' }
+    $extension = @(if ($spectralInputs[0] -ceq $spectralInputs[1]) {
+        Get-ChildItem -LiteralPath (Join-Path $oldSource 'spectral-analyzer') -File -Filter '_spectral_kernels*.pyd'
+    } else {
+        Get-PreparedSpectral $products $spectralInputs[1]
+    })
+    if ($extension.Count -ne 1) { throw 'Expected one existing matching Windows Spectral kernel.' }
 
     $label = 'release-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $pins.turing.Substring(0, 8)
     $release = Join-Path $products $label
@@ -140,8 +161,6 @@ try {
     }
 
     $newSpectral = Join-Path $sourceRoot 'spectral-analyzer'
-    $extension = @(Get-ChildItem -LiteralPath (Join-Path $oldSource 'spectral-analyzer') -File -Filter '_spectral_kernels*.pyd')
-    if ($extension.Count -ne 1) { throw 'Expected one existing matching Windows Spectral kernel.' }
     Copy-Item -LiteralPath $extension[0].FullName -Destination $newSpectral
     $newTuring = Join-Path $sourceRoot 'turing'
     $newSpeakToMe = Join-Path $sourceRoot 'speaktome'
