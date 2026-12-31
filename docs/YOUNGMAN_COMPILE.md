@@ -6,8 +6,9 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-field-merge`, from main `5c814ce43`.
+Updated 2026-12-31 on `codex/youngman-regex-receipts`, from main `b3b8faf0a`.
 Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
+Review `66b9d502` landed as `edbc1f371`.
 
 ## Rules of the loop
 
@@ -52,6 +53,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `f26b076a` in `geo-f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
 | `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Cleared stops 8, 9 and 10. On `dfbbbbea`, `ctor-dfbbbbea` reached stop 11 in 700.8 s. No accepted SSA or native result. |
+| Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet reaches Python's regex parser. With three diagnostic CPython boundaries it reaches two unresolved resource scopes. Neither attempt produced a mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
@@ -225,6 +227,112 @@ The trainer card's BACKWARD slot is the graph backward of its forward
   purpose: `compiler_source_expression_cuts.py`, an opt-in runtime that execs
   an edited authored method and rebinds it on its class (beside the
   compiler's activation path).  It is kept on `claude/youngman-codex-carry`.
+
+## How the sphere entry reaches regex (open)
+
+YoungMan contains no regex call. The sphere entry leaves both
+`compute_vertex_normals` and `gradient_normals` false. The source walk
+still discovers `Autograd.grad` at the guarded call in
+`young_man_algorithm.py:1335`, then `GradTape` in `autograd.py`.
+The class uses `re.compile` for optional label exclusions (line 248).
+`required_cache` uses `re.escape` and `re.search` on backward-rule source
+to distinguish references to values from references to their shapes
+(line 753). The discovery log in `evaluate-f26b076a` shows these at
+work items 222, 457, 538, 631 and 630. Discovery alone says nothing
+about which calls run. The sphere entry has never produced a mesh here.
+
+On `d62887dc2`, Windows Python 3.11.7, all probes used
+`lower_ast_source_to_ssa`. The normal contract allows a Python host
+and explicitly pursues the Python regex implementation by rule
+`stdlib-re-module-is-real-program`. With that contract, an entry returning
+only `re.compile("ab")` reached the same `parse` refusal on `state.flags`
+in 60.6 s (`re-default-compile`). No SSA or executable. The short
+`parser_state.py` repro above isolates the selected object's storage.
+
+For diagnosis only, `re-text.yaml` in scratch gives the three identities
+explicit `cpython-c-api` boundaries ahead of that rule. It declares
+Unicode code point arguments, opaque pattern and match results, and a
+UTF-8 sequence result for escape. The installed contract is unchanged.
+The remaining declarations match the original after resolving the
+sheet's relative roots. The scratch sheet points at the measured
+checkout. To reproduce on a different tree, regenerate the scratch
+sheets from that Turing root with `py -3.11 $s/re_contract.py` followed
+by `py -3.11 $s/re_text_contract.py`. For these commands set
+`$s = 'F:/scratch/codex-youngman-map-loop'`. Use fresh output tags and
+run one compiler at a time.
+
+    py -3.11 -u $s/re_test.py retry-original default compile
+    py -3.11 -u $s/re_test.py retry-literal re-text compile
+    py -3.11 -u $s/re_test.py retry-parameter re-text compile_arg
+    py -3.11 -u $s/re_test.py retry-search re-text search
+    py -3.11 -u $s/re_test.py retry-escape re-text escape
+    py -3.11 -u $s/re_test.py retry-sphere re-text evaluate
+
+Both `re.compile("ab")` and `re.compile(p)` with `p: str` and input
+`"ab"` reached SSA and Fortran emission. Neither built. The shell
+interface declares a scalar `a0_length`. The Fortran call passes the
+rank-one length storage for sequence 0. See `re-text-compile` and
+`re-text-argument`. In the literal case the concordance's
+`GlyphComponent.glyph_tokens` also match the two emitted negative
+integers. The CPython text adapter expects code points 97 and 98.
+The rank error comes first, so this second disagreement was observed
+in the records only. No regex callout ran.
+
+An earlier contract without text argument declarations
+(`re-host-compile`) built an executable that exited zero. Its Fortran
+contained `! UNSUPPORTED Call` and returned zero. Exclude it from
+coverage and check `emitted.complete` before building.
+
+Two other isolated callout probes used the same text declarations.
+`re.escape("a.b")` stopped in SSA lowering. The result at value 1
+had no resident sequence status cell (`re-host-escape`). A search
+for the parameter `foo` in `"foo + 1"` reached a Fortran shortfall
+on `NoneValue` in the probe's `is not None` check (`re-host-search`).
+Autograd uses a truth test. The comparison shortfall describes the
+probe alone.
+
+### Sphere with the three diagnostic boundaries (open)
+
+The full tetrahedron float64 constructor plus `evaluate` entry in
+`evaluate-re-watch` is the same source as `evaluate-f26b076a`. All three
+regex calls were declared boundaries. Turing extracted 144/144 lexical
+graphs, then refused two resource scopes in
+`exception_graph.finalize_resource_admission_demands`
+(`MissingResourceControlTopology`, 485.0 s including finalization).
+No accepted SSA, binary, mesh, or runtime calls. An earlier process
+(`evaluate-re-text`) exited mid-stack-dump without a Python exception.
+The completed retry used the repository attempt's thread watchdog.
+
+Join `native_exception_control_gap` to `source_resource_admission_demand`
+by the exact `ingestion_value` in the failed identity log. Both gaps
+need entry, exit and cleanup edges.
+
+- `Autograd.grad`, `autograd.py:1310–1311`, ingestion node
+  `2766860874128`. The factory is selected into `backward_context`
+  from `nullcontext()` or `self.no_grad()`. For `with backward_context`
+  the demand records `(None, None, ())` and reports
+  `missing_canonical_call_identity`. The direct-call reader only
+  handles an `ast.Call` at the context expression.
+- `_disk_timing_entropy`, `abstraction_methods/random.py:222`, ingestion
+  node `2766858256976`. The demand has the call for
+  `tempfile.NamedTemporaryFile(delete=True)` and its keyword input.
+  The callable proof is missing (`missing_callable_identity`). The
+  source walk found `Random.set_seed`, `_reset_gen`, `random_generator`,
+  `make_csprng`, `get_entropy` and the disk helper. It did not run them.
+
+These are separate from the constructor's map-cache scopes at stop 7.
+Check the concorded control activity and caller bindings for the
+actual entry before admitting these demands. Any live scope needs the
+factory identity and all three control edges. No installed rule or
+refusal was changed by this experiment.
+
+The stock contract reproduces both gaps in 25.1 s without any regex
+or tensor code. Run `py -3.11 -u $s/scope_probe.py retry-scopes`.
+The source in `re_scopes.py` selects a `nullcontext` into a local,
+uses `with` on that name, then uses `with` on a direct
+`tempfile.NamedTemporaryFile(delete=True)` call. Both gap reasons and
+both resource demand shapes match the full program in the
+`re-scopes` identity log. The probe stops during lowering.
 
 ## Test receipts
 
