@@ -100,7 +100,7 @@ from meowdoku.rest_api import reports as shared_reports
 from meowdoku.rest_api import groups as shared_groups
 from meowdoku import account_content
 from meowdoku import kit_registry
-from meowdoku import play_identity, play_link
+from meowdoku import graph_link, play_identity, play_link
 from meowdoku import authored_pages, publication_reconciliation as page_releases
 from meowdoku.game_pages import GAMES
 from meowdoku.rest_api import catalog as shared_catalog   # noqa: E402  the declared REST index (None on an older checkout)
@@ -3660,7 +3660,7 @@ def make_handler(sessions: Sessions):
             self.wfile.write(body)
 
         def end_headers(self):
-            if getattr(self, "path", "").partition("?")[0] in (play_identity.PATH, play_link.PATH) and self.close_connection:
+            if getattr(self, "path", "").partition("?")[0] in (play_identity.PATH, play_link.PATH, graph_link.PATH) and self.close_connection:
                 self.send_header("Connection", "close")
             if getattr(self, "command", "") == "POST" and getattr(self, "path", "").split("?", 1)[0].startswith(("/api/issues", "/api/reports", "/api/account/groups")) and self.close_connection:
                 self.send_header("Connection", "close")
@@ -4850,7 +4850,7 @@ def make_handler(sessions: Sessions):
                 if path0 == "/mcp/guest":
                     return sessions.oauth_mcp.mcp(self, "POST", guest=True)
             if self._principal().role == "trial" and path0 not in (
-                    play_identity.PATH, play_link.PATH,
+                    play_identity.PATH, play_link.PATH, graph_link.PATH,
                     "/api/account/keep", "/api/account/recover", "/api/account/logout", "/api/account/login", "/api/account/signup",
                     "/api/guest/tests", "/api/guest/submissions", "/api/guest/inbound-request", "/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
                     "/api/palette/round", "/api/palette/clear", "/api/scratch") and not _TRIAL_NEWSLETTER_POST.fullmatch(path0):
@@ -4863,6 +4863,8 @@ def make_handler(sessions: Sessions):
                 return play_identity.route(self, sessions.accounts_db, PLAYER_COOKIE_SECONDS)
             if path0 == play_link.PATH:
                 return play_link.route(self, sessions)
+            if path0 == graph_link.PATH:                          # [GRAPH LINK] a run on the shared graph (graph_link.py)
+                return graph_link.route(self, sessions)
             if kit_registry.matches(path0):
                 return kit_registry.route(self, sessions, path0, "POST")
             if path0.startswith("/api/guest/"):
@@ -6186,6 +6188,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task-engine-id", type=int, default=7204, help="[REVIEWS] this server's engine id on that table")
     parser.add_argument("--studio-nodus-port", type=int, default=None,
                         help="[SHOW] the local Nodus host's 127.0.0.1 contract port of the Studio prefix (with --studio-assets)")
+    parser.add_argument("--graph-link-guests", action="store_true",
+                        help="[GRAPH LINK] guest players and preview accounts may also arm a run on the shared graph "
+                             "(POST /api/nodus/graph-link); without it only signed-in accounts may")
     parser.add_argument("--nodus-ui", action="append", default=[], metavar="INSTANCE:PORT",
                         help="loopback Nodus UI feed for an instance's inner console wall; repeat for multiple instances")
     parser.add_argument("--studio-nodus-prefix", default="studio.product", help="[SHOW] the Studio contract prefix on that port")
@@ -6295,6 +6300,7 @@ def main(argv: list[str] | None = None) -> int:
     sessions.jobs = service_jobs.Registry(sessions.accounts_db, sessions.instance)
     sessions.marble_photos.registry = sessions.jobs
     sessions.federation_port, sessions.federation_canvas = args.federation_port, args.federation_canvas      # [FEDERATE]
+    sessions.graph_link_guests = args.graph_link_guests                                                      # [GRAPH LINK]
     if args.mail_port and args.mail_jobs_dir:                        # [MAIL] a send asks the Nodus mail table to route it
         from meowdoku import mail as mail_mod
         sessions.mail_submit = mail_mod.table_submitter(port=args.mail_port, jobs_dir=args.mail_jobs_dir,

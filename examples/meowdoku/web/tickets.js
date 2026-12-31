@@ -6,6 +6,19 @@ let selected = null, rendered = null, canEdit = false, showGeneration = 0;
 // It follows `rendered`, never `selected`: while B is still loading, the detail (and the mark) stay on A.
 function markCurrent() { for (const row of list.querySelectorAll(".row")) { if (row.dataset.id === rendered) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current"); } }
 const el = (tag, text, className) => { const node = document.createElement(tag); node.textContent = text; if (className) node.className = className; return node; };
+// Refresh or reselection can replace the form while its save is still pending.
+// Keep the draft until POST succeeds, then keep the ticket locked through reload.
+const pendingSaves = new Map();
+// A detail response can arrive after a failed POST and replace the retry fields.
+const failedDrafts = new Map();
+let renderedForm;
+function updateForm({ id, status, note, save, discard }) {
+  save.disabled = status.disabled = note.readOnly = !canEdit || pendingSaves.has(id);
+  discard.hidden = !canEdit || !failedDrafts.has(id);
+}
+const detailMessage = el("span", "");
+detailMessage.setAttribute("role", "status");
+message.after(detailMessage);
 async function request(url, options) {
   const response = await fetch(url, { cache: "no-store", ...options });
   // A proxy error page (502/504 from Apache) or a login redirect is HTML, not JSON.
@@ -15,10 +28,17 @@ async function request(url, options) {
   if (body === null) throw new Error(`HTTP ${response.status}: the server did not answer with JSON`);
   return body;
 }
+let loadGeneration = 0;
 async function load() {
+  // Refresh and post-save reloads can overlap. Only the latest may rebuild the list.
+  const generation = ++loadGeneration;
   try {
     const [who, result] = await Promise.all([request("/api/whoami"), request("/api/tickets")]);
-    canEdit = !!who.edit; list.replaceChildren();
+    if (generation !== loadGeneration) return;
+    canEdit = !!who.edit;
+    if (!canEdit) failedDrafts.clear();
+    if (renderedForm) updateForm(renderedForm);
+    list.replaceChildren();
     for (const ticket of result.tickets) {
       const row = el("button", `${ticket.status.toUpperCase()} · ${ticket.id}\n${(ticket.note || "(no note)").slice(0, 85)}`, "row");
       row.append(el("small", new Date(ticket.created * 1000).toLocaleString() + ` · ${ticket.peer}`));
@@ -31,10 +51,11 @@ async function load() {
     if (!result.tickets.length) list.append(el("p", "No tickets yet."));
     message.textContent = `${result.tickets.length} tickets`;
     if (selected) await show(selected);
-  } catch (error) { message.textContent = error.message; }
+  } catch (error) { if (generation === loadGeneration) message.textContent = error.message; }
 }
 async function show(id) {
   const generation = ++showGeneration;
+  detailMessage.textContent = `Loading ticket ${id}…`;
   try {
     selected = id; const { ticket } = await request(`/api/tickets?id=${encodeURIComponent(id)}`);
     // A later request was made while this one was in flight (A then B, A then B then A, or a Refresh):
@@ -45,10 +66,47 @@ async function show(id) {
     const note = el("textarea", ticket.handling_note || ""); note.placeholder = "Investigation notes";
     const status = document.createElement("select"); for (const value of ["open", "investigating", "resolved"]) { const opt = el("option", value); opt.value = value; status.append(opt); } status.value = ticket.status;
     note.setAttribute("aria-label", "Investigation notes"); status.setAttribute("aria-label", "Ticket status");
-    const save = el("button", "Save status and note"); save.type = "button"; save.disabled = !canEdit;
+    const save = el("button", "Save status and note"); save.type = "button";
+    const discard = el("button", "Discard unsaved changes");
+    discard.type = "button";
+    discard.onclick = () => {
+      failedDrafts.delete(id);
+      status.value = ticket.status;
+      note.value = ticket.handling_note || "";
+      discard.hidden = true;
+    };
+    const draft = canEdit && (pendingSaves.get(id) || failedDrafts.get(id));
+    if (draft) { status.value = draft.status; note.value = draft.note; }
+    // A late detail response may rebuild this form before the user retries.
+    function reviseFailedDraft() {
+      if (!canEdit || renderedForm?.note !== note || pendingSaves.has(id)) return;
+      const failed = failedDrafts.get(id);
+      if (!failed) return;
+      failed.note = note.value;
+      failed.status = status.value;
+    }
+    note.oninput = status.onchange = reviseFailedDraft;
     // A disabled button alone does not say why; name the missing permission.
-    if (!canEdit) { status.disabled = true; note.readOnly = true; save.title = "Your account may read tickets but not change them (it lacks edit)."; }
-    save.onclick = async () => { try { await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify({ id, status: status.value, note: note.value }) }); message.textContent = "Saved"; await load(); } catch (error) { message.textContent = error.message; } };
+    if (!canEdit) { save.title = "Your account may read tickets but not change them (it lacks edit)."; }
+    save.onclick = async () => {
+      if (save.disabled || !canEdit || pendingSaves.has(id)) return;
+      const payload = { id, status: status.value, note: note.value };
+      failedDrafts.delete(id);
+      pendingSaves.set(id, payload);
+      updateForm(renderedForm);
+      try {
+        await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify(payload) });
+        pendingSaves.set(id, null);
+        message.textContent = "Saved";
+        await load();
+      } catch (error) {
+        if (canEdit) failedDrafts.set(id, payload);
+        message.textContent = error.message;
+      } finally {
+        pendingSaves.delete(id);
+        if (rendered === id) updateForm(renderedForm);
+      }
+    };
     const actions = el("div", "", "actions"); actions.id = "actions"; actions.append(status, save);
     if (!canEdit) actions.append(el("small", "Read only: your account may not change tickets.", "muted"));
     const r = ticket.report || {}, c = r.compute || {}, p = r.particles || {}, phone = r.phone || {}, d = c.diag || {};
@@ -64,10 +122,13 @@ async function show(id) {
     ]) { const box = el("div", ""); box.append(el("strong", name), el("span", value)); facts.append(box); }
     const raw = el("pre", JSON.stringify({ report: ticket.report, server_state: ticket.server_state, server_log: ticket.server_log }, null, 2));
     const rawDetails = document.createElement("details"); rawDetails.append(el("summary", "Full state and logs"), raw);
-    detail.replaceChildren(heading, meta, facts, logLink, actions, note, rawDetails);
+    detail.replaceChildren(heading, meta, facts, logLink, actions, note, discard, rawDetails);
+    renderedForm = { id, status, note, save, discard };
+    updateForm(renderedForm);
     rendered = id; markCurrent();
+    detailMessage.textContent = "";
     // On failure the detail and the mark stay on the ticket already on screen; only the latest request reports.
-  } catch (error) { if (generation === showGeneration) message.textContent = error.message; }
+  } catch (error) { if (generation === showGeneration) detailMessage.textContent = `Could not load ticket ${id}. ${error.message}`; }
 }
 document.getElementById("refresh").onclick = load;
 load();
