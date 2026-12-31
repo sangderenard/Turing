@@ -1,8 +1,8 @@
 """The fountain3d pose law (hull grains, settle spring) run as its NATIVE product only.
 
 The owner, 2026-12-30: only compiled AbstractTensor runs; the law is never stepped eagerly.  Every case below steps
-``LawPiece``'s compiled product (the lane ``MEOWDOKU_LAW`` names, eigen by default) and skips if no native product can
-be made: the NumPy fallback is refused, never used.  One product per law configuration (about 45 s each to build).
+``LawPiece``'s compiled product (the lane ``MEOWDOKU_LAW`` names, eigen by default) and skips only for an explicit NumPy lane.
+A failed native build or unexpected fallback fails the test.  One product per law configuration (about 45 s each to build).
 
 Codex's conditions (review d590bb8e, comments 2687 and 2689; ticket 9c41ecb1): a conservation check passes trivially when
 no contact fires, and ordinary collision forces change both velocities even with the settle spring disconnected.  So the
@@ -12,7 +12,6 @@ momentum in both runs.
 Measured first at turing 16084143 plus this file's law change (the settle spring on the contact point's slip), eigen.
 """
 
-import os
 import sys
 from pathlib import Path
 
@@ -23,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "examples")]
 
 from meowdoku import fountain3d as F  # noqa: E402
+from meowdoku.entities import LAW_LANE  # noqa: E402
 
 NATIVE = ("eigen", "fast", "develop", "prove", "deploy")
 CUBE = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], dtype=np.float64) / np.sqrt(3.0)
@@ -78,13 +78,13 @@ _PRODUCTS = {}
 def _compiled(hulls_key, hulls, cols):
     """The native product of the pose law with ``hulls`` (built once per configuration), or a skip."""
     if hulls_key not in _PRODUCTS:
+        if LAW_LANE == "numpy":
+            pytest.skip("native fountain3d tests disabled by MEOWDOKU_LAW=numpy")
         piece = F.make_piece(2, active=2, pose=True, hulls=hulls)
-        try:
-            piece.compile(cols)
-        except Exception as exc:  # no toolchain: skip with the reason, never fall back
-            pytest.skip(f"no native fountain3d product: {type(exc).__name__}: {exc}")
-        if getattr(piece, "lane", None) not in NATIVE:
-            pytest.skip(f"fountain3d law not compiled natively (lane {getattr(piece, 'lane', None)}); the NumPy fallback is refused")
+        piece.compile(cols)
+        # LawPiece.compile can catch a native compiler error and return a NumPy product.
+        if piece.lane not in NATIVE:
+            pytest.fail(f"requested native fountain3d law ({LAW_LANE}), got {piece.lane}")
         _PRODUCTS[hulls_key] = piece
     return _PRODUCTS[hulls_key]
 
@@ -175,7 +175,11 @@ def test_flush_cube_stack_is_held_at_rest():
         assert np.max(np.abs(last[k])) < 1e-4, (k, last[k])
 
 
-@pytest.mark.xfail(strict=True, reason=(
+class _StillRolling(AssertionError):
+    """Only the final rest thresholds are expected to fail."""
+
+
+@pytest.mark.xfail(strict=True, raises=_StillRolling, reason=(
     "rolling resistance has no static hold: the off-centre sphere tilts the cube 0.14 deg on its corner springs and rolls down "
     "it (0.4 mm/s at step 96, growing); a held rolling counterpart to the settle spring waits on the owner's decision"))
 def test_sphere_resting_on_cube_comes_to_rest_spin_included():
@@ -192,7 +196,8 @@ def test_sphere_resting_on_cube_comes_to_rest_spin_included():
     history = _run(_compiled("cube_sphere", hulls, cols), cols, 96)
     last = history[-1]
     assert all(np.all(np.isfinite(last[k])) for k in last)
-    for k in ("vx", "vy", "vz"):
-        assert np.max(np.abs(last[k])) < 1e-4, (k, last[k])
+    assert np.max(np.abs(last["vy"])) < 1e-4, last["vy"]
+    speed = max(float(np.max(np.abs(last[k]))) for k in ("vx", "vz"))
     spin = max(float(np.max(np.abs(last[k]))) for k in ("wx", "wy", "wz"))
-    assert spin * radius < 1e-4, spin                              # the contact point no longer slides
+    if speed >= 1e-4 or spin * radius >= 1e-4:
+        raise _StillRolling(f"{speed=}, {spin=}, {radius=}")
