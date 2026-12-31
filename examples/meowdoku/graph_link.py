@@ -22,7 +22,9 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
+import weakref
 
 from meowdoku import link_tickets, nodus_service, play_identity
 
@@ -32,6 +34,20 @@ INSTANCE = "nodus-messenger"
 DATABASE = "graph_links.sqlite"
 MOST_PER_OWNER = 4          # live runs one owner may hold at once
 LABEL = re.compile(r"[^\x00-\x1f\x7f]{1,80}")
+
+
+# One threaded server owns this registry. Keep a lock alive while any caller
+# holds or waits for it, without retaining an entry for every past guest.
+_owner_locks = weakref.WeakValueDictionary()
+_locks_guard = threading.Lock()
+
+
+def _owner_lock(who):
+    with _locks_guard:
+        lock = _owner_locks.get(who)
+        if lock is None:
+            lock = _owner_locks[who] = threading.Lock()
+        return lock
 
 
 class Refused(Exception):
@@ -130,8 +146,9 @@ def _admit(handler, sessions, body):
     who = owner(handler, sessions)
     if who is None:
         raise Refused(403, "A signed-in account is required")
-    now = int(time.time())
-    with closing(_open(sessions)) as db:
+    # Include the console round trip without holding a SQLite write transaction.
+    with _owner_lock(who), closing(_open(sessions)) as db:
+        now = int(time.time())
         if body["op"] == "list":
             db.execute("DELETE FROM runs WHERE owner = ? AND expires_at <= ?", (who, now))
             rows = db.execute("SELECT label, ordinal, link_id, expires_at FROM runs WHERE owner = ? ORDER BY ordinal", (who,))
@@ -149,7 +166,9 @@ def _admit(handler, sessions, body):
                 "expires_at": tickets["expires_at"], "renew": False, "name": label})
             if link.get("state") != "waiting":
                 raise Refused(503, "The shared graph's link is unavailable")
-            db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?) "
+                       "ON CONFLICT(owner, label) DO UPDATE SET ordinal = excluded.ordinal, "
+                       "link_id = excluded.link_id, expires_at = excluded.expires_at",
                        (who, label, ordinal, tickets["link_id"], tickets["expires_at"]))
             tickets["account"] = str(tickets["account"])        # exact uint64 across JSON and JavaScript
             endpoint = _endpoint(handler, tickets["path"])
@@ -166,7 +185,10 @@ def _admit(handler, sessions, body):
         prefix = name(who, row[0])
         if body["op"] == "disarm":
             _console(handler, sessions, {"op": "play_disarm", "id": prefix, "link_id": row[1]})
-            db.execute("DELETE FROM runs WHERE owner = ? AND label = ?", (who, label))
+            deleted = db.execute("DELETE FROM runs WHERE owner = ? AND label = ? AND link_id = ?",
+                                 (who, label, row[1]))
+            if deleted.rowcount != 1:
+                raise Refused(409, "The run changed; list runs again")
             return {"released": True, "name": prefix}
         expires = now + link_tickets.DEFAULT_LIFE
         link = _console(handler, sessions, {
@@ -174,7 +196,10 @@ def _admit(handler, sessions, body):
             "key_file": str(sessions.state.secrets_dir / link_tickets.KEY_FILE), "expires_at": expires, "renew": True})
         if link.get("state") != "linked":
             raise Refused(409, "The run is not linked; arm it again")
-        db.execute("UPDATE runs SET expires_at = ? WHERE owner = ? AND label = ?", (expires, who, label))
+        updated = db.execute("UPDATE runs SET expires_at = ? WHERE owner = ? AND label = ? AND link_id = ?",
+                             (expires, who, label, row[1]))
+        if updated.rowcount != 1:
+            raise Refused(409, "The run changed; list runs again")
         return {"linked": True, "name": prefix, "link_id": row[1], "expires_at": expires}
 
 

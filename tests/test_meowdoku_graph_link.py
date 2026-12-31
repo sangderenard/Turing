@@ -1,5 +1,7 @@
 """A run on the shared graph: who may arm, the run's name, its slot and the exact native actions."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from email.message import Message
 import hashlib
 import io
@@ -7,6 +9,9 @@ import json
 from pathlib import Path
 import re
 import sys
+from threading import Event
+
+import pytest
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,3 +145,66 @@ def test_unflagged_guest_is_refused_by_the_running_portal(tmp_path, tls):
         status, doc, _ = request("POST", guest, headers={"Content-Type": "application/json"},
                                  body=json.dumps({"op": "arm", "label": "x"}), path=graph_link.PATH)
         assert status == 403 and set(doc) == {"error"}
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_overlapping_arms_and_replacement(tmp_path, monkeypatch, release):
+    sessions = _sessions(tmp_path)
+    first = {"op": "arm", "label": "one"}
+    second = {"op": "arm", "label": "two"}
+    if release:
+        _console(monkeypatch, ["waiting"])
+        _, armed = _post(sessions, first)
+        second = first
+        first = {"op": "disarm", "label": "one", "link_id": armed["tickets"]["link_id"]}
+
+    paused, resume, started, overtook = Event(), Event(), Event(), Event()
+
+    def console(handler, sessions, action):
+        if paused.is_set():
+            overtook.set()
+        else:
+            paused.set()
+            assert resume.wait(5)
+        return {"state": "waiting"}
+
+    def competing_arm():
+        started.set()
+        return _post(sessions, second)
+
+    monkeypatch.setattr(graph_link, "_console", console)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        earlier = pool.submit(_post, sessions, first)
+        try:
+            assert paused.wait(5)
+            later = pool.submit(competing_arm)
+            assert started.wait(5)
+            assert not overtook.wait(0.25)
+        finally:
+            resume.set()
+        assert earlier.result()[0] == 200
+        status, replacement = later.result()
+        assert status == 200
+    runs = _post(sessions, {"op": "list"})[1]["runs"]
+    assert [run["label"] for run in runs] == (["one"] if release else ["one", "two"])
+    assert len({run["name"] for run in runs}) == len(runs)
+    assert runs[-1]["link_id"] == replacement["tickets"]["link_id"]
+
+
+@pytest.mark.parametrize("op", ["disarm", "renew"])
+def test_changed_receipt_during_console_call(tmp_path, monkeypatch, op):
+    sessions = _sessions(tmp_path)
+    _console(monkeypatch, ["waiting"])
+    _, armed = _post(sessions, {"op": "arm", "label": "one"})
+    old = armed["tickets"]["link_id"]
+    new = "0" * 32 if old != "0" * 32 else "1" * 32
+
+    def replace(handler, sessions, action):
+        with closing(graph_link._open(sessions)) as other:
+            other.execute("UPDATE runs SET link_id = ?, expires_at = ? WHERE link_id = ?", (new, 4102444800, old))
+        return {"state": "linked"}
+
+    monkeypatch.setattr(graph_link, "_console", replace)
+    assert _post(sessions, {"op": op, "label": "one", "link_id": old})[0] == 409
+    run, = _post(sessions, {"op": "list"})[1]["runs"]
+    assert (run["link_id"], run["expires_at"]) == (new, 4102444800)
