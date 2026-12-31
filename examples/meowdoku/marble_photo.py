@@ -1370,6 +1370,20 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                 or bounce_mode != "manual"):
             raise PhotoError("native T5 camera needs corrected RGB transport, manual bounce depth and one untiled camera")
         config["camera_estimator"] = "native-t5"
+    if "direct_lighting_mis" in value or "manifold_nee" in value:
+        mis = value.get("direct_lighting_mis", False)
+        manifold = value.get("manifold_nee", False)
+        if type(mis) is not bool or (manifold is not False and manifold != "faceted-two-interface"):
+            raise PhotoError("Invalid Studio direct-light or manifold controls")
+        if mis or manifold:
+            if (transport != "fixed:3" or fixtures is None or lanes_in is not None
+                    or "live" in value or participation or receive_light_field
+                    or config.get("camera_estimator") == "native-t5"):
+                raise PhotoError("Sampling controls need a fixed-three Studio area-light exposure")
+            config["direct_lighting_mis"] = mis
+            if manifold:
+                config["manifold_nee"] = manifold
+                config["caustic_photons"] = False
     if "participating_medium" in value:
         medium = value["participating_medium"]
         live_medium = ("live" in config and transport == "fixed:3" and fixtures is not None
@@ -1534,6 +1548,9 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
             # Only immutable, digest-covered optical definitions enter preflight.
             # Spectral validates spectrum/units and projects to its native n/k.
             config["optical_media"] = saved["design"]["optical_media"]
+    # _config checks the request; only here are the saved design's own verified boundaries known.
+    if config.get("manifold_nee") and boundary_media is None:
+        raise PhotoError("Faceted manifold NEE needs authored dielectric boundaries")
     from .marble_spheres import saved_analytic_spheres, preflight_triangle_budget
     try:
         spheres = saved_analytic_spheres(saved, positions.reshape(count, 3, 3), ids, pbr, config)

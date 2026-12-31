@@ -79,6 +79,36 @@ def photo_payload(tmp_path):
     return store, digest, vertices, normals, ids
 
 
+def test_faceted_manifold_needs_the_saved_designs_own_boundaries():
+    from types import SimpleNamespace
+    from tests.test_meowdoku_air_bubbles import fixture
+    bubble, vertices, ids, _ = fixture()
+    normals = np.zeros_like(vertices)
+    normals[..., 2] = 1
+    saved = {**_saved_object(vertices, normals, ids), "digest": "a" * 64}
+    saved["design"].update(bubble["design"])
+    plain = {**saved, "design": {**saved["design"], "bubble-count": 0}}
+    del plain["design"]["boundary_media"]
+    options = dict(transport="fixed:3", direct_lighting_mis=True, manifold_nee="faceted-two-interface",
+                   fixtures={"vertices": [0, 0, 0, .01, 0, 0, 0, .01, 0], "material_ids": [0], "pbr": [0] * 16})
+
+    def config(design, **changes):
+        wire = _wire(design["digest"], vertices, normals, ids, **{**options, **changes})
+        return photos.decode_upload(wire, SimpleNamespace(get=lambda _: design))[3]
+
+    accepted = config(saved)
+    assert accepted["boundary_media"] == saved["design"]["boundary_media"]
+    assert accepted["manifold_nee"] == "faceted-two-interface"
+    assert accepted["direct_lighting_mis"] is True and accepted["caustic_photons"] is False
+    # Refused without saved boundaries, also when the request claims some of its own.
+    for claimed in ({}, {"boundary_media": saved["design"]["boundary_media"]}):
+        with pytest.raises(photos.PhotoError, match="authored dielectric boundaries"):
+            config(plain, **claimed)
+    mis_only = config(plain, manifold_nee=False)
+    assert mis_only["direct_lighting_mis"] is True
+    assert "manifold_nee" not in mis_only and "caustic_photons" not in mis_only
+
+
 def test_mrp1_matches_saved_geometry_and_pbr(photo_payload):
     store, digest, vertices, normals, ids = photo_payload
     wire = _wire(digest, vertices, normals, ids, camera={"resolution": 1024}, transport="fixed:3",
