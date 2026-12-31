@@ -15129,12 +15129,30 @@ def _normalize_lexical_values(
                 # deployment side reads its presence as one.
                 field_class = semantic_field_class
                 if field_class is not None:
+                    # YoungMan's self.geometry_wrapper.configure_geometry:
+                    # the read's class named CompositeGeometry, but its
+                    # proof cited only the holder's field. The call could
+                    # not alias that receiver and lost self.precision two
+                    # methods later. Cite the unique Map IR declaration of
+                    # the very class this read posts, as a constructor does.
+                    from ...compiler.concordance_declarations import CLASS_DECLARATION
+
+                    held_identity = _canonical_source_class_identity(field_class)
+                    held_rows = tuple(
+                        row for row, identity in source_class_identities.items()
+                        if identity == held_identity
+                    )
+                    held_declaration = (
+                        field_state_book.latest_ref(CLASS_DECLARATION, held_rows[0])
+                        if len(held_rows) == 1 else None
+                    )
                     graph.G.nodes[attribute_id].setdefault(
                         "attributes", {}
                     )["result_class_ref"] = field_class
                     class_sources = field_state_sources(
                         receiver, expression.attr,
                         node_identity_cell(graph, int(attribute_id)),
+                        held_declaration,
                     )
                     _concord_source_value_class(
                         value_class_scope,
