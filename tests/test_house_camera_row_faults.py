@@ -86,6 +86,7 @@ def test_house_shutter_selects_host_estimator(row, monkeypatch, tmp_path, estima
     monkeypatch.setattr(row, 'capture_geometry', lambda *args, **kwargs: (
         np.zeros((1, 3, 3)), np.array([0]), np.zeros((1, 16)), None, 1, None,
     ))
+    monkeypatch.setattr(row, '_autofocus', lambda *args: dict(focus_distance_m=None))
     worker = ModuleType('camera_designer.marble_preview_worker')
     called = []
 
