@@ -286,7 +286,7 @@ def _package_camera_optics(optics, out, spectral_root=None):
     # A named lens is a product of the lens collection. As on the lens itself, its iris stops at its widest opening
     # and its focus ring at its nearest distance, whatever the dial asks for beyond them.
     names = optics.get("lenses") or [None]*len(optics["focal_mm"])
-    root = spectral_root or SPECTRAL_ROOT
+    root = spectral_root or Path(os.environ.get("SPECTRAL_ANALYZER_ROOT", SPECTRAL_ROOT))
     products = {row["key"]:row for row in lens_catalog(root)["profiles"]} if any(names) else {}
     lenses = {}
     for focal, name in zip(optics["focal_mm"],names,strict=True):
