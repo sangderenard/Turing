@@ -109,9 +109,24 @@ The trainer card's BACKWARD slot is the graph backward of its forward
 ## Other lanes
 
 - The dual-IR lane (YoungMan through dual IR to Nodus rows, on the Meowdoku
-  graph) skips the native compiler.  Its stops are recorded by that lane; at
-  last report `evaluate` stopped on a `state.flags` write in a `parse`
-  function.
+  graph) skips the native compiler.  As of 2026-12-31, on compiler commit
+  4fb93bfd:
+  - the constructor's dual IR is captured for all 8 configurations (4
+    geometries × float64 and float32), under
+    `F:/scratch/youngman-dual-ir/4fb93bfd/`;
+  - `evaluate` stops in every configuration inside Python's regex parser
+    (`re/_parser.py`, a `merged_object_write` on `state.flags`).  That stop
+    belongs to this compiler record and is open.  The owner's ranking for
+    `re`: compile it once; failing that, switch each use to the backend's
+    own regex; an executable call (an `exec()` row in Nodus) is the last
+    resort;
+  - the plan for writing dual IR as Nodus rows, with the owner's D1–D3
+    answers, is `F:/scratch/youngman-dual-ir/DUAL_IR_TO_NODUS_PLAN_2026-12-30.md`.
+    Neither the writer nor the audit of what Python constructs become once
+    lowered is built yet;
+  - the Meowdoku graph's dynamic registry has landed and is configured.  It
+    runs after nodus-messenger and the Meowdoku server are restarted and
+    Apache is reloaded (the owner's restarts).
 - Codex's YoungMan LLVM-callout work landed as 181f0e86.  Not carried, on
   purpose: `compiler_source_expression_cuts.py`, an opt-in runtime that execs
   an edited authored method and rebinds it on its class (beside the
