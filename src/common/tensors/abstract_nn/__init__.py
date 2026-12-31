@@ -1,5 +1,8 @@
 from .core import Linear, Sequential, Model, RectConv2d, RectConv3d, MaxPool2d, Flatten, wrap_module
 from .activations import ReLU, Sigmoid, Tanh, Identity
+from .attention import MultiheadAttention
+from .functional import scaled_dot_product_attention
+from .transformer import TransformerEncoder, TransformerEncoderLayer, TransformerDecoder, TransformerDecoderLayer
 from .losses import MSELoss, CrossEntropyLoss, BCEWithLogitsLoss
 from .optimizer import Adam
 from .perforated import PerforatedLinear
@@ -49,6 +52,7 @@ _LAZY_EXPORTS = {
     "GraphTranslationNetwork": (
         ".graph_translation_network", "GraphTranslationNetwork",
     ),
+    "ProcessGraphToSSACell": (".graph_transformer", "ProcessGraphToSSACell"),
     "TransformationWeightMatrix": (
         ".graph_translation_network", "TransformationWeightMatrix",
     ),
@@ -75,6 +79,8 @@ def __getattr__(name):
 __all__ = [
     "Module", "Parameter", "ModuleDict", "ParameterDict",
     "Linear", "Sequential", "Model", "RectConv2d", "RectConv3d",
+    "MultiheadAttention", "scaled_dot_product_attention",
+    "TransformerEncoder", "TransformerEncoderLayer", "TransformerDecoder", "TransformerDecoderLayer",
     "MaxPool2d", "Flatten", "wrap_module", "ReLU", "Sigmoid", "Tanh",
     "Identity", "MSELoss", "CrossEntropyLoss", "BCEWithLogitsLoss", "Adam",
     "PerforatedLinear", "PerforatedRecurrentTransition",

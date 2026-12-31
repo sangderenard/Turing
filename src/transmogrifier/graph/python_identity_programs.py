@@ -128,6 +128,16 @@ def _operator(
 
 PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
     _operator(
+        "numpy.cross", operator="cross", inputs=("$arg0", "$arg1"),
+        attributes={"tensor_geometry": "trailing_vector_cross"},
+        description="trailing vector cross product in AbstractTensor operations",
+    ),
+    _operator(
+        "numpy.einsum", operator="einsum", inputs=("$arg0", "$arg1", "$arg2"),
+        attributes={"tensor_geometry": "trailing_contraction"},
+        description="explicit trailing contraction in AbstractTensor operations",
+    ),
+    _operator(
         "numpy.frombuffer",
         operator="tensor_frombuffer",
         inputs=("$args",),

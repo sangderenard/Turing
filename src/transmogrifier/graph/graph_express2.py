@@ -1589,6 +1589,18 @@ def _source_span_path(owner_definition, node):
     return None
 
 
+def live_source_copy(node, is_live):
+    """Follow the source rewrite's recorded copies to an occurrence in use."""
+
+    seen = set()
+    while node is not None and node not in seen:
+        if is_live(node):
+            return node
+        seen.add(node)
+        node = getattr(node, "_turing_source_copy", None)
+    return None
+
+
 def source_span_row(owner_definition, node):
     """The ``source_span`` row ``(module, qualname, path)`` of ``node``.
 
@@ -3088,6 +3100,40 @@ def _ast_local_constructor_bindings(
             )
             if inspect.isclass(reference):
                 resolved[str(parameter.arg)] = reference
+    # A source method can have its own definition bindings established before
+    # pursuit seeds it. Retain unconditional imports at its entry there, too.
+    # A conditional import or a name subsequently assigned in the same scope
+    # cannot serve as a static callable binding for the entire definition.
+    if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        body = definition.body
+        if ast.get_docstring(definition, clean=False) is not None:
+            body = body[1:]
+        entry_imports = []
+        for statement in body:
+            if not isinstance(statement, (ast.Import, ast.ImportFrom)):
+                break
+            entry_imports.append(statement)
+        if entry_imports:
+            from collections import Counter
+
+            imported_names = Counter(
+                alias.asname or alias.name.split(".")[0]
+                for member in lexical_nodes()
+                if isinstance(member, (ast.Import, ast.ImportFrom))
+                for alias in member.names
+            )
+            shadowed = {
+                member.id for member in lexical_nodes()
+                if isinstance(member, ast.Name) and isinstance(member.ctx, (ast.Store, ast.Del))
+            }
+            shadowed.update(parameter.arg for parameter in parameters)
+            for statement in entry_imports:
+                imports = _import_ast_bindings(
+                    ast.Module(body=[statement], type_ignores=[]), {},
+                    package=resolved.get("__package__"),
+                )
+                resolved.update({name: value for name, value in imports.items()
+                                 if imported_names[name] == 1 and name not in shadowed})
     changed = True
     while changed:
         changed = False
@@ -7792,6 +7838,8 @@ class ProcessGraph(TiledObject):
                     if parameter.annotation is None:
                         if inventory is None:
                             continue
+                        inventory_cell = inventory[1]
+                        annotation_node = ast.parse(inventory[0], mode="eval").body
                     else:
                         if inventory is not None:
                             inventory_cell = inventory[1]

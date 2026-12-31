@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
 
@@ -22,11 +23,20 @@ def _ssa_payload(program: Mapping[str, Any], arguments: Mapping[str, Any]) -> di
     """Exact source -> repository-SSA teacher for the first dense route."""
 
     from ....compiler.fortran_c_shell import lower_ast_source_to_ssa
+    from ....compiler.extraction_contract import ExtractionContract
+    from ....compiler.work_contract import active_contract
 
     entry = str(arguments.get("entry") or program["entrypoint"])
+    extraction = active_contract().extraction
+    if extraction is None:
+        root = Path(__file__).resolve().parents[4]
+        extraction = ExtractionContract(root / "extraction_contracts" / "program_extraction.yaml")
+    if "program_abi" in arguments:
+        extraction = extraction.with_program_abi(arguments["program_abi"])
     module, outputs, exports = lower_ast_source_to_ssa(
         str(program["source_text"]), entry,
         name=f"teacher_{program['source_sha256'][:12]}",
+        extraction_contract=extraction,
     )
     functions = []
     for name, function in sorted(module.functions.items()):

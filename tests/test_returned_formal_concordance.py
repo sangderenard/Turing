@@ -126,6 +126,29 @@ def test_returned_formal_requires_same_view_and_exact_call_binding(difference):
         end_identity_book(token)
 
 
+@pytest.mark.parametrize("variant", ["same-view", "wrong-width", "ambiguous"])
+def test_aggregate_index_occurrence_requires_one_proven_literal(variant):
+    from src.compiler.ssa_aggregate_abi import _aggregate_projections
+
+    book, token = begin_identity_book()
+    try:
+        module, call, *_ = _fixture(book)
+        caller = module.functions["caller"]
+        instructions = caller.blocks["entry"].instrs
+        literal, projection = instructions[1:3]
+        projection.attributes.pop("aggregate_index")
+        projection.args[1] = SSAValue(
+            literal.res.id, "int32" if variant == "wrong-width" else "int64",
+        )
+        if variant == "ambiguous":
+            instructions.insert(1, Instr("Const", [], SSAValue(literal.res.id, "int64"),
+                                         attributes={"value": 1}))
+        members = _aggregate_projections(caller, call.res)
+        assert set(members) == ({0} if variant == "same-view" else set())
+    finally:
+        end_identity_book(token)
+
+
 def test_raw_equal_numbers_without_posted_identity_are_not_alias_proof():
     first, second = SSAValue(30, "int64", (2,)), SSAValue(30, "int64", (2,))
     function = Function("raw", [], {})

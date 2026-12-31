@@ -1,11 +1,13 @@
 """Bounded, read-only Alpaca market data for the Meowdoku paper-market view.
 
-One account's own paper key is used server-side. The browser receives bars and
-book levels only. No trading endpoint is present in this module.
+Account views use their own paper key server-side. The public BTC book is
+anonymous. No trading endpoint is present in this module.
 """
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -47,13 +49,14 @@ def _stock(stock: str) -> str:
     return stock
 
 
-def _fetch(path: str, params: dict, keys: tuple[str, str]) -> tuple[dict, dict]:
+def _fetch(path: str, params: dict, keys: tuple[str, str] | None, *, timeout: int = 10) -> tuple[dict, dict]:
     url = DATA_HOST + path + "?" + urllib.parse.urlencode(params)
-    request = urllib.request.Request(url, headers={"APCA-API-KEY-ID": keys[0],
-                                                  "APCA-API-SECRET-KEY": keys[1],
-                                                  "Accept": "application/json"})
+    headers = {"Accept": "application/json"}
+    if keys is not None:
+        headers.update({"APCA-API-KEY-ID": keys[0], "APCA-API-SECRET-KEY": keys[1]})
+    request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE + 1)
             if len(raw) > MAX_RESPONSE:
                 raise MarketError("Alpaca response was too large")
@@ -66,7 +69,7 @@ def _fetch(path: str, params: dict, keys: tuple[str, str]) -> tuple[dict, dict]:
     except urllib.error.HTTPError as error:
         status = error.code
         raise MarketError(f"Alpaca market data returned HTTP {status}", 429 if status == 429 else 502) from None
-    except (urllib.error.URLError, TimeoutError, ValueError):
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
         raise MarketError("Alpaca market data is unavailable") from None
 
 
@@ -91,7 +94,7 @@ def _history_pages(path: str, params: dict, keys: tuple[str, str]) -> tuple[dict
     raise MarketError("Alpaca historical bars exceeded the page limit")
 
 
-def _cached(account_id: int, kind: str, stock: str, seconds: int, load) -> dict:
+def _cached(account_id: int | None, kind: str, stock: str, seconds: int, load) -> dict:
     key = (account_id, kind, stock)
     with _lock:
         key_lock = _key_locks.setdefault(key, threading.Lock())
@@ -104,6 +107,71 @@ def _cached(account_id: int, kind: str, stock: str, seconds: int, load) -> dict:
         with _lock:
             _cache[key] = (time.monotonic() + seconds, value)
         return value
+
+
+def book_timestamp(stamp: str) -> datetime:
+    try:
+        observed = datetime.fromisoformat(stamp)
+    except (ValueError, TypeError):
+        raise MarketError("Invalid book timestamp") from None
+    if observed.utcoffset() != timedelta(0):
+        raise MarketError("Book timestamp must be UTC")
+    return observed
+
+
+def _check_book_time(stamp: str) -> None:
+    observed = book_timestamp(stamp)
+    if not timedelta(0) <= datetime.now(timezone.utc) - observed <= timedelta(seconds=30):
+        raise MarketError("BTC/USD book is outside its 30-second validity window")
+
+
+def validate_book(book: dict) -> dict:
+    """Validate the recorded depth independently of the live feed's age limit."""
+    try:
+        book_timestamp(book["t"])
+        result = {"t": book["t"]}
+        for side in ("a", "b"):
+            levels = book[side]
+            if not isinstance(levels, list) or not levels:
+                raise MarketError("Missing book side")
+            entries = []
+            for level in levels:
+                price, size = level["p"], level["s"]
+                if any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in (price, size)):
+                    raise MarketError("Invalid book level")
+                if entries:
+                    prior = entries[-1]["p"]
+                    if (side == "a" and price <= prior) or (side == "b" and price >= prior):
+                        raise MarketError("Book levels are out of order")
+                entries.append({"p": price, "s": size})
+            result[side] = entries
+        if result["a"][0]["p"] <= result["b"][0]["p"]:
+            raise MarketError("Book is locked or crossed")
+        return result
+    except (KeyError, TypeError, OverflowError):
+        raise MarketError("Invalid order book response") from None
+
+
+def _btc_levels(response: dict) -> dict:
+    try:
+        book = validate_book(response["orderbooks"][CRYPTO])
+    except (KeyError, TypeError):
+        raise MarketError("Invalid BTC/USD order book response") from None
+    _check_book_time(book["t"])
+    return book
+
+
+def public_btc_book() -> dict:
+    """Current anonymous BTC/USD depth for the virtual Safe. No trading or account lookup."""
+    def load():
+        data, _ = _fetch("/v1beta3/crypto/us/latest/orderbooks", {"symbols": CRYPTO}, None, timeout=4)
+        return _btc_levels(data)
+
+    book = _cached(None, "public-book", CRYPTO, 2, load)
+    # A book first seen near expiry can go stale inside the cache window.
+    _check_book_time(book["t"])
+    return {"t": book["t"], "a": [entry.copy() for entry in book["a"]],
+            "b": [entry.copy() for entry in book["b"]]}
 
 
 def history(secrets_dir, account_id: int, stock: str = "AAPL") -> dict:

@@ -18,15 +18,15 @@
       "federation_from": "nodus-messenger",
       "args": [
         "--tls-cert",
-        "build/meowdoku/tls/cert.pem",
+        "F:/nogodsnomasters/turing/build/meowdoku/tls/cert.pem",
         "--tls-key",
-        "build/meowdoku/tls/key.pem",
+        "F:/nogodsnomasters/turing/build/meowdoku/tls/key.pem",
         "--condition-dir",
         "C:/dev/Powershell/srv/state/condition",
         "--retain-fountain-products",
         "C:/dev/Powershell/turing/build/dot-retained-fountain-20261109/fountain-receipt.json",
         "--studio-assets",
-        "build/meowdoku/web/assets.json",
+        "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/web/stable/assets.json",
         "--studio-defaults",
         "examples/meowdoku/deploy/studio_defaults.json",
         "--studio-node",
@@ -46,7 +46,9 @@
         "--nodus-ui",
         "nodus-training:47620",
         "--mail-jobs-dir",
-        "C:/dev/Powershell/srv/state/jobs/mail"
+        "C:/dev/Powershell/srv/state/jobs/mail",
+        "--web-dir",
+        "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/web/stable"
       ],
       "leases": [],
       "python": "C:/dev/Powershell/srv/python/python.exe",
@@ -55,7 +57,11 @@
       "system_events": true,
       "mail_prefix": "mail",
       "firewall": [
-        {"protocol": "TCP", "port": 8766, "program": "F:/nogodsnomasters/srv/python/python.exe"}
+        {
+          "protocol": "TCP",
+          "port": 8766,
+          "program": "F:/nogodsnomasters/srv/python/python.exe"
+        }
       ],
       "env": {
         "SPEAKTOME_AGENT_DAYS": "C:/Users/alber/AgentDays",
@@ -83,8 +89,12 @@
         "GIT_CONFIG_KEY_8": "safe.directory",
         "GIT_CONFIG_VALUE_8": "F:/nogodsnomasters/speaktome",
         "GIT_CONFIG_KEY_9": "safe.directory",
-        "GIT_CONFIG_VALUE_9": "F:/nogodsnomasters/spectral-analyzer"
-      }
+        "GIT_CONFIG_VALUE_9": "F:/nogodsnomasters/spectral-analyzer",
+        "SPECTRAL_ANALYZER_ROOT": "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/source/spectral-analyzer",
+        "NODUS_TENSOR_CORE": "F:/nogodsnomasters/nodus/build-service/Release/nodus_tensor_core.dll"
+      },
+      "code_root": "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/source/turing",
+      "speaktome_root": "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/source/speaktome"
     },
     {
       "name": "meowdoku-dev",
@@ -98,13 +108,13 @@
       "state_dir": "C:/dev/Powershell/srv/state-dev",
       "args": [
         "--tls-cert",
-        "build/meowdoku/tls/cert.pem",
+        "F:/nogodsnomasters/turing/build/meowdoku/tls/cert.pem",
         "--tls-key",
-        "build/meowdoku/tls/key.pem",
+        "F:/nogodsnomasters/turing/build/meowdoku/tls/key.pem",
         "--condition-dir",
         "C:/dev/Powershell/srv/state/condition",
         "--web-dir",
-        "C:/dev/Powershell/srv/state-dev/web",
+        "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/web/dev",
         "--require-cap",
         "dev_ui",
         "--no-idle-train",
@@ -147,8 +157,12 @@
         "GIT_CONFIG_KEY_8": "safe.directory",
         "GIT_CONFIG_VALUE_8": "F:/nogodsnomasters/speaktome",
         "GIT_CONFIG_KEY_9": "safe.directory",
-        "GIT_CONFIG_VALUE_9": "F:/nogodsnomasters/spectral-analyzer"
-      }
+        "GIT_CONFIG_VALUE_9": "F:/nogodsnomasters/spectral-analyzer",
+        "SPECTRAL_ANALYZER_ROOT": "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/source/spectral-analyzer",
+        "NODUS_TENSOR_CORE": "F:/nogodsnomasters/nodus/build-service/Release/nodus_tensor_core.dll"
+      },
+      "code_root": "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/source/turing",
+      "speaktome_root": "C:/dev/Powershell/srv/state/products/release-20261229-220218-abca842a/source/speaktome"
     },
     {
       "name": "nodus-messenger",
@@ -164,6 +178,16 @@
         "C:/dev/Powershell/srv/python/python.exe",
         "--cron",
         "cron:7201:C:/dev/Powershell/srv/state/jobs/cron",
+        "--fuse-itself",
+        "C:/dev/Powershell/srv/state/jobs/nodus-compile/auto-fuse-nodus-ef38b55b",
+        "--open-link",
+        "blank-union:blank-union:47675:F:/nogodsnomasters/srv/state/secrets/nodus-links/blank-union.key",
+        "--view-graph",
+        "blank-union:2000:Blank Union Template",
+        "--open-link",
+        "holodeck:holodeck:47677:F:/nogodsnomasters/srv/state/secrets/nodus-links/holodeck.key",
+        "--view-graph",
+        "holodeck:2000:Holodeck",
         "--nodus-root",
         "C:/dev/Powershell/nodus",
         "--cron",
@@ -190,14 +214,19 @@
         "true-blank:true-blank:47671:C:/dev/Powershell/srv/state/secrets/nodus-links/true-blank.key",
         "--view-graph",
         "true-blank:2000:True Blank",
+        "--open-link",
+        "posed-triangle:posed-triangle:47672:F:/nogodsnomasters/srv/state/secrets/nodus-links/posed-triangle.key",
+        "--view-graph",
+        "posed-triangle:2000:Posed Triangle",
         "--serve-graph",
         "47650"
       ],
       "leases": [],
       "nodus": {
-        "tool": "C:/dev/Powershell/srv/state/products/nodus-native/d486e62b-graph-88d1ad190f71/frontend_shell.exe",
+        "tool": "F:/nogodsnomasters/srv/state/products/nodus-native/ef38b55b-capsules-a398a1f5b901/frontend_shell.exe",
         "native": true,
         "canvas": "build/meowdoku/canvas/messenger.canvas",
+        "link_route_map": "C:/dev/Powershell/srv/state/run/link-routes/link.map",
         "acquire": [
           "gui.proof:4:54000",
           "studio.product:4:7200",
@@ -207,18 +236,68 @@
         ],
         "rate": 60,
         "console_port": 47612,
-        "dll": "C:/dev/Powershell/nodus/build-service/Release/nodus_headless.dll",
+        "dll": "F:/nogodsnomasters/srv/state/products/nodus-native/ef38b55b-capsules-a398a1f5b901/nodus_headless.dll",
         "path_prepend": [
           "C:/dev/Powershell/srv/python/Lib/site-packages/torch/lib",
           "C:/dev/Powershell/nodus/build-service/Release"
         ]
       },
       "env": {
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": "C:/dev/Powershell/srv/state/jobs/nodus-compile/auto-fuse-nodus-ef38b55b",
+        "GIT_CONFIG_KEY_1": "safe.directory",
+        "GIT_CONFIG_VALUE_1": "F:/nogodsnomasters/srv/state/jobs/nodus-compile/auto-fuse-nodus-ef38b55b",
         "NODUS_EXEC_ROWS": "C:/dev/Powershell/turing/examples/meowdoku/deploy/exec_rows.txt",
         "NODUS_EXEC_CORE_ROOTS": "C:/dev/Powershell",
         "NODUS_EXEC_WORK_ROOTS": "C:/dev/Powershell/srv/state/content/users"
       },
       "python": "C:/dev/Powershell/srv/python/python.exe"
+    },
+    {
+      "name": "posed-triangle",
+      "enabled": false,
+      "kind": "command",
+      "port": 47673,
+      "route": "",
+      "bind": "127.0.0.1",
+      "account": "svc-posed-triangle",
+      "leases": [],
+      "nodus": {
+        "path_prepend": ["C:/dev/Powershell/srv/python"]
+      },
+      "args": [
+        "C:/dev/Powershell/srv/python/python.exe",
+        "-B",
+        "-u",
+        "F:/nogodsnomasters/srv/state/products/posed-triangle/484eb9aa/run-root-canvas.py",
+        "F:/nogodsnomasters",
+        "47673",
+        "--link-host",
+        "127.0.0.1",
+        "--link-port",
+        "47672",
+        "--link-purpose",
+        "posed-triangle",
+        "--link-id",
+        "posed-triangle",
+        "--link-key",
+        "F:/nogodsnomasters/srv/state/secrets/nodus-links/posed-triangle.key",
+        "--runtime-dir",
+        "F:/nogodsnomasters/srv/state/products/nodus-native/484eb9aa-graph-e8ad09b0ea84",
+        "--nodus-root",
+        "F:/nogodsnomasters/srv/state/jobs/nodus-compile/auto-fuse-nodus-484eb9aa",
+        "--product",
+        "F:/nogodsnomasters/srv/state/products/posed-triangle/484eb9aa/chip"
+      ],
+      "env": {
+        "PYTHONPATH": "F:/nogodsnomasters/srv/state/products/posed-triangle/484eb9aa;F:/nogodsnomasters/srv/state/products/posed-triangle/484eb9aa/rows",
+        "PYTHONNOUSERSITE": "1",
+        "NODUS_TENSOR_CORE": "F:/nogodsnomasters/srv/state/products/nodus-native/484eb9aa-graph-e8ad09b0ea84/nodus_tensor_core.dll",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": "F:/nogodsnomasters/srv/state/jobs/nodus-compile/auto-fuse-nodus-484eb9aa"
+      }
     },
     {
       "name": "nodus-ui-mirror",

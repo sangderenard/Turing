@@ -10,14 +10,35 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import ast
+import networkx as nx
+import pytest
+
 from src.compiler.concordance_declarations import (
     SOURCE_PARAMETER_IDENTITY, SOURCE_SPAN, STATIC_SYMBOL_DEFINITION,
 )
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
+from src.compiler.glsl_deployment_strategy import _refuse_divergent_collection_returns
 from src.compiler.identity_concordance import identity_book
 
 CONTRACTS = Path(__file__).resolve().parents[1] / "extraction_contracts"
+
+
+def test_optional_collection_returns_have_one_storage():
+    graph = nx.DiGraph()
+    graph.graph["function_name"] = "lookup"
+    graph.graph["return_slot_values"] = {0: (1,), 1: (2,), 2: (3,)}
+    graph.add_node(1, expr_obj=ast.Constant(value=None))
+    graph.add_node(2, expr_obj=ast.Dict(keys=[], values=[]), attributes={"aggregate_kind": "dict"})
+    graph.add_node(3, expr_obj=ast.Constant(value=None))
+    _refuse_divergent_collection_returns(graph)
+
+    graph.nodes[3].update(
+        expr_obj=ast.Dict(keys=[], values=[]), attributes={"aggregate_kind": "dict"},
+    )
+    with pytest.raises(ValueError, match="different collections"):
+        _refuse_divergent_collection_returns(graph)
 
 
 class Codec:

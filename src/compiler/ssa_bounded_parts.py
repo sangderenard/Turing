@@ -14,9 +14,9 @@ This pass is the cut.  It reads only the function's own instructions:
 
 * a part is a run of consecutive instructions holding at most ``bound``
   instructions of work;
-* a scalar constant is not work and never crosses a cut: a part that reads a
-  constant an earlier part stated restates it (the same instruction), so a
-  kernel's opcode, count and literal operand stay the literals they are;
+* a scalar constant is not work. Scalar constants and literal vectors are
+  restated where read, so kernel opcodes, counts and shape vectors retain
+  their literal values across a cut;
 * a part's formals are the other values it reads that an earlier part (or the
   function's own formals) defined -- its live-in set;
 * a part returns the values it defines that a later part reads or that the
@@ -123,6 +123,14 @@ def bounded_parts(
         return ()
     body = instructions[:-1] if returns else instructions
     constant = [is_scalar_constant(instruction) for instruction in body]
+    restatable = [
+        scalar or (str(instruction.op) == "Const" and not instruction.args
+                   and instruction.res is not None
+                   and len(tuple(instruction.res.shape or ())) == 1
+                   and any(isinstance(instruction.attributes.get(key), (tuple, list))
+                           for key in ("constant", "values", "value")))
+        for instruction, scalar in zip(body, constant)
+    ]
     bound = int(bound)
     if len(body) - sum(constant) <= bound:
         return ()
@@ -188,7 +196,7 @@ def bounded_parts(
             source_part = -1 if source < 0 else part_of[source]
             if source_part == reader:
                 continue
-            if source >= 0 and constant[source]:
+            if source >= 0 and restatable[source]:
                 restated[reader][source] = None
                 continue
             live_in[reader][value_id] = None

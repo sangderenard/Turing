@@ -20,6 +20,7 @@ import contextlib
 import contextvars
 import inspect
 import io
+from math import prod
 import re
 import textwrap
 from dataclasses import dataclass
@@ -389,6 +390,19 @@ def abstract_tensor_program_to_process_graph(
         )
         if callee == "matmul_double":
             operation, parents = "matmul", (int(args[0].id), int(args[1].id))
+        elif callee == "batched_matmul_indexed_double":
+            batch, rows, inner, cols = map(lambda arg: int(const_value(arg)), args[5:9])
+            for operand, offsets, stride in ((args[0], args[3], rows * inner),
+                                             (args[1], args[4], inner * cols)):
+                shape = tuple(graph.G.nodes[int(operand.id)]["tensor"]["shape"])
+                varying = len(shape) == 3 and shape[0] == batch
+                expected = tuple(i * stride if varying else 0 for i in range(batch))
+                if tuple(map(int, const_value(offsets))) != expected:
+                    raise ProcessGraphAutogradError("Indexed GEMM offsets do not describe ordinary batched matmul")
+            operation, parents = "matmul", (int(args[0].id), int(args[1].id))
+        elif callee == "softmax_lastdim_double":
+            operation, parents = "softmax", (int(args[0].id),)
+            attributes["dim"] = -1
         elif callee == "fill_double":
             operation, parents = "const", ()
             attributes["value"] = const_value(args[1])
@@ -427,14 +441,26 @@ def abstract_tensor_program_to_process_graph(
             operation, parents = "broadcast_to", (int(args[0].id),)
             attributes["shape"] = tuple(map(int, result.shape))
         elif callee == "transpose_double":
-            operation, parents = "transpose", (int(args[0].id),)
-            attributes["dims"] = tuple(map(int, const_value(args[3])))
+            parents = (int(args[0].id),)
+            axes = tuple(map(int, const_value(args[3])))
+            changed = tuple(axis for axis, source in enumerate(axes) if axis != source)
+            if len(changed) == 2:
+                operation = "transpose"
+                attributes["dim0"], attributes["dim1"] = changed
+                attributes["dims"] = attributes["axes"] = axes
+            elif not changed:
+                operation = "clone"
+            else:
+                operation = "permute"
+                attributes["perm"] = attributes["dims"] = axes
         elif callee == "reduce_dim_double":
             operation = reduction_names[int(const_value(args[5]))]
             parents = (int(args[0].id),)
             attributes["dim"] = int(const_value(args[4]))
             source_shape = tuple(graph.G.nodes[parents[0]]["tensor"]["shape"])
             attributes["keepdim"] = len(tuple(result.shape)) == len(source_shape)
+            if operation == "max" and instruction.attributes.get("softmax_stability_shift"):
+                attributes["predicate"] = True
         elif callee == "where_double":
             operation = "where"
             parents = tuple(int(value.id) for value in args[:3])
@@ -463,6 +489,19 @@ def abstract_tensor_program_to_process_graph(
             slices[dim] = selector
             operation, parents = "slice", (source,)
             attributes["slices"] = tuple(slices)
+            if indices == tuple(range(source_shape[dim])):
+                # Completing a multi-axis slice can emit a gather that
+                # selects every element of an otherwise untouched axis.
+                operation, attributes = "clone", {}
+            elif (dim == 0 and indices and indices == tuple(range(indices[0], indices[-1] + 1))
+                    and 0 <= indices[0] <= indices[-1] < source_shape[dim]):
+                # Contiguous leading-axis rows form one flat storage span.
+                # Its adjoint zero-pads that span and restores the source shape.
+                # These offsets are exact structural indices from the SSA call.
+                stride = prod(source_shape[1:])
+                attributes["pad"] = indices[0] * stride, (source_shape[0] - indices[-1] - 1) * stride
+                attributes["gradient_shape"] = (len(indices) * stride,)
+                attributes["source_shape"] = source_shape
         elif callee == "index_set_double":
             operation = "index_set"
             parents = (int(args[0].id), int(args[6].id))
@@ -486,7 +525,7 @@ def abstract_tensor_program_to_process_graph(
                 f"identity for {callee!r}"
             )
         if operation in {
-            "add", "sub", "mul", "truediv", "pow", "mod",
+            "add", "mul", "truediv", "pow", "mod",
             "maximum", "minimum",
         }:
             # The SSA backend materializes broadcast buffers for its finite
@@ -507,6 +546,10 @@ def abstract_tensor_program_to_process_graph(
                 else int(parent)
                 for parent in parents
             )
+        # Keep a materialized broadcast on subtraction. Its lowered binary
+        # kernel reads equal-size spans. Dropping this view at the attention
+        # score shift let the training region pass a (rows, 1) reduction
+        # directly to a (rows, columns) subtraction.
         if operation == "truediv" and len(parents) == 2:
             numerator, denominator = parents
             numerator_data = graph.G.nodes.get(numerator)
@@ -2436,7 +2479,17 @@ def _annotate_numeric_metadata(graph: ProcessGraph) -> None:
             shape = tuple(attrs.get("shape") or ())
         elif op in {"transpose", "swapaxes", "permute"} and parent_shapes:
             shape = parent_shapes[0]
-            if len(shape) >= 2:
+            axes = attrs.get("perm", attrs.get("axes"))
+            if axes is None and op == "permute":
+                axes = attrs.get("dims")
+            if axes is not None and len(axes) == len(shape):
+                shape = tuple(shape[axis] for axis in axes)
+            elif "dim0" in attrs and "dim1" in attrs:
+                a, b = int(attrs["dim0"]) % len(shape), int(attrs["dim1"]) % len(shape)
+                sizes = list(shape)
+                sizes[a], sizes[b] = sizes[b], sizes[a]
+                shape = tuple(sizes)
+            elif len(shape) >= 2:
                 shape = (*shape[:-2], shape[-1], shape[-2])
         elif op in {"matmul", "mm"} and len(parent_shapes) == 2:
             left, right = parent_shapes
@@ -2739,7 +2792,7 @@ def differentiate_process_graph(
             # The exact predicate remains retained by the binding graph for
             # every backward rule that consumes it.
             continue
-        registry_op = graph_adjoint_rule_name(op)
+        registry_op = "contiguous_slice" if op == "slice" and "pad" in attributes else graph_adjoint_rule_name(op)
         if registry_op not in BACKWARD_RULES:
             unsupported.append((int(node_id), op))
             continue
@@ -3566,6 +3619,9 @@ def lower_training_motion_to_repository_ssa(
     catalogue.G.graph.pop("function_ref", None)
     closure = build_map_dependency_regions(graph, function_name)
     try:
+        from .source_control_ir import ingest_source_control_ir
+
+        ingest_source_control_ir(catalogue)
         module, _section_outputs, exports = _lower_resolved_process_graph_deployment(
             catalogue,
             function_name,

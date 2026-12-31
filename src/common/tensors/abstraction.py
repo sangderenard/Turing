@@ -692,17 +692,19 @@ class AbstractTensor:
 
     # --- Softmax utilities ---
     def softmax(self, dim: int = -1) -> "AbstractTensor":
+        finalize = AbstractTensor._pre_autograd("softmax", [self], params={"dim": dim})
         result = type(self)(track_time=self.track_time, tape=getattr(self, "_tape", None))
         result.data = self.softmax_(dim)
-        return result
+        return finalize(result)
 
     def softmax_(self, dim):
         raise NotImplementedError(f"{self.__class__.__name__} must implement softmax_()")
 
     def log_softmax(self, dim: int = -1) -> "AbstractTensor":
+        finalize = AbstractTensor._pre_autograd("log_softmax", [self], params={"dim": dim})
         result = type(self)(track_time=self.track_time, tape=getattr(self, "_tape", None))
         result.data = self.log_softmax_(dim)
-        return result
+        return finalize(result)
 
     def log_softmax_(self, dim):
         raise NotImplementedError(f"{self.__class__.__name__} must implement log_softmax_()")

@@ -108,6 +108,7 @@ from ...compiler.concordance_declarations import (
     FUNCTION_SUBGRAPH_FILTER as _FUNCTION_SUBGRAPH_FILTER,
     PARAMETER_INPUT as _PARAMETER_INPUT,
     REDIRECT_VALUE as _REDIRECT_VALUE,
+    REDUCED_VALUE_REDIRECT as _REDUCED_VALUE_REDIRECT,
     REDUCER_SYNTHESIS as _REDUCER_SYNTHESIS,
     REMOVE_NODE as _REMOVE_NODE,
     REPLACE_INPUTS as _REPLACE_INPUTS,
@@ -4728,6 +4729,18 @@ def _redirect_value(
 
     if old_id == producer_id or old_id not in graph.G:
         return
+    scope = _operand_position_scope(graph)
+    if scope is not None and producer_id in graph.G:
+        book = current_identity_book()
+        book.post(
+            _REDUCED_VALUE_REDIRECT, (scope, old_id), producer_id,
+            stage=_REDUCTION,
+            provenance=_Derived((
+                node_identity_cell(graph, old_id, book=book),
+                node_identity_cell(graph, producer_id, book=book),
+            )),
+            mode=_Mode.CONCORD,
+        )
     for successor in tuple(graph.G.successors(old_id)):
         successor_data = graph.G.nodes[successor]
         replacement = []
@@ -8591,6 +8604,10 @@ def _normalize_lexical_values(
     ] | None = None,
     closure_environment_cells: dict | None = None,
     resolved_definitions: Mapping[int, ast.AST] | None = None,
+    external_owner_classes: Mapping[str, type] | None = None,
+    module_mapping_declarations: Mapping[
+        str, tuple[Mapping[str, Any], _Ref]
+    ] | None = None,
 ) -> dict[int, tuple[str, ...]]:
     """Resolve unique lexical occurrences into a monotonic value DAG.
 
@@ -9104,6 +9121,37 @@ def _normalize_lexical_values(
 
         if not stored_values:
             return
+        receiver = call.func.value if isinstance(call.func, ast.Attribute) else None
+        if isinstance(receiver, ast.Name) and call.func.attr == "__new__":
+            value_id = environment.get(receiver.id)
+            owner = static_parameter_bindings.get(receiver.id)
+            if owner is None and value_id is None:
+                owner = static_bindings.get(receiver.id)
+            if owner is None and isinstance(value_id, int) and isinstance(
+                statement, (ast.FunctionDef, ast.AsyncFunctionDef),
+            ):
+                positional = (*statement.args.posonlyargs, *statement.args.args)
+                attributes = graph.G.nodes.get(value_id, {}).get("attributes") or {}
+                identity = receiver_class_identity(value_id)
+                candidate = static_bindings.get(identity)
+                if (
+                    positional and receiver.id == positional[0].arg
+                    and attributes.get("binding_kind") == "parameter"
+                    and attributes.get("binding_name") == receiver.id
+                    and isinstance(candidate, type)
+                    and isinstance(
+                        inspect.getattr_static(candidate, statement.name, None),
+                        classmethod,
+                    )
+                ):
+                    owner = candidate
+            if isinstance(owner, type) and (
+                inspect.getattr_static(type(owner), "__getattribute__") is type.__getattribute__
+                and inspect.getattr_static(owner, "__new__") is object.__new__
+            ):
+                # object.__new__ is static. The lookup owner is not an
+                # implicit argument, and allocation mutates no input object.
+                return
         passed: dict[int, str] = {}
         for operand in (
             *((call.func.value,) if isinstance(call.func, ast.Attribute)
@@ -10766,6 +10814,58 @@ def _normalize_lexical_values(
             return None
         return member.slot if member.kind == "attribute" else None
 
+    def property_field_projection(
+        class_identity: str, attribute: str,
+    ) -> tuple[str, tuple[str, int]] | None:
+        """Find the storage read by an authored `return self.field` getter."""
+
+        from ...transmogrifier.graph.graph_express2 import (
+            _source_ast_definition, ingest_class_declaration_by_reference,
+            instance_attribute_slot,
+        )
+
+        short_name = class_identity.rsplit(".", 1)[-1]
+        owner = static_bindings.get(short_name)
+        if not isinstance(owner, type):
+            owner = (external_owner_classes or {}).get(short_name)
+        if owner is None or class_identity not in {
+            owner.__name__, f"{owner.__module__}.{owner.__qualname__}",
+        }:
+            return None
+        if inspect.getattr_static(owner, "__getattribute__") is not object.__getattribute__:
+            return None
+        descriptor = inspect.getattr_static(owner, attribute, None)
+        if type(descriptor) is not property or descriptor.fget is None:
+            return None
+        getter = _source_ast_definition(descriptor.fget)
+        if not isinstance(getter, ast.FunctionDef):
+            return None
+        body = getter.body[1:] if ast.get_docstring(getter) is not None else getter.body
+        positional = (*getter.args.posonlyargs, *getter.args.args)
+        if len(positional) != 1 or len(body) != 1 or not isinstance(body[0], ast.Return):
+            return None
+        field = body[0].value
+        if (
+            isinstance(field, ast.Attribute)
+            and isinstance(field.value, ast.Name)
+            and field.value.id == positional[0].arg
+        ):
+            slot = _resolve_instance_attribute_slot(class_identity, field.attr)
+            if slot is not None:
+                return field.attr, (class_identity, slot)
+            # Imported bases can have source declarations without a retained
+            # class-map entry. Use the declaring class's actual field layout.
+            for base in owner.__mro__:
+                if base is object:
+                    break
+                schema = ingest_class_declaration_by_reference(base)
+                if schema is None:
+                    continue
+                slot = instance_attribute_slot(schema["attributes"], field.attr)
+                if slot is not None:
+                    return field.attr, (f"{base.__module__}.{base.__qualname__}", slot)
+        return None
+
     def class_has_instance_slots(class_identity: str) -> bool:
         """Whether the class's layout gives any field a slot."""
 
@@ -11505,6 +11605,18 @@ def _normalize_lexical_values(
             "binding_name": name,
             "binding_kind": binding_kind,
         }
+        module_mapping = (
+            (module_mapping_declarations or {}).get(name)
+            if binding_kind == "external" and name not in closure_assignment_counts
+            else None
+        )
+        if module_mapping is not None:
+            contract, declaration = module_mapping
+            attributes.update({
+                "aggregate_kind": "dict",
+                "module_mapping_declaration_cell": declaration,
+                **contract,
+            })
         source_page_cell = declared_page_bindings.get(str(name))
         page_declaration = source_page_declaration(source_page_cell)
         if page_declaration is not None:
@@ -11709,7 +11821,9 @@ def _normalize_lexical_values(
         input_cell = node_identity_cell(graph, int(value))
         post_name_binding(
             name, value, authored=True, span_positions=(None,) * 4,
-            context_sha256="", cells=(argument_span,),
+            context_sha256="", cells=(
+                argument_span, attributes.get("module_mapping_declaration_cell"),
+            ),
         )
         # The parameter's ``parameter_annotation`` row (``build_from_ast``
         # posted it for a top-level function or class member).
@@ -12556,6 +12670,22 @@ def _normalize_lexical_values(
                             source_values[0], target.elts[1],
                         )
                 return
+            if (
+                iterator_attributes.get("extraction_identity") == "builtins.zip"
+                or iterator_attributes.get("static_python_reference") in {"zip", "builtins.zip"}
+            ):
+                # Each zip position yields an element of the exact input
+                # at the same position. Retain that declaration before the
+                # body graphs read the unpacked values' fields.
+                sources = {
+                    str(role): int(parent)
+                    for parent, role in iterator_data.get("parents") or ()
+                    if str(role).startswith("arg:") and int(parent) in graph.G
+                }
+                if set(sources) == {f"arg:{i}" for i in range(len(target.elts))}:
+                    for i, member in enumerate(target.elts):
+                        concord_iterated_target_class(sources[f"arg:{i}"], member)
+                return
             # Program: ``for a, b in ps`` over ``ps: list[tuple[int, int]]``
             # and ``for k, v in d.items()`` over ``d: dict[int, int]``.  The
             # annotation states one class per position (tuple members) or the
@@ -12723,6 +12853,16 @@ def _normalize_lexical_values(
         if declaration is not None:
             class_identity = ".".join(declaration.row)
         target_attributes["result_class_ref"] = str(class_identity)
+        row_schema = iterator_attributes.get("sequence_value_record")
+        if row_schema is not None:
+            records = (graph.G.graph.get("program_abi") or {}).get("records") or {}
+            identities = {
+                str(record.get("identity") or name)
+                for name, record in records.items()
+                if str(row_schema) in {str(name), str(record.get("identity"))}
+            }
+            if len(identities) == 1:
+                target_attributes["program_abi_record_identity"] = identities.pop()
         inner_class = iterator_attributes.get(
             "sequence_inner_element_class_ref"
         )
@@ -14107,6 +14247,19 @@ def _normalize_lexical_values(
                     if expression_id in graph.G
                     else materialized_attribute_nodes.get(expression_id)
                 )
+                if attribute_id is None or attribute_id not in graph.G:
+                    occurrence_id = expression_id if attribute_id is None else attribute_id
+                    redirects = field_state_book.page(_REDUCED_VALUE_REDIRECT)
+                    resident = redirects.resolve_alias(ingestion_read_scope, occurrence_id)
+                    if resident != occurrence_id:
+                        if resident not in graph.G:
+                            raise ValueError(
+                                f"attribute redirect {occurrence_id} ends at "
+                                f"retired value {resident}: {ast.unparse(expression)}"
+                            )
+                        # This read is already resolved. Keep the resident's
+                        # operands and field-state evidence as they were.
+                        return resident
                 if attribute_id is None:
                     # The read IS the authored ``Attribute`` expression.
                     attribute_id = new_node(
@@ -14132,6 +14285,25 @@ def _normalize_lexical_values(
                 ).get("class_ref")
                 stable_method_lookup = False
                 lookup_class = receiver_class_identity(int(receiver))
+                property_owner = receiver_class or lookup_class
+                property_slot = None
+                if property_owner is not None and any(
+                    holder in storing_call_values for holder in object_holders(int(receiver))
+                ):
+                    projection = property_field_projection(str(property_owner), expression.attr)
+                    if projection is not None:
+                        field, property_slot = projection
+                        # The getter's single read takes the backing field's
+                        # normal reload path, including its write dependencies.
+                        expression = ast.copy_location(ast.Attribute(
+                            value=expression.value, attr=field, ctx=expression.ctx,
+                        ), expression)
+                        attribute_node = graph.G.nodes[attribute_id]
+                        if attribute_node.get("expr_obj") is not None:
+                            attribute_node["expr_obj"] = expression
+                        attribute_node.setdefault("attributes", {}).update({
+                            "attribute": field, "attribute_slot": property_slot,
+                        })
                 if lookup_class is not None and id(expression) in method_lookup_ids:
                     try:
                         declared_member = navigation_table.resolve_dot(
@@ -14233,6 +14405,7 @@ def _normalize_lexical_values(
                     )
                 )
                 call_reload_slot = (
+                    property_slot[1] if property_slot is not None else
                     _resolve_instance_attribute_slot(object_class, expression.attr)
                     if call_stored_field else None
                 )
@@ -15008,6 +15181,51 @@ def _normalize_lexical_values(
                 refined_scalar_dtype = {
                     "int": "int64", "bool": "bool", "float": "float64",
                 }.get(refined_annotation)
+                # A tensor field's declaration supplies its kind. The host
+                # call supplies the element dtype, which travels with this
+                # projection even when another method passes it onward.
+                if (
+                    refined_field_cell is not None
+                    and receiver_class is not None
+                    and field_storage.get("dtype") in {None, "unknown"}
+                    and (
+                        not refined_annotation
+                        or (
+                            refined_annotation in {"ndarray", "Tensor", "AbstractTensor"}
+                            and tensor_annotation_identity(
+                                ast.parse(
+                                    str(refined_field_fact.annotation), mode="eval",
+                                ).body,
+                                static_bindings,
+                            ) is not None
+                        )
+                    )
+                ):
+                    from ...compiler.called_inventory import called_field_tensor_dtype
+
+                    proven = called_field_tensor_dtype(
+                        field_state_book, str(receiver_class), expression.attr,
+                    )
+                    if proven is not None:
+                        dtype, inventory_cell = proven
+                        descriptor = {
+                            "dtype": dtype, "metadata_state": "dynamic",
+                        }
+                        shape_contract = declared_receiver_field or field_storage
+                        if shape_contract.get("storage") == "span":
+                            descriptor["rank"] = int(shape_contract["rank"])
+                            descriptor["shape"] = tuple(shape_contract.get("shape") or ())
+                            if shape_contract.get("shape") is not None:
+                                descriptor.pop("metadata_state")
+                        if field_storage.get("storage") == "span":
+                            field_storage["dtype"] = dtype
+                        graph.G.nodes[attribute_id]["tensor"] = descriptor
+                        semantic_field_class = semantic_field_class or (
+                            "src.common.tensors.abstraction.AbstractTensor"
+                        )
+                        graph.G.nodes[attribute_id].setdefault("attributes", {})[
+                            "source_class_refinement_cells"
+                        ] = (refined_field_cell, inventory_cell)
                 if (
                     field_storage.get("storage") == "span"
                     and int(field_storage.get("rank", 0)) > 0
@@ -15057,6 +15275,9 @@ def _normalize_lexical_values(
                     class_sources = field_state_sources(
                         receiver, expression.attr,
                         node_identity_cell(graph, int(attribute_id)),
+                        *graph.G.nodes[attribute_id]["attributes"].get(
+                            "source_class_refinement_cells", (),
+                        ),
                     )
                     _concord_source_value_class(
                         value_class_scope,
@@ -15084,11 +15305,17 @@ def _normalize_lexical_values(
                             str(receiver_class), str(expression.attr)
                         ))
                     )
+                    if sequence_record is None and declared_receiver_field is not None:
+                        sequence_record = declared_receiver_field.get("row_record")
                     sequence_element_class = (
                         (class_field_sequence_element_classes or {}).get((
                             str(receiver_class), str(expression.attr)
                         ))
                     )
+                    if sequence_element_class is None and sequence_record is not None:
+                        # A resident row table's exact record schema is also
+                        # the semantic class of each element it yields.
+                        sequence_element_class = str(sequence_record)
                     graph.G.nodes[attribute_id].setdefault(
                         "attributes", {}
                     ).update({
@@ -17219,7 +17446,8 @@ def _normalize_lexical_values(
                     "result_class_ref"
                 ] = str(mapping_value_record)
                 field_identity = base_attributes.get("record_field")
-                field_cells = ()
+                annotation_cell = base_attributes.get("module_mapping_declaration_cell")
+                field_cells = (annotation_cell,) if isinstance(annotation_cell, _Ref) else ()
                 if (
                     isinstance(field_identity, tuple)
                     and len(field_identity) == 2
@@ -17228,7 +17456,7 @@ def _normalize_lexical_values(
                     field_page = current_identity_book().page(
                         _CLASS_FIELD_DECLARATION
                     )
-                    field_cells = tuple(
+                    field_cells += tuple(
                         filter(None, (
                             current_identity_book().latest_ref(
                                 _CLASS_FIELD_DECLARATION, row,
@@ -19389,6 +19617,27 @@ def _normalize_lexical_values(
                 for parent, role in materializer.get("parents") or ()
                 if str(role).startswith("arg:")
             )
+            # A positional copy creates a new container, holding the very
+            # same elements. Keep the source's element declaration cell so
+            # a later loop can project the class of each copied element.
+            sources = materializer_attributes["materialized_source_value_ids"]
+            if (
+                isinstance(callee, _StaticPythonReference)
+                and (callee.value is list or callee.value is tuple)
+                and not expression.keywords
+                and len(sources) == 1
+                and sources[0] in graph.G
+            ):
+                source_attributes = graph.G.nodes[sources[0]].get("attributes") or {}
+                if source_attributes.get("aggregate_kind") in {"list", "tuple"}:
+                    for key in (
+                        "sequence_element_class_ref",
+                        "sequence_element_annotation_cell",
+                        "sequence_member_class_refs",
+                        "sequence_value_record",
+                    ):
+                        if key in source_attributes:
+                            materializer_attributes.setdefault(key, source_attributes[key])
         if (
             isinstance(expression, ast.Call)
             and isinstance(expression.func, ast.Name)
@@ -29203,6 +29452,26 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                     _CLASS_SUBTYPE, row, row, stage=_REDUCTION,
                     provenance=_Derived(sources), mode=_Mode.CONCORD,
                 )
+    # Qualified/imported bases are not local names. The resolved source
+    # classes already identify them exactly, even when the source closure
+    # retained only a method from the base. Publish their declaration edges
+    # before lexical reduction decides whether a method's self is exact.
+    for owner in dict.fromkeys(external_owner_classes.values()):
+        derived_row = (owner.__module__, owner.__qualname__)
+        derived_cell = declaration_book.latest_ref(_CLASS_DECLARATION, derived_row)
+        if derived_cell is None:
+            continue
+        for base in owner.__bases__:
+            base_row = (base.__module__, base.__qualname__)
+            base_cell = declaration_book.latest_ref(_CLASS_DECLARATION, base_row)
+            if base_cell is None:
+                continue
+            row = (".".join(derived_row), ".".join(base_row))
+            declaration_book.post(
+                _CLASS_SUBTYPE, row, row, stage=_REDUCTION,
+                provenance=_Derived((derived_cell, base_cell)), mode=_Mode.CONCORD,
+            )
+
     def exact_class_field_order(
         class_cell: _Ref | None,
     ) -> tuple[str, ...]:
@@ -29447,6 +29716,7 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
         _map_ir_from_ast,
     )
 
+    module_mapping_declarations = {}
     for declared_module, declared_tree in tuple(
         graph.G.graph.pop("declared_source_modules", ()) or ()
     ):
@@ -29464,6 +29734,19 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
             for statement in declared_tree.body
             if isinstance(statement, ast.ClassDef)
         }
+        module_mappings = {}
+        for declaration in declared_tree.body:
+            if not (isinstance(declaration, ast.AnnAssign)
+                    and isinstance(declaration.target, ast.Name)):
+                continue
+            contract = _mapping_annotation(declaration.annotation)
+            row_record = contract.get("mapping_value_record")
+            if row_record not in external_classes:
+                continue
+            cell = _post_source_span(declaration.annotation)
+            if cell is not None:
+                module_mappings[declaration.target.id] = (contract, cell)
+        module_mapping_declarations[str(declared_module)] = module_mappings
         external_row_kind_aliases = authored_row_kind_aliases(
             declared_tree.body, str(declared_module),
         )
@@ -33024,6 +33307,11 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                     local_mapping_contracts[
                         (str(local_owner), str(declaration.target.attr))
                     ] = contract
+        source_identity = getattr(normalization_statement, "_python_source_identity", None)
+        definition_module = (
+            source_identity[0] if source_identity is not None
+            else getattr(normalization_statement, "_turing_source_module", None)
+        )
         nested_lexical_free_names = _normalize_lexical_values(
             function_graph,
             normalization_statement,
@@ -33048,6 +33336,8 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
             authored_definitions_by_name=authored_definitions_by_name,
             closure_environment_cells=closure_environment_cells,
             resolved_definitions=function_definitions,
+            external_owner_classes=external_owner_classes,
+            module_mapping_declarations=module_mapping_declarations.get(str(definition_module)),
         )
         if parameter_contracts and contract_scope is not None:
             from ...compiler.concordance_declarations import (

@@ -3346,6 +3346,10 @@ APPEND_OPERAND = declare_transform("append_operand", 1)
 REPLACE_INPUTS = declare_transform("replace_inputs", 1)
 REMOVE_NODE = declare_transform("remove_node", 1)
 REDIRECT_VALUE = declare_transform("redirect_value", 1)
+# The replacement of a retired node, even if it had no operand consumers.
+REDUCED_VALUE_REDIRECT = declare_page("reduced_value_redirect", (
+    RowField("reduction_scope", K.SCOPE), RowField("retired", K.VALUE_ID),
+), int)
 DISSOLVE_EXPR = declare_transform("dissolve_expr", 1)
 DISSOLVE_RETURN = declare_transform("dissolve_return", 1)
 DISSOLVE_WRAPPER = declare_transform("dissolve_wrapper", 1)

@@ -2394,6 +2394,38 @@ class Builder:
     ).reference.address
 
 
+def test_admitted_module_mapping_lookup_retains_row_declaration():
+    module_name = "probe.catalogue"
+    declaration_module = ast.parse("""
+class Row:
+    value: float
+
+CATALOGUE: dict[str, Row] = {}
+""")
+    program = ast.parse("""
+def lookup(key: str):
+    return CATALOGUE[key]
+
+def shadowed(CATALOGUE, key: str):
+    return CATALOGUE[key]
+""")
+    program._turing_source_module = module_name
+    graph = ProcessGraph(materialize_memory=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        graph.build_from_ast(program)
+    graph.G.graph["declared_source_modules"] = ((module_name, declaration_module),)
+    reduce_abstract_tensor_topology(graph)
+
+    def indexed_attributes(function):
+        return next(
+            data["attributes"] for _, data in graph.function_table.entry(function).graph.G.nodes(data=True)
+            if isinstance(data.get("expr_obj"), ast.Subscript)
+        )
+
+    assert indexed_attributes("lookup")["result_class_ref"].split(".")[-1] == "Row"
+    assert "result_class_ref" not in indexed_attributes("shadowed")
+
+
 def test_lazy_class_mapping_initialization_types_phi_and_setdefault():
     graph = ProcessGraph(materialize_memory=False)
     module = ast.parse(

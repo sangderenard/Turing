@@ -575,6 +575,11 @@ def _post_reserved_storage_claim(
             or not isinstance(fact.physical_dtype, str)
             or not fact.physical_dtype or fact.rank is None or fact.rank <= 0):
         return None
+    # A sequence descriptor's extent/owner cell has its own mint. The
+    # sequence is its provenance, never a value copied into the cell.
+    from .source_evidence_resolver import _descriptor_span_proof
+    if _descriptor_span_proof(book, subject, fact):
+        return None
     pending, seen = [subject], set()
     while pending:
         current = pending.pop()

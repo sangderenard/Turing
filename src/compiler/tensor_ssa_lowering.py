@@ -8482,9 +8482,8 @@ def propagate_repository_ssa_call_metadata(
                         # made ``index_assign_double``'s ``values`` formal
                         # alternate span/scalar.  The body stays its input;
                         # the call edge is settled on the caller's side.
-                        if not (callee.metadata or {}).get(
-                            "llvm_repository_kernel"
-                        ):
+                        shared_kernel = (callee.metadata or {}).get("llvm_repository_kernel")
+                        if not shared_kernel:
                             changed |= enrich(
                                 callee, int(formal.id), semantic_actual,
                                 authoritative=(
@@ -8497,10 +8496,10 @@ def propagate_repository_ssa_call_metadata(
                                 callee_name, formal, semantic_actual,
                                 source_owner=function,
                             )
-                        # A shared in-place kernel (it declares an output
-                        # argument; the call carries none) owns only that
-                        # argument's storage.  Its other formals are filled
-                        # by every caller, so their shape is no fact about
+                        # A shared kernel owns only its declared output
+                        # storage. Its input formals are filled by every
+                        # caller, including for scalar-returning reductions,
+                        # so their shape is no fact about
                         # this caller's actual.  ``m[2] = m[2] * 0.5;
                         # m[:2] -= t``: ``index_assign_double``'s ``values``
                         # formal took (2,) from the second store and was
@@ -8511,8 +8510,8 @@ def propagate_repository_ssa_call_metadata(
                         )
                         if (
                             specialized_call
-                            or kernel_output is None
-                            or int(kernel_output) == position
+                            or (not shared_kernel and kernel_output is None)
+                            or (kernel_output is not None and int(kernel_output) == position)
                         ):
                             changed |= enrich(
                                 function, int(actual.id), formal,

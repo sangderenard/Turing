@@ -16,6 +16,23 @@ def test_a_part_is_addressed_by_its_own_name(part, address):
     assert object_address(part) == address
 
 
+def test_maker_with_spaces_preserves_exact_identity_in_class_and_directory(tmp_path):
+    import json
+    import shlex
+
+    register = ObjectRegister()
+    register.place("Service cabinet/Map server_support/Map server.slide_left", 12)
+    records = []
+    register.write(tmp_path, lambda *row: records.append(row), json.dumps)
+    lines = (tmp_path / "objects/0.class").read_text().splitlines()
+    assert shlex.split(lines[1]) == ["class", "Map server"]
+    assert records[0] == ("map_object_class", 0, '"Map server"', 1, 1)
+    assert records[1] == ("map_object", 0, 0, '"Service cabinet/Map server_support"')
+    assert np.fromfile(tmp_path / "objects/0.i32", dtype="<i4").tolist() == [12]
+    with pytest.raises(ValueError):
+        register.place("cabinet/maker\nfield extra.part", 13)
+
+
 def test_every_placed_part_lands_in_exactly_one_cell_of_its_class():
     parts = ["office/desk_chair/desk-chair.frame", "office/desk_chair/desk-chair.back",
              "lab/desk_chair/desk-chair.frame", "lab/receiver/av-receiver.screen_AUDIO IN_top",

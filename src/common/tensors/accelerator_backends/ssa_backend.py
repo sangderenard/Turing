@@ -1249,6 +1249,9 @@ class SSATensorOperations(AbstractTensor):
         maximum = self.data.program.reduce_dim(
             self.data, dim, 3, keepdim=True
         )
+        # A common shift cancels in normalized exponentials. The adjoint
+        # of this stabilizing maximum is exactly zero in this composition.
+        self.data.program.block.instrs[-1].attributes["softmax_stability_shift"] = True
         shifted = self.data.program.operation("sub", self.data, maximum)
         numerator = self.data.program.operation("exp", shifted, None)
         denominator = self.data.program.reduce_dim(

@@ -806,6 +806,8 @@ class _BodyMaterializer:
             # operand. AbstractTensor.stack takes a single sequence.
             if tensor_operation == "stack" and "dim" in attributes:
                 operands = ["[" + ", ".join(operands) + "]", f"dim={int(attributes['dim'])}"]
+            elif tensor_operation == "einsum" and "equation" in attributes:
+                operands.insert(0, _constant(attributes["equation"]))
             elif tensor_operation == "sum" and len(operands) == 1:
                 # A trailing einsum contracts one dimension. Omitting dim
                 # here collapsed the entire batch to a single scalar.

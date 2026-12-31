@@ -142,7 +142,10 @@ def test_compiler_teacher_fulfils_process_graph_to_ssa_idempotently():
         )
         request = database.request_compiler_view(
             program_id, "process_graph", "ssa", "lower_repository_ssa",
-            {"entry": "kernel"},
+            {"entry": "kernel", "program_abi": {"records": {}, "bindings": [], "values": [
+                {"function": "kernel", "parameter": "x", "storage": "scalar",
+                 "dtype": "float64", "rank": 0, "python_type": "builtins.float"},
+            ]}},
         )
         result = CompilerTeacherWorker(database).run(request)
 

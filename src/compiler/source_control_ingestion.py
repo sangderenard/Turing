@@ -8,7 +8,8 @@ import ast
 from .concordance_declarations import (
     SOURCE_ACTIVITY_NODE, SOURCE_ACTIVITY_EDGE, SOURCE_ACTIVITY_BINDING,
     SOURCE_ACTIVITY_CALL, SOURCE_ACTIVITY_CHILD, REDUCTION, SOURCE_ACTIVITY_ARM_RELATION,
-    NATIVE_EXCEPTION_CONTROL_GAP, SOURCE_SPAN, SOURCE_TERMINAL_RETURN,
+    INGESTION_VALUE, NATIVE_EXCEPTION_CONTROL_GAP, READ_SCOPE_FORK, SOURCE_SPAN,
+    SOURCE_TERMINAL_RETURN,
 )
 from .identity_concordance import Derived, Mode, current_identity_book
 
@@ -24,12 +25,54 @@ class UnadmittedSourceControlTopology(ValueError):
         )
 
 
+def _registered_source_spans(book, identity):
+    """Read the exact spans behind a registration and its scope copies."""
+
+    pending, seen, spans = [identity], set(), set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for origin, stage in book.edges_into(current):
+            if origin.page == SOURCE_SPAN:
+                spans.add(origin)
+            elif origin.page == INGESTION_VALUE and stage == READ_SCOPE_FORK:
+                pending.append(origin)
+    return spans
+
+
 def ingest_control_activity(graph, definition, scope):
-    from ..transmogrifier.graph.graph_express2 import post_source_span
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from ..transmogrifier.graph.graph_express2 import live_source_copy, post_source_span
     book = current_identity_book()
+    live_syntax = set(ast.walk(definition))
+    registered_occurrences = {}
+    registered_bindings = []
+    nodes = () if graph is None else graph.G.nodes(data=True)
+    for node_id, data in nodes:
+        syntax = data.get('expr_obj')
+        if not isinstance(syntax, ast.AST):
+            continue
+        live = live_source_copy(syntax, live_syntax.__contains__)
+        if live is None:
+            continue
+        identity = node_identity_cell(graph, int(node_id), book=book)
+        spans = _registered_source_spans(book, identity)
+        if len(spans) != 1:
+            continue
+        occurrence, = spans
+        if registered_occurrences.setdefault(live, occurrence) != occurrence:
+            raise ValueError('source activity has conflicting registered occurrences')
+        registered_bindings.append((identity, occurrence))
 
     def source(node):
-        cell = post_source_span(None, node)
+        # The registration's span is exact even if another tree used the
+        # same AST path in the meantime. A recorded copy carries that
+        # identity to the live syntax, including when the path changes.
+        cell = registered_occurrences.get(node)
+        if cell is None:
+            cell = post_source_span(None, node)
         if cell is None:
             raise ValueError('source control activity has no ingested occurrence')
         return cell
@@ -259,10 +302,11 @@ def ingest_control_activity(graph, definition, scope):
         return enter, leave
 
     visit(definition, root=True)
+    for identity, occurrence in registered_bindings:
+        bind_activity(identity, scope, occurrence)
     # Join existing node registrations through their exact source-span
     # provenance. Some registered operators already carry lowered payloads,
     # so expr_obj is not an authoritative ingestion reader even here.
-    from .concordance_declarations import INGESTION_VALUE
     for row in tuple(book.page(INGESTION_VALUE).rows()):
         identity = book.latest_ref(INGESTION_VALUE, row)
         occurrences = tuple(cell for cell, _stage in book.edges_into(identity)

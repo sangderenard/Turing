@@ -443,7 +443,16 @@ def _aggregate_projections(
         ):
             position = instruction.attributes.get("aggregate_index")
             if position is None and len(instruction.args) > 1:
-                position = constants.get(id(instruction.args[1]))
+                index = instruction.args[1]
+                position = constants.get(id(index))
+                if position is None:
+                    # A region can retain a typed view of its index literal.
+                    # Require the one producer and its posted storage identity.
+                    producers = [item.res for item in instructions
+                                 if item.res is not None and item.res.id == index.id]
+                    if (len(producers) == 1 and id(producers[0]) in constants
+                            and is_storage_view(index, producers[0], function=function)):
+                        position = constants[id(producers[0])]
             if position is not None:
                 addresses[id(instruction.res)] = (int(position), instruction)
         elif (

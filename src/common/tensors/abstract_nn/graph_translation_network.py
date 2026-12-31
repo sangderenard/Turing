@@ -105,16 +105,15 @@ class TransformationWeightMatrix:
 
     def persist(self, database: CompilerTrainingDatabase) -> None:
         for cell in self._cells.values():
+            ready = getattr(cell, "ready", not isinstance(cell, UnfinishedTransformerCell))
             database.put_weight_set(
                 cell.spec.weight_key,
                 cell.spec.source_form,
                 cell.spec.target_form,
                 asdict(cell.spec),
                 revision=cell.spec.revision,
-                status=(
-                    "stub" if isinstance(cell, UnfinishedTransformerCell)
-                    else "ready"
-                ),
+                checkpoint_uri=getattr(cell, "checkpoint_uri", None),
+                status="ready" if ready else "stub",
             )
 
 

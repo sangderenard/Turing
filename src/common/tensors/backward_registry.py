@@ -1251,7 +1251,7 @@ BACKWARD_RULES: Dict[str, Dict[str, Any]] = {
             "parameters": ["g", "x", "axis=None", "keepdim=False"],
             "body": (
                 "y = x.max(dim=axis, keepdim=True); "
-                "m = AbstractTensor.where(x==y, 1, 0); "
+                "m = AbstractTensor.where(x==y, 1.0, 0.0); "
                 "c = m.sum(dim=axis, keepdim=True); "
                 "return expand_reduction(g, x.shape, axis, keepdim) * m / c"
             )
@@ -1271,7 +1271,7 @@ BACKWARD_RULES: Dict[str, Dict[str, Any]] = {
             "parameters": ["g", "x", "axis=None", "keepdim=False"],
             "body": (
                 "y = x.min(dim=axis, keepdim=True); "
-                "m = AbstractTensor.where(x==y, 1, 0); "
+                "m = AbstractTensor.where(x==y, 1.0, 0.0); "
                 "c = m.sum(dim=axis, keepdim=True); "
                 "return expand_reduction(g, x.shape, axis, keepdim) * m / c"
             )
@@ -1393,6 +1393,16 @@ BACKWARD_RULES: Dict[str, Dict[str, Any]] = {
         "notes": "For general permutes use `permute` rule.",
         "tags": ["shape", "linear"],
     },
+    "transpose": {
+        "arity": "unary",
+        "signature": "y = transpose(x, dim0, dim1)",
+        "backward": {"x": "gx = transpose(g, dim0, dim1)"},
+        "python": {
+            "parameters": ["g", "x", "dim0", "dim1"],
+            "body": "return g.transpose(dim0, dim1)",
+        },
+        "tags": ["shape", "linear"],
+    },
     "permute": {
         "arity": "unary",
         "signature": "y = permute(x, perm)",
@@ -1457,6 +1467,16 @@ BACKWARD_RULES: Dict[str, Dict[str, Any]] = {
         "domain": "Column tensors paired with valid rank-four output geometry.",
         "notes": "The adjoint is the matching image-to-column transform.",
         "tags": ["shape", "convolution"],
+    },
+    "contiguous_slice": {
+        "arity": "unary",
+        "signature": "y = contiguous_slice(x)",
+        "backward": {"x": "gx = reshape(pad(reshape(g, gradient_shape), pad), source_shape)"},
+        "python": {
+            "parameters": ["g", "x", "pad", "gradient_shape", "source_shape"],
+            "body": "flat=g.reshape(gradient_shape); return flat.pad(pad=pad).reshape(source_shape)",
+        },
+        "tags": ["shape", "indexing"],
     },
     "slice": {
         "arity": "unary",

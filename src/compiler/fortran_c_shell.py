@@ -7188,9 +7188,10 @@ def _authored_annotation_field_receipt(
             # Consumers with an exact page/key schema still replace this
             # opaque declaration with their own concorded physical view; this
             # does not pretend that a Python tuple object is native storage.
+            # An opaque carrier can still refer to a mutable list or dict.
             return {
                 "storage": "reference", "dtype": "opaque_ref", "rank": 0,
-                "mutable": False,
+                "mutable": annotation.id in {"list", "dict"},
             }
         record_identity = dict(authored_record_identities or {}).get(
             annotation.id
@@ -24180,12 +24181,6 @@ def _prune_dead_local_sequences(
             # ``NoneValue`` (the ``None`` default of an optional sequence);
             # it kept the descriptor alive here, later DCE removed it, and
             # the descriptor was left naming cells nothing defines.
-            if any(
-                value_id in formal_ids
-                or (value_id in defined_ids and value_id in consumed_ids)
-                for value_id in (handle, *columns)
-            ):
-                continue
             members = {
                 handle, *columns,
                 int(descriptor.length_address_id),
@@ -24195,6 +24190,47 @@ def _prune_dead_local_sequences(
                 *((int(descriptor.live_flags_value_id),)
                   if descriptor.live_flags_value_id is not None else ()),
             }
+            if formal_ids.intersection((handle, *columns)):
+                # A specialized tuple argument can already travel entirely
+                # in its member formals. Retain the descriptor if any of its
+                # storage still participates in the function or its ABI.
+                metadata = function.metadata
+                if (not metadata.get("source_callsite_variant")
+                        or metadata.get("native_interface") or metadata.get("linked_piece_interface")
+                        or descriptor.writable or descriptor.child_pools
+                        or descriptor.heap_owner_value_id is not None or columns != (handle,)
+                        or members.intersection(consumed_ids | defined_ids)
+                        or members.intersection(int(v) for _, v in metadata.get("named_outputs", ()))
+                        or members.intersection(int(s["value_id"]) for s in metadata.get("storage_formals", ()))):
+                    continue
+                parameter = next((name for name, value in metadata.get("parameter_names", ())
+                                  if int(value) == handle), None)
+                if parameter is None or parameter in (metadata.get("parameter_value_abi") or {}):
+                    continue
+                paths = sorted((tuple(row["path"]), int(row["value_id"]))
+                               for row in metadata.get("parameter_member_formals", ())
+                               if row["parameter"] == parameter)
+                if not paths or any(path != (index,) or value not in formal_ids
+                                    for index, (path, value) in enumerate(paths)):
+                    continue
+                records = (all_record_tables or {}).get(str(symbol))
+                if records and any(field.sequence_id == handle or members.intersection(field.value_ids)
+                                   for record in records.records.values() for field in record.fields):
+                    continue
+                if any(other.sequence_id != handle and members.intersection((
+                    other.sequence_id, *other.column_value_ids, other.length_address_id,
+                    other.capacity_value_id, other.heap_owner_value_id, other.live_flags_value_id,
+                    other.status_address_id,
+                )) for other in table.sequences.values()):
+                    continue
+                member_cells = tuple(_frame_value_cell(function, value) for _, value in paths)
+                if not all(member_cells):
+                    continue
+            elif any(value_id in defined_ids and value_id in consumed_ids
+                     for value_id in (handle, *columns)):
+                continue
+            else:
+                member_cells = ()
             members = _strip_dead_cell_bookkeeping(function, members)
             still_consumed = {
                 int(argument.id)
@@ -24266,7 +24302,7 @@ def _prune_dead_local_sequences(
             from .concordance_declarations import RECORD_DESCRIPTOR, SEQUENCE_DESCRIPTOR, TABLE_REGISTRATION
             sequence_cell = _frame_table_cell(table, int(sequence_id), SEQUENCE_DESCRIPTOR)
             retirement = table.sequences.remove(int(sequence_id),
-                sources=_frame_cells(sequence_cell), stage=TABLE_REGISTRATION)
+                sources=_frame_cells(sequence_cell, *member_cells), stage=TABLE_REGISTRATION)
             record_table = (all_record_tables or {}).get(str(symbol))
             if record_table is not None:
                 for record_id, record in tuple(record_table.records.items()):
@@ -29508,6 +29544,9 @@ def _class_surface_ssa_program(
                 # class's generic dtype above, the class receipt's rank is no
                 # evidence against the value's own exact static extents.
                 rank = len(exact_shape)
+            # Remember the missing extents before encoding them as -1.
+            # The placeholder tuple is nonempty, but still has no static size.
+            extentless_span = storage == "span" and rank > 0 and not shape
             if primitive_receipt is not None and rank and not shape:
                 # A primitive span has one dynamic extent.
                 shape = (-1,) * rank
@@ -29583,7 +29622,7 @@ def _class_surface_ssa_program(
                         # its extent at runtime.  Calling it static produced an
                         # impossible ABI receipt for `_code_lengths` even
                         # though its exact carrier was already concorded.
-                        or (storage == "span" and rank > 0 and not shape)
+                        or extentless_span
                         else "static"
                     )
                 ),
@@ -53148,11 +53187,13 @@ def _class_surface_ssa_program(
                     _frame_value_cell(callee_function, literal_value_id),
                 ),
             )
-        def exact_collected_tuple_extent(formal_id: int):
-            """Read a packed literal's extent from its authored layout."""
+        def exact_sequence_extent(formal_id: int):
+            """Read a packed literal's layout or a borrowed span's declared extent."""
 
             from ..common.tensors.topological_reducer import _source_numeric_scope
+            from .concordance_declarations import SEQUENCE_DESCRIPTOR, VALUE_TYPE_ABI
             from .identity_concordance import current_identity_book
+            from .ir_sequence_tables import SSASequenceCapacityPolicy
 
             if callee_function is None or caller_graph is None:
                 return None
@@ -53169,6 +53210,33 @@ def _class_surface_ssa_program(
                 actual_id = exact_bindings.get(int(descriptor.sequence_id))
                 node = (None if actual_id is None
                         else caller_graph.nodes.get(int(actual_id)))
+                # A read-only one-column view of a fixed vector borrows the
+                # caller's elements. Its length and capacity are that vector's
+                # extent, provided every physical arm agrees on the layout.
+                if (node is not None and not descriptor.writable
+                        and descriptor.capacity_policy == SSASequenceCapacityPolicy.FIXED
+                        and len(descriptor.column_value_ids) == 1
+                        and descriptor.column_shapes in ((), ((),))):
+                    origin = _identity_cell(caller_graph, int(actual_id))
+                    book = current_identity_book()
+                    ref = book.latest_ref(VALUE_TYPE_ABI, origin.row) if origin else None
+                    if ref is not None:
+                        abi = book.page(VALUE_TYPE_ABI).cell(ref.row, ref.column)
+                        views = {(arm.storage, arm.dtype, arm.rank, arm.metadata_state, tuple(arm.shape))
+                                 for arm in abi.physical_alternatives}
+                        if len(views) == 1:
+                            storage, dtype, rank, state, shape = views.pop()
+                            if ((storage, dtype, rank, state) == (
+                                    "span", descriptor.column_dtypes[0], 1, "static")
+                                    and len(shape) == 1 and shape[0] > 0):
+                                declaration = _frame_table_cell(
+                                    sequences, descriptor.sequence_id, SEQUENCE_DESCRIPTOR,
+                                )
+                                if declaration is not None:
+                                    return int(shape[0]), _frame_cells(
+                                        origin, ref, declaration,
+                                        *_frame_call_cells(caller_graph, planned_call.callsite_id),
+                                    )
                 if node is None or str(node.get("type")) not in {
                     "Constant", "Const", "const",
                 }:
@@ -54588,7 +54656,7 @@ def _class_surface_ssa_program(
                 frame_bindings.append((
                     value_id, "default_literal", default_literals[value_id]
                 ))
-            elif (tuple_extent := exact_collected_tuple_extent(value_id)) is not None:
+            elif (tuple_extent := exact_sequence_extent(value_id)) is not None:
                 extent, proof = tuple_extent
                 frame_bindings.append((value_id, "caller_literal", extent))
                 literal_source_cells[value_id] = proof
@@ -58897,6 +58965,131 @@ def _class_surface_ssa_program(
                             if receipt not in receipts:
                                 receipts.append(receipt)
 
+                def projected_call_members(aggregate_id, callee_aggregate_outputs, candidate_graphs):
+                    """Bind the indexed members of a direct or forwarded call in Ret order."""
+                    for aggregate_graph in candidate_graphs:
+                        if aggregate_id not in aggregate_graph:
+                            continue
+                        aggregate_node = aggregate_graph.nodes[aggregate_id]
+                        aggregate_attributes = (
+                            aggregate_node.get("attributes") or {}
+                        )
+                        callee_ref = aggregate_attributes.get("callee_ref")
+                        if (
+                            record.callee_reference is not None
+                            and callee_ref is not None
+                            and int(callee_ref)
+                            != int(record.callee_reference)
+                        ):
+                            continue
+                        projections = []
+                        projection_ids = set(map(
+                            int, aggregate_graph.successors(aggregate_id)
+                        ))
+                        projection_ids.update(
+                            int(child_id)
+                            for child_id, _role
+                            in aggregate_node.get(
+                                "children", ()
+                            )
+                        )
+                        projection_ids.update(
+                            int(node_id)
+                            for node_id, data
+                            in aggregate_graph.nodes(data=True)
+                            if any(
+                                int(parent_id) == aggregate_id
+                                and str(role) == "base"
+                                for parent_id, role in data.get("parents", ())
+                            )
+                        )
+                        for projection_id in projection_ids:
+                            projection = aggregate_graph.nodes[projection_id]
+                            if str(
+                                projection.get("op")
+                                or projection.get("type")
+                                or ""
+                            ).casefold() != "indexed":
+                                continue
+                            projection_index = (
+                                projection.get("attributes") or {}
+                            ).get("gradient_result_index")
+                            if projection_index is None:
+                                # An ordinary ``result[k]`` projection names
+                                # its member by its literal index constant.
+                                index_ids = tuple(
+                                    int(parent)
+                                    for parent, role
+                                    in projection.get("parents") or ()
+                                    if str(role) == "index"
+                                )
+                                from .resident_sequence_materialization import (
+                                    _loop_carried_initial_ids,
+                                )
+
+                                if len(index_ids) == 1 and (
+                                    index_ids[0] in aggregate_graph
+                                ) and index_ids[0] not in (
+                                    _loop_carried_initial_ids(aggregate_graph)
+                                ):
+                                    index_node = aggregate_graph.nodes[
+                                        index_ids[0]
+                                    ]
+                                    literal = index_node.get("constant")
+                                    if literal is None:
+                                        literal = (
+                                            index_node.get("attributes") or {}
+                                        ).get("value")
+                                    if isinstance(literal, int) and not (
+                                        isinstance(literal, bool)
+                                    ):
+                                        width = len(callee_aggregate_outputs)
+                                        if not -width <= literal < width:
+                                            return ()
+                                        projection_index = literal if literal >= 0 else width + literal
+                            if projection_index is None:
+                                continue
+                            projections.append((
+                                int(projection_index), int(projection_id)
+                            ))
+                        projections.sort()
+                        projected_by_index = {}
+                        for index, node_id in projections:
+                            projected_by_index.setdefault(int(index), int(node_id))
+                        if projected_by_index and all(
+                            0 <= index < len(callee_aggregate_outputs)
+                            for index in projected_by_index
+                        ):
+                            # The callee's aggregate is bound member by exact
+                            # index.  A member the caller never projects is
+                            # still a physical result of the call; give it a
+                            # fresh caller value so the member order stays
+                            # positional and nothing is renumbered.
+                            completed = []
+                            for index in range(len(callee_aggregate_outputs)):
+                                node_id = projected_by_index.get(index)
+                                if node_id is None:
+                                    # An unprojected member is NOVEL from the
+                                    # callee output member it receives.
+                                    from .concordance_declarations import (
+                                        REGION_CALL_RESULT,
+                                    )
+
+                                    node_id = mint_compiler_value_id(
+                                        caller, REGION_CALL_RESULT, (
+                                            _frame_value_cell(
+                                                callee, int(
+                                                    callee_aggregate_outputs[
+                                                        index
+                                                    ]
+                                                ),
+                                            ),
+                                        ),
+                                    )
+                                completed.append(int(node_id))
+                            return tuple(completed)
+                    return ()
+
                 # ``def relay(): return pair(...)`` linked into ``return
                 # relay(...)``: relay's one authored output is its own
                 # forwarded call, whose members are already relay's Ret.  The
@@ -58906,10 +59099,6 @@ def _class_surface_ssa_program(
                     len(record.result_bindings) == 1
                     and int(record.result_bindings[0][1])
                     == int(record.callsite_id)
-                    and int(record.callsite_id) in set(map(
-                        int,
-                        caller.metadata.get("source_output_value_ids", ()),
-                    ))
                     and len(callee_outputs) > 1
                     and int(record.result_bindings[0][0]) not in {
                         int(output.id) for output in callee_outputs
@@ -58929,7 +59118,21 @@ def _class_surface_ssa_program(
                         for instruction in callee_block.instrs
                     )
                 ):
-                    record = replace(record, result_bindings=())
+                    if int(record.callsite_id) in set(map(
+                        int, caller.metadata.get("source_output_value_ids", ()),
+                    )):
+                        record = replace(record, result_bindings=())
+                    elif caller_graph is not None:
+                        # An indexed caller consumes the same forwarded Ret.
+                        # Use only its own graph to bind literal projections.
+                        members = tuple(int(output.id) for output in callee_outputs)
+                        projections = projected_call_members(
+                            int(record.callsite_id), members, (caller_graph,),
+                        )
+                        if projections:
+                            record = replace(record, result_bindings=tuple(
+                                zip(members, projections, strict=True)
+                            ))
 
                 def physical_caller_storage(value_id: int) -> int:
                     current = int(value_id)
@@ -59389,127 +59592,9 @@ def _class_surface_ssa_program(
                         graph for graph in source_graphs_by_symbol.values()
                         if graph is not caller_graph
                     )
-                    for aggregate_graph in candidate_graphs:
-                        if aggregate_id not in aggregate_graph:
-                            continue
-                        aggregate_node = aggregate_graph.nodes[aggregate_id]
-                        aggregate_attributes = (
-                            aggregate_node.get("attributes") or {}
-                        )
-                        callee_ref = aggregate_attributes.get("callee_ref")
-                        if (
-                            record.callee_reference is not None
-                            and callee_ref is not None
-                            and int(callee_ref)
-                            != int(record.callee_reference)
-                        ):
-                            continue
-                        projections = []
-                        projection_ids = set(map(
-                            int, aggregate_graph.successors(aggregate_id)
-                        ))
-                        projection_ids.update(
-                            int(child_id)
-                            for child_id, _role
-                            in aggregate_node.get(
-                                "children", ()
-                            )
-                        )
-                        projection_ids.update(
-                            int(node_id)
-                            for node_id, data
-                            in aggregate_graph.nodes(data=True)
-                            if any(
-                                int(parent_id) == aggregate_id
-                                and str(role) == "base"
-                                for parent_id, role in data.get("parents", ())
-                            )
-                        )
-                        for projection_id in projection_ids:
-                            projection = aggregate_graph.nodes[projection_id]
-                            if str(
-                                projection.get("op")
-                                or projection.get("type")
-                                or ""
-                            ).casefold() != "indexed":
-                                continue
-                            projection_index = (
-                                projection.get("attributes") or {}
-                            ).get("gradient_result_index")
-                            if projection_index is None:
-                                # An ordinary ``result[k]`` projection names
-                                # its member by its literal index constant.
-                                index_ids = tuple(
-                                    int(parent)
-                                    for parent, role
-                                    in projection.get("parents") or ()
-                                    if str(role) == "index"
-                                )
-                                from .resident_sequence_materialization import (
-                                    _loop_carried_initial_ids,
-                                )
-
-                                if len(index_ids) == 1 and (
-                                    index_ids[0] in aggregate_graph
-                                ) and index_ids[0] not in (
-                                    _loop_carried_initial_ids(aggregate_graph)
-                                ):
-                                    index_node = aggregate_graph.nodes[
-                                        index_ids[0]
-                                    ]
-                                    literal = index_node.get("constant")
-                                    if literal is None:
-                                        literal = (
-                                            index_node.get("attributes") or {}
-                                        ).get("value")
-                                    if isinstance(literal, int) and not (
-                                        isinstance(literal, bool)
-                                    ):
-                                        projection_index = int(literal) % len(
-                                            callee_aggregate_outputs
-                                        )
-                            if projection_index is None:
-                                continue
-                            projections.append((
-                                int(projection_index), int(projection_id)
-                            ))
-                        projections.sort()
-                        projected_by_index = {}
-                        for index, node_id in projections:
-                            projected_by_index.setdefault(int(index), int(node_id))
-                        if projected_by_index and all(
-                            0 <= index < len(callee_aggregate_outputs)
-                            for index in projected_by_index
-                        ):
-                            # The callee's aggregate is bound member by exact
-                            # index.  A member the caller never projects is
-                            # still a physical result of the call; give it a
-                            # fresh caller value so the member order stays
-                            # positional and nothing is renumbered.
-                            completed = []
-                            for index in range(len(callee_aggregate_outputs)):
-                                node_id = projected_by_index.get(index)
-                                if node_id is None:
-                                    # An unprojected member is NOVEL from the
-                                    # callee output member it receives.
-                                    from .concordance_declarations import (
-                                        REGION_CALL_RESULT,
-                                    )
-
-                                    node_id = mint_compiler_value_id(
-                                        caller, REGION_CALL_RESULT, (
-                                            _frame_value_cell(
-                                                callee, int(
-                                                    callee_aggregate_outputs[
-                                                        index
-                                                    ]
-                                                ),
-                                            ),
-                                        ),
-                                    )
-                                completed.append(int(node_id))
-                            bound_aggregate_outputs = tuple(completed)
-                            break
+                    bound_aggregate_outputs = projected_call_members(
+                        aggregate_id, callee_aggregate_outputs, candidate_graphs,
+                    )
                     if not bound_aggregate_outputs:
                         downstream_projections = {
                             tuple(map(
@@ -72220,7 +72305,7 @@ def _lower_ast_source_to_ssa_impl(
     # which no body rewrite changes -- the receipt is rebound to it, and its
     # span is posted from the tree as it is now.  A statement in no body is
     # refused, never posted from a stale stamp.
-    from ..transmogrifier.graph.graph_express2 import _source_span_path
+    from ..transmogrifier.graph.graph_express2 import _source_span_path, live_source_copy
 
     definitions_by_identity = {}
     for candidate in ast.walk(tree):
@@ -72237,16 +72322,14 @@ def _lower_ast_source_to_ssa_impl(
         )
         if owner is None:
             return statement, None
-        current, seen = statement, set()
-        while _source_span_path(owner, current) is None:
-            successor = getattr(current, "_turing_source_copy", None)
-            if successor is None or id(current) in seen:
-                raise ValueError(
-                    "assignment projection statement is in no body of its "
-                    f"owner {stamped[:2]!r}: {ast.unparse(statement)!r}"
-                )
-            seen.add(id(current))
-            current = successor
+        current = live_source_copy(
+            statement, lambda node: _source_span_path(owner, node) is not None,
+        )
+        if current is None:
+            raise ValueError(
+                "assignment projection statement is in no body of its "
+                f"owner {stamped[:2]!r}: {ast.unparse(statement)!r}"
+            )
         return current, owner
 
     for index, receipt in enumerate(tuple(assignment_receipts)):

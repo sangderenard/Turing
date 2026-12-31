@@ -33,3 +33,13 @@ def test_declared_record_value_still_names_its_record():
         ast.parse("dict[int, Point]", mode="eval").body,
     )
     assert receipt["value_record"] == "Point"
+
+
+@pytest.mark.parametrize("spelling, writable", [
+    ("list", True), ("dict", True), ("tuple", False),
+])
+def test_bare_collection_reference_retains_authored_mutability(spelling, writable):
+    receipt = _authored_annotation_field_receipt(ast.Name(id=spelling, ctx=ast.Load()))
+    assert receipt["storage"] == "reference"
+    assert receipt["dtype"] == "opaque_ref"
+    assert receipt["mutable"] is writable

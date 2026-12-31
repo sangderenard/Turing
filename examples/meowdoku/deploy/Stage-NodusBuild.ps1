@@ -21,8 +21,14 @@ between stopping and starting. Staging again before the restart replaces next.js
 param([ValidateSet('all', 'service', 'router')][string]$Tree = 'all',
       [string]$Workspace = 'C:\dev\Powershell',
       [string]$StateDir = $(if ($env:MEOWDOKU_STATE_DIR) { $env:MEOWDOKU_STATE_DIR } else { 'C:\dev\Powershell\srv\state' }),
+      [string]$CleanSource,
+      [string]$SourceCommit,
+      [string]$BuildRoot,
       [switch]$Status)
 $ErrorActionPreference = 'Stop'
+if ($CleanSource -and (-not $BuildRoot -or $SourceCommit -notmatch '^[0-9a-f]{40}$')) {
+    throw 'A clean source snapshot needs its exact commit and a separate build root.'
+}
 
 # The live build trees and the targets whose outputs the stack loads. Each tree's other outputs (tests) are not staged.
 $Trees = [ordered]@{
@@ -71,6 +77,12 @@ foreach ($name in $names) {
     if (-not (Test-Path -LiteralPath $liveCache)) { throw "${name}: no live tree at $live (no CMakeCache.txt)" }
     $cache = Read-Cache $liveCache
     $source = $cache['CMAKE_HOME_DIRECTORY'].Value
+    $targets = @($t.Targets)
+    if ($CleanSource) {
+        $source = if ($name -eq 'router') { Join-Path $CleanSource 'tools/udp_router' } else { $CleanSource }
+        $stage = Join-Path $BuildRoot $name
+        if ($name -eq 'service') { $targets += @('nodus_python_row', 'nodus_row_host') }
+    }
 
     # Configure the stage tree once, as the live tree is configured.
     if (-not (Test-Path -LiteralPath (Join-Path $stage 'CMakeCache.txt'))) {
@@ -89,10 +101,10 @@ foreach ($name in $names) {
     }
 
     # Build the declared targets from the source as it is now.
-    $commit = (& git -C $source rev-parse HEAD).Trim()
-    $dirty = [bool](& git -C $source status --porcelain --untracked-files=no)
-    Write-Host "`n>> ${name}: build $($t.Targets -join ', ') at $($commit.Substring(0, 8))$(if ($dirty) { ' (uncommitted changes)' })" -ForegroundColor Cyan
-    & cmake --build $stage --config Release --target @($t.Targets) | Out-Host
+    $commit = if ($CleanSource) { $SourceCommit } else { (& git -C $source rev-parse HEAD).Trim() }
+    $dirty = -not $CleanSource -and [bool](& git -C $source status --porcelain --untracked-files=no)
+    Write-Host "`n>> ${name}: build $($targets -join ', ') at $($commit.Substring(0, 8))$(if ($dirty) { ' (uncommitted changes)' })" -ForegroundColor Cyan
+    & cmake --build $stage --config Release --target @($targets) | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "${name}: build failed; nothing staged" }
 
     # What differs from the live tree's outputs: the files the next restart puts in place.
@@ -105,7 +117,7 @@ foreach ($name in $names) {
         if ($hash -ne $liveHash) { $changed += [pscustomobject]@{ name = $f.Name; sha256 = $hash; bytes = $f.Length; adds = ($null -eq $liveHash); path = $f.FullName } }
     }
     $treeDir = Join-Path $StagedRoot $name
-    if (-not $changed) {
+    if (-not $changed -and -not $CleanSource) {
         Write-Host "${name}: the live tree already has these outputs; nothing staged."
         Remove-Item -LiteralPath (Join-Path $treeDir 'next.json') -ErrorAction SilentlyContinue
         continue
@@ -118,7 +130,7 @@ foreach ($name in $names) {
     foreach ($c in $changed) { Copy-Item -LiteralPath $c.path -Destination (Join-Path $recordDir "files\$($c.name)") }
     $stageJson = [ordered]@{
         version = 1; tree = $name; live_dir = $liveOut; source = $source; commit = $commit; dirty = $dirty
-        targets = $t.Targets; staged_at = (Get-Date).ToString('o'); stage_tree = $stage
+        targets = $targets; staged_at = (Get-Date).ToString('o'); stage_tree = $stage
         files = @($changed | ForEach-Object { [ordered]@{ name = $_.name; sha256 = $_.sha256; bytes = $_.bytes; adds = $_.adds } })
     }
     $stageJson | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $recordDir 'stage.json') -Encoding utf8
