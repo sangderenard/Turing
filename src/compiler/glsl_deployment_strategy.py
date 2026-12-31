@@ -4363,6 +4363,30 @@ def _planned_scalar_dtypes_from_graph(
             ):
                 settle(element, node_id, "int64")
                 continue
+            # Program: backward_registry.index_adjoint's ``inserted_axes =
+            # []; inserted_axes.append(output_axis)`` then ``for axis in
+            # reversed(inserted_axes)``.  Wrong record: the loop target read
+            # its iterable's element class off the ``reversed`` call, which
+            # held none, so ``axis`` had no dtype ("region value ... has no
+            # settled dtype"); ``for axis in inserted_axes`` was typed.  Rule:
+            # ``builtins.reversed`` yields its operand's elements (the loop
+            # composer binds the target as a projection of that operand), so
+            # the call holds the operand's element and row classes.
+            if op == "call" and str(
+                attributes.get("extraction_identity")
+                or attributes.get("static_python_reference") or ""
+            ) in {"reversed", "builtins.reversed"}:
+                reversed_operands = [
+                    int(parent) for parent, role in data.get("parents") or ()
+                    if str(role) in {"arg:0", "arg0"}
+                ]
+                if len(reversed_operands) == 1:
+                    if element.get(reversed_operands[0]):
+                        settle(element, node_id, element[reversed_operands[0]])
+                    if row_element.get(reversed_operands[0]):
+                        settle(row_element, node_id,
+                               row_element[reversed_operands[0]])
+                continue
             # Program: ``while (lim - total).item() > 0.5: ...`` over
             # ``AbstractTensor.tensor`` values (corpus c369).  Wrong record:
             # ``.item()`` reads one element of its receiver tensor, but its
@@ -36799,11 +36823,34 @@ def _fold_callsite_structural_values(
             selected_is_mutable_collection = str(
                 selected_attributes.get("aggregate_kind") or ""
             ) in {"list", "set", "dict"} or isinstance(fixed, (list, set, dict))
+            # Program: backward_registry.index_adjoint's ``if
+            # isinstance(index, tuple) and any(item is None for item in
+            # index): index = ...`` then ``result[index] = G``, specialized
+            # at ``index = (slice(None), slice(2, 3, 1))``.  Wrong record:
+            # the merge took the formal's literal VALUE and became a second
+            # Constant; the records the formal's specialization gives name
+            # only the formal's own value, so the copy had none and the
+            # region refused it ("has no settled dtype").  Rule: a merge
+            # selecting the specialized formal itself (or the literal the
+            # fold put in its place) is that value, so it aliases the arm;
+            # it does not copy its literal.
+            selected_data = (
+                graph.G.nodes[selected] if selected in graph.G else {}
+            )
+            selected_is_declared_specialization = (
+                str(selected_data.get("type") or "") == "Input"
+                and selected_attributes.get("binding_kind") == "parameter"
+            ) or (
+                str(selected_data.get("type") or "")
+                in {"Constant", "Const", "const"}
+                and bool(selected_attributes.get("structural_specialization"))
+            )
             return (
                 _StructuralValueAlias(selected)
                 if fixed is unresolved
                 or isinstance(fixed, _ProgramABIValueFact)
                 or selected_is_mutable_collection
+                or selected_is_declared_specialization
                 else fixed
             )
         if operation == "logical_not":
@@ -37153,6 +37200,43 @@ def _fold_callsite_structural_values(
         )
         arguments = positional(data)
         values = tuple(known.get(argument, unresolved) for argument in arguments)
+        # Program: backward_registry.index_adjoint's ``any(item is None for
+        # item in index)`` over ``index = (slice(0, 4, 1), slice(None))``.
+        # Wrong record: loop evaporation published the generator's ordered
+        # element producers on the generator node (its materializer), and
+        # each ``item is None`` folded to False, but ``any`` read the
+        # generator node itself, which held no value, so it stayed live; a
+        # tuple of slices has no runtime reduction, so lowering refused it
+        # as an incomplete whole object, and the newaxis branch it guards
+        # survived and left the rebound ``index`` with no element class.
+        # Rule: ``any``/``all`` over an unrolled generator reads its
+        # published element producers, as a subscript of it and
+        # ``tuple(...)`` over it already do.
+        if (
+            name in {"any", "all"}
+            and len(arguments) == 1
+            and values[0] is unresolved
+            and int(arguments[0]) in graph.G
+        ):
+            generator_attributes = (
+                graph.G.nodes[int(arguments[0])].get("attributes") or {}
+            )
+            if (
+                generator_attributes.get("materialization_kind")
+                == "unrolled_loop"
+            ):
+                elements = tuple(
+                    known.get(int(value_id), unresolved)
+                    for value_id in generator_attributes.get(
+                        "materialized_value_ids", ()
+                    )
+                )
+                if not any(
+                    element is unresolved
+                    or isinstance(element, _ProgramABIValueFact)
+                    for element in elements
+                ):
+                    values = (elements,)
         identity_actual = exact_return_formal_actual(node_id, data)
         if identity_actual is not None:
             attributes = data.setdefault("attributes", {})
@@ -37975,7 +38059,17 @@ def _fold_callsite_structural_values(
         # expand_reduction's ``axis`` row went Unresolved(dynamic) ->
         # LITERAL(None) from the identical cell set ("REVISE without a
         # changed source").
-        if value is None or isinstance(value, (int, float, bool, str, tuple)):
+        # Program: backward_registry.index_adjoint's ``_advanced(item)``
+        # specialized at ``item = slice(None)``.  Wrong record: the fold
+        # made the formal the literal and removed the ``isinstance`` test
+        # that read it, but a slice posted no proven-literal row, so the
+        # terminal freeze could not retire the unconsumed literal and
+        # refused it as a host scalar with no dtype.  A tuple of slices
+        # (``bw_slice``'s index) already posted one.  Rule: a slice is a
+        # proven literal like the tuple that holds it.
+        if value is None or isinstance(
+            value, (int, float, bool, str, tuple, slice),
+        ):
             from .concordance_declarations import (
                 PLANNER_STRUCTURAL_FOLD, PROVEN_LITERAL,
             )
