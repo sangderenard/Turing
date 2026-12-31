@@ -2300,12 +2300,19 @@ def _attach_native_interface_piece(product, name, deployed):
     if tuple(piece["argument_ids"]) != tuple(int(value.id) for value in root.args) or tuple(
             piece["output_ids"]) != tuple(int(value.id) for value in published):
         raise ValueError("native callable interface drifted from its accepted SSA boundary")
+    linked_objects = tuple(map(tuple, piece.get("linked_objects") or ()))
+    if not linked_objects:
+        library = product.root / link["native_library"]
+        linked_objects = ((str(library.resolve()), _file_sha256(library)),)
     artifact = LLVMFunctionArtifact(
         name=piece["symbol"], llvm_ir=f'declare void @{piece["symbol"]}(ptr, ptr)\n',
         buffer_order=tuple(piece["buffer_order"]), buffer_shapes=tuple(map(tuple, piece["buffer_shapes"])),
         buffer_dtypes=tuple(piece["buffer_dtypes"]), extent_order=(), shortfalls=(),
-        linked_objects=((str((product.root / link["native_library"]).resolve()),
-                         _file_sha256(product.root / link["native_library"])),),
+        buffer_element_dtypes=tuple(root.metadata.get("native_interface", {}).get("buffer_element_dtypes", ())),
+        buffer_ranks=tuple(root.metadata.get("native_interface", {}).get("buffer_ranks", ())),
+        buffer_roles=tuple(root.metadata.get("native_interface", {}).get("buffer_roles", ())),
+        linked_objects=linked_objects,
+        needs_validation_runtime=bool(piece.get("needs_validation_runtime")),
     )
     deployed.artifact = artifact
     deployed.argument_names = tuple(piece["argument_names"])
@@ -2325,7 +2332,7 @@ def publish_native_interface_product(source_path, source_module, unit_root, dire
     """
     from dataclasses import replace
     from .compiled_program_api import CompiledProgramAPI, describe_fortran_function
-    from .ssa_c_backend import emit_ssa_module_to_c
+    from .ssa_c_backend import CModuleArtifact
     source_file, unit_root, root = Path(source_path).resolve(), Path(unit_root).resolve(), Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
     source = source_file.read_text(encoding="utf-8")
@@ -2352,31 +2359,49 @@ def publish_native_interface_product(source_path, source_module, unit_root, dire
             description = describe_fortran_function(native_name, function, outputs=published, source_names=parameters)
             if any(parameter.role not in {"input", "output"} for parameter in description.parameters):
                 raise ValueError("native callable boundary has shared storage or workspace formals")
-            artifact = emit_ssa_module_to_c(module, symbol, entry_name=native_name + "_buffers")
-            if artifact.extent_order or not artifact.complete:
-                raise ValueError("native callable buffer interface is incomplete or needs runtime extents")
+            tile = function.metadata["native_interface"]
+            buffer_symbol = str(tile["native_symbol"])
+            buffer_order = tuple(tile["buffer_order"])
+            if tile["extent_order"]:
+                raise ValueError("native callable buffer interface needs runtime extents")
             formals = ", ".join(parameter.c_type + (" *" if parameter.passing == "reference" else " ")
                                 + parameter.name for parameter in description.parameters)
             by_id = {int(value.id): parameter for value, parameter
                      in zip(values, description.parameters, strict=True)}
-            if set(artifact.buffer_order) != set(by_id):
+            if set(buffer_order) != set(by_id):
                 raise ValueError("native callable has unpublished buffer identities")
             pointers = ", ".join(("(void *)" if by_id[value_id].passing == "reference" else "(void *)&")
-                                 + by_id[value_id].name for value_id in artifact.buffer_order)
-            bridge = (f'\nvoid {native_name}({formals}) {{\n'
-                      f'  void *buffers[] = {{{pointers}}};\n'
-                      f'  int64_t extents[1] = {{0}};\n'
-                      f'  {artifact.name}(buffers, extents);\n}}\n')
+                                 + by_id[value_id].name for value_id in buffer_order)
+            bridge = (
+                '#include <stdbool.h>\n#include <stdint.h>\n'
+                '#ifdef _WIN32\n#define TURING_EXPORT __declspec(dllexport)\n'
+                '#else\n#define TURING_EXPORT\n#endif\n'
+                f'extern void {buffer_symbol}(void **buffers, int64_t *extents);\n'
+                f'TURING_EXPORT void {native_name}({formals}) {{\n'
+                f'  void *buffers[] = {{{pointers}}};\n'
+                f'  int64_t extents[1] = {{0}};\n'
+                f'  {buffer_symbol}(buffers, extents);\n'
+                '}\n'
+            )
             native_root = root / "native" / native_name
-            artifact = replace(artifact, source=artifact.source + bridge)
-            artifact.compile(native_root)
+            artifact = CModuleArtifact(
+                name=native_name, source=bridge, buffer_order=(),
+                buffer_dtypes=(), shortfalls=(),
+                linked_objects=tuple(tile["linked_objects"]),
+                needs_validation_runtime=bool(
+                    function.metadata["llvm_piece"]["needs_validation_runtime"]
+                ),
+            ).compile(native_root)
             api = CompiledProgramAPI(native_name, "c", native_name, (description,), metadata={
-                "native_piece_interface": {"symbol": artifact.name,
-                    "buffer_order": artifact.buffer_order, "buffer_shapes": artifact.buffer_shapes,
-                    "buffer_dtypes": artifact.buffer_dtypes,
+                "native_piece_interface": {"symbol": buffer_symbol,
+                    "buffer_order": buffer_order, "buffer_shapes": tile["buffer_shapes"],
+                    "buffer_dtypes": tile["buffer_dtypes"],
                     "argument_names": [parameters[int(value.id)] for value in function.args],
                     "argument_ids": [int(value.id) for value in function.args],
-                    "output_ids": [int(value.id) for value in published]},
+                    "output_ids": [int(value.id) for value in published],
+                    "backend": "llvm",
+                    "linked_objects": tile["linked_objects"],
+                    "needs_validation_runtime": artifact.needs_validation_runtime},
             })
             api_path = api.write(native_root / "api.yaml")
             artifact_path = root / (native_name + ".pkl")
@@ -2394,7 +2419,7 @@ def publish_native_interface_product(source_path, source_module, unit_root, dire
         except Exception as error:
             frontiers.append({"qualified_name": name, "error": f"{type(error).__name__}: {error}"})
     manifest = {"schema": PROJECT_PRODUCT_SCHEMA, "source": str(source_file),
-                "source_sha256": _file_sha256(source_file), "units": [],
+                "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(), "units": [],
                 "native_publication_frontiers": frontiers,
                 "native_unit_interface": {"path": str(interface_path), "sha256": interface["sha256"]}}
     _atomic_json(root / "manifest.json", manifest)
@@ -2402,6 +2427,65 @@ def publish_native_interface_product(source_path, source_module, unit_root, dire
     manifest["automatic_native_verification"] = list(verify_project_units_automatically(root))
     _atomic_json(root / "manifest.json", manifest)
     return manifest
+
+
+def publish_native_interface_cuts(source_path, source_module, plan_product, directory):
+    """Publish verified authored callable cuts from an entire LLVM tile product.
+
+    The source tree selects enclosing cuts over descendants. A tile that fails
+    publication leaves its authored callable available to dispatch to other cuts.
+    """
+    from .compiler_source_tree import deployment_source_trees, source_tree
+
+    plan_root, root = Path(plan_product).resolve(), Path(directory).resolve()
+    manifest = json.loads((plan_root / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("schema") != "turing.resolved-process-graph-plan-product.v1":
+        raise ValueError("LLVM cut publication requires a resolved ProcessGraph product")
+    authored = source_tree(source_path, source_module)
+    emitted = []
+    verified_products = []
+    for unit in manifest["units"]:
+        names = list(unit.get("qualified_names") or (unit.get("unit") or {}).get("qualified_names") or ())
+        if not any(name in authored["nodes"] for name in names):
+            continue
+        index = int(unit["unit_index"])
+        record = {"unit_index": index, "qualified_names": names, "status": unit.get("status")}
+        emitted.append(record)
+        if not unit.get("native_interface") or not unit.get("repository_ssa_complete"):
+            continue
+        unit_root = plan_root / "units" / f"unit_{index:03d}"
+        product_root = root / f"unit_{index:03d}"
+        try:
+            product = publish_native_interface_product(
+                source_path, source_module, unit_root, product_root,
+            )
+        except (OSError, ValueError) as error:
+            record["publication_error"] = f"{type(error).__name__}: {error}"
+            continue
+        record["verification"] = product["automatic_native_verification"]
+        record["publication_frontiers"] = product["native_publication_frontiers"]
+        if any(item["status"] == "verified" for item in record["verification"]):
+            verified_products.append(product_root.as_posix())
+
+    trees = deployment_source_trees(verified_products)
+    selected = list(trees[0]["selected_cuts"]) if trees else []
+    receipt = {
+        "schema": "turing.native-interface-cuts.v1",
+        "source": authored["source"],
+        "source_sha256": authored["source_sha256"],
+        "source_module": source_module,
+        "plan_product": plan_root.as_posix(),
+        "plan_product_sha256": _file_sha256(plan_root / "manifest.json"),
+        "units": emitted,
+        "verified_products": verified_products,
+        "selected_llvm_cuts": selected,
+        "authored_callables_without_independent_llvm_cut": [
+            name for name, node in authored["nodes"].items()
+            if node["kind"] != "class" and name not in selected
+        ],
+    }
+    _atomic_json(root / "cuts.json", receipt)
+    return receipt
 
 
 def _resolve_product_callable(
@@ -3284,6 +3368,10 @@ def partition_authored_source(
             if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
             and member.name in linked_method_names
         )
+    # The constructor may already be retained as class layout support. If
+    # it is also the requested body, its own lexical dependencies still need
+    # to be pursued by the same walk as any other selected method.
+    selected.pop(id(target_statement), None)
     pending = [target_statement]
     while pending:
         statement = pending.pop()
@@ -5578,7 +5666,7 @@ def _concordance_ref_collector():
 
 def project_process_graph_acceptance(graph, references, book=None):
     """The source records' exact Ref roots, projected through existing edges."""
-    from .identity_concordance import current_identity_book
+    from .identity_concordance import Ref, current_identity_book
 
     roots, visit = _concordance_ref_collector()
     owner = book or graph.G.graph.get("compilation_unit_identity_book") or current_identity_book()
@@ -5586,8 +5674,10 @@ def project_process_graph_acceptance(graph, references, book=None):
         CANONICAL_VALUE, CLASS_DECLARATION, CLASS_FIELD_DECLARATION,
         FUNCTION_ADDRESS, INGESTION_VALUE,
         LEXICAL_READ_BINDING, NAME_BINDING, SCOPE_ORIGIN, SCOPE_REGISTRY,
-        PARAMETER_ANNOTATION,
+        PARAMETER_ANNOTATION, REDUCER_FIELD_STATE,
         SOURCE_AGGREGATE_LAYOUT, SOURCE_GLYPH_SEQUENCE,
+        SOURCE_CALL_ACTUAL_FORMAL, SOURCE_CALL_OBJECT_ALIAS, SOURCE_FUNCTION_REACHABILITY,
+        SOURCE_PARAMETER_DEFAULT,
         SOURCE_ENUM_GLYPH_TABLE, SourceEnumGlyphTable,
         SOURCE_PYTHON_IDENTITY, SOURCE_RECORD_VIEW_SCHEMA,
         SOURCE_SORT_CONTRACT, SOURCE_VALUE_CLASS, VALUE_TYPE_ABI,
@@ -5600,6 +5690,34 @@ def project_process_graph_acceptance(graph, references, book=None):
         SOURCE_THREAD_ACTIVATION, SOURCE_THREAD_ARGUMENT_PACK, SOURCE_THREAD_CAPTURE_USE,
         THREAD_CAPTURE_CONTRACT, THREAD_CAPTURE_COLUMNS, SOURCE_MUTEX_BINDING, SOURCE_SYNCHRONIZATION,
     )
+
+    references = tuple(map(int, references))
+    whole_catalogue = bool(references) and set(references) == {
+        int(entry.reference.address) for entry in graph.function_table if entry.graph is not None
+    }
+    if whole_catalogue:
+        # Receiver-field transfer reads the full reaching-call inventory and
+        # checks for a unique field write across the source program. A unit
+        # subset cannot run that proof using only its own callers and writes.
+        # Keep the source facts in the whole graph for the ordinary transfer
+        # pass to consume on replay, before it plans the selected regions.
+        for page in (
+            SOURCE_FUNCTION_REACHABILITY,
+            SOURCE_CALL_ACTUAL_FORMAL,
+            SOURCE_CALL_OBJECT_ALIAS,
+        ):
+            roots.update(owner.latest_ref(page, row) for row in owner.page(page).rows())
+        aliases = owner.page(SOURCE_CALL_OBJECT_ALIAS)
+        receiver_classes = {
+            fact[-1].row
+            for row in aliases.rows()
+            for fact in (aliases.latest(row),)
+            if (isinstance(fact, tuple) and len(fact) == 5
+                and isinstance(fact[-1], Ref) and fact[-1].page == CLASS_DECLARATION)
+        }
+        for row in owner.page(CLASS_FIELD_DECLARATION).rows():
+            if row[:-1] in receiver_classes:
+                roots.add(owner.latest_ref(CLASS_FIELD_DECLARATION, row))
 
     def root_record_declarations(records: Any) -> None:
         """Root the declaration cells a ProgramABI record names by row.
@@ -5690,12 +5808,13 @@ def project_process_graph_acceptance(graph, references, book=None):
             for parameter_name in tuple(
                 body.G.graph.get("function_parameters") or ()
             ):
-                annotation_cell = owner.latest_ref(
-                    PARAMETER_ANNOTATION,
-                    (*authored_identity, str(parameter_name)),
-                )
-                if annotation_cell is not None:
-                    roots.add(annotation_cell)
+                for page, row in (
+                    (PARAMETER_ANNOTATION, (*authored_identity, str(parameter_name))),
+                    (SOURCE_PARAMETER_DEFAULT, (authored_identity, str(parameter_name))),
+                ):
+                    declaration = owner.latest_ref(page, row)
+                    if declaration is not None:
+                        roots.add(declaration)
         # Numeric identity lookups are acceptance roots too. A graph's
         # canonical IDs and a declaration's function address contain no Ref
         # object for the generic visitor to discover. Dropping these cells
@@ -5730,6 +5849,20 @@ def project_process_graph_acceptance(graph, references, book=None):
             for page in (SOURCE_CONTROL_IR, SOURCE_CONTROL_OPERATOR, PROCESS_GRAPH_OPERANDS, SOURCE_MUTEX_BINDING, SOURCE_SYNCHRONIZATION, SOURCE_LOOP_EXIT_READ, SOURCE_LOOP_SITE_VIEW, SOURCE_RESOURCE_CONTROL, SOURCE_LOOP_CONTROL_WORK):
                 for row in owner.page(page).scope_rows(scope):
                     roots.add(owner.latest_ref(page, row))
+            if whole_catalogue:
+                literals = owner.page(SOURCE_LITERAL_VALUE)
+                roots.update(
+                    owner.latest_ref(SOURCE_LITERAL_VALUE, row)
+                    for row in literals.scope_rows(scope)
+                )
+                fields = owner.page(REDUCER_FIELD_STATE)
+                # An OBSERVED revision is one exact field read. The newest
+                # revision alone can hide another read or a conflicting write.
+                for row in fields.scope_rows(scope):
+                    roots.update(
+                        Ref(REDUCER_FIELD_STATE, row, column)
+                        for column, _ in fields.history(row)
+                    )
             view = owner.latest_ref(SOURCE_ACTIVITY_SCOPE, (scope,))
             if view is not None:
                 roots.add(view)
@@ -6485,6 +6618,9 @@ def _publish_native_unit_interface(module, outputs, exports, root, unit_index):
     from .ssa_call_input_adapters import _read_only_feed
     from .ssa_llvm_backend import emit_ssa_function_to_llvm, compile_object_artifact
     from .identity_concordance import CorrelationTable, _UNSOURCED_KINDS
+    from .structural_concordance import function_value_structure
+    from .concordance_declarations import ArtifactPart, Backend, EMISSION_ARTIFACT
+    from .emission_concordance import post_artifact_part
     table = CorrelationTable.build(module)
     findings = [finding for finding in table.findings(module) if finding.kind not in _UNSOURCED_KINDS]
     if findings:
@@ -6520,6 +6656,9 @@ def _publish_native_unit_interface(module, outputs, exports, root, unit_index):
             from .ssa_llvm_backend import LLVMFunctionArtifact
             accepted = function.metadata["llvm_piece"]
             artifact = LLVMFunctionArtifact(name=accepted["symbol"], llvm_ir=accepted["llvm_ir"],
+                buffer_element_dtypes=tuple(accepted.get("buffer_element_dtypes", ())),
+                buffer_ranks=tuple(accepted.get("buffer_ranks", ())),
+                buffer_roles=tuple(accepted.get("buffer_roles", ())),
                 buffer_order=tuple(accepted["buffer_order"]), buffer_shapes=tuple(accepted["buffer_shapes"]),
                 buffer_dtypes=tuple(accepted["buffer_dtypes"]), extent_order=tuple(accepted["extent_order"]),
                 linked_objects=tuple(accepted.get("linked_objects", ())), shortfalls=())
@@ -6549,29 +6688,64 @@ def _publish_native_unit_interface(module, outputs, exports, root, unit_index):
             "extent_order": artifact.extent_order,
             "buffer_shapes": artifact.buffer_shapes,
             "buffer_dtypes": artifact.buffer_dtypes,
+            "buffer_element_dtypes": artifact.buffer_element_dtypes,
+            "buffer_ranks": artifact.buffer_ranks,
+            "buffer_roles": artifact.buffer_roles,
             "native_symbol": artifact.name,
             "linked_objects": objects,
         }
+        declaration = f"declare void @{artifact.name}(ptr, ptr)\n"
         piece = {
             "symbol": artifact.name,
-            "llvm_ir": f"declare void @{artifact.name}(ptr, ptr)\n",
+            "llvm_ir": declaration,
             "buffer_order": artifact.buffer_order, "extent_order": artifact.extent_order,
             "buffer_shapes": artifact.buffer_shapes, "buffer_dtypes": artifact.buffer_dtypes,
+            "buffer_element_dtypes": artifact.buffer_element_dtypes,
+            "buffer_ranks": artifact.buffer_ranks,
+            "buffer_roles": artifact.buffer_roles,
             "linked_objects": objects,
             "needs_validation_runtime": artifact.needs_validation_runtime or
                                         "@turing_validation_error(" in artifact.llvm_ir,
         }
         if artifact.needs_text_sink:
             raise ValueError("native tile text sink requires shared publication runtime")
+        component = function.metadata.get("accepted_ssa_component") or {}
+        owner_book = component.get("identity_book") or module.metadata["identity_book"]
+        boundary_cells = [
+            function_value_structure(function, value_id, book=owner_book)[1]
+            for value_id in sorted(boundary_ids)
+        ]
+        if artifact.emission is None:
+            declaration_cell = owner_book.latest_ref(
+                EMISSION_ARTIFACT, (artifact.name, Backend.LLVM_MODULE, ArtifactPart.PIECE_DECLARATION)
+            )
+            if declaration_cell is None:
+                raise ValueError(f"native interface declaration has no emission proof: {name}")
+        else:
+            emission = artifact.emission
+            if emission.book is not owner_book:
+                raise ValueError(f"native interface emission owner differs from its SSA owner: {name}")
+            declaration_cell = post_artifact_part(
+                owner_book, artifact.name, Backend.LLVM_MODULE, ArtifactPart.PIECE_DECLARATION,
+                data=declaration, location=objects,
+                sources=(emission.module_text, emission.buffer_order),
+            )
         declarations[name] = Function(name, list(function.args), {}, metadata={
             **{key: function.metadata[key] for key in (
                 "parameter_names", "named_outputs", "lowered_conditional_count",
                 "source_qualified_name",
                 "source_conditional_count", "authored_parameters", "parameter_record_abi",
+                "shape_scope", "tensor_shape_concordance_scope",
                 "parameter_member_formals", "parameter_defaults", "positional_parameters",
                 "function_parameters", "method_binding") if key in function.metadata},
             "source_function_reference": function.metadata.get("source_function_reference"),
             "native_interface": contract, "declared_native_outputs": published,
+            "accepted_ssa_component": {
+                "schema": "turing.accepted-ssa-component.v1",
+                "artifact_sha256": contract["ssa_artifact_sha256"],
+                "unit_index": int(unit_index),
+                "identity_book": owner_book.project_cells((*boundary_cells, declaration_cell)),
+            },
             "llvm_piece": piece,
         })
     from .identity_concordance import begin_identity_book, end_identity_book
@@ -7037,6 +7211,7 @@ def compile_project_call(
                 name=artifact_name,
                 source_module=source_module_name,
                 python_package=source_package_name,
+                complete_authored_source=source,
                 runtime_closure_only=True,
                 progress=report,
                 extraction_contract=extraction_policy,
@@ -7626,6 +7801,86 @@ def _accepted_physical_output_paths(
     return resolved, kind
 
 
+def invoke_repository_llvm_outputs(
+    artifact: Any,
+    signature: Mapping[str, Any],
+    feeds: Mapping[int, Any],
+) -> Any:
+    """Run an admitted repository export and read its declared result buffers.
+
+    Input values are already at the physical ABI boundary. The caller supplies
+    their SSA identities and exact element dtypes. LLVM owns shape allocation
+    and validation, and the admitted source return paths own result order.
+    Each result leaf remains a typed NumPy array, including scalar buffers.
+    """
+
+    import numpy as np
+
+    from .ssa_llvm_backend import prepare_artifact_execution
+
+    if signature.get("schema") not in {
+        "turing.repository-ssa-call-signature.v1", "turing.native-unit-interface.v1",
+    }:
+        raise ValueError("expected an admitted repository SSA call signature")
+    argument_ids = set(map(int, signature["argument_ids"]))
+    output_ids = tuple(map(int, signature["output_ids"]))
+    paths = {
+        tuple(path): int(value_id)
+        for path, value_id in signature["output_paths"]
+    }
+    if len(paths) != len(output_ids) or set(paths.values()) != set(output_ids):
+        raise ValueError("source return paths disagree with admitted output identities")
+    kind = signature["return_container_kind"]
+    if kind not in {None, "tuple", "list"}:
+        raise ValueError(f"unsupported source return container {kind!r}")
+    if kind is None and len(output_ids) != 1:
+        raise ValueError("a scalar source return requires one admitted output")
+    indices = tuple((index,) for index in range(len(paths)))
+    if set(paths) != set(indices):
+        raise ValueError("source return needs one declared path per top-level component")
+
+    abi = artifact.runtime_abi()
+    if abi["schema"] != "turing-runtime-abi-v1":
+        raise ValueError("source return requires direct caller-owned buffers")
+    buffers = {int(record["value_id"]): record for record in abi["buffers"]}
+    if argument_ids != {
+        value_id for value_id, record in buffers.items()
+        if record["role"] in {"input", "inout"}
+    } or set(output_ids) != {
+        value_id for value_id, record in buffers.items()
+        if record["role"] in {"output", "inout"}
+    }:
+        raise ValueError("LLVM buffer roles disagree with the admitted call signature")
+    if set(feeds) != argument_ids:
+        raise ValueError("native call feeds must cover the admitted input identities exactly")
+
+    arrays = {}
+    for value_id, value in feeds.items():
+        record = buffers[value_id]
+        array = np.asarray(value)
+        expected_shape = record["shape"]
+        if (
+            array.dtype != np.dtype(record["dtype"])
+            or array.ndim != record["rank"]
+            or (expected_shape is not None and array.shape != tuple(expected_shape))
+        ):
+            raise ValueError(
+                f"native feed {value_id} has {array.dtype} {array.shape}, "
+                f"expected {record['dtype']} rank {record['rank']} shape {expected_shape}"
+            )
+        arrays[value_id] = array
+    for value_id in output_ids:
+        record = buffers[value_id]
+        if record["shape"] is None and not isinstance(record.get("extents_from"), int):
+            raise ValueError(f"native result {value_id} has no declared extent source")
+
+    execution = prepare_artifact_execution(artifact, arrays).run()
+    leaves = tuple(execution.buffers[paths[index]] for index in indices)
+    if kind is None:
+        return leaves[0]
+    return list(leaves) if kind == "list" else leaves
+
+
 def _compile_resolved_process_graph_unit_impl(
     graph_path: str | Path,
     plan_path: str | Path,
@@ -7648,6 +7903,10 @@ def _compile_resolved_process_graph_unit_impl(
         _record_module_closure_formals,
         _resolved_source_graphs_by_symbol,
         lower_resolved_process_graph_unit_to_ssa,
+    )
+    from .glsl_deployment_strategy import (
+        CompilationSubdivisionRequired,
+        UnsettledRegionType,
     )
 
     resolved_path = Path(graph_path).resolve()
@@ -7830,8 +8089,19 @@ def _compile_resolved_process_graph_unit_impl(
     if interface_tiles or ssa_composition:
         direct_dependencies = {int(ref) for index in selected.get("dependency_units", ())
                                for ref in units[int(index)]["function_references"]}
-        if direct_dependencies - set(linked_repository_ssa):
-            raise ValueError("source enclosure lacks a complete dependency product; authored expansion forbidden")
+        missing_dependencies = direct_dependencies - set(linked_repository_ssa)
+        if missing_dependencies:
+            policy = graph.G.graph.get("execution_contract") or {}
+            callouts_permitted = (
+                interface_tiles
+                and policy.get("host_runtime") == "python"
+                and policy.get("python_callbacks") == "contract_only"
+                and policy.get("unlowered_behavior") == "execute_in_python"
+                and not policy.get("require_full_native")
+            )
+            if not callouts_permitted:
+                raise ValueError("source enclosure lacks a complete dependency product; authored expansion forbidden")
+            allow_function_shell_cut = True
         authored_dependency_references = ()
     artifact_name = encoded_call_name("__".join(qualified_names))
     tensor_input = plan.get("tensor_repository_input")
@@ -7853,21 +8123,41 @@ def _compile_resolved_process_graph_unit_impl(
         outputs = dict(prelinked_entry.metadata["host_ssa_outputs"])
         prelinked_function.metadata["source_function_reference"] = int(references[0])
     else:
-        module, outputs, exports = lower_resolved_process_graph_unit_to_ssa(
-            graph,
-            references,
-            linked_repository_ssa=linked_repository_ssa,
-            authored_dependency_references=(
-                () if allow_function_shell_cut
-                else authored_dependency_references
-            ),
-            name=artifact_name,
-            tensor_ssa_reference=tensor_reference,
-            allow_function_shell_cut=allow_function_shell_cut,
-            progress=progress,
-            progress_bars=False,
-            compile_progress_state_sink=compile_progress_state_sink,
-        )
+        try:
+            module, outputs, exports = lower_resolved_process_graph_unit_to_ssa(
+                graph,
+                references,
+                linked_repository_ssa=linked_repository_ssa,
+                authored_dependency_references=(
+                    () if allow_function_shell_cut
+                    else authored_dependency_references
+                ),
+                name=artifact_name,
+                tensor_ssa_reference=tensor_reference,
+                allow_function_shell_cut=allow_function_shell_cut,
+                progress=progress,
+                progress_bars=False,
+                compile_progress_state_sink=compile_progress_state_sink,
+            )
+        except UnsettledRegionType as error:
+            if (allow_function_shell_cut or len(references) != 1
+                    or error.function_reference not in authored_dependency_references):
+                raise
+            # Retry the selected authored shell using the existing source-call
+            # policy. The failed dependency remains Python and can only cross a
+            # native boundary again if its own ABI is admitted independently.
+            dependency = graph.function_table.entry(error.function_reference)
+            raise CompilationSubdivisionRequired(str(error), boundaries=({
+                "kind": "function-shell",
+                "function_reference": references[0],
+                "qualified_name": qualified_names[0],
+                "refused_dependency": {
+                    "function_reference": error.function_reference,
+                    "qualified_name": str(dependency.qualified_name),
+                    "value_id": error.value_id,
+                },
+                "blockers": [str(error)],
+            },)) from error
     # Unit lowering starts from the already reduced ProcessGraph and does not
     # pass through lower_ast_source_to_ssa's whole-program publication tail.
     # Publish the same exact source-capture receipts here, after every late
@@ -8793,6 +9083,13 @@ def publish_process_graph_subdivision_plan(
             owner_reference = (
                 None if owner_reference is None else int(owner_reference)
             )
+            refused_value_id = boundary.get("refused_value_id")
+            if refused_value_id is not None:
+                if owner_reference not in reference_to_unit:
+                    raise ValueError("automatic subdivision has no exact owner in the frozen unit plan")
+                recorded_owner = planned_units[reference_to_unit[owner_reference]]
+                if boundary.get("qualified_name") not in recorded_owner.get("qualified_names", ()):
+                    raise ValueError("automatic subdivision owner name disagrees with the frozen unit plan")
             owner_index = (
                 unit_index if owner_reference is None
                 else reference_to_unit.get(owner_reference, unit_index)
@@ -8813,7 +9110,39 @@ def publish_process_graph_subdivision_plan(
                     or unit.get("function_references") or (),
                 ))
             )
+            if boundary.get("kind") == "function-shell":
+                if (owner_names != tuple(owner_unit.get("qualified_names") or ())
+                        or owner_references != tuple(owner_unit.get("function_references") or ())
+                        or len(owner_references) != 1):
+                    raise ValueError("automatic function-shell does not match its frozen unit")
+                dependency = dict(boundary["refused_dependency"])
+                dependency_reference = int(dependency["function_reference"])
+                dependency_index = reference_to_unit.get(dependency_reference)
+                if (dependency_index is None or dependency_index == owner_index
+                        or dependency_reference not in _resolved_unit_references(planned_units, owner_index)
+                        or dependency["qualified_name"] not in planned_units[dependency_index]["qualified_names"]):
+                    raise ValueError("automatic function-shell has no exact refused dependency")
+                token_chain = ("process-graph-subdivision", owner_names[0], "function-shell")
+                shell = integrals_by_identity.setdefault(token_chain, {
+                    "schema": "turing.process-graph-subdivision-integral.v1",
+                    "identity_token_chain": list(token_chain),
+                    "parent_unit_index": owner_index,
+                    "qualified_names": list(owner_names),
+                    "function_references": list(owner_references),
+                    "kind": "function-shell",
+                    "region_indices": [],
+                    "blockers": [],
+                })
+                refused = shell.setdefault("refused_dependencies", [])
+                if dependency not in refused:
+                    refused.append(dependency)
+                    refused.sort(key=lambda item: (item["function_reference"], item["value_id"]))
+                shell["blockers"] = sorted(
+                    set(shell["blockers"]) | set(map(str, boundary.get("blockers") or ()))
+                )
+                continue
             loop_node_id = int(boundary["loop_node_id"])
+            owner_selects_regions = "region_indices" not in boundary
             region_indices = tuple(sorted(map(
                 int, boundary.get("region_indices") or (),
             )))
@@ -8822,6 +9151,7 @@ def publish_process_graph_subdivision_plan(
                 *owner_names,
                 str(boundary.get("kind") or "source-boundary"),
                 f"loop:{loop_node_id}",
+                *(("regions:owner",) if owner_selects_regions else ()),
                 *(f"region:{index}" for index in region_indices),
             )
             integral = {
@@ -8832,15 +9162,26 @@ def publish_process_graph_subdivision_plan(
                 "function_references": list(owner_references),
                 "kind": str(boundary.get("kind") or "source-boundary"),
                 "loop_node_id": loop_node_id,
-                "region_indices": list(region_indices),
+                **({} if owner_selects_regions else {"region_indices": list(region_indices)}),
+                **({"refused_value_ids": [int(refused_value_id)]} if refused_value_id is not None else {}),
+                **({"python_loop_effect_calls": sorted(map(int, boundary["python_loop_effect_calls"]))}
+                   if boundary.get("python_loop_effect_calls") else {}),
                 "blockers": list(map(str, boundary.get("blockers") or ())),
             }
             existing = integrals_by_identity.get(token_chain)
             if existing is not None and existing != integral:
-                raise ValueError(
-                    "conflicting subdivision receipts for deterministic "
-                    f"identity {token_chain!r}"
-                )
+                unmerged = {"refused_value_ids", "blockers", "python_loop_effect_calls"}
+                if not (refused_value_id is not None and "refused_value_ids" in existing
+                        and all(existing.get(key) == integral.get(key)
+                                for key in existing.keys() | integral.keys() if key not in unmerged)):
+                    raise ValueError(
+                        "conflicting subdivision receipts for deterministic "
+                        f"identity {token_chain!r}"
+                    )
+                for field in sorted(unmerged):
+                    values = sorted(set(existing.get(field, ())) | set(integral.get(field, ())))
+                    if values:
+                        integral[field] = values
             integrals_by_identity[token_chain] = integral
     integrals = [
         integrals_by_identity[identity]
@@ -9654,6 +9995,7 @@ def compile_process_graph_creep(
     max_worker_memory_bytes: int | None = DEFAULT_WORKER_LIMIT_BYTES,
     max_subdivision_depth: int = 32,
     bootstrap_products: Iterable[str | Path] = (),
+    initial_subdivision_plan: str | Path | None = None,
     progress: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Autonomously crawl bounded units and every strictly deeper cut.
@@ -9716,9 +10058,23 @@ def compile_process_graph_creep(
         ).encode("utf-8")).hexdigest()
         return digest, identities
 
+    first_plan, first_kind = unit_plan_path, "resolved"
+    if initial_subdivision_plan is not None:
+        first_plan = Path(initial_subdivision_plan).resolve()
+        seed = json.loads(first_plan.read_text(encoding="utf-8"))
+        if seed.get("schema") != "turing.process-graph-subdivision-plan.v1" or not seed.get("integrals"):
+            raise ValueError("initial subdivision plan has no bootstrap candidates")
+        for field, expected in (
+            ("resolved_process_graph", resolved_path),
+            ("process_graph_unit_plan", unit_plan_path),
+        ):
+            if (Path(str(seed.get(field) or "")).resolve() != expected
+                    or seed.get(f"{field}_sha256") != _file_sha256(expected)):
+                raise ValueError(f"initial subdivision plan disagrees with {field}")
+        first_kind = "subdivision"
     queue: list[dict[str, Any]] = [{
-        "kind": "resolved",
-        "plan": unit_plan_path,
+        "kind": first_kind,
+        "plan": first_plan,
         "depth": 0,
         "parent_round": None,
     }]
@@ -11153,6 +11509,7 @@ def compile_project_bootstrap_creep(
                 round_root / "process-graph-creeps"
                 / encoded_call_name(qualified_name)
             )
+            refusal_plan = graph_path.with_name("subdivision-integrals.json")
             try:
                 subdivision = compile_process_graph_creep(
                     graph_path,
@@ -11166,6 +11523,7 @@ def compile_project_bootstrap_creep(
                     ),
                     max_worker_memory_bytes=max_worker_memory_bytes,
                     bootstrap_products=active_products,
+                    initial_subdivision_plan=refusal_plan if refusal_plan.is_file() else None,
                     progress=lambda event, round_index=round_index, qualified_name=qualified_name: report(
                         "bootstrap_creep_subdivision", round=round_index,
                         qualified_name=qualified_name, event=dict(event),
@@ -11300,6 +11658,7 @@ __all__ = [
     "partition_authored_source",
     "publish_process_graph_subdivision_plan",
     "publish_native_interface_product",
+    "publish_native_interface_cuts",
     "load_composed_source_units",
     "ready_process_graph_unit_indices",
     "open_project_compilation_product",

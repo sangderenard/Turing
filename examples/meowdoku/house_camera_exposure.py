@@ -39,6 +39,13 @@ def camera_from_package(package, owner, detents):
                        aperture_radius_m=pupil), irradiance
 
 
+def nearest_focus(package):
+    """The nearest focus stop of the shutter's lens, from the package's optics table."""
+    _, shape, *rows = (package / 'camera-optics.txt').read_text(encoding='utf-8').splitlines()
+    counts = tuple(map(int, shape.split()))
+    return min(float(rows[np.ravel_multi_index((0, k, 0, counts[3] // 2), counts)].split()[1]) for k in range(counts[1]))
+
+
 def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_order=None, lamp_levels=None,
                      named_sources=None, source_groups=None, archived_frame=None, ownership_package=None,
                      part_offsets=None, all_house=False):
@@ -204,20 +211,25 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
     return triangles, ids, np.asarray(material_rows), bounds, len(material_copies), aim
 
 
-def scene_from_package(package, owner, subject=None, full_lamps=False):
+def native_scene(triangles, ids, material_rows, bounds):
+    """The native tracer's scene, and its wavelengths, for captured geometry."""
     from camera_designer.scene_builder import append_saved_studio_mesh_to_gpu_scene
     from camera_designer.spectral_sensor_basis import FIXED3_WAVELENGTHS_NM
 
     wavelengths = np.asarray(FIXED3_WAVELENGTHS_NM) / 1000
-    triangles, ids, material_rows, bounds, emitters, aim = capture_geometry(
-        package, owner, subject, full_lamps=full_lamps)
     empty = (np.empty((0, 16), np.float32), np.empty((0, 16), np.float32),
              np.empty((0, 12), np.float32), np.empty((0, 3, 3), np.float32),
              np.empty((0, 8), np.float32), {}, bounds, np.empty((0, 12), np.float32))
     scene = append_saved_studio_mesh_to_gpu_scene(
         empty, triangles, ids, material_rows, scale_m=1., center_m=(0., 0., 0.),
         wavelengths_um=wavelengths, spectral_emission_rgb=True)
-    return scene, wavelengths, emitters, aim
+    return scene, wavelengths
+
+
+def scene_from_package(package, owner, subject=None, full_lamps=False):
+    triangles, ids, material_rows, bounds, emitters, aim = capture_geometry(
+        package, owner, subject, full_lamps=full_lamps)
+    return *native_scene(triangles, ids, material_rows, bounds), emitters, aim
 
 
 def _prepare(package, owner, detents, subject=None, full_lamps=False):
@@ -383,8 +395,10 @@ def _sky_boundary(elevation, azimuth):
 
 def _studio_render(camera, triangles, ids, pbr, seconds, output, *, named_sources=(), filament_frames=(),
                    sweeps_per_second=60, camera_visible=False, flash_material=None, flash_interval=None,
-                   sky_boundary=None, estimator='gpu-caustic', emitter_budget=32768,
+                   sky_boundary=None, estimator='gpu-caustic', emitter_budget=32768, settings=None, passes=None, frames=None,
                    direct_lighting_mis=False):
+    """Expose through the photo's Spectral worker. `passes` ends each frame at a sample count instead of at `seconds`;
+    `frames` receives every camera pose's picture."""
     from camera_designer.marble_preview_worker import run
 
     camera = {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in camera.items()}
@@ -395,6 +409,7 @@ def _studio_render(camera, triangles, ids, pbr, seconds, output, *, named_source
     config = dict(camera=camera, camera_visible=camera_visible, transport='fixed:3',
                   surface_transport='studio-pbr-mixture-v1', camera_estimator=estimator,
                   max_bounces=4,
+                  gpu_rows_per_dispatch=min(64, max(1, 16384 // int(camera['resolution']))),
                   fixtures=dict(pbr=pbr.ravel().tolist()),
                   emitter_sampling=dict(version=1, seed=42, ray_budget=emitter_budget, refresh_each_sweep=False))
     if direct_lighting_mis:
@@ -416,6 +431,12 @@ def _studio_render(camera, triangles, ids, pbr, seconds, output, *, named_source
             states.append(dict(t0=start, t1=end, pbr=surface, emitter_profiles=dict(version=1, records=sources)))
         config['exposure_state_frames'] = states
         config['exposure_substeps'] = max(math.ceil(seconds * sweeps_per_second), len(filament_frames) * 4)
+    if settings:
+        # photo-settings.json: the shutter has already taken the camera, the time and the shutter's own switches from it.
+        config['emitter_sampling'].update(settings.get('emitter_sampling', {}))
+        config.update({name: value for name, value in settings.items()
+                       if name not in ('camera', 'exposure_seconds', 'emitter_sampling', 'camera_estimator',
+                                       'camera_visible', 'progressive_still')})
     with TemporaryDirectory() as path:
         scratch = Path(path)
         config_path, payload = scratch / 'camera.json', scratch / 'subject.npz'
@@ -425,7 +446,13 @@ def _studio_render(camera, triangles, ids, pbr, seconds, output, *, named_source
                  material_ids=np.empty(0, np.int32), pbr=np.empty((0, 16), np.float32),
                  fixture_vertices=np.asarray(triangles, np.float32), fixture_material_ids=np.asarray(ids, np.int32),
                  **sky)
-        status = run(payload, config_path, scratch / 'exposure', seconds=seconds, packaged_house=True)
+        status = run(payload, config_path, scratch / 'exposure', seconds=seconds, packaged_house=True,
+                     **({} if passes is None else dict(max_epochs=passes)))
+        if frames is not None:
+            from PIL import Image
+            for frame in status['frames']:
+                with Image.open(scratch / 'exposure' / frame['image']) as image:
+                    frames.append(image.convert('RGB'))
         if estimator == 'native-t5':
             slices = status.get('native_t5_slices')
             if not slices or any(item.get('sensor_roots') != 0 and
@@ -438,6 +465,37 @@ def _studio_render(camera, triangles, ids, pbr, seconds, output, *, named_source
             hdr = scratch / 'exposure' / status['hdr']
             output.with_suffix(hdr.suffix).write_bytes(hdr.read_bytes())
     return status
+
+
+def _autofocus(package, camera, triangles, ids, pbr, bounds, vertical_fov, aspect, height, named_sources):
+    from PIL import Image
+    from examples.meowdoku.house_autofocus import FOCUS_PASSES, PREVIEW, focus_photo
+
+    # The search is the Studio's, for its analytical lens.
+    lens = {name: value for name, value in camera.items()
+            if name not in ('optical_mode', 'prescription') and not name.startswith('compound_')}
+    side = lens['resolution'] = 256
+    # The worker takes a sequence of cameras near its origin, so the test frames see the scene from the eye.
+    eye = np.asarray(lens['eye_m'], np.float64)
+    lens.update(eye_m=[0., 0., 0.], target_m=(np.asarray(lens['target_m']) - eye).tolist())
+    lens = {'aperture_blades': 0, 'aperture_rotation_radians': 0., **lens}
+    near = np.asarray(triangles, np.float64) - eye
+    width, tall = (max(3, round(PREVIEW * length / max(1., aspect))) for length in (aspect, 1.))
+
+    x, y = side * (1 - width / PREVIEW) / 2, side * (1 - tall / PREVIEW) / 2
+
+    def expose(distances):
+        images = []
+        with TemporaryDirectory() as temp:
+            for first in range(0, len(distances), 32):
+                poses = [{**lens, 'focus_distance_m': focus} for focus in distances[first:first + 32]]
+                _studio_render(poses[0], near, ids, pbr, 3600., Path(temp) / 'focus.png', named_sources=named_sources,
+                               settings=dict(camera_poses=poses, animation=False), passes=FOCUS_PASSES, frames=images)
+        return [np.asarray(image.resize((width, tall), Image.Resampling.BOX, box=(x, y, side - x, side - y)), np.float64)
+                for image in images]
+
+    return focus_photo({**camera, 'fov_degrees': vertical_fov}, triangles, ids, pbr, bounds, aspect=aspect,
+                       height=height, nearest=nearest_focus(package), expose=expose)
 
 
 def studio_gpu_photo(options):
@@ -522,11 +580,16 @@ def _live_studio_photo(packet, *, return_hdr):
         if words[0] != 1346914640. or not (width > 0 and height > 0) or (
                 count != end and not (floor_shot or player_view)):
             raise ValueError('Malformed House shutter order')
-        estimator = os.environ.get('NODUS_HOUSE_SPECTRAL_ESTIMATOR', 'gpu-caustic')
-        resolution_setting = os.environ.get('NODUS_HOUSE_SPECTRAL_RESOLUTION')
+        from examples.meowdoku.house_photo_settings import photo_settings
+
+        settings = photo_settings(package, 'player-camera' if player_preset else owner)
+        optics = settings.get('camera', {})
+        estimator = settings.get('camera_estimator', os.environ.get('NODUS_HOUSE_SPECTRAL_ESTIMATOR', 'gpu-caustic'))
+        resolution_setting = optics.get('resolution', os.environ.get('NODUS_HOUSE_SPECTRAL_RESOLUTION'))
         emitter_budget = 32768
         if estimator == 'native-t5':
-            budget_setting = os.environ.get('NODUS_HOUSE_SPECTRAL_EMITTER_BUDGET')
+            budget_setting = settings.get('emitter_sampling', {}).get(
+                'ray_budget', os.environ.get('NODUS_HOUSE_SPECTRAL_EMITTER_BUDGET'))
             if not resolution_setting or not budget_setting or player_preset:
                 raise ValueError('Native House exposure needs explicit sensor and emitter budgets and no player preset')
             resolution = int(resolution_setting)
@@ -536,7 +599,8 @@ def _live_studio_photo(packet, *, return_hdr):
             if not 128 <= emitter_budget <= 65536:
                 raise ValueError('Unsupported native Spectral emitter budget')
         elif estimator == 'gpu-caustic':
-            resolution = player_preset[0] if player_preset else int('512' if resolution_setting is None else resolution_setting)
+            resolution = (player_preset[0] if player_preset and 'resolution' not in optics
+                          else int('512' if resolution_setting is None else resolution_setting))
             if resolution not in (128, 256, 512, 768, 1024, 2048, 4096):
                 raise ValueError('Unsupported Spectral sensor resolution')
         else:
@@ -560,7 +624,7 @@ def _live_studio_photo(packet, *, return_hdr):
         source_groups = {}
         eye, direction = words[4:7], words[7:10]
         dusk = os.environ.get('NODUS_HOUSE_PLAYER_DUSK') if player_view else None
-        triangles, ids, pbr, _, emitters, focus = capture_geometry(
+        triangles, ids, pbr, bounds, emitters, _ = capture_geometry(
             package, owner, live_order=order, lamp_levels=levels,
             named_sources=named_sources, source_groups=source_groups,
             all_house=player_view)
@@ -579,17 +643,18 @@ def _live_studio_photo(packet, *, return_hdr):
         camera.update(eye_m=eye, target_m=eye + direction,
                       fov_degrees=math.degrees(2 * math.atan(field)), resolution=resolution,
                       white_balance=os.environ.get('NODUS_HOUSE_SPECTRAL_WHITE_BALANCE', 'as_shot'))
-        if focus is not None:
-            camera['focus_distance_m'] = max(.1, float((focus - eye) @ direction))
+        camera.update(optics)
+        crop_w = min(resolution, max(1, round(resolution * aspect)))
+        crop_h = min(resolution, max(1, round(resolution / aspect)))
         machine_seconds = filament_frames[-1][1] if filament_frames else None
-        optical_seconds = os.environ.get('NODUS_HOUSE_SPECTRAL_OPTICAL_SECONDS')
+        optical_seconds = settings.get('exposure_seconds', os.environ.get('NODUS_HOUSE_SPECTRAL_OPTICAL_SECONDS'))
         if machine_seconds is None:
-            if optical_seconds is not None:
+            if optical_seconds is not None and 'exposure_seconds' not in settings:
                 raise ValueError('Optical slice exposure requires the machine-timed shutter')
-            seconds = float(os.environ.get('NODUS_HOUSE_SPECTRAL_SECONDS', '30'))
+            seconds = float(settings.get('exposure_seconds', os.environ.get('NODUS_HOUSE_SPECTRAL_SECONDS', '30')))
         else:
             seconds = float(optical_seconds) if optical_seconds is not None else machine_seconds
-        if player_preset:
+        if player_preset and 'exposure_seconds' not in settings:
             seconds = player_preset[1]
         if not 0 < seconds <= 3600:
             raise ValueError('Spectral exposure must be in (0, 3600] seconds')
@@ -602,13 +667,20 @@ def _live_studio_photo(packet, *, return_hdr):
             optical_frames[-1] = (start, seconds, sources)
         held_slice = None
         steady_player_still = player_preset is not None and len(filament_frames) == 1 and not archive_text and shoe is None
-        progressive_still = os.environ.get('NODUS_HOUSE_SPECTRAL_PROGRESSIVE_STILL') == '1'
+        progressive_still = settings.get(
+            'progressive_still', os.environ.get('NODUS_HOUSE_SPECTRAL_PROGRESSIVE_STILL') == '1')
         if filament_frames and (steady_player_still or progressive_still):
             # This is the same held-slice exposure used for consecutive stills.
             # The firing camera supplies both the scene and the filament state.
             start, end, named_sources = filament_frames[0]
             held_slice = [start, end]
             optical_frames = []
+        autofocus = None
+        if 'focus_distance_m' not in optics:
+            autofocus = _autofocus(package, camera, triangles, ids, pbr, bounds, float(words[13]), aspect, crop_h,
+                                   filament_frames[0][2] if filament_frames else named_sources)
+            if autofocus['focus_distance_m'] is not None:
+                camera['focus_distance_m'] = autofocus['focus_distance_m']
         flash = flash_material = flash_interval = None
         if shoe is not None:
             from flash_pack_law import ready_pulse
@@ -648,14 +720,13 @@ def _live_studio_photo(packet, *, return_hdr):
             output = Path(temp) / 'spectral.png'
             status = _studio_render(camera, triangles, ids, pbr, seconds, output, named_sources=named_sources,
                                     filament_frames=optical_frames,
-                                    camera_visible=os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1',
+                                    camera_visible=settings.get(
+                                        'camera_visible', os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1'),
                                     flash_material=flash_material, flash_interval=flash_interval,
                                     sky_boundary=sky_boundary, estimator=estimator, emitter_budget=emitter_budget,
-                                    direct_lighting_mis=direct_lighting_mis)
+                                    settings=settings, direct_lighting_mis=direct_lighting_mis)
             if status.get('state') != 'complete' or not status.get('sensor_sites'):
                 raise RuntimeError(f'Spectral exposure did not finish: {status.get("state")}')
-            crop_w = min(resolution, max(1, round(resolution * aspect)))
-            crop_h = min(resolution, max(1, round(resolution / aspect)))
             metadata = dict(ticket=ticket, camera=owner, board=board,
                             estimator='marble-studio-gpu' if estimator == 'gpu-caustic' else estimator,
                             triangles=len(triangles), emitters=emitters, width=crop_w, height=crop_h,
@@ -663,7 +734,7 @@ def _live_studio_photo(packet, *, return_hdr):
                                    for name, (profile, gain) in levels.items()},
                             named_emitters=named_sources,
                             status=status)
-            metadata.update(floor_shot=floor_shot, shoe_flash=flash)
+            metadata.update(floor_shot=floor_shot, shoe_flash=flash, photo_settings=settings, autofocus=autofocus)
             if direct_lighting_mis:
                 metadata['spectral_sampling'] = {'direct_lighting_mis': True}
             if player_view:

@@ -83,10 +83,88 @@ def wave_equations() -> dict[str, tuple[sp.Equality, ...]]:
     }
 
 
+def film_equations() -> dict[str, tuple[sp.Equality, ...]]:
+    """A stack of uniform plane layers (a coating) at one in-plane wavenumber kx.
+
+    Start at the exit medium (``film_substrate_*``), apply one ``film_layer_*`` per
+    layer from the exit side back to the entrance, and close with ``film_exit_*``. The
+    columns are the tangential fields (b, c) and their derivatives in kx, so the exit law
+    also gives how far the reflected and transmitted light walks sideways inside the
+    stack. ``_s``/``_p`` are the two polarizations; ``_gap`` layers are the domain
+    kx > index * k0, where the layer's field decays. Entrance and exit media propagate,
+    and no layer absorbs. ``direction`` is the module's phase sign.
+    """
+
+    kx, wavelength, index, thickness, direction = _symbols(
+        "kx", "wavelength", "index", "thickness", "direction")
+    names = ("b_re", "b_im", "c_re", "c_im", "db_re", "db_im", "dc_re", "dc_im")
+    b_re, b_im, c_re, c_im, db_re, db_im, dc_re, dc_im = _symbols(*names)
+    k0 = TAU / wavelength
+    kz = sp.sqrt((index * k0) ** 2 - kx ** 2)
+    gap = sp.sqrt(kx ** 2 - (index * k0) ** 2)
+    admittance = {"s": kz / k0, "p": index ** 2 * k0 / kz}
+
+    def layer(keep, from_c, from_b):
+        """b' = keep b + i from_c c, c' = keep c + i from_b b, and their kx derivatives."""
+        dkeep, dfrom_c, dfrom_b = (sp.diff(x, kx) for x in (keep, from_c, from_b))
+        values = (
+            keep * b_re - from_c * c_im,
+            keep * b_im + from_c * c_re,
+            keep * c_re - from_b * b_im,
+            keep * c_im + from_b * b_re,
+            dkeep * b_re + keep * db_re - dfrom_c * c_im - from_c * dc_im,
+            dkeep * b_im + keep * db_im + dfrom_c * c_re + from_c * dc_re,
+            dkeep * c_re + keep * dc_re - dfrom_b * b_im - from_b * db_im,
+            dkeep * c_im + keep * dc_im + dfrom_b * b_re + from_b * db_re,
+        )
+        return tuple(sp.Eq(sp.Symbol("out_" + name), value, evaluate=False)
+                     for name, value in zip(names, values))
+
+    result = {}
+    exit_index, = _symbols("exit_index")
+    for polarization, eta in admittance.items():
+        result[f"film_substrate_{polarization}"] = (
+            sp.Eq(sp.Symbol("out_c_re"), eta, evaluate=False),
+            sp.Eq(sp.Symbol("out_dc_re"), sp.diff(eta, kx), evaluate=False),
+        )
+        wave = sp.sin(kz * thickness)
+        result[f"film_layer_{polarization}"] = layer(
+            sp.cos(kz * thickness), -direction * wave / eta, -direction * wave * eta)
+
+        # (eta0 b - c) / (eta0 b + c), its power, and the sideways walk -d(phase)/dkx
+        deta = sp.diff(eta, kx)
+        n_re, n_im = eta * b_re - c_re, eta * b_im - c_im
+        d_re, d_im = eta * b_re + c_re, eta * b_im + c_im
+        dn_re, dn_im = deta * b_re + eta * db_re - dc_re, deta * b_im + eta * db_im - dc_im
+        dd_re, dd_im = deta * b_re + eta * db_re + dc_re, deta * b_im + eta * db_im + dc_im
+        n2, d2 = n_re ** 2 + n_im ** 2, d_re ** 2 + d_im ** 2
+        turn_n = (dn_im * n_re - dn_re * n_im) / n2
+        turn_d = (dd_im * d_re - dd_re * d_im) / d2
+        exit_eta = eta.subs(index, exit_index)
+        result[f"film_exit_{polarization}"] = tuple(
+            sp.Eq(sp.Symbol(name), value, evaluate=False) for name, value in (
+                ("r_re", (n_re * d_re + n_im * d_im) / d2),
+                ("r_im", (n_im * d_re - n_re * d_im) / d2),
+                ("t_re", 2 * eta * d_re / d2),
+                ("t_im", -2 * eta * d_im / d2),
+                ("reflected", n2 / d2),
+                ("transmitted", 4 * eta * exit_eta / d2),
+                ("walk_r", -direction * (turn_n - turn_d)),
+                ("walk_t", direction * turn_d)))
+    grow, decay = sp.exp(gap * thickness), sp.exp(-gap * thickness)
+    wave, spread = (grow - decay) / 2, (grow + decay) / 2
+    result["film_gap_s"] = layer(
+        spread, -direction * k0 * wave / gap, direction * gap * wave / k0)
+    result["film_gap_p"] = layer(
+        spread, direction * gap * wave / (index ** 2 * k0),
+        -direction * index ** 2 * k0 * wave / gap)
+    return result
+
+
 def compile_wave_kernel(kind: str, batch: int, *, directory: Path | str):
     """Compile one named law as a native batch kernel via AbstractTensor/SSA."""
 
-    equations = wave_equations()
+    equations = {**wave_equations(), **film_equations()}
     if kind not in equations:
         raise KeyError(kind)
     if batch < 1:
@@ -107,7 +185,7 @@ def compile_wave_compute_shader(kind: str, *, local_size: int = 64):
 
     from .ssa_spirv_backend import emit_deployable_compute_shader
 
-    equations = wave_equations()
+    equations = {**wave_equations(), **film_equations()}
     if kind not in equations:
         raise KeyError(kind)
     name = f"spectral_wave_{kind}_f32"
@@ -142,7 +220,7 @@ def publish_wave_products(directory: Path | str) -> dict[str, Path]:
     return products
 
 
-__all__ = ["TAU", "wave_equations", "compile_wave_kernel",
+__all__ = ["TAU", "wave_equations", "film_equations", "compile_wave_kernel",
            "compile_wave_compute_shader", "publish_wave_products"]
 
 

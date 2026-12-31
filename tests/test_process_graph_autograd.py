@@ -71,6 +71,68 @@ def _add(graph, node_id, op, parents=(), *, label=None, shape=(1,)):
         graph.G.nodes[parent]["children"].append((node_id, role))
 
 
+def test_backward_registry_loops_and_process_operations_have_ingested_control():
+    """index_adjoint's ``for item in index:`` is rewritten after its For is
+    ingested (the ``or`` in its body is lowered), which revises the For's
+    SOURCE_SPAN row; the loop still owns that row's control activity.  Its
+    exception-lowered process operation has a control IR operator, as a
+    graph the public source compiler ingests does."""
+
+    from src.compiler.control_activity import binding
+    from src.compiler.process_graph_facts import operation
+    from src.compiler.source_control_ir import source_operator
+
+    with reverse_compile_book():
+        graph = _build_backward_rule_process_graph()
+        adjoint, = (entry.graph for entry in graph.function_table
+                    if entry.graph is not None
+                    and entry.graph.G.graph.get("function_name") == "index_adjoint")
+        loops = [int(node) for node, data in adjoint.G.nodes(data=True)
+                 if str(data.get("type")) in {"For", "While"}]
+        assert loops
+        for node in loops:
+            points, _cell = binding(adjoint, node)
+            assert points is not None, node
+        operations = [int(node) for node in adjoint.G
+                      if operation(adjoint, int(node))[0] is not None]
+        assert operations
+        for node in operations:
+            source_operator(adjoint, node)
+
+
+def test_structural_index_literal_has_no_numeric_descriptor():
+    """``bw_slice(g, x, slices)`` for ``p[:, 0]``: the generated ``slices``
+    actual is a tuple of slices, no number, so it takes no float64 rank-0
+    tensor descriptor (which made index_adjoint's ``_advanced`` formal join
+    an AbstractTensor scalar arm against its reference arm)."""
+
+    from src.common.tensors.accelerator_backends.ssa_backend import (
+        SSATensorOperations,
+        SSATensorProgram,
+    )
+
+    program = SSATensorProgram("column_read")
+    points = SSATensorOperations.input(program, (4, 3))
+    output = points[:, 0]
+    product = obtain_graph_reverse(
+        output,
+        bindings={"points": points},
+        wrt=(points.data.value.id,),
+        packaging="combined",
+        unit_output_seed=False,
+    )
+    literals = [
+        data for _node, data in product.motion.graph.G.nodes(data=True)
+        if str(data.get("op")) == "const"
+        and isinstance((data.get("attributes") or {}).get("values"), tuple)
+        and any(isinstance(item, slice)
+                for item in data["attributes"]["values"])
+    ]
+    assert literals
+    for data in literals:
+        assert not (data.get("tensor") or {}).get("dtype"), data.get("tensor")
+
+
 def test_process_graph_adjoint_is_parametric_and_accumulates_shared_uses():
     # loss = (w*x) + (w*x): dw has two independently generated contributions.
     graph = ProcessGraph(materialize_memory=False)
@@ -1143,3 +1205,43 @@ def test_real_control_adjoint_cfg_compiles_and_runs_natively(tmp_path):
     values[50].value = False
     values[90].value = 3
     entry(buffers, extents)
+
+
+@pytest.mark.parametrize("name, shapes, forward", (
+    ("attention_product", ((3, 4, 5), (3, 2, 5)), lambda a, b: a @ b.transpose(1, 2)),
+    ("matrix_over_batch", ((4, 5), (3, 5, 2)), lambda a, b: a @ b),
+    ("cyclic_permute", ((3, 4, 5), (5, 3, 4)), lambda a, b: b * a.permute(2, 0, 1)),
+))
+def test_batched_matmul_and_permute_invert_natively(name, shapes, forward, tmp_path):
+    from src.common.tensors.accelerator_backends.ssa_backend import (
+        SSATensorOperations, SSATensorProgram,
+    )
+    from src.compiler.llvm_training_runtime import compile_native_graph_reverse
+    from src.compiler.ssa_llvm_backend import prepare_artifact_execution
+
+    program = SSATensorProgram(name)
+    a, b = (SSATensorOperations.input(program, shape) for shape in shapes)
+    native = compile_native_graph_reverse(
+        forward(a, b), bindings={"a": a, "b": b},
+        wrt_value_ids=[int(x.data.value.id) for x in (a, b)],
+        name=name, directory=tmp_path,
+    )
+    plain = {
+        "attention_product": lambda a, b: a @ b.swapaxes(1, 2),
+        "matrix_over_batch": lambda a, b: a @ b,
+        "cyclic_permute": lambda a, b: b * a.transpose(2, 0, 1),
+    }[name]
+    rng = np.random.default_rng(3)
+    values = {"a": rng.normal(size=shapes[0]), "b": rng.normal(size=shapes[1])}
+    seed = rng.normal(size=plain(**values).shape)
+    output, = native.output_value_ids
+    buffers = prepare_artifact_execution(native.artifact, {
+        **{native.input_value_ids[key]: value for key, value in values.items()},
+        native.seed_value_ids[output]: seed,
+    }).run().buffers
+    for key, value in values.items():
+        way = rng.normal(size=value.shape)
+        # Each program is linear in either operand, so this difference is exact.
+        rise = plain(**{**values, key: value + way}) - plain(**values)
+        gradient = buffers[native.gradient_value_ids[native.input_value_ids[key]]]
+        np.testing.assert_allclose((gradient * way).sum(), (rise * seed).sum(), rtol=1e-10)

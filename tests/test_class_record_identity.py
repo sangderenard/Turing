@@ -253,6 +253,123 @@ def root(start: int) -> int:
         end_identity_book(token)
 
 
+@pytest.mark.parametrize(
+    ("actual", "expected"),
+    (("7", 7), ("'float32'", "float32"), ("", "float64"), ("runtime", None)),
+)
+def test_imported_constructor_field_reaches_nested_method_after_static_callee_elision(
+    tmp_path, monkeypatch, actual, expected,
+):
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+    from src.compiler.concordance_declarations import (
+        PROCESS_GRAPH_OPERANDS, SOURCE_CALL_ACTUAL_FORMAL,
+        SOURCE_CALL_OBJECT_ALIAS, SOURCE_FUNCTION_REACHABILITY,
+        SOURCE_LITERAL_VALUE, SOURCE_PARAMETER_MEMORY_CONTRACT,
+    )
+    from src.compiler.source_field_state_transfer import post_receiver_field_transfers
+    from src.compiler.glsl_deployment_strategy import _source_call_default_reader
+    from src.compiler.compilation_units import record_compilation_unit_plan
+    from src.compiler.project_compilation_product import (
+        _dump_resolved_process_graph, _dump_scoped_resolved_process_graph,
+        _load_pickle_artifact, project_process_graph_acceptance,
+    )
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+
+    module = "imported_counter_for_static_constructor"
+    (tmp_path / f"{module}.py").write_text(
+        "class Counter:\n"
+        "    def __init__(self, start='float64'):\n"
+        "        self.start = start\n"
+        "    def read(self):\n"
+        "        return self._read()\n"
+        "    def _read(self):\n"
+        "        return self.start\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    book, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        graph.build_from_ast(
+            f"from {module} import Counter\n"
+            f"def root({'runtime' if actual == 'runtime' else ''}):\n"
+            f"    counter = Counter({actual})\n"
+            "    return counter.read()\n",
+            resolve_unresolved_parents=True,
+            pursuit_roots=("root",),
+        )
+        reduce_abstract_tensor_topology(graph)
+        constructor_scope = (module, "Counter.__init__")
+        root = graph.function_table.entry("root").graph
+        call_id, = (
+            node_id for node_id, node in root.G.nodes(data=True)
+            if isinstance(node.get("expr_obj"), ast.Call)
+            and isinstance(node["expr_obj"].func, ast.Name)
+            and node["expr_obj"].func.id == "Counter"
+        )
+        operands = book.page(PROCESS_GRAPH_OPERANDS).latest(
+            (root.G.graph["operand_position_scope"], call_id)
+        )
+        assert tuple(role for _, role in operands) == (("arg:0",) if actual else ())
+        reachability = book.page(SOURCE_FUNCTION_REACHABILITY)
+        reach, = (
+            row for row in reachability.rows()
+            if row[0][1] == "root" and row[1:] == (call_id, constructor_scope)
+        )
+        actual_formal = book.page(SOURCE_CALL_ACTUAL_FORMAL)
+        assert bool(any(
+            row[:3] == reach and actual_formal.latest(row)[2] == "start"
+            for row in actual_formal.rows()
+        )) == bool(actual)
+        memory = book.latest_ref(
+            SOURCE_PARAMETER_MEMORY_CONTRACT, (constructor_scope, "self"),
+        )
+        assert memory is not None
+        aliases = book.page(SOURCE_CALL_OBJECT_ALIAS)
+        alias, = (row for row in aliases.rows() if row[:3] == reach)
+        assert aliases.latest(alias)[2] == memory
+        nested_alias, = (
+            row for row in aliases.rows()
+            if row[0] == (module, "Counter.read")
+            and row[2] == (module, "Counter._read")
+        )
+        references = [entry.reference.address for entry in graph.function_table if entry.graph is not None]
+        full = project_process_graph_acceptance(graph, references, book=book)
+        graph.G.graph['compilation_unit_identity_book'] = full
+        full_path = tmp_path / 'full.pkl'
+        with full_path.open('wb') as stream:
+            _dump_resolved_process_graph(graph, stream)
+        restored = _load_pickle_artifact(full_path).G.graph['compilation_unit_identity_book']
+        for page, row in ((SOURCE_FUNCTION_REACHABILITY, reach),
+                          (SOURCE_CALL_OBJECT_ALIAS, alias),
+                          (SOURCE_CALL_OBJECT_ALIAS, nested_alias)):
+            assert restored.latest_ref(page, row) == book.latest_ref(page, row)
+        default_reader = _source_call_default_reader(graph)
+        assert post_receiver_field_transfers(restored, omitted_default=default_reader) == int(expected is not None)
+
+        units = record_compilation_unit_plan(graph).to_mapping()['units']
+        reader, = (entry.reference.address for entry in graph.function_table
+                   if str(entry.qualified_name).endswith('Counter._read'))
+        read_unit, = (index for index, unit in enumerate(units)
+                      if reader in unit['function_references'])
+        scoped_path = tmp_path / 'scoped.pkl'
+        with scoped_path.open('wb') as stream:
+            _dump_scoped_resolved_process_graph(graph, units, read_unit, stream)
+        scoped = _load_pickle_artifact(scoped_path).G.graph['compilation_unit_identity_book']
+        assert scoped.latest_ref(SOURCE_CALL_OBJECT_ALIAS, nested_alias) is None
+        assert post_receiver_field_transfers(scoped) == 0
+
+        assert post_receiver_field_transfers(book, omitted_default=default_reader) == int(expected is not None)
+        nested_receiver = aliases.latest(nested_alias)[1]
+        literals = book.page(SOURCE_LITERAL_VALUE)
+        assert {
+            literals.latest(row) for row in literals.rows() if row[0] == nested_receiver.row[0]
+        } == ({expected} if expected is not None else set())
+    finally:
+        end_identity_book(token)
+
+
 @pytest.mark.parametrize("case", ("projected", "local", "different"))
 def test_name_call_prefers_exact_return_class_declaration(case):
     from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology

@@ -23,6 +23,13 @@ const forward=buildNativeLaserRibbons(nativePath,[{...emitter,id:'test'}],pbr,16
 const backward=buildNativeLaserRibbons(nativePath,[{...emitter,id:'test'}],pbr,16,
   {haze:.25,unitM:.01,rayOriginM:[0,0,0],asymmetryG:.5,cameraEye:[0,0,-10]});
 assert.ok(forward[6]>backward[6],'Native path forward scattering brightens the view down the beam');
+// A light bake's segment is drawn in its own wavelength's colour and needs no placed emitter.
+const baked=(color_rgb,placed=[])=>buildNativeLaserRibbons([{...nativePath[0],laser_id:'lamp',color_rgb}],placed,pbr,16,
+  {unitM:.01,rayOriginM:[0,0,0]});
+assert.deepEqual(baked([0,.25,1],[{...emitter,id:'lamp',beamDiameterM:.01}]),baked([0,.25,1]),
+  'A placed emitter of the same name does not change a baked ribbon');
+assert.deepEqual(Array.from(baked([0,.25,1]).slice(5,8)),[0,.25,1]);
+assert.throws(()=>baked([0,NaN,1]),/no placed source/);
 pbr.fill(0,2*16+8,2*16+11);
 assert.equal(buildNativeLaserRibbons(nativePath,[{...emitter,id:'test'}],pbr,16,
   {unitM:.01,rayOriginM:[0,0,0]}).length,0);
