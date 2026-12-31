@@ -111,6 +111,12 @@ async function show(id) {
       updateForm(renderedForm);
       try {
         await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify(payload) });
+        // If reload fails, Discard and draft comparisons still need the saved values.
+        // Reselection may have replaced the form while the POST was in flight.
+        if (renderedForm?.id === id && pendingSaves.get(id) === payload) {
+          renderedForm.ticket.handling_note = payload.note;
+          renderedForm.ticket.status = payload.status;
+        }
         pendingSaves.set(id, null);
         message.textContent = "Saved";
         await load();
@@ -138,7 +144,7 @@ async function show(id) {
     const raw = el("pre", JSON.stringify({ report: ticket.report, server_state: ticket.server_state, server_log: ticket.server_log }, null, 2));
     const rawDetails = document.createElement("details"); rawDetails.append(el("summary", "Full state and logs"), raw);
     detail.replaceChildren(heading, meta, facts, logLink, actions, note, discard, rawDetails);
-    renderedForm = { id, status, note, save, discard };
+    renderedForm = { id, ticket, status, note, save, discard };
     updateForm(renderedForm);
     rendered = id; markCurrent();
     detailMessage.textContent = "";
