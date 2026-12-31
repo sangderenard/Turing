@@ -1,0 +1,142 @@
+# Compiling the YoungMan algorithm: the continuable record
+
+This is the one place that says how far the authored YoungMan algorithm
+(`src/common/tensors/youngman/young_man_algorithm.py`) compiles, how to make
+the next attempt, and which stops are open.  It replaces the scattered
+session notes. Branch `claude/youngman-compile` brought it in, and every
+YoungMan compile fix lands through this record.
+
+Updated 2026-12-31 against main `728d4831`.
+
+## Rules of the loop
+
+These came with the task (owner, 2026-12-29) and still hold:
+
+- Compile the named algorithm as written.  `young_man_algorithm.py` is never
+  edited to suit the compiler, and there is no stand-in algorithm.
+- The fix goes in the compiler.  No new AbstractTensor names or changed
+  meanings for this file.  If a stop can only be cured in AbstractTensor,
+  stop and ask the owner.
+- NumPy is translated to AbstractTensor, never accommodated.
+- Never run the interpreter lane.  "Compiled" means a backend emitted an
+  artifact and it ran.  SSA alone is not compiled, and a Python callout is not
+  compiled either: say which parts are callouts.
+- The only entry is `src.compiler.fortran_c_shell.lower_ast_source_to_ssa`.
+  A global-scope program is compiled by wrapping it in one function.
+- Fix identities, not intermediaries; everything goes through the
+  concordance.  Never patch generated content.  Declare, don't string-match.
+  No scalar cores.
+- One Turing compile at a time on the machine; system Python 3.11; TMP and
+  TEMP off C:.
+
+## The loop
+
+attempt → first stop → cause → a repro that runs in seconds → a general
+compiler fix → a test that fails without it → commit → attempt again.
+
+Make an attempt with
+
+    py -3.11 -u tools/youngman_compile_attempt.py geometry float64 OUT_DIR
+    py -3.11 -u tools/youngman_compile_attempt.py constructor float64 OUT_DIR
+
+`phases.log` shows the phases as they run, `stacks.log` the main thread every
+60 s, and `traceback.txt` the first stop.  The attempt passes
+`tensor_ssa_reference=c_backend_repository_ssa_reference()`; without it the
+tensor operations never reach the repository kernels (Codex's first attempt,
+2026-12-29, stopped on exactly that).
+
+## Where it stands
+
+| Entry | State |
+|---|---|
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran** (attempt g64-e2, 2026-12-30): SSA accepted, LLVM emitted, built and run; all five outputs equal the authored values (offsets (4,3), edge_pairs (6,2), edge lengths 2.828427…) |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | **Stop 8, open**: `CompilationSubdivisionRequired`: region value 2 (input `map_name` in `_load_geometry_maps`) has no settled dtype: a loop over a literal list of strings.  Codex hit the same stop. |
+| Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
+
+The constructor's map cache (`pickle` + `open`) lowers through
+`_PickleTensorPayloadLowerer`, which writes `tensor_payload` (LZ77 + Huffman,
+the repository's own lowerable compression) through shell host calls; it is
+not a Python callout.
+
+## Forward stops (geometry, then constructor)
+
+| # | Stop | Cause | Fix |
+|---|---|---|---|
+| 0 | `Indexed`, `get_tensor`: no LLVM emission | the attempt omitted `tensor_ssa_reference` | attempt corrected |
+| 1 | `ConcordanceRefusal` REVISE on sequence 95 (`edge_pairs`) `()` → `(6,2)` | capture rebinding gave the caller a (6,2) view while its posted row said `()` | landed (loop branch) |
+| 2 | dynamic cast lacks typed output (`define_offsets` int literal, `dtype=self.precision`) | the region sequence-arena formal posted span/rank but no dtype | landed |
+| 3 | computed tensor metadata conflicts with static descriptor | the dynamic cast copied the flat source geometry onto a static (4,3) result | ac4fcc3c |
+| 4 | tensor materialization requires one resident sequence value column | the identity wash `tensor_rect_literal_as_flat_reshape` never ran on an imported class | landed |
+| 5 | native union call needs per-alternative frame binding (`norm(x, dim=1)`, `ord: Union[int, str] = 2`) | a folded union subject's payload formals were not retired with its tag | landed |
+| 6 | `dynamic-growth-unavailable: private sequence 69 has no proven capacity` | the display's fixed arena took rows only from a consumer's shape | landed; g64-e2 ran |
+| 7 | `MissingResourceControlTopology` on the map cache `with open(...)` | methods of an imported class were bound to module globals only; `open` resolved to None | 4fb93bfd, `tests/test_class_method_builtin_bindings.py` |
+| 8 | **open**: `map_name` in `_load_geometry_maps` has no settled dtype | not traced on this branch yet | — |
+
+## Trainer-card reverse stops
+
+The trainer card's BACKWARD slot is the graph backward of its forward
+(`compile_native_graph_reverse`), not `.diff`.  Its repro is the VJP of
+`x*x + y*y + z*z` over `p[:, k]`.
+
+| # | Stop | Cause | Fix |
+|---|---|---|---|
+| R1 | `UnsettledRegionType`: `G` of `expand_to` | `expand_reduction` mutates `list(G.shape)` with `.insert`; a mutated list is not folded | **open** |
+| R2 | loop exit has no control ownership (`index_adjoint`) | stale span row; backward-rule graphs had no control IR | c8e665e8 |
+| R3 | conflicting physical ProgramABI for a callee's formal | the `slices` literal took a float64 rank-0 descriptor | 90e812bc |
+| R4–R7 | unfolded guards in `index_adjoint` (`reversed`, `any` over a generator, merge of a specialized formal) | see the commit messages | 4fbc455a |
+| R8 | the `index` formal has no settled dtype | the literal-return proof did not reach unrolled helper calls | c057a8dd |
+| R9 | the `index` formal reaches `result[index] = G` with no type | `bw_slice`'s generated `slices` constant had no class row | this branch: `process_graph_function_linking._admit_graph_tensor_classes` posts the literal's value and class rows from the constant's identity record |
+| R10 | structural slice `Const` reached LLVM with no address use | the structural fold took the forward tensor `slice` ops (saved outputs) for `slice(None)` | this branch: the structural slice constructor needs only bound operands |
+| R11 | `slice`: operation has no LLVM emission | the graph `slice` op carried no `basic_index` contract | this branch: the planner records it from the op's own `slices`; the shaped lowering admits it as `basic_index` |
+
+## Found on the way, not yet investigated
+
+- X1: undimensioned `sum()` then `reshape(1, 1)`: physical transport
+  disagreement, producer span (1, 1) vs consumer scalar.
+- X6: two trainer compiles in one process sharing an identity book disagree
+  on `call_link_order_concordance`.
+- X7: `private owned tensor producer does not dominate its return` in a
+  guarded return.
+- X8: a call inside a branch guarded by a literal `False` is specialized
+  twice (`REVISE without a changed source`).
+- X9: two sequential inner loops carrying `y` inside an outer loop:
+  `storage_root: no source cell` (reported by the holodeck lane).
+- A class tuple `(int, np.integer, slice)` folds to `()` when `isinstance`
+  cannot be decided.  It is harmless so far, but it is a wrong fact.
+- X2, X3 (literal constant views read wrong natively) were reported by the
+  rigid-body lane; X4 and X5 were closed by 36c3bfb3.
+
+## Other lanes
+
+- The dual-IR lane (YoungMan through dual IR to Nodus rows, on the Meowdoku
+  graph) skips the native compiler.  As of 2026-12-31, on compiler commit
+  4fb93bfd:
+  - the constructor's dual IR is captured for all 8 configurations (4
+    geometries × float64 and float32), under
+    `F:/scratch/youngman-dual-ir/4fb93bfd/`;
+  - `evaluate` stops in every configuration inside Python's regex parser
+    (`re/_parser.py`, a `merged_object_write` on `state.flags`).  That stop
+    belongs to this compiler record and is open.  The owner's ranking for
+    `re`: compile it once; failing that, switch each use to the backend's
+    own regex; an executable call (an `exec()` row in Nodus) is the last
+    resort;
+  - the plan for writing dual IR as Nodus rows, with the owner's D1–D3
+    answers, is `F:/scratch/youngman-dual-ir/DUAL_IR_TO_NODUS_PLAN_2026-12-30.md`.
+    Neither the writer nor the audit of what Python constructs become once
+    lowered is built yet;
+  - the Meowdoku graph's dynamic registry has landed and is configured.  It
+    runs after nodus-messenger and the Meowdoku server are restarted and
+    Apache is reloaded (the owner's restarts).
+- Codex's YoungMan LLVM-callout work landed as 181f0e86.  Not carried, on
+  purpose: `compiler_source_expression_cuts.py`, an opt-in runtime that execs
+  an edited authored method and rebinds it on its class (beside the
+  compiler's activation path).  It is kept on `claude/youngman-codex-carry`.
+
+## Test receipts
+
+Regression runs compare against the same tests on the base commit; several
+files fail there already (see the hazard entries).  On this branch
+(2026-12-31): `test_folded_capture_contract.py` and
+`test_literal_return_of_unrolled_helper_call.py` pass;
+`test_shape_tuple_arithmetic_folds_before_the_reshape` fails its three cases
+on `llvm.copysign.f64` in the C lane, the same at 4fbc455a.
