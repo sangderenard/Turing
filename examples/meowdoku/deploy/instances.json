@@ -197,7 +197,7 @@
       ],
       "leases": [],
       "nodus": {
-        "tool": "F:/nogodsnomasters/srv/state/products/nodus-native/0c89dbe4-graph-policy-af60eb77d8f6/frontend_shell.exe",
+        "tool": "F:/nogodsnomasters/srv/state/products/nodus-native/8055123e-graph-link-2856a964167b/frontend_shell.exe",
         "native": true,
         "canvas": "build/meowdoku/canvas/messenger.canvas",
         "acquire": [
@@ -209,7 +209,7 @@
         ],
         "rate": 60,
         "console_port": 47612,
-        "dll": "F:/nogodsnomasters/srv/state/products/nodus-native/0c89dbe4-graph-policy-af60eb77d8f6/nodus_headless.dll",
+        "dll": "F:/nogodsnomasters/srv/state/products/nodus-native/8055123e-graph-link-2856a964167b/nodus_headless.dll",
         "path_prepend": [
           "C:/dev/Powershell/srv/python/Lib/site-packages/torch/lib",
           "C:/dev/Powershell/nodus/build-service/Release"
