@@ -6,8 +6,8 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-map-loop`. Review `0a9b1b89`
-landed as `7462713ad`. The full retry on `dcea190d` includes that landing.
+Updated 2026-12-31 on `codex/youngman-field-merge`, from main `5c814ce43`.
+Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
 
 ## Rules of the loop
 
@@ -50,7 +50,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 
 | Entry | State |
 |---|---|
-| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran** (attempt g64-e2, 2026-12-30): SSA accepted, LLVM emitted, built and run; all five outputs equal the authored values (offsets (4,3), edge_pairs (6,2), edge lengths 2.828427…) |
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | Ran on LLVM in g64-e2 (2026-12-30). Regressed to stop 9 on `c5e557e5` in `geo-69f01e0d` (327.7 s). |
 | `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Stop 8 reproduced on `1754add9` and cleared on the full retry. Stop 9 is in `configure_geometry`. No accepted SSA or native result. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
 
@@ -74,7 +74,7 @@ Neither operation ran in these attempts.
 | 6 | `dynamic-growth-unavailable: private sequence 69 has no proven capacity` | the display's fixed arena took rows only from a consumer's shape | landed; g64-e2 ran |
 | 7 | `MissingResourceControlTopology` on the map cache `with open(...)` | methods of an imported class were bound to module globals only; `open` resolved to None | 4fb93bfd, `tests/test_class_method_builtin_bindings.py` |
 | 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
-| 9 | **open**. Region value 20 in `configure_geometry` has no dtype (`clone`). | The network arm survives specialization even though the geometry formal is `"tetrahedron"`. | — |
+| 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `Preserve the concorded identity of a specialized scalar field merge` (this commit), `tests/test_specialized_field_merge.py`. |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -87,6 +87,23 @@ From this checkout run `py -3.11 -u F:/scratch/codex-youngman-map-loop/probe.py 
 for the authored cache methods through the first loop, returning the map count.
 The slice reached X10 in 52 s. The full retry in `ctor-69f01e0d` stopped
 at 9 after 1086 s. Neither run reached LLVM.
+
+Stop 9 reproduces in 44 s with the original conditional write, network
+arm and forwarding method. Run from the Turing root with the scratch path
+above as `$s` in PowerShell.
+
+    py -3.11 -u $s/field_trace.py $s/real_field.py run
+
+The slice's field Phi 24 became an alias of formal 0. Read 25 still
+observed the MERGED cell for 24. In the repaired book both 24 and 25
+are proven `"tetrahedron"`, comparison 26 is false and result 28 is 7.
+The fold verifies that the Phi derives from the recorded field value
+and cites its field-state cell alongside the existing operand and
+specialization proofs. The rule needs a decided test and an immutable
+scalar. It leaves mutable storage and the R7 slice aliases alone.
+The clone is retired. The short form with a `None` network field also
+exposes a later record-slot ABI refusal. Full attempts decide the next
+numbered stop.
 
 ## Trainer-card reverse stops
 

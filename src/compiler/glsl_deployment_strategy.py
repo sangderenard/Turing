@@ -36916,6 +36916,35 @@ def _fold_callsite_structural_values(
                 in {"Constant", "Const", "const"}
                 and bool(selected_attributes.get("structural_specialization"))
             )
+            # YoungMan configure_geometry: after "if geometry is not None:
+            # self.geometry = geometry", aliasing the field Phi to the
+            # specialized formal erased the identity observed by the read.
+            # The "network_configured" arm survived even for "tetrahedron".
+            # A MERGED field state owns its own scalar value. Fold it at
+            # that identity so both reads and receiver calls can cite it.
+            field_cell = (data.get("attributes") or {}).get("field_state_cell")
+            if (
+                field_cell is not None and selected_is_declared_specialization
+                and not selected_is_mutable_collection
+                and (fixed is None or type(fixed) in (bool, int, float, str))
+            ):
+                from .concordance_declarations import (
+                    REDUCER_FIELD_STATE, FieldState, FieldStateKind,
+                )
+
+                if field_cell.page == REDUCER_FIELD_STATE:
+                    state = fold_book.page(REDUCER_FIELD_STATE).cell(
+                        field_cell.row, field_cell.column,
+                    )
+                    if (
+                        isinstance(state, FieldState)
+                        and state.kind is FieldStateKind.MERGED
+                        and _node_names_identity(
+                            graph, int(node_id), state.value, fold_book,
+                        ) is not None
+                    ):
+                        concordant_literal_sources[int(node_id)] = (field_cell,)
+                        return fixed
             return (
                 _StructuralValueAlias(selected)
                 if fixed is unresolved
