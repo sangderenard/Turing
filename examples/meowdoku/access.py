@@ -76,7 +76,8 @@ SHADER_PAGE = "/shader.html"
 # [PUBLIC-STATIC] Self-contained static pages on public display (owner, 2026-12-09: "we need stuff on public display to
 # play with ... the ascii page and this oscilliscope page"; "they have to be static and public"). Files only: each makes
 # no site API or socket call, and the tier's API refusal below is unchanged. A folder covers the files beneath it.
-PUBLIC_STATIC_FILES = ("/ascii-motion.html",)       # one file: its script, weights and demo frames are inline
+PUBLIC_STATIC_FILES = ("/ascii-motion.html",        # one file: its script, weights and demo frames are inline
+                       "/shove-the-creatures.html")  # one file: 30 creatures standing live, their physics as inline Wasm
 PUBLIC_STATIC_FOLDERS = ("/crt-scope",)             # engine_toy's CRT oscilloscope: page, workers, stage Wasm
 # Public sign-in, preview, and consented alpha registration (server.py _shader_request / _login_post).
 SHADER_LOGIN_FILES = ("/login.html", "/login.js", "/messenger-widget.js", "/site-nav.js")   # the widget renders nothing without the message capability

@@ -1205,3 +1205,43 @@ def test_real_control_adjoint_cfg_compiles_and_runs_natively(tmp_path):
     values[50].value = False
     values[90].value = 3
     entry(buffers, extents)
+
+
+@pytest.mark.parametrize("name, shapes, forward", (
+    ("attention_product", ((3, 4, 5), (3, 2, 5)), lambda a, b: a @ b.transpose(1, 2)),
+    ("matrix_over_batch", ((4, 5), (3, 5, 2)), lambda a, b: a @ b),
+    ("cyclic_permute", ((3, 4, 5), (5, 3, 4)), lambda a, b: b * a.permute(2, 0, 1)),
+))
+def test_batched_matmul_and_permute_invert_natively(name, shapes, forward, tmp_path):
+    from src.common.tensors.accelerator_backends.ssa_backend import (
+        SSATensorOperations, SSATensorProgram,
+    )
+    from src.compiler.llvm_training_runtime import compile_native_graph_reverse
+    from src.compiler.ssa_llvm_backend import prepare_artifact_execution
+
+    program = SSATensorProgram(name)
+    a, b = (SSATensorOperations.input(program, shape) for shape in shapes)
+    native = compile_native_graph_reverse(
+        forward(a, b), bindings={"a": a, "b": b},
+        wrt_value_ids=[int(x.data.value.id) for x in (a, b)],
+        name=name, directory=tmp_path,
+    )
+    plain = {
+        "attention_product": lambda a, b: a @ b.swapaxes(1, 2),
+        "matrix_over_batch": lambda a, b: a @ b,
+        "cyclic_permute": lambda a, b: b * a.transpose(2, 0, 1),
+    }[name]
+    rng = np.random.default_rng(3)
+    values = {"a": rng.normal(size=shapes[0]), "b": rng.normal(size=shapes[1])}
+    seed = rng.normal(size=plain(**values).shape)
+    output, = native.output_value_ids
+    buffers = prepare_artifact_execution(native.artifact, {
+        **{native.input_value_ids[key]: value for key, value in values.items()},
+        native.seed_value_ids[output]: seed,
+    }).run().buffers
+    for key, value in values.items():
+        way = rng.normal(size=value.shape)
+        # Each program is linear in either operand, so this difference is exact.
+        rise = plain(**{**values, key: value + way}) - plain(**values)
+        gradient = buffers[native.gradient_value_ids[native.input_value_ids[key]]]
+        np.testing.assert_allclose((gradient * way).sum(), (rise * seed).sum(), rtol=1e-10)

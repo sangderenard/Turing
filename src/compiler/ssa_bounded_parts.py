@@ -14,9 +14,12 @@ This pass is the cut.  It reads only the function's own instructions:
 
 * a part is a run of consecutive instructions holding at most ``bound``
   instructions of work;
-* a scalar constant is not work and never crosses a cut: a part that reads a
-  constant an earlier part stated restates it (the same instruction), so a
-  kernel's opcode, count and literal operand stay the literals they are;
+* a constant of any rank is not work and never crosses a cut: a part that
+  reads a constant an earlier part stated restates it (the same instruction),
+  so a kernel's opcode, count, shape vector and literal operand stay the
+  literals they are.  The backend writes a constant as a literal or as its
+  module's own private table and never into the shared buffer table, so one
+  that crossed as a boundary value would be read as an unwritten buffer;
 * a part's formals are the other values it reads that an earlier part (or the
   function's own formals) defined -- its live-in set;
 * a part returns the values it defines that a later part reads or that the
@@ -44,7 +47,7 @@ class BoundedPart:
     """One part of a divided function.
 
     ``first``/``count`` place its own instructions in the source block;
-    ``work`` counts those that are not scalar constants; ``restated`` are the
+    ``work`` counts those that are not constants; ``restated`` are the
     ids of the constants it restates from earlier parts (they open its
     block); ``live_in``/``live_out`` are its boundary values.
     """
@@ -59,14 +62,20 @@ class BoundedPart:
     live_out: tuple[int, ...]
 
 
-def is_scalar_constant(instruction: Instr) -> bool:
-    """A constant with no operands and a rank-zero result."""
+#: Operations whose result the backend spells in the module that states them
+#: (a literal or a private table) and that therefore own no buffer.
+_LITERALS = frozenset({
+    "Const", "Pi", "StaticRef", "string_token", "NoneValue", "nonevalue",
+})
+
+
+def is_constant(instruction: Instr) -> bool:
+    """A literal of any rank: stated by its instruction, with no operands."""
 
     return (
-        str(instruction.op) == "Const"
+        str(instruction.op) in _LITERALS
         and not instruction.args
         and instruction.res is not None
-        and not tuple(instruction.res.shape or ())
     )
 
 
@@ -122,7 +131,7 @@ def bounded_parts(
     if len(returns) > 1 or (returns and returns[0] != len(instructions) - 1):
         return ()
     body = instructions[:-1] if returns else instructions
-    constant = [is_scalar_constant(instruction) for instruction in body]
+    constant = [is_constant(instruction) for instruction in body]
     bound = int(bound)
     if len(body) - sum(constant) <= bound:
         return ()

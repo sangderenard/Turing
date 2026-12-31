@@ -24,7 +24,7 @@ from src.common.tensors.accelerator_backends.ssa_backend import (
 )
 from src.compiler import ssa_llvm_backend
 from src.compiler.llvm_training_runtime import compile_native_graph_forward
-from src.compiler.ssa_bounded_parts import bounded_parts, is_scalar_constant
+from src.compiler.ssa_bounded_parts import bounded_parts, is_constant
 from src.compiler.ssa_llvm_backend import prepare_artifact_execution
 from src.compiler.work_contract import active_contract, scoped_work_contract
 
@@ -114,7 +114,7 @@ def test_divider_keeps_every_instruction_in_order_and_names_its_boundaries():
     block = function.blocks["entry"]
     assert str(block.instrs[-1].op) == "Ret"
     body = list(block.instrs)[:-1]
-    work = [instruction for instruction in body if not is_scalar_constant(instruction)]
+    work = [instruction for instruction in body if not is_constant(instruction)]
     assert len(work) == WORK
     assert bounded_parts(function, WORK) == ()               # fits: not divided
     assert bounded_parts(function, None) == ()
@@ -138,10 +138,10 @@ def test_divider_keeps_every_instruction_in_order_and_names_its_boundaries():
         restated = instructions[:len(part.restated)]
         own = instructions[len(part.restated):-1]
         assert part.count == len(own)
-        assert part.work == sum(not is_scalar_constant(item) for item in own) <= 16
+        assert part.work == sum(not is_constant(item) for item in own) <= 16
         assert str(instructions[-1].op) == "Ret"
         # A restated constant is a scalar constant an earlier part stated.
-        assert all(is_scalar_constant(item) for item in restated)
+        assert all(is_constant(item) for item in restated)
         assert {int(item.res.id) for item in restated} <= constants_before
         formals = {int(value.id) for value in part.function.args}
         defined_here = {
@@ -161,7 +161,7 @@ def test_divider_keeps_every_instruction_in_order_and_names_its_boundaries():
         assert {int(value.id) for value in instructions[-1].args} <= defined_here
         defined_before |= defined_here
         constants_before |= {
-            int(item.res.id) for item in own if is_scalar_constant(item)
+            int(item.res.id) for item in own if is_constant(item)
         }
     # The program's own results leave through the part that defines them.
     outputs = {int(getattr(item, "data", item).value.id) for item in produced}
@@ -291,4 +291,66 @@ def test_a_view_of_a_literal_reads_the_literal(tmp_path):
     )
     np.testing.assert_array_equal(
         result.reshape(1, 4), (np.array(constant) + [100.0, 200.0, 300.0, 400.0])[None, :],
+    )
+
+
+def shaped(b, w, j):
+    """Products whose kernels read shape vectors and a table: constants of rank one."""
+
+    total, asked = b * 0.0, b * 0.0
+    for k in range(3):
+        x = b * float(k + 1)
+        total = total + x.transpose(0, 1) @ (w * x)
+        asked = asked + x.transpose(0, 1) @ (w * j)
+    return total @ asked
+
+
+@pytest.mark.parametrize("bound", [1, 2, 3, 5])
+def test_a_shape_vector_never_crosses_a_cut_as_a_buffer(tmp_path, bound):
+    """A transpose's shape stated just before the cut was read, after it, from a buffer nobody wrote."""
+
+    side = 5
+    rng = np.random.default_rng(3)
+    values = {
+        "b": rng.normal(size=(side, side)), "w": rng.random((side, 1)),
+        "j": rng.normal(size=(side, side)),
+    }
+    total, asked = 0.0, 0.0
+    for k in range(3):
+        x = values["b"] * (k + 1)
+        total = total + x.T @ (values["w"] * x)
+        asked = asked + x.T @ (values["w"] * values["j"])
+    name = f"bounded_shapes_{bound}"
+    with scoped_work_contract(
+        replace(active_contract(), graph_region_node_limit=bound)
+    ):
+        program = SSATensorProgram(name)
+        bindings = {
+            key: SSATensorOperations.input(program, value.shape)
+            for key, value in values.items()
+        }
+        with program.activate():
+            produced = shaped(**bindings)
+        forward = compile_native_graph_forward(
+            produced, bindings=bindings, source=SOURCE, name=name,
+            directory=tmp_path,
+        )
+    block = program.function.blocks["entry"]
+    assert any(
+        is_constant(item) and tuple(item.res.shape or ()) for item in block.instrs
+    )
+    parts = bounded_parts(program.function, bound)
+    assert len(parts) > 1
+    constants = {
+        int(item.res.id) for item in block.instrs if is_constant(item)
+    }
+    for part in parts:
+        assert not constants & {*part.live_in, *part.live_out}
+    execution = prepare_artifact_execution(forward.artifact, {
+        forward.input_value_ids[key]: np.ascontiguousarray(value)
+        for key, value in values.items()
+    })
+    execution.run()
+    np.testing.assert_allclose(
+        execution.buffers[forward.output_value_ids[0]], total @ asked, rtol=1e-12,
     )

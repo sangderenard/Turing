@@ -5847,6 +5847,11 @@ def install_shell(web_dir: Path) -> None:
     import shutil
     shell = ROOT / "examples" / "mobile_reference_app" / "web" / "turing-wasm-shell.js"
     shutil.copyfile(shell, web_dir / "turing-wasm-shell.js")
+    # [PUBLIC-STATIC] the declared one-file pages, so a pull and a restart publish them without a full export
+    for name in access_mod.PUBLIC_STATIC_FILES:
+        page = Path(__file__).resolve().parent / "web" / name.lstrip("/")
+        if page.is_file():
+            shutil.copyfile(page, web_dir / page.name)
 
 
 def prepare_predictor(web_dir: Path, ctx=None) -> None:
