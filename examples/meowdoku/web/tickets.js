@@ -52,7 +52,8 @@ async function load() {
     if (renderedForm) updateForm(renderedForm);
     list.replaceChildren();
     for (const ticket of result.tickets) {
-      const row = el("button", `${ticket.status.toUpperCase()} · ${ticket.id}\n${(ticket.note || "(no note)").slice(0, 85)}`, "row");
+      const row = el("button", "", "row");
+      row.append(el("span", ticket.status.toUpperCase(), "ticket-status"), ` · ${ticket.id}\n${(ticket.note || "(no note)").slice(0, 85)}`);
       row.append(el("small", new Date(ticket.created * 1000).toLocaleString() + ` · ${ticket.peer}`));
       row.type = "button"; row.dataset.id = ticket.id;
       row.onclick = () => show(ticket.id); list.append(row);
@@ -114,6 +115,12 @@ async function show(id) {
       updateForm(renderedForm);
       try {
         await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify(payload) });
+        // The list may have been rebuilt or another ticket selected during POST.
+        if (pendingSaves.get(id) === payload) {
+          for (const row of list.querySelectorAll(".row")) {
+            if (row.dataset.id === id) row.querySelector(".ticket-status").textContent = payload.status.toUpperCase();
+          }
+        }
         // If reload fails, Discard and draft comparisons still need the saved values.
         // Reselection may have replaced the form while the POST was in flight.
         if (renderedForm?.id === id && pendingSaves.get(id) === payload) {
