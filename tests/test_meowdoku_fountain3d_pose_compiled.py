@@ -120,7 +120,7 @@ def test_the_compiled_law_is_this_checkouts():
     assert Path(F.__file__).resolve().is_relative_to(ROOT)
 
 
-def _unequal_pair(spring):
+def _unequal_pair(spring, turn=1.0):
     """Two cubes, masses 1:2 through the species densities, colliding in mid-air with gravity off: the collision is
     isolated over its 25-step window, and their contact slides at a tangential speed below the grip."""
     cols = _columns([CUBE] * 4)
@@ -138,13 +138,15 @@ def _unequal_pair(spring):
            ((0.15, 0.0, 0.0), (-0.15, 0.02, 0.0)), ((0.0, 3.0, 1.0), (-2.0, 0.0, 4.0)),
            (_quat([1, 1, 0], 0.4), _quat([0, 1, 1], -0.7)))
     cols["settle_spring"] = np.float64(spring)
+    cols["settle_turn"] = np.float64(turn)
     return cols, masses, radius
 
 
 def test_unequal_pair_impulse_spring_effect_and_momentum():
+    """Momentum kept with the settle spring and the held turn on (the default), and with both off."""
     runs = {}
     for spring in (1.0, 0.0):
-        cols, masses, radius = _unequal_pair(spring)
+        cols, masses, radius = _unequal_pair(spring, turn=spring)
         piece = _compiled("cubes", [CUBE] * 4, cols)
         history = _run(piece, cols, 25)
         P0, L0 = _momenta(cols, masses, radius)
@@ -175,12 +177,7 @@ def test_flush_cube_stack_is_held_at_rest():
         assert np.max(np.abs(last[k])) < 1e-4, (k, last[k])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "rolling resistance has no static hold: the off-centre sphere tilts the cube 0.14 deg on its corner springs and rolls down "
-    "it (0.4 mm/s at step 96, growing); a held rolling counterpart to the settle spring waits on the owner's decision"))
-def test_sphere_resting_on_cube_comes_to_rest_spin_included():
-    """With the settle spring on the centre's motion instead of the contact point's slip, the sphere held its centre still but spun
-    on at -0.2 rad/s for 96 steps, its contact point sliding at 1.8 mm/s (eigen, 2026-12-30)."""
+def _sphere_on_cube(turn):
     hulls = [CUBE, None, None, None]
     cols = _columns(hulls)
     for s, share in enumerate((0.5, 0.5, 0.0, 0.0)):
@@ -189,10 +186,30 @@ def test_sphere_resting_on_cube_comes_to_rest_spin_included():
     h = radius / np.sqrt(3.0)
     q0 = _quat([0, 0, 1], 0.0)
     _place(cols, ((0.0, h - 1e-5, 0.0), (0.001, 2 * h + radius + 0.0003, 0.0)), (np.zeros(3), np.zeros(3)), (np.zeros(3), np.zeros(3)), (q0, q0))
-    history = _run(_compiled("cube_sphere", hulls, cols), cols, 96)
+    cols["settle_turn"] = np.float64(turn)
+    # every SPECIES has rolling resistance 0, and the held turn holds up to the rolling resistance: give both grains some (the slope torque
+    # of the cube's 0.14 degree tilt is 0.0024 m g r)
+    cols["roll0"] = cols["roll1"] = np.float64(0.02)
+    return hulls, cols, radius
+
+
+def test_sphere_resting_on_cube_comes_to_rest_spin_included():
+    """The sphere lands off-centre on a cube.  With the settle spring on the centre's motion instead of the contact point's slip, it held its
+    centre still but spun on at -0.2 rad/s (eigen, 2026-12-30).  With the contact point's slip and no held turn, it rolled off the cube's
+    0.14 degree tilt (2.2 mm/s by step 480, growing).  With the held turn it stays."""
+    hulls, cols, radius = _sphere_on_cube(1.0)
+    history = _run(_compiled("cube_sphere", hulls, cols), cols, 480)
     last = history[-1]
     assert all(np.all(np.isfinite(last[k])) for k in last)
     for k in ("vx", "vy", "vz"):
         assert np.max(np.abs(last[k])) < 1e-4, (k, last[k])
     spin = max(float(np.max(np.abs(last[k]))) for k in ("wx", "wy", "wz"))
-    assert spin * radius < 1e-4, spin                              # the contact point no longer slides
+    assert spin * radius < 1e-4, spin                              # neither sliding nor rolling
+    assert abs(last["x"][1] - cols["x"][1]) < 0.1 * radius         # still where it landed
+
+
+def test_held_turn_is_a_switch():
+    """``settle_turn`` 0 is the law without the held turn: the same sphere then rolls (the switch is connected and exactly off)."""
+    hulls, cols, radius = _sphere_on_cube(0.0)
+    last = _run(_compiled("cube_sphere", hulls, cols), cols, 480)[-1]
+    assert max(float(np.max(np.abs(last[k]))) for k in ("vx", "vz")) > 1e-4

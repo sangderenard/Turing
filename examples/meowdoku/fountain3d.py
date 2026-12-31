@@ -340,11 +340,22 @@ BODY_OUTPUTS = tuple(f"{s}_next" for s in STATE + BODY_STATE) + ("cr", "cg", "cb
 #: velocity relative to its contacts, weighted by their normal forces), and the dashpot damps that relative velocity, so a grain on a
 #: moving support is carried, and two grains pressed together in mid-air hold each other with equal and opposite springs (their momentum
 #: is kept, whatever their masses).  A grain touching several others pulls toward ONE anchor, with no exact counterpart in each of them:
-#: a free-floating cluster of three or more keeps its momentum only within its grip.  It holds position, not turn.
+#: a free-floating cluster of three or more keeps its momentum only within its grip.
+#: THE HELD TURN (the owner, 2026-12-30: "Yes, hold turn"; "maybe make that a configurable": the uniform ``settle_turn``, 1 on, 0 exactly
+#: off).  The settle spring's counterpart for rolling: each grain also carries a TWIST ``twx twy twz``, the turn it has rolled relative to
+#: what it is pressed against since it was last held (a small-angle vector, across the summed contact push).  A couple of the contacts'
+#: rolling stiffness (``omega^2 I_roll`` and damping ``2 zeta omega I_roll``, each contact's rolling moment weighted by its normal force)
+#: turns the grain back against it, capped at the rolling resistance its contacts are not already spending (``roll N reff`` less the
+#: rolling couple each applies); past the cap the twist is kept at the cap's, so a grain rolls freely once its rolling resistance is
+#: exceeded.  Without it rolling resistance is a spin damper only and a grain rolls down any slope however small (measured compiled,
+#: 2026-12-30: a sphere resting on a cube rolled off the cube's 0.14 degree tilt).  It is a pure couple: a pair's two twists are equal
+#: and opposite (each advances by the pair's relative spin, opposite in the two lanes), so a pair keeps its angular momentum.
 QUAT_STATE = ("qx", "qy", "qz", "qw")
 ANCHOR_STATE = ("sx", "sy", "sz")
-POSE_STATE = QUAT_STATE + ANCHOR_STATE
-POSE_UNIFORMS = tuple(f"inertia_{i}{j}_{s}" for s in range(len(SPECIES)) for i in range(3) for j in range(3)) + ("settle_spring",)
+TWIST_STATE = ("twx", "twy", "twz")
+POSE_STATE = QUAT_STATE + ANCHOR_STATE + TWIST_STATE
+POSE_UNIFORMS = tuple(f"inertia_{i}{j}_{s}" for s in range(len(SPECIES)) for i in range(3) for j in range(3)) + ("settle_spring",
+                                                                                                                 "settle_turn")
 SPHERE_INERTIA = 0.4
 
 
@@ -448,6 +459,7 @@ def pose_uniforms(shapes=None) -> dict[str, float]:
             for j in range(3):
                 out[f"inertia_{i}{j}_{s}"] = float(tensor[i, j])
     out["settle_spring"] = 1.0                                   # the settle spring on (0 is exactly off: the pose law's motion is the plain law's)
+    out["settle_turn"] = 1.0                                     # the held turn on (0 is exactly off: rolling resistance is then a spin damper only)
     return out
 
 
@@ -1113,7 +1125,9 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     (``tally_velocity``, default ``vr`` less ``spin_slip``; three components), N, N times the contact point's arm from the centre (``tally_arm``,
     default ``-radius n``, a sphere's; three components), N times the contact's effective mass ``m_eff``, and N times ``zeta m_eff``.
     The last two are the CONTACT's, the same number in both lanes of a pair, so a pair's two settle springs are equal and opposite
-    whatever the grains' masses (codex, review 14dc6d8e: each grain's own mass made them unequal)."""
+    whatever the grains' masses (codex, review 14dc6d8e: each grain's own mass made them unequal).  Seven more for the held turn: the
+    rolling resistance's limit ``roll N reff``, the rolling couple it applies, N times the relative spin across ``n`` (three components),
+    N times the rolling moment, and N times ``zeta`` times it (the rolling moment is the contact's, the same in both lanes)."""
     vn = _dot(vr, n)
     cn = 2.0 * zeta * (kn * m_eff).sqrt()
     over = dl.clamp(0.0, 1.0e9)
@@ -1158,8 +1172,16 @@ def _contact(dl, valid, n, vr, spin_slip, wrel, kn, m_eff, mu, zeta, roll, radiu
     wtn = (_dot(wt, wt) + 1.0e-20).sqrt()
     tanh_r = (wtn * (1.0 / scales.wref)).clamp(0.0, 20.0).tanh()
     r_max = roll * rep * reff * tanh_r
-    r_stick = (scales.friction_share / dt) * ((0.4 * m_eff * rbar * rbar) if roll_inertia is None else roll_inertia) * wtn
+    moment = (0.4 * m_eff * rbar * rbar) if roll_inertia is None else roll_inertia
+    r_stick = (scales.friction_share / dt) * moment * wtn
     r_mag = r_max - (r_max - r_stick).clamp(0.0, 1.0e30)
+    if tally is not None:                                               # the held turn's sums
+        tally[14] = tally[14] + roll * rep * reff
+        tally[15] = tally[15] + r_mag
+        for k in range(3):
+            tally[16 + k] = tally[16 + k] + rep * wt[k]
+        tally[19] = tally[19] + rep * moment
+        tally[20] = tally[20] + rep * zeta * moment
     force = (fn * n[0] + ft[0], fn * n[1] + ft[1], fn * n[2] + ft[2])
     torque = (-radius * tq_f[0] - (r_mag / wtn) * wt[0], -radius * tq_f[1] - (r_mag / wtn) * wt[1],
               -radius * tq_f[2] - (r_mag / wtn) * wt[2])
@@ -1441,7 +1463,8 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
         if pose:
             quat = tuple(a[k] for k in QUAT_STATE)
             anchor = tuple(a[k] for k in ANCHOR_STATE)
-            tally = [x * 0.0 for _ in range(14)]      # the settle spring's sums (see ``_contact``)
+            twist_state = tuple(a[k] for k in TWIST_STATE)
+            tally = [x * 0.0 for _ in range(21)]      # the settle spring's and the held turn's sums (see ``_contact``)
         else:
             tally = None
         pid, ir, ig, ib = (a[k] for k in CONSTANTS)
@@ -2141,6 +2164,24 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             # grain's velocity at the step's start, the anchor lagged the position by (v_next - v) dt = a dt^2, which differs between two
             # grains of different masses: an isolated unequal pair leaked 1e-4 of its momentum, measured compiled, 2026-12-30.)
             stretch_next = tuple(stretch[k] * kept_stretch + relative[k] * dt for k in range(3))
+            # ---- THE HELD TURN (see ``POSE_STATE``): the grain's twist against what it is pressed against, across the summed push, held by
+            # a couple capped at the rolling resistance the contacts are not already spending; the same steps as the settle spring's
+            twist_n = _dot(twist_state, across)
+            bent = tuple(twist_state[k] - twist_n * across[k] for k in range(3))
+            rolling = tuple(tally[16 + k] * pressed for k in range(3))
+            rolling_n = _dot(rolling, across)
+            rolling = tuple(rolling[k] - rolling_n * across[k] for k in range(3))
+            k_turn = omega * omega * tally[19] * pressed
+            turn_dashpot = 2.0 * omega * tally[20] * pressed
+            unbend = tuple(-k_turn * bent[k] - turn_dashpot * rolling[k] for k in range(3))
+            unbend_size = (_dot(unbend, unbend) + 1.0e-30).sqrt()
+            turn_grip = (tally[14] - tally[15]).clamp(0.0, 1.0e30)
+            turn_held = _cap(turn_grip * (1.0 / unbend_size), 1.0)
+            for k in range(3):
+                q_[k] = q_[k] + live * a["settle_turn"] * turn_held * unbend[k]
+            bent_size = (_dot(bent, bent) + 1.0e-30).sqrt()
+            kept_bent = _cap(turn_grip * (1.0 / (k_turn + 1.0e-30)), bent_size) * (1.0 / bent_size)
+            twist_next_raw = tuple(bent[k] * kept_bent + rolling[k] * dt for k in range(3))
         vx_a = (vx + live * (f_[0] / mass + grav[0] * buoy + fict_x - shake_x * buoy) * dt) * damp
         vy_a = (vy + live * (f_[1] / mass + grav[1] * buoy + fict_y - shake_y * buoy) * dt) * damp
         turn = (case_omega * dt) * -2.0
@@ -2191,6 +2232,8 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             anchor_next = tuple(AbstractTensor.where(place > 0.5, (x0, y0, z0)[k],
                                                      AbstractTensor.where(live > 0.5, (xn, yn, zn)[k] - stretch_next[k], anchor[k]))
                                 for k in range(3))
+            twist_next = tuple(AbstractTensor.where(place > 0.5, zero, AbstractTensor.where(live > 0.5, twist_next_raw[k], twist_state[k]))
+                               for k in range(3))
         age_next = age + dt
         # ---- ORBEEZ: a swelling species takes up solvent through its OPEN surface.  A grain's surface is closed by what it touches (the
         # grains and walls in contact, ``FULL_COORDINATION`` closing it entirely), so its radius grows at ``swell`` x its initial radius per
@@ -2293,10 +2336,10 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             om2 = om1 - _sgn(om1) * mag * (1.0 / inertia_b)
             th1 = a["bth"] + om2 * dt
             th2 = th1 - TAU * (th1 * (1.0 / TAU) + 0.5).floor()
-            return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next + anchor_next if pose else ()) + (
+            return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next + anchor_next + twist_next if pose else ()) + (
                 th2, om2, cr, cg, cb, radius, act,
                 ke, v2, c_nan, c_out, c_parked, c_live, c_drop, c_out_x, c_out_y, c_out_z, c_sdf, th2, om2, tau_c)
-        return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next + anchor_next if pose else ()) + (
+        return (xn, yn, zn, vxn, vyn, vzn, wxn, wyn, wzn, age_next, rs_next) + (quat_next + anchor_next + twist_next if pose else ()) + (
             cr, cg, cb, radius, act,
             ke, v2, c_nan, c_out, c_parked, c_live, c_drop, c_out_x, c_out_y, c_out_z, c_sdf)
 
