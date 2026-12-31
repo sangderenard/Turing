@@ -17,7 +17,7 @@ EXPOSURE = frozenset(('exposure_seconds', 'exposure_substeps', 'exposure_iso', '
 SAMPLING = frozenset(('samples_per_output_pixel', 'oversampling', 'tiled', 'caustic_photons', 'exposure_convergence',
                       'exposure_pixel_interest', 'direct_lighting_mis', 'manifold_nee', 'spectral_camera_experiment'))
 SHUTTER = frozenset(('camera_estimator', 'emitter_sampling', 'camera_visible', 'progressive_still',
-                     'gpu_rows_per_dispatch'))
+                     'gpu_rows_per_dispatch', 'light_bake'))
 CAMERA = frozenset(('resolution', 'optical_mode', 'prescription', 'aperture_radius_m', 'focus_distance_m',
                     'aperture_blades', 'aperture_rotation_radians', 'tilt_shift', 'lens_tilt', 'lens_extension_m',
                     'lens_projection', 'compound_focal_length_m', 'compound_zoom', 'compound_glass', 'white_balance'))
@@ -81,8 +81,11 @@ def check_photo_settings(value, spectral_root=SPECTRAL_ROOT):
     if value.keys() & EXPOSURE:
         controls = exposure_controls({'transport': 'fixed:3', 'max_bounces': 4, **value})
         result.update({name: controls[name] for name in value.keys() & EXPOSURE})
-    if value.get('camera_estimator', 'gpu-caustic') not in ('gpu-caustic', 'native-t5'):
-        raise PhotoError('camera_estimator must be gpu-caustic or native-t5')
+    if value.get('camera_estimator', 'gpu-caustic') not in ('gpu-caustic', 'native-t5', 'light-bake'):
+        raise PhotoError('camera_estimator must be gpu-caustic, native-t5 or light-bake')
+    if 'light_bake' in value:
+        from examples.meowdoku.house_light_bake import check
+        check(value['light_bake'])
     for name in ('camera_visible', 'progressive_still', 'direct_lighting_mis'):
         if type(value.get(name, False)) is not bool:
             raise PhotoError(f'{name} must be a boolean')
@@ -115,6 +118,41 @@ def check_photo_settings(value, spectral_root=SPECTRAL_ROOT):
     except (ValueError, TypeError) as error:
         raise PhotoError(str(error)) from None
     return result
+
+
+def panel_settings(lines):
+    """The photo rack's control units, as the firing head's packet gives them: ``photo_setting <name> <json>`` a line,
+    a dotted name reaching into an object or a list. Returns the shutter's settings and the retouch card's."""
+    result = {}
+    for line in lines:
+        _, name, text = line.split(' ', 2)
+        value = json.loads(text)
+        if value is None:
+            continue
+        *path, last = name.split('.')
+        place = result
+        for key in path:
+            place = place.setdefault(key, {})
+        place[last] = value
+    if film := result.get('film_response'):
+        # The film's six numbers go together: one that is not set is the Studio's own.
+        own = exposure_controls({'transport': 'fixed:3', 'max_bounces': 4})['film_response']
+        result['film_response'] = {'version': 1, **{
+            key: [film.get(key, {}).get(str(k), value) for k, value in enumerate(own[key])]
+            for key in ('centers_nm', 'sigmas_oct')}}
+    retouch = result.pop('retouch', {})
+    return result, retouch
+
+
+def with_panel(settings, panel, spectral_root=SPECTRAL_ROOT):
+    """The camera's settings with what its control units say over them, checked together."""
+    if not panel:
+        return settings
+    merged = {**settings, **panel}
+    for name in settings.keys() & panel.keys():
+        if isinstance(settings[name], dict) and isinstance(panel[name], dict):
+            merged[name] = {**settings[name], **panel[name]}
+    return check_photo_settings(merged, spectral_root)
 
 
 def photo_settings(package, owner, spectral_root=SPECTRAL_ROOT):

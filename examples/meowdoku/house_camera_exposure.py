@@ -48,7 +48,10 @@ def nearest_focus(package):
 
 def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_order=None, lamp_levels=None,
                      named_sources=None, source_groups=None, archived_frame=None, ownership_package=None,
-                     part_offsets=None, all_house=False):
+                     part_offsets=None, all_house=False, lasers=None, media=None):
+    """`lasers` receives {material: (group, named source)} of the lasers that shine in this scene, whose beams it then
+    holds; `media`
+    receives the scene's bodies of a named glass, as the light bake's volume_bodies."""
     if archived_frame is not None:
         if subject is not None or package != archived_frame.package:
             raise ValueError('An archived frame uses the retained package and instance poses')
@@ -56,6 +59,7 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
     pbr = np.fromfile(package / 'pbr.f32', dtype='<f4').reshape(-1, 16)
     low = high = None
     placements = []
+    beams = []
     lamps = {}
     subject_fields = None
     camera_instances = set()
@@ -76,9 +80,13 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
                 group, profile, full, level = shlex.split(fields)
                 lamps[group] = (profile, float(full) * (1. if full_lamps else float(level)))
             elif kind == 'instance':
-                placements.append([fields.split(), None])
+                placements.append([fields.split(), None, None])
             elif kind == 'emitter_surface':
                 placements[-1][1] = shlex.split(fields)
+            elif kind == 'photo_medium':
+                placements[-1][2], = shlex.split(fields)
+            elif kind == 'photo_laser':
+                beams.append(shlex.split(fields))
             elif kind == 'photo_subject':
                 record = shlex.split(fields)
                 if record[0] == owner:
@@ -134,7 +142,7 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
 
     batches, ids, material_rows = [], [], list(pbr)
     material_copies = {}
-    for index, (fields, source) in enumerate(placements):
+    for index, (fields, source, medium) in enumerate(placements):
         # The analytical camera already supplies the entrance pupil. Its own
         # drawable glass and barrel would otherwise intercept its film rays.
         if index in camera_instances:
@@ -195,8 +203,35 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
                         if source_groups is not None:
                             source_groups[material_copies[key]] = group
             material = material_copies[key]
+        if medium is not None and media is not None and len(triangles) == count // 3:
+            media.append(dict(part=f'part-{index}', start=sum(map(len, batches)), count=len(triangles),
+                              medium={'glass': medium}))
         batches.append(triangles)
         ids.append(np.full(len(triangles), material, np.int32))
+    if lasers is not None:
+        from camera_designer.studio_named_emitters import named_emitter
+        for group, laser_room, profile, gain, *numbers in beams:
+            if not all_house and laser_room != room:
+                continue
+            face, direction, diameter = np.asarray(numbers[:3], float), np.asarray(numbers[3:6], float), float(numbers[6])
+            definition, _ = named_emitter(profile)
+            material = len(material_rows)
+            row = np.zeros(16, np.float32)
+            row[:3] = definition['preview_chromaticity']
+            row[3] = row[7] = 1.
+            row[8:11] = row[:3] * float(gain)
+            material_rows.append(row)
+            lasers[material] = group, dict(material=material, profile=profile, revision=definition['revision'],
+                                           gain=float(gain), filter=None)
+            # The beam leaves the declared circle of the laser's face, just clear of it.
+            side = np.cross(direction, np.eye(3)[np.argmin(np.abs(direction))])
+            side /= np.linalg.norm(side)
+            turn = np.arange(33) * 2 * np.pi / 32
+            rim = (face + direction * 1e-5 + .5 * diameter * (np.cos(turn)[:, None] * side
+                                                              + np.sin(turn)[:, None] * np.cross(direction, side)))
+            batches.append(np.stack([np.broadcast_to(face + direction * 1e-5, (32, 3)), rim[:-1], rim[1:]],
+                                    1).astype(np.float32))
+            ids.append(np.full(32, material, np.int32))
     if not batches:
         raise ValueError('No house geometry overlaps the camera scene')
     if not material_copies and not all_house:
@@ -580,9 +615,12 @@ def _live_studio_photo(packet, *, return_hdr):
         if words[0] != 1346914640. or not (width > 0 and height > 0) or (
                 count != end and not (floor_shot or player_view)):
             raise ValueError('Malformed House shutter order')
-        from examples.meowdoku.house_photo_settings import photo_settings
+        from examples.meowdoku.house_photo_settings import panel_settings, photo_settings, with_panel
 
-        settings = photo_settings(package, 'player-camera' if player_preset else owner)
+        capture = packet[8 + count * 8:].decode('utf-8').splitlines(keepends=True)
+        panel, retouch = panel_settings(line for line in capture if line.startswith('photo_setting '))
+        capture = ''.join(line for line in capture if not line.startswith('photo_setting '))
+        settings = with_panel(photo_settings(package, 'player-camera' if player_preset else owner), panel)
         optics = settings.get('camera', {})
         estimator = settings.get('camera_estimator', os.environ.get('NODUS_HOUSE_SPECTRAL_ESTIMATOR', 'gpu-caustic'))
         resolution_setting = optics.get('resolution', os.environ.get('NODUS_HOUSE_SPECTRAL_RESOLUTION'))
@@ -598,7 +636,7 @@ def _live_studio_photo(packet, *, return_hdr):
                 raise ValueError('Unsupported native Spectral sensor resolution')
             if not 128 <= emitter_budget <= 65536:
                 raise ValueError('Unsupported native Spectral emitter budget')
-        elif estimator == 'gpu-caustic':
+        elif estimator in ('gpu-caustic', 'light-bake'):
             resolution = (player_preset[0] if player_preset and 'resolution' not in optics
                           else int('512' if resolution_setting is None else resolution_setting))
             if resolution not in (128, 256, 512, 768, 1024, 2048, 4096):
@@ -607,7 +645,6 @@ def _live_studio_photo(packet, *, return_hdr):
             raise ValueError(f'Unsupported House Spectral estimator: {estimator}')
         order = dict(parts=words[39:first_stand].astype(int).reshape(-1, 2), subject=words[21:37].reshape(4, 4),
                      stands={int(row[0]): row[1:].reshape(4, 4) for row in words[first_stand:end].reshape(-1, 17)})
-        capture = packet[8 + count * 8:].decode('utf-8')
         timed_capture, _, archive_text = capture.partition('archive_slices\n')
         lamp_text, _, timeline = timed_capture.partition('fresnel_slices ')
         lamp_lines = [shlex.split(line) for line in lamp_text.splitlines() if line.strip()]
@@ -622,12 +659,15 @@ def _live_studio_photo(packet, *, return_hdr):
             levels[group] = (levels[group][0], 0.)
         named_sources = []
         source_groups = {}
+        lasers, media = {}, []
         eye, direction = words[4:7], words[7:10]
         dusk = os.environ.get('NODUS_HOUSE_PLAYER_DUSK') if player_view else None
+        if estimator == 'light-bake' and dusk:
+            raise ValueError('The light bake has no sky boundary')
         triangles, ids, pbr, bounds, emitters, _ = capture_geometry(
             package, owner, live_order=order, lamp_levels=levels,
             named_sources=named_sources, source_groups=source_groups,
-            all_house=player_view)
+            all_house=player_view, **(dict(lasers=lasers, media=media) if estimator == 'light-bake' else {}))
         sky_boundary = None
         if dusk:
             elevation, azimuth = map(float, dusk.split(','))
@@ -669,6 +709,8 @@ def _live_studio_photo(packet, *, return_hdr):
         steady_player_still = player_preset is not None and len(filament_frames) == 1 and not archive_text and shoe is None
         progressive_still = settings.get(
             'progressive_still', os.environ.get('NODUS_HOUSE_SPECTRAL_PROGRESSIVE_STILL') == '1')
+        # A light bake holds its scene still: one filament state, the flash as its mean over the shutter.
+        progressive_still = progressive_still or estimator == 'light-bake'
         if filament_frames and (steady_player_still or progressive_still):
             # This is the same held-slice exposure used for consecutive stills.
             # The firing camera supplies both the scene and the filament state.
@@ -676,7 +718,7 @@ def _live_studio_photo(packet, *, return_hdr):
             held_slice = [start, end]
             optical_frames = []
         autofocus = None
-        if 'focus_distance_m' not in optics:
+        if 'focus_distance_m' not in optics and estimator != 'light-bake':  # its view is a pinhole's
             autofocus = _autofocus(package, camera, triangles, ids, pbr, bounds, float(words[13]), aspect, crop_h,
                                    filament_frames[0][2] if filament_frames else named_sources)
             if autofocus['focus_distance_m'] is not None:
@@ -718,13 +760,22 @@ def _live_studio_photo(packet, *, return_hdr):
             print(f'[spectral shutter] rendering ticket {ticket} at {resolution}, floor={floor_shot}, shoe={shoe}', flush=True)
         with TemporaryDirectory() as temp:
             output = Path(temp) / 'spectral.png'
-            status = _studio_render(camera, triangles, ids, pbr, seconds, output, named_sources=named_sources,
-                                    filament_frames=optical_frames,
-                                    camera_visible=settings.get(
-                                        'camera_visible', os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1'),
-                                    flash_material=flash_material, flash_interval=flash_interval,
-                                    sky_boundary=sky_boundary, estimator=estimator, emitter_budget=emitter_budget,
-                                    settings=settings, direct_lighting_mis=direct_lighting_mis)
+            if estimator == 'light-bake':
+                from examples.meowdoku.house_light_bake import RETOUCH, expose
+
+                status = expose(camera, triangles, ids, pbr, seconds, output, settings=settings.get('light_bake', {}),
+                                named_sources=named_sources, source_groups=source_groups, lasers=lasers, bodies=media,
+                                max_bounces=settings.get('max_bounces', 8),
+                                ray_budget=settings.get('emitter_sampling', {}).get('ray_budget', 4096))
+                retouch = {**RETOUCH, **retouch}
+            else:
+                status = _studio_render(camera, triangles, ids, pbr, seconds, output, named_sources=named_sources,
+                                        filament_frames=optical_frames,
+                                        camera_visible=settings.get(
+                                            'camera_visible', os.environ.get('NODUS_HOUSE_CAMERA_HOUSING') == '1'),
+                                        flash_material=flash_material, flash_interval=flash_interval,
+                                        sky_boundary=sky_boundary, estimator=estimator, emitter_budget=emitter_budget,
+                                        settings=settings, direct_lighting_mis=direct_lighting_mis)
             if status.get('state') != 'complete' or not status.get('sensor_sites'):
                 raise RuntimeError(f'Spectral exposure did not finish: {status.get("state")}')
             metadata = dict(ticket=ticket, camera=owner, board=board,
@@ -734,7 +785,8 @@ def _live_studio_photo(packet, *, return_hdr):
                                    for name, (profile, gain) in levels.items()},
                             named_emitters=named_sources,
                             status=status)
-            metadata.update(floor_shot=floor_shot, shoe_flash=flash, photo_settings=settings, autofocus=autofocus)
+            metadata.update(floor_shot=floor_shot, shoe_flash=flash, photo_settings=settings, retouch_settings=retouch,
+                            autofocus=autofocus)
             if direct_lighting_mis:
                 metadata['spectral_sampling'] = {'direct_lighting_mis': True}
             if player_view:
