@@ -117,6 +117,12 @@ async function show(id) {
           renderedForm.ticket.handling_note = payload.note;
           renderedForm.ticket.status = payload.status;
         }
+        // A detail request started before this save can still return the old values
+        // if the list reload fails. Leave requests for other tickets alone.
+        if (selected === id) {
+          ++showGeneration;
+          detailMessage.textContent = "";
+        }
         pendingSaves.set(id, null);
         message.textContent = "Saved";
         await load();
