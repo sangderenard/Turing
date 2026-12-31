@@ -79,7 +79,7 @@ def test_every_style_is_drawn_from_traced_light(tmp_path, style):
     triangles, ids, pbr, *_ = shutter.capture_geometry(tmp_path, 'dark/camera', named_sources=named, source_groups=groups,
                                                        lasers=lasers, media=media)
     camera = dict(eye_m=[1., 1.6, 2.6], target_m=[1., .4, 1.], fov_degrees=50., resolution=128)
-    done = bake.expose(camera, triangles, ids, pbr, 1., tmp_path / 'shot.png', settings={'style': style, 'rays': 4096},
+    done = bake.expose(camera, triangles, ids, pbr, .01, tmp_path / 'shot.png', settings={'style': style, 'rays': 4096},
                        named_sources=named, source_groups=groups, lasers=lasers, bodies=media)
     picture = np.load(tmp_path / 'shot.npz')['linear_srgb_exposure']
     assert done['light_bake']['rays'] >= 4096 and done['light_bake']['volume_bodies'] == ['part-1']
