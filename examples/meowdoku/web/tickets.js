@@ -35,8 +35,20 @@ async function load() {
   try {
     const [who, result] = await Promise.all([request("/api/whoami"), request("/api/tickets")]);
     if (generation !== loadGeneration) return;
-    canEdit = !!who.edit;
-    if (!canEdit) failedDrafts.clear();
+    if (canEdit !== !!who.edit) {
+      canEdit = !!who.edit;
+      if (!canEdit) {
+        failedDrafts.clear();
+        // Forget submitted values, but keep each ticket locked until its POST settles.
+        for (const id of pendingSaves.keys()) pendingSaves.set(id, null);
+      }
+      // A failed detail reload must never leave controls from the previous permission.
+      if (renderedForm) {
+        renderedForm = null;
+        rendered = null;
+        detail.replaceChildren();
+      }
+    }
     if (renderedForm) updateForm(renderedForm);
     list.replaceChildren();
     for (const ticket of result.tickets) {
@@ -89,7 +101,7 @@ async function show(id) {
     // A disabled button alone does not say why; name the missing permission.
     if (!canEdit) { save.title = "Your account may read tickets but not change them (it lacks edit)."; }
     save.onclick = async () => {
-      if (save.disabled || !canEdit || pendingSaves.has(id)) return;
+      if (renderedForm?.save !== save || save.disabled || !canEdit || pendingSaves.has(id)) return;
       const payload = { id, status: status.value, note: note.value };
       failedDrafts.delete(id);
       pendingSaves.set(id, payload);
@@ -100,7 +112,7 @@ async function show(id) {
         message.textContent = "Saved";
         await load();
       } catch (error) {
-        if (canEdit) failedDrafts.set(id, payload);
+        if (canEdit && pendingSaves.get(id) === payload) failedDrafts.set(id, payload);
         message.textContent = error.message;
       } finally {
         pendingSaves.delete(id);
