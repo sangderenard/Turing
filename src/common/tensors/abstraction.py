@@ -597,6 +597,22 @@ class AbstractTensor:
     def sqrt_(self):
         raise NotImplementedError(f"{self.__class__.__name__} must implement sqrt_()")
 
+    @staticmethod
+    def hypot(x, y) -> "AbstractTensor":
+        """Return the elementwise Euclidean length of two real tensors."""
+        left = abs(x)
+        right = abs(y)
+        largest = left.maximum(right)
+        finite_nonzero = (largest > 0.0) & largest.isfinite()
+        scale = AbstractTensor.where(finite_nonzero, largest, 1.0)
+        scaled_left = left / scale
+        scaled_right = right / scale
+        length = scale * (scaled_left * scaled_left + scaled_right * scaled_right).sqrt()
+        # An infinite component determines the result even when the other
+        # component is NaN. Scaling before squaring protects finite values.
+        length = AbstractTensor.where(left.isinf(), left, length)
+        return AbstractTensor.where(right.isinf(), right, length)
+
     def exp(self) -> "AbstractTensor":
         from .abstraction_methods import trigonometry as _switchboard
 

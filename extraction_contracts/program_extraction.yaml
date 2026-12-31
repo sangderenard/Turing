@@ -293,6 +293,12 @@ defaults:
     parameters: {reason: provenance_not_declared}
 
 rules:
+  - id: numpy-byte-buffer-tensor
+    match: {identity: numpy.frombuffer}
+    action: intrinsic
+    parameters:
+      lowering_namespace: abstract_tensor
+
   # Exact result transport is part of the native call ABI. Arbitrary Python
   # objects remain shell-owned handles; scalar clock readings return inline.
   - id: native-pickle-object-result
@@ -357,6 +363,11 @@ rules:
       follow_reachable_calls: true
       include_classes: true
       include_nested_methods: reachable
+
+  - id: abstract-tensor-hypot-is-compositional
+    match: {identity: src.common.tensors.abstraction.AbstractTensor.hypot}
+    action: ingest_python
+    parameters: {follow_reachable_calls: true}
 
   - id: abstract-tensor-vocabulary-is-intrinsic
     match:

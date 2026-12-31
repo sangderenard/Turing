@@ -84,7 +84,7 @@ def object_address(part: str) -> tuple[str, str, str]:
 
 
 def _class_field_name(name: str) -> str:
-    """A field name as a table class document writes it: quoted when it holds whitespace or a quote."""
+    """A class or field name in the native table document's quoted-token format."""
     if not any(ch.isspace() or ch in '"\\' for ch in name):
         return name
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -100,20 +100,20 @@ class ObjectRegister:
 
     def place(self, part: str, instance: int) -> None:
         obj, maker, field = object_address(part)
+        if not maker.strip() or any(ch in part for ch in "\x00\r\n"):
+            raise ValueError(f"Invalid object part identity {part!r}")
         fields, objects = self.classes.setdefault(maker, ({}, {}))
         parts = objects.setdefault(obj, {})
         name, again = field, 1
         while name in parts:  # the same part placed again in one object: its next placement, in order
             again += 1
             name = f"{field}#{again}"
-        if any(ch.isspace() for ch in maker):
-            raise ValueError(f"Object part {part!r} has whitespace in its class")
         fields.setdefault(name, len(fields))
         parts[name] = instance
 
     def table_class(self, maker: str) -> str:
         fields, objects = self.classes[maker]
-        return "\n".join(["nodus.table-class.v1", f"class {maker}",
+        return "\n".join(["nodus.table-class.v1", f"class {_class_field_name(maker)}",
                           *(f"field {_class_field_name(name)} int32 {len(objects)}" for name in fields),
                           # what every object may show, and its revision (machines/object_store.h)
                           f"field @texture uint64 {len(objects)}",
@@ -212,6 +212,28 @@ def _package_material_library(out, data, material_ids, assignments):
     rows.tofile(out / "material-assignments.bin")
 
 
+def _add_engine_finishes(finishes, assets):
+    """A model's own finish (engine_mesh.Material) becomes a material after the installed ones: the matte grey, with its records."""
+    import numpy as np
+
+    index, tables = assets["material_index"], assets["materials"]
+    for key, finish in finishes.items():
+        if key in index or not key.startswith("engine_sim_"):
+            raise ValueError(f"Duplicate or invalid Engine Sim finish {key}")
+        neutral = index["reference_gray18_matte"]
+        index[key] = tables["pbr"]["records"]
+        for name, table in tables.items():
+            stride = table["floats_per_record"]
+            row = table["data"][neutral*stride:(neutral+1)*stride]
+            if name in finish:
+                values = finish[name]
+                if len(values) != (16 if name == "pbr" else 8) or len(values) > stride or not np.isfinite(values).all():
+                    raise ValueError(f"Invalid {name} record for {key}")
+                row[:len(values)] = values
+            table["data"].extend(row)
+            table["records"] += 1
+
+
 def _package_emissive_lights(placements, coordinates, assets, add):
     """Run Marble Studio's mesh-light registration on the placed triangles."""
     import numpy as np
@@ -264,7 +286,7 @@ def _package_camera_optics(optics, out, spectral_root=None):
     # A named lens is a product of the lens collection. As on the lens itself, its iris stops at its widest opening
     # and its focus ring at its nearest distance, whatever the dial asks for beyond them.
     names = optics.get("lenses") or [None]*len(optics["focal_mm"])
-    root = spectral_root or SPECTRAL_ROOT
+    root = spectral_root or Path(os.environ.get("SPECTRAL_ANALYZER_ROOT", SPECTRAL_ROOT))
     products = {row["key"]:row for row in lens_catalog(root)["profiles"]} if any(names) else {}
     lenses = {}
     for focal, name in zip(optics["focal_mm"],names,strict=True):
@@ -657,10 +679,52 @@ def _package_dt_system(out, controls):
     return table, program
 
 
+def _package_cable_kernels(boards, out, add, quoted):
+    for placement, circuit in boards.items():
+        for card in circuit["boards"]:
+            for chip in card["chips"]:
+                products = chip["settings"].get("cable_products", ())
+                seen = set()
+                for folder in products:
+                    source = Path(folder).resolve()
+                    product = json.loads((source / "nodus-row-tool-product.json").read_text(encoding="utf-8"))
+                    abi = product["buffer_abi"]
+                    columns = {b["ssa_value_id"]: b for b in abi["buffers"]}
+                    width = columns[abi["arguments"][0]]["shape"][0]
+                    buffers = [columns[i] for i in (*abi["arguments"], *abi["outputs"])]
+                    expected = list(zip(
+                        ("delta", "rest", "enabled", "mobility", "axes", "correction"),
+                        ([width, 3], [width, 1], [width, 1], [width, 1], [3, 1], [width, 3]),
+                        ("input",)*5 + ("output",)))
+                    if (not product["loadable"] or abi["backend"] != "llvm" or abi["extent_dtype"] != "i32"
+                            or abi["symbol"] != "cable_projection" or type(width) is not int
+                            or width < 1 or width > 1_000_000 or width in seen
+                            or any(b["dtype"] != "f64" for b in buffers)
+                            or [(b["column"], b["shape"], b["role"]) for b in buffers] != expected):
+                        raise ValueError(f"{source} is not a retained fixed cable projection product")
+                    seen.add(width)
+                    dest = out / "compute" / "line-droop" / str(width)
+                    for artifact in product["artifacts"]:
+                        file = (source / artifact["path"]).resolve()
+                        rel = file.relative_to(source)
+                        data = file.read_bytes()
+                        if len(data) != artifact["bytes"] or hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+                            raise ValueError(f"Cable projection artifact changed at {file}")
+                        target = dest / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(data)
+                    library, = (a["path"] for a in product["artifacts"] if a["kind"] == "native-library")
+                    for name in ("nodus-row-tool-product.json", product["adoption_receipt"]):
+                        (dest / name).write_bytes((source / name).read_bytes())
+                    add("map_compute_cable_kernel", quoted(placement), width,
+                        quoted((dest / library).relative_to(out).as_posix()))
+
+
 def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_parts=(), map_server="", origin=None):
     pins = {}
     plugs = {member: part["part"] for part in inventory_parts if part.get("lead") for member in part["members"]}
     add("map_compute_rack", quoted(rack["identity"]))
+    _package_cable_kernels(rack["boards"], out, add, quoted)
     if matrix := rack.get("video_matrix"):
         buffers = [matrix["buffers"][feed] for feed in ("player", "studio")]
         if map_video := matrix.get("map_video"):
@@ -1384,12 +1448,27 @@ def _package_photo_desk(data, add, quoted):
                 "shortest_mm", "longest_mm", "gate_width_mm", "gate_height_mm", "nearest_m")))
     for lamp in data.get("studio_lamps", ()):
         add("studio_lamp", json.dumps(lamp["group"]), json.dumps(lamp["profile"]), lamp["full"], lamp["level"])
+    for laser in data.get("studio_lasers", ()):
+        add("photo_laser", quoted(laser["group"]), quoted(laser["room"]), quoted(laser["profile"]), laser["gain"],
+            *laser["face_m"], *laser["direction"], laser["diameter_m"])
     if rack := data.get("photo_rack"):          # its card, then each switch's lamp and the sync output that fires it
         add("map_photo_rack", quoted(rack["board"]))
         for lamp in rack["lamps"]:
             add("photo_rack_lamp", json.dumps(lamp["group"]), lamp["output"])
         for group, channel in rack.get("fresnel_channels", {}).items():
             add("photo_rack_fresnel", quoted(group), channel)
+    for camera in data.get("camera_wifi", ()):  # the card its spool runs on, and whether the player carries it
+        add("map_camera_wifi", quoted(camera["owner"]), quoted(camera["board"]), int(camera["carried"]))
+    if units := data.get("photo_settings"):     # the rack's control units, and the cameras their selector names
+        for unit in units["units"]:
+            add("map_photo_settings", quoted(unit["board"]), quoted(unit["selector"]))
+            for control in unit["controls"]:
+                positions = control["positions"]
+                add("photo_setting", quoted(unit["board"]), quoted(control["field"]), quoted(control["name"]),
+                    control["start"], int(control["whole"]), len(positions),
+                    *(json.dumps(json.dumps(value)) for value in positions))
+        for camera in units["cameras"]:
+            add("photo_setting_camera", quoted(camera))
     for screen in data.get("panel_screens", ()):
         add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
             *screen["half"], *screen["pixels"], quoted(screen.get("shows", "")))
@@ -1476,7 +1555,7 @@ def _package_studio_cords(cords, owners, next_pose, add, quoted):
     return next_pose
 
 
-def _package_avatar_poses(data, owners, next_pose, add):
+def _package_avatar_poses(data, owners, next_pose, add, avatar_bodies=None):
     """Reserve projector-owned body resources for MapState's actual occupant slots."""
     resident = data.get("resident", {}).get("placement")
     occupants = data.get("map_occupants", ())
@@ -1499,6 +1578,17 @@ def _package_avatar_poses(data, owners, next_pose, add):
         owners[owner] = next_pose
         add("map_avatar_pose", slot, next_pose, int(bool(person and person.get("local_player"))))
         next_pose += 1
+        if avatar_bodies is not None:
+            roster = iter(avatar_bodies.items())
+            name, member_mesh = next(roster)
+            _place_avatar_body(data, projector, name, slot, owner, member_mesh)
+            for variant, (name, meshes) in enumerate(roster):
+                guest_owner = f"@avatar-slot/{name}/{slot}"
+                owners[guest_owner] = next_pose
+                add("map_avatar_guest_pose", slot, variant, next_pose)
+                next_pose += 1
+                _place_avatar_body(data, projector, name, slot, guest_owner, meshes)
+            continue
         for placement in body:
             # Share the exact geometry ranges. Only the pose, presentation group,
             # and resource identity differ. The slot's room belongs to MapState.
@@ -1508,6 +1598,18 @@ def _package_avatar_poses(data, owners, next_pose, add):
             copy[14] = f"{projector}/body-slot-{slot}/{placement[14].rsplit('/', 1)[-1]}"
             data["placements"].append(copy)
     return next_pose
+
+
+def _place_avatar_body(data, projector, name, slot, owner, meshes):
+    for offset, count, material, region in meshes:
+        # Match the Resident's existing hit and circulation declarations for
+        # the shared humanoid regions. Decorative tails have no such binding.
+        region_name = f"resident-avatar.{region}" if region else "presentation"
+        identity = f"{projector}/body-slot-{slot}/{name}/{material}/{region_name}"
+        data["placements"].append([
+            offset, count, material, owner, ((1,0,0),(0,1,0),(0,0,1)), (0,0,0),
+            -1, 0, None, None, False, owner, [], None, identity, None,
+        ])
 
 
 def _package_avatar_circulation_law(out, add, quoted):
@@ -1606,6 +1708,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
                    projectile_products: Path | None = None,
                    standalone_walk: bool = False,
                    spectral_camera: bool = False,
+                   avatar_bodies: Path | None = None,
                    pose_owners: dict[str, int] | None = None) -> Path:
     import numpy as np
 
@@ -1629,6 +1732,15 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
     if (data["schema"], walk["schema"]) != ("machine-sim.studio-property.v1", "engine-toy.house-walk-v1"):
         raise ValueError("Expected an enclosed Machine Sim Studio property")
     assets = json.loads((assets_dir / "assets.json").read_text(encoding="utf-8"))
+    avatar_templates, avatar_geometry = None, []
+    if avatar_bodies is not None:
+        if standalone_walk or not all(data.get(key) for key in ("resident", "resident_rack", "map_occupants", "map_machine")):
+            raise ValueError("Woodland bodies need the authored House MapState and Avatar Projector")
+        from src.compiler.studio_avatar_bodies import prepare_avatar_bodies
+
+        avatar_templates, avatar_geometry = prepare_avatar_bodies(
+            avatar_bodies.resolve(), data["float_count"], assets)
+    _add_engine_finishes(data.get("engine_finishes", {}), assets)
     if data.get("sodium_luminaires") and "sodium_arc_envelope" not in assets["material_index"]:
         # Append the spectral material from the canonical material exporter.
         # The installed asset table's other row identities are retained.
@@ -2620,7 +2732,7 @@ void main() {""")
     retrofit_controls = {}
     inventory_images = {}
     if data.get("map_machine"):
-        from .abstract_ui_tools import InventoryItem
+        from .abstract_ui_tools import InventoryItem, portable_control_permissions
 
         items = data.get("inventory_parts", ())
         indexes = {entry["part"]: index for index, entry in enumerate(items)}
@@ -2691,6 +2803,9 @@ void main() {""")
                 add("inventory_workpiece", index, *entry["rest_origin"])
             if bounds := entry.get("portable_bounds"):
                 add("inventory_portable",index,*bounds[0],*bounds[1],quoted(entry.get("interaction_tool","")))
+                if data.get("seated_text"):
+                    for identity, control, allowed in portable_control_permissions(entry):
+                        add("map_player_permission", quoted(identity), quoted(control), allowed)
                 if wall := entry.get("portable_wall"):
                     add("inventory_portable_wall",index,*wall)
             if game_item := entry.get("game_item"):
@@ -2898,7 +3013,7 @@ void main() {""")
         owners[resident] = next_pose
         add("resident", next_pose)
         next_pose += 1
-        next_pose = _package_avatar_poses(data, owners, next_pose, add)
+        next_pose = _package_avatar_poses(data, owners, next_pose, add, avatar_templates)
     if (plants := data.get("plants")) and data.get("map_machine") and not standalone_walk:
         next_pose = _package_plants(plants, owners, next_pose, out, plant_law, add)
     garden = data.get("garden_play") if data.get("map_machine") else None
@@ -3057,6 +3172,15 @@ void main() {""")
                     add("excavation_spoil",pose,x,z,dx,dz,min(i+1,3-i)*min(j+1,3-j))
     if (travel := data.get("go_to")) and data.get("map_machine"):
         add("map_go_to", quoted(travel["board"]), quoted(travel["revision"]))
+    for board in data.get("player_seat_boards", ()):
+        add("map_player_seat_board", quoted(board["board"]), board["reserved"], board["public"])
+    if data.get("seated_text"):
+        if not data.get("map_machine") or not data.get("player_seat_boards") or not data.get("seated_safe"):
+            raise ValueError("Seated text requires the fitted map, Player and Safe machines")
+        add("map_player_journeys")
+        add("map_retain_player_inventory")
+        add("map_seated_safe", quoted(data["seated_safe"]))
+        shutil.copyfile(manifest.parent / "safe-cabinet.machine.json", out / "safe-cabinet.machine.json")
     if (reader := data.get("joystick_reader")) and data.get("map_machine"):
         add("map_joystick_reader",quoted(reader["board"]),quoted(reader["game_io_board"]))
     if (antenna := data.get("antenna_driver")) and data.get("map_machine"):
@@ -3289,6 +3413,14 @@ void main() {""")
     for surface in surfaces:
         polygon = surface["polygon_m"]
         add("surface", *polygon[0], *polygon[1], *polygon[-1], terrain.get(surface["part"], 0))
+    if meter := (data.get("compute_rack") or {}).get("cable_meter"):
+        if len(meter) != 12 or len(set(meter)) != 12 or any(part in owners for part in meter):
+            raise ValueError("The cable worker needs twelve independent LED poses")
+        first = next_pose
+        for part in meter:
+            owners[part] = next_pose
+            next_pose += 1
+        add("map_compute_cable_meter", *range(first, next_pose))
     add("poses", next_pose)
 
     boxes = walk["collision_boxes"]
@@ -3412,6 +3544,8 @@ void main() {""")
     coordinates = np.memmap(geometry, mode="r", dtype="<f4")
     if coordinates.size != data["float_count"]:
         raise ValueError("Incomplete Studio property geometry")
+    if avatar_geometry:
+        coordinates = np.concatenate([coordinates, *avatar_geometry])
     _package_emissive_lights(data["placements"], coordinates, assets, add)
     # One geometry range per shape, with each authored placement in a separate
     # instance record. The SDL shell uploads each range exactly once.
@@ -3431,6 +3565,8 @@ void main() {""")
     image_ranges = {}
     register = ObjectRegister()
     instance_records = 0
+    inventory_instances = {}
+    inventory_pose_set = set(part_poses) if data.get("seated_text") else set()
     avatar_hit_groups=data.get("avatar_hit_groups",{})
     avatar_circulation_regions=_package_avatar_circulation(data,add,quoted)
     if avatar_circulation_regions:
@@ -3494,19 +3630,26 @@ void main() {""")
                 *(value for axis in axes for value in axis), *readout[:2])
             if len(readout)>7 and readout[5] and readout[7] and any(pbr["data"][base+8:base+11]):
                 add("emitter_surface", quoted(readout[7]), quoted(readout[5]))
+            if glass := data.get("optical_media", {}).get(readout[9] if len(readout) > 9 else None):
+                add("photo_medium", quoted(glass))      # what fills the part just drawn
             # The part this mesh is: the export writes every placement's part identity after its material
             # profile; a placement that carries none is named by its owner.
             identity = readout[8] if len(readout) > 8 and readout[8] else part
             if not identity:
                 raise ValueError(f"Placement {placed} ({name}) names no part: every mesh is a part or belongs to one")
             register.place(identity, instance_records)
+            pose = owners.get(part)
+            if pose in inventory_pose_set:
+                inventory_instances.setdefault(pose, instance_records)
             avatar_slot=(int(part.rsplit("/",1)[-1]) if part and part.startswith("@avatar-slot/")
                          else resident_slot if resident and part==resident else None)
             if avatar_slot is None:    # a person is not part of the machine that casts their body
                 box = np.asarray(axes)
                 box_middle, box_half = mid @ box + translation, half @ np.abs(box)
                 photo_parts.append((identity, instance_records, box_middle-box_half, box_middle+box_half))
-            if avatar_slot is not None and avatar_hit_groups:
+            if avatar_slot is not None and avatar_hit_groups and not (
+                part.startswith("@avatar-slot/") and identity.endswith("/presentation")
+            ):
                 region=identity.rsplit("/",1)[-1]
                 group=avatar_hit_groups.get(region)
                 if group and group["zone"] in ("core","limb") and 0 < float(group["weight"]) <= 1:
@@ -3688,6 +3831,11 @@ void main() {""")
     _package_photo_subjects(photo_subjects(data.get("faceplates", {}), data.get("rack_binders", ()), photo_parts), add, quoted,
                             data["walk"]["floor_surfaces"])
     register.write(out, add, quoted, data.get("units", ()))
+    if data.get("seated_text"):
+        add("map_text_instances", instance_records)
+        for item, pose in enumerate(part_poses):
+            if pose in inventory_instances:
+                add("map_text_item_instance", item, inventory_instances[pose])
     # The records cabinet and the stock it holds (engine_toy/house_stock.py): the database the house builder lays
     # (nodus/tools/house_build/build_records.cpp) and the mill that certifies each heat of stock.
     if records := data.get("records"):
@@ -3791,6 +3939,8 @@ def main() -> None:
     parser.add_argument("--plant-law", type=Path, metavar="LAW_FOLDER", help="plant_law.py's compiled law; compiled here without it")
     parser.add_argument("--tone-table", type=Path, metavar="MACHINE_TABLE")
     parser.add_argument("--standalone-walk", action="store_true")
+    parser.add_argument("--avatar-bodies", type=Path, metavar="WOODLAND_KIT",
+                        help="Place the approved member and guest bodies on the Avatar Projector")
     parser.add_argument("--spectral-camera", action="store_true", help="Fit Spectral shutter, HDR retouch and Fresnel rows")
     args = parser.parse_args()
     print(os.fspath(lower_property(args.manifest, args.assets_dir, args.out,
@@ -3801,7 +3951,8 @@ def main() -> None:
                                   avatar_learning_table=args.avatar_learning_table,
                                   chicken_learning_table=args.chicken_learning_table,
                                   avatar_reward_product=args.avatar_reward_product, plant_law=args.plant_law,
-                                  standalone_walk=args.standalone_walk, spectral_camera=args.spectral_camera)))
+                                  standalone_walk=args.standalone_walk, spectral_camera=args.spectral_camera,
+                                  avatar_bodies=args.avatar_bodies)))
 
 
 if __name__ == "__main__":

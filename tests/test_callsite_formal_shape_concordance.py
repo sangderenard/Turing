@@ -661,6 +661,47 @@ def test_scatter_retains_destination_storage_contract_before_explicit_cast():
         end_identity_book(token)
 
 
+def test_cross_and_trailing_contraction_keep_runtime_batch():
+    graph = ProcessGraph(materialize_memory=False)
+    graph.G.graph["function_name"] = "batched_vectors"
+    graph.G.add_node(
+        1, type="Input", op="input", value_id=1,
+        tensor={"shape": (), "dtype": "float64", "rank": 2, "metadata_state": "dynamic"},
+        attributes={"binding_name": "batch", "binding_kind": "parameter"},
+        parents=[], children=[],
+    )
+    graph.G.add_node(
+        2, type="Input", op="input", value_id=2,
+        tensor={"shape": (3,), "dtype": "float64", "rank": 1},
+        attributes={"binding_name": "vector", "binding_kind": "parameter"},
+        parents=[], children=[],
+    )
+    graph.G.add_node(
+        3, type="Call", op="cross", value_id=3,
+        attributes={"tensor_geometry": "trailing_vector_cross"},
+        parents=[(1, "arg:0"), (2, "arg:1")], children=[],
+    )
+    graph.G.add_node(4, type="Const", op="const", value_id=4, constant="j,ij->i",
+                     parents=[], children=[])
+    graph.G.add_node(
+        5, type="Call", op="einsum", value_id=5,
+        attributes={"tensor_geometry": "trailing_contraction"},
+        parents=[(4, "arg:0"), (2, "arg:1"), (3, "arg:2")], children=[],
+    )
+    graph.G.add_edges_from([(1, 3), (2, 3), (4, 5), (2, 5), (3, 5)])
+    _book, token = begin_identity_book()
+    try:
+        assert _tensor_descriptor_rule(graph, 3) == {
+            "shape": (), "dtype": "float64", "rank": 2,
+            "metadata_state": "dynamic", "sequence_row_shape": (3,),
+        }
+        assert _tensor_descriptor_rule(graph, 5) == {
+            "shape": (), "dtype": "float64", "rank": 1, "metadata_state": "dynamic",
+        }
+    finally:
+        end_identity_book(token)
+
+
 def test_declared_scalar_record_field_is_a_rank_zero_descriptor():
     graph = ProcessGraph(materialize_memory=False)
     graph.G.graph["function_name"] = "scalar_record_field"

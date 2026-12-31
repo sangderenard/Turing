@@ -653,9 +653,11 @@ def _camera_config(camera_in: dict, resolution: int, spectral_root: Path) -> dic
     return camera
 
 
-def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tuple[dict, float]:
-    if value.get("object_digest") != saved["digest"]:
-        raise PhotoError("photo request does not name the saved object")
+def exposure_controls(value: dict) -> dict:
+    """The exposure, band, film and bounce controls every photo order shares.
+
+    The Studio's photo request and the House shutter's settings file are checked here alike.
+    """
     seconds = _number(value.get("exposure_seconds", 30), 0.1, 3600, "exposure_seconds")
     substeps = value.get("exposure_substeps", math.ceil(seconds * 60))
     if (type(substeps) is not int or substeps < math.ceil(seconds * 10 - 1e-9)
@@ -666,13 +668,6 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     transport = str(value.get("transport", "fixed:1"))
     if transport not in ("fixed:1", "fixed:3", "fixed:4", "fixed:8"):
         raise PhotoError("transport must be fixed:1, fixed:3, fixed:4 or fixed:8")
-    if "surface_transport" in value and value["surface_transport"] != _SURFACE_TRANSPORT:
-        raise PhotoError("unsupported surface_transport; expected studio-pbr-mixture-v1")
-    receive_light_field = value.get("receive_light_field", False)
-    if type(receive_light_field) is not bool:
-        raise PhotoError("receive_light_field must be a boolean")
-    if receive_light_field and transport != "fixed:3":
-        raise PhotoError("receive_light_field requires fixed:3 transport")
     film_response = None
     if transport in ("fixed:3", "fixed:4", "fixed:8"):
         film_response = _film_response(value.get("film_response", {
@@ -689,6 +684,30 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
     bounce_mode = value.get("bounce_mode", "manual" if "max_bounces" in value else "auto")
     if bounce_mode not in ("auto", "manual"):
         raise PhotoError("bounce_mode must be auto or manual")
+    controls = dict(exposure_seconds=seconds, exposure_substeps=substeps, exposure_iso=iso,
+                    highlight_clip_percent=clip, transport=transport, gamma=gamma,
+                    max_bounces=max_bounces, bounce_mode=bounce_mode)
+    if film_response is not None:
+        controls["film_response"] = film_response
+    return controls
+
+
+def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tuple[dict, float]:
+    if value.get("object_digest") != saved["digest"]:
+        raise PhotoError("photo request does not name the saved object")
+    controls = exposure_controls(value)
+    seconds, substeps = controls["exposure_seconds"], controls["exposure_substeps"]
+    iso, clip = controls["exposure_iso"], controls["highlight_clip_percent"]
+    transport, film_response = controls["transport"], controls.get("film_response")
+    gamma = controls["gamma"]
+    max_bounces, bounce_mode = controls["max_bounces"], controls["bounce_mode"]
+    if "surface_transport" in value and value["surface_transport"] != _SURFACE_TRANSPORT:
+        raise PhotoError("unsupported surface_transport; expected studio-pbr-mixture-v1")
+    receive_light_field = value.get("receive_light_field", False)
+    if type(receive_light_field) is not bool:
+        raise PhotoError("receive_light_field must be a boolean")
+    if receive_light_field and transport != "fixed:3":
+        raise PhotoError("receive_light_field requires fixed:3 transport")
     # A policy cannot rewrite the authenticated saved geometry. Spectral applies
     # the cap to its final scene after eligible analytic boundaries are resolved.
     triangle_budget = value.get("triangle_budget", 250_000)
@@ -1351,6 +1370,20 @@ def _config(value: dict, saved: dict, spectral_root: Path = SPECTRAL_ROOT) -> tu
                 or bounce_mode != "manual"):
             raise PhotoError("native T5 camera needs corrected RGB transport, manual bounce depth and one untiled camera")
         config["camera_estimator"] = "native-t5"
+    if "direct_lighting_mis" in value or "manifold_nee" in value:
+        mis = value.get("direct_lighting_mis", False)
+        manifold = value.get("manifold_nee", False)
+        if type(mis) is not bool or (manifold is not False and manifold != "faceted-two-interface"):
+            raise PhotoError("Invalid Studio direct-light or manifold controls")
+        if mis or manifold:
+            if (transport != "fixed:3" or fixtures is None or lanes_in is not None
+                    or "live" in value or participation or receive_light_field
+                    or config.get("camera_estimator") == "native-t5"):
+                raise PhotoError("Sampling controls need a fixed-three Studio area-light exposure")
+            config["direct_lighting_mis"] = mis
+            if manifold:
+                config["manifold_nee"] = manifold
+                config["caustic_photons"] = False
     if "participating_medium" in value:
         medium = value["participating_medium"]
         live_medium = ("live" in config and transport == "fixed:3" and fixtures is not None
@@ -1515,6 +1548,9 @@ def decode_upload(raw: bytes, saved_objects, spectral_root: Path = SPECTRAL_ROOT
             # Only immutable, digest-covered optical definitions enter preflight.
             # Spectral validates spectrum/units and projects to its native n/k.
             config["optical_media"] = saved["design"]["optical_media"]
+    # _config checks the request; only here are the saved design's own verified boundaries known.
+    if config.get("manifold_nee") and boundary_media is None:
+        raise PhotoError("Faceted manifold NEE needs authored dielectric boundaries")
     from .marble_spheres import saved_analytic_spheres, preflight_triangle_budget
     try:
         spheres = saved_analytic_spheres(saved, positions.reshape(count, 3, 3), ids, pbr, config)

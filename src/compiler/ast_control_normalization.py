@@ -476,6 +476,8 @@ _DEVICE_ONLY_TENSOR_OPERATIONS = frozenset({"cpu", "cuda", "to_device"})
 
 def _filter_torch_device_placement(
     tree: ast.Module,
+    *,
+    placement_inputs: set[int] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """The torch device filter: device placement leaves the source program.
 
@@ -501,11 +503,34 @@ def _filter_torch_device_placement(
     from ..transmogrifier.graph.node_special_cases import tensor_operation_name
 
     receipts: list[dict[str, Any]] = []
+    # Treat an unconditional frontend alias like its conventional spelling.
+    # Skip names rebound anywhere in this source so screening cannot replace
+    # an unrelated receiver that happens to use the same alias.
+    frontend_imports = frozenset(
+        alias
+        for statement in tree.body
+        if isinstance(statement, ast.Import)
+        for alias in statement.names
+        if alias.name in {"numpy", "torch"}
+    )
+    frontend_aliases: frozenset[str] = frozenset()
+    numpy_aliases: frozenset[str] = frozenset()
+    if frontend_imports:
+        rebound = _rebound_names(tree, except_imports=frontend_imports)
+        frontend_aliases = frozenset(
+            alias.asname for alias in frontend_imports if alias.asname and alias.asname not in rebound
+        )
+        numpy_aliases = frozenset(
+            alias.asname or alias.name for alias in frontend_imports
+            if alias.name == "numpy" and (alias.asname or alias.name) not in rebound
+        )
 
     class Rewriter(ast.NodeTransformer):
         def visit_Call(self, call):  # noqa: N802
             call = self.generic_visit(call)
-            operation = tensor_operation_name(call)
+            operation = tensor_operation_name(
+                call, frontend_aliases=frontend_aliases, numpy_aliases=numpy_aliases,
+            )
             if operation is None:
                 return call
             dropped = [keyword for keyword in call.keywords if keyword.arg == "device"]
@@ -519,6 +544,10 @@ def _filter_torch_device_placement(
             )
             if not dropped and not placement_only:
                 return call
+            if placement_inputs is not None:
+                placement_inputs.update(id(keyword.value) for keyword in dropped)
+                if placement_only and operation == "to_device":
+                    placement_inputs.update(map(id, call.args))
             receipts.append({
                 "operation": operation,
                 "line": int(getattr(call, "lineno", -1)),
@@ -531,6 +560,148 @@ def _filter_torch_device_placement(
     Rewriter().visit(tree)
     if receipts:
         ast.fix_missing_locations(tree)
+    return tuple(receipts)
+
+
+def _project_placement_field_writes(
+    tree: ast.Module,
+    authored_source: str,
+    *,
+    abi_records: Iterable[str] = (),
+) -> tuple[dict[str, Any], ...]:
+    """Project exact placement-only receiver writes out of the native source.
+
+    Judge reads against the complete authored module. A catalogue worker's
+    source slice can omit a method that reads the same field at runtime.
+    Unresolved receivers and reflective access cannot prove a field private
+    to placement. The Python source and its constructor still own the field.
+    """
+    if not any(isinstance(node, ast.ClassDef) for node in tree.body):
+        return ()
+    complete = ast.parse(authored_source)
+    reads: dict[int, tuple[ast.Attribute, str | None]] = {
+        id(node): (node, None) for node in ast.walk(complete)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load)
+    }
+    constructors = {}
+    owners = {}
+    protected = set(abi_records)
+    for owner in complete.body:
+        if not isinstance(owner, ast.ClassDef):
+            continue
+        if owner.name in owners:
+            protected.add(owner.name)
+        owners[owner.name] = owner
+        for method in owner.body:
+            if not isinstance(method, ast.FunctionDef) or method.decorator_list:
+                continue
+            args = (*method.args.posonlyargs, *method.args.args)
+            if not args:
+                continue
+            receiver = args[0].arg
+            pending = list(method.body)
+            while pending:
+                node = pending.pop()
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    continue
+                if (id(node) in reads and isinstance(node.value, ast.Name)
+                        and node.value.id == receiver):
+                    reads[id(node)] = (node, owner.name)
+                pending.extend(ast.iter_child_nodes(node))
+            if method.name == "__init__":
+                constructors[owner.name] = (method, receiver)
+        if (owner.bases or owner.keywords or owner.decorator_list
+                or any(isinstance(item, ast.FunctionDef)
+                       and item.name in {
+                           "__getattr__", "__getattribute__", "__setattr__", "__delattr__",
+                       }
+                       for item in owner.body)):
+            protected.add(owner.name)
+
+    if not constructors or not reads:
+        return ()
+    if any(
+        (isinstance(node, ast.Attribute) and node.attr in {
+            "__dict__", "getattr", "setattr", "hasattr", "delattr", "vars",
+        })
+        or (isinstance(node, ast.Name) and node.id in {
+            "getattr", "setattr", "hasattr", "delattr", "vars", "eval", "exec",
+        })
+        for node in ast.walk(complete)
+    ):
+        return ()
+    placement_inputs: set[int] = set()
+    _filter_torch_device_placement(complete, placement_inputs=placement_inputs)
+    placement_reads: dict[tuple[str, str], list[ast.Attribute]] = {}
+    runtime_reads = set()
+    for identity, (node, owner) in reads.items():
+        if identity in placement_inputs:
+            if owner is None:
+                continue
+            placement_reads.setdefault((owner, node.attr), []).append(node)
+        else:
+            runtime_reads.add((owner, node.attr))
+
+    writes = {}
+    for owner, (constructor, receiver) in constructors.items():
+        if owner in protected:
+            continue
+        parameters = {
+            arg.arg for arg in (
+                *constructor.args.posonlyargs, *constructor.args.args,
+                *constructor.args.kwonlyargs,
+            )
+        }
+        owner_node = owners[owner]
+        for statement in constructor.body:
+            if not (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                    and isinstance(statement.value, ast.Name)
+                    and statement.value.id in parameters):
+                continue
+            target = statement.targets[0]
+            if not (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                    and target.value.id == receiver):
+                continue
+            consumers = placement_reads.get((owner, target.attr))
+            if (not consumers or (owner, target.attr) in runtime_reads
+                    or (None, target.attr) in runtime_reads
+                    or any(
+                        isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and member.name == target.attr
+                        or isinstance(member, ast.AnnAssign)
+                        and isinstance(member.target, ast.Name) and member.target.id == target.attr
+                        or isinstance(member, ast.Assign) and any(
+                            isinstance(binding, ast.Name) and binding.id == target.attr
+                            for binding in member.targets
+                        )
+                        for member in owner_node.body
+                    )
+                    or any(node is not target and isinstance(node, ast.Attribute)
+                           and node.attr == target.attr and not isinstance(node.ctx, ast.Load)
+                           for node in ast.walk(owner_node))):
+                continue
+            writes[owner, statement.lineno, statement.col_offset] = (
+                ast.dump(statement), target.attr, statement.value.id,
+                tuple((node.lineno, node.col_offset) for node in consumers),
+            )
+
+    receipts = []
+    for owner in tree.body:
+        if not isinstance(owner, ast.ClassDef):
+            continue
+        for constructor in owner.body:
+            if not isinstance(constructor, ast.FunctionDef) or constructor.name != "__init__":
+                continue
+            for index, statement in enumerate(constructor.body):
+                proof = writes.get((owner.name, statement.lineno, statement.col_offset))
+                if proof is None or proof[0] != ast.dump(statement):
+                    continue
+                _statement, field, parameter, consumers = proof
+                constructor.body[index] = ast.copy_location(ast.Pass(), statement)
+                receipts.append({
+                    "class": owner.name, "field": field, "parameter": parameter,
+                    "line": statement.lineno, "placement_reads": consumers,
+                })
     return tuple(receipts)
 
 
@@ -773,6 +944,14 @@ def _declared_abstract_tensor_names(tree: ast.Module) -> frozenset[str]:
         and node.module in _ABSTRACT_TENSOR_MODULES
         for alias in node.names if alias.name == "AbstractTensor"
     }
+    # A pursued definition arrives without its module's imports; source
+    # pursuit stamps on it the names its defining module binds to the
+    # AbstractTensor class object (``_turing_abstract_tensor_names``), as it
+    # does for compiled-region markers.
+    for statement in getattr(tree, "body", ()):
+        imported.update(
+            getattr(statement, "_turing_abstract_tensor_names", None) or ()
+        )
     rebound: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -1083,7 +1262,9 @@ _PURE_CONVERSION_BUILTINS = frozenset({
 })
 
 
-def _rebound_names(tree: ast.AST) -> frozenset[str]:
+def _rebound_names(
+    tree: ast.AST, *, except_imports: frozenset[ast.alias] = frozenset(),
+) -> frozenset[str]:
     """Every name the module binds anywhere (assignment, deletion, ``def``,
     ``class``, parameter, import, ``global``/``nonlocal``).  A builtin
     whose name is here is not proven to be the builtin."""
@@ -1102,7 +1283,8 @@ def _rebound_names(tree: ast.AST) -> frozenset[str]:
             names.add(node.arg)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
-                names.add((alias.asname or alias.name).split(".")[0])
+                if alias not in except_imports:
+                    names.add((alias.asname or alias.name).split(".")[0])
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             names.update(node.names)
         elif isinstance(node, ast.ExceptHandler) and node.name:

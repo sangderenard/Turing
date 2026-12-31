@@ -164,6 +164,13 @@ class StudioProductProducer:
         if identifier == self.contract[0]:
             self.admitted_seen = True
 
+    @property
+    def committed_result(self):
+        """Only a retained, admitted producer commit is evidence of completed work."""
+        if not self.admitted_seen or self.uncertain or self._decision != 1:
+            return None
+        return self._result
+
     def receive_result(self, peer, handle, raw, *, digest):
         """Resume the authenticated host's exact pending result on the peer's polling thread."""
         result = peer.held_result

@@ -1207,6 +1207,18 @@ def interpret_python_special_case(node: Any) -> SpecialCase | None:
         node._extraction_contract = lowered._extraction_contract
         receipt = extraction_receipt(node)
     attributes = _receipt_attributes(receipt) if receipt is not None else {}
+    buffer_dtype = getattr(node, "_turing_numpy_buffer_dtype", None)
+    if (
+        buffer_dtype is not None
+        and (receipt or {}).get("identity") == "numpy.frombuffer"
+        and (receipt or {}).get("action") != "reject"
+    ):
+        attributes.update({
+            "tensor": "tensor_frombuffer",
+            "tensor_candidate": "tensor_frombuffer",
+            "numpy_buffer_dtype": buffer_dtype,
+            "dtype": buffer_dtype,
+        })
     dispatch_operation = getattr(node, "_turing_dispatch_operation", None)
     if dispatch_operation is not None:
         attributes.update({

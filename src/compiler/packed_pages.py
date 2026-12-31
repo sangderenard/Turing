@@ -233,6 +233,64 @@ class CellStore:
             raise ValueError("packed cell store: values disagree with records")
 
 
+# ----------------------------------------------------------- fact interning
+# Program: corpus c973's book.  11,590 of its 20,277 ordinary-page facts
+# equalled an earlier fact by value; each was its own object (4.82 MB of
+# facts).  Rule: a fact that is EXACTLY an earlier one is that earlier
+# object.  "Exactly" is stronger than ``==``: the same type at every level,
+# floats by their bit pattern (``-0.0`` is not ``0.0``; NaN never matches),
+# ``True`` is not ``1``.  Only deeply immutable facts are shared: tuples of
+# exact scalars, strings, bytes, None, ``Ref`` cells and the registry's own
+# declared objects.  Anything else (a list, a dict, a mutable record) keeps
+# its own object.
+
+def _registry_types() -> tuple[type, ...]:
+    from .identity_concordance import Page, Reason, Stage, Transform
+
+    return (Page, Stage, Transform, Reason)
+
+
+_SCALARS = (int, str, bytes, type(None))
+
+
+def _exact(a: Any, b: Any, registry: tuple[type, ...]) -> bool:
+    """Whether ``b`` may stand for ``a``: same types and values at every
+    level (see above); False for anything not deeply immutable."""
+    kind = type(a)
+    if kind is not type(b):
+        return False
+    if kind is bool or kind in _SCALARS:
+        return a == b
+    if kind is float:
+        return a == a and a.hex() == b.hex()  # bit pattern; NaN never
+    if kind is tuple:
+        return len(a) == len(b) and all(
+            _exact(x, y, registry) for x, y in zip(a, b))
+    if kind in registry:
+        return a is b
+    from .identity_concordance import Ref
+
+    if kind is Ref:
+        return (a.page is b.page and a.column == b.column
+                and _exact(a.row, b.row, registry))
+    return False
+
+
+def intern_fact(table: dict, fact: Any) -> Any:
+    """The fact to store: an exactly equal earlier one, else ``fact``
+    itself (recorded for later writes when it is deeply immutable)."""
+    try:
+        found = table.get(fact)
+    except TypeError:  # unhashable: never shared
+        return fact
+    registry = _registry_types()
+    if found is None:
+        if _exact(fact, fact, registry):
+            table[fact] = fact
+        return fact
+    return found if _exact(found, fact, registry) else fact
+
+
 # --------------------------------------------------------------------- views
 class _StoreView(_ReadOnly):
     __slots__ = ("store",)

@@ -6,6 +6,7 @@ import importlib
 import inspect
 import json
 import pickle
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -783,6 +784,42 @@ def test_public_compiler_preserves_module_context_for_relative_imports(
     assert observed["graph"].function_table.reference("imported_step") is not None
 
 
+def test_resolved_graph_bootstrap_reuses_source_loop_policy(monkeypatch):
+    from src.compiler import fortran_c_shell as shell
+    from src.compiler.work_contract import active_contract, scoped_work_contract
+
+    ambient = active_contract()
+    policy = replace(ambient, loops=replace(ambient.loops, unroll_limit=11))
+    graphs = []
+    with scoped_work_contract(policy):
+        shell.lower_ast_source_to_ssa(
+            "def target(value: int):\n    return value + 1\n",
+            "target",
+            extraction_contract=ExtractionContract(
+                "extraction_contracts/program_extraction.yaml"
+            ),
+            stop_after_compilation_unit_plan=True,
+            resolved_process_graph_sink=graphs.append,
+        )
+
+    graph = pickle.loads(pickle.dumps(graphs[0]))
+    resumed = []
+
+    def observe_policy(*args, **kwargs):
+        resumed.append(active_contract().loops.unroll_limit)
+
+    monkeypatch.setattr(shell, "_lower_resolved_process_graph_deployment", observe_policy)
+    monkeypatch.setattr(shell, "_run_source_lowering", observe_policy)
+    worker = replace(ambient, loops=replace(ambient.loops, unroll_limit=3))
+    with scoped_work_contract(worker):
+        shell.extract_resolved_process_graph_subdivision_programs(
+            graph, {"function_references": (0,)}
+        )
+        shell.lower_resolved_process_graph_unit_to_ssa(graph, (0,))
+        assert active_contract().loops.unroll_limit == 3
+    assert resumed == [11, 11]
+
+
 def test_source_pursued_captured_mapping_remains_runtime_storage(
     tmp_path, monkeypatch,
 ):
@@ -1299,8 +1336,9 @@ def test_empty_subdivision_plan_seals_a_bounded_product(tmp_path):
     ) == manifest
 
 
+@pytest.mark.parametrize("resume_refusal", (False, True))
 def test_compiler_creep_crawls_nested_plans_and_stops_repeated_cut(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, resume_refusal,
 ):
     graph = tmp_path / "resolved.pkl"
     graph.write_bytes(b"resolved")
@@ -1312,7 +1350,9 @@ def test_compiler_creep_crawls_nested_plans_and_stops_repeated_cut(
     child = {
         "schema": "turing.process-graph-subdivision-plan.v1",
         "resolved_process_graph": graph.as_posix(),
+        "resolved_process_graph_sha256": hashlib.sha256(graph.read_bytes()).hexdigest(),
         "process_graph_unit_plan": plan.as_posix(),
+        "process_graph_unit_plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
         "integrals": [{
             "identity_token_chain": [
                 "process-graph-subdivision", "Compiler.root",
@@ -1365,12 +1405,15 @@ def test_compiler_creep_crawls_nested_plans_and_stops_repeated_cut(
         subdivision,
     )
 
+    refusal = tmp_path / "published-subdivision.json"
+    write_json(refusal, child)
     manifest = compile_process_graph_creep(
         graph, plan, tmp_path / "creep", max_subdivision_depth=8,
+        initial_subdivision_plan=refusal if resume_refusal else None,
     )
 
-    assert calls == ["resolved", "subdivision"]
-    assert len(manifest["rounds"]) == 2
+    assert calls == (["subdivision"] if resume_refusal else ["resolved", "subdivision"])
+    assert len(manifest["rounds"]) == len(calls)
     assert len(manifest["verified_products"]) == 1
     assert manifest["fixed_points"][0]["kind"] == (
         "repeated-subdivision-plan"
@@ -1379,6 +1422,11 @@ def test_compiler_creep_crawls_nested_plans_and_stops_repeated_cut(
     assert json.loads(
         (tmp_path / "creep" / "manifest.json").read_text(encoding="utf-8")
     ) == manifest
+    graph.write_bytes(b"changed graph")
+    with pytest.raises(ValueError, match="initial subdivision plan disagrees with resolved_process_graph"):
+        compile_process_graph_creep(
+            graph, plan, tmp_path / "bad-resume", initial_subdivision_plan=refusal,
+        )
 
 
 def test_project_bootstrap_creep_feeds_only_newly_verified_products(
@@ -1951,8 +1999,9 @@ def test_structured_refusals_publish_name_based_deterministic_integrals(tmp_path
     ) == first
 
 
+@pytest.mark.parametrize("member_indices", ([3], None))
 def test_project_worker_publishes_structured_loop_subdivision(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, member_indices,
 ):
     source = tmp_path / "source.py"
     source.write_text("def kernel():\n    return 1\n", encoding="utf-8")
@@ -1977,7 +2026,7 @@ def test_project_worker_publishes_structured_loop_subdivision(
             boundaries=({
                 "kind": "loop-control-owner",
                 "loop_node_id": 11,
-                "region_indices": [3],
+                **({"region_indices": member_indices} if member_indices is not None else {}),
                 "blockers": ["With"],
                 "function_reference": 7,
                 "qualified_name": "kernel",
@@ -2001,7 +2050,11 @@ def test_project_worker_publishes_structured_loop_subdivision(
     )
     integral, = plan["integrals"]
     assert integral["function_references"] == [7]
-    assert integral["region_indices"] == [3]
+    if member_indices is None:
+        assert "region_indices" not in integral
+        assert "regions:owner" in integral["identity_token_chain"]
+    else:
+        assert integral["region_indices"] == member_indices
     assert integral["blockers"] == ["With"]
 
 
@@ -2111,6 +2164,94 @@ def test_subdivision_plan_uses_actual_fallback_owner_not_selected_parent(
         "process-graph-subdivision", "Compiler.loop_leaf",
         "loop-control-owner", "loop:33", "region:0",
     ]
+
+    refused_dependency = {
+        "function_reference": 19, "qualified_name": "Compiler.loop_leaf", "value_id": 5,
+    }
+    shell_boundary = {
+        "kind": "function-shell",
+        "function_reference": 29,
+        "qualified_name": "Compiler.parent",
+        "refused_dependency": refused_dependency,
+        "blockers": ["dependency return has no physical type"],
+    }
+    shell_record = {**record, "subdivision_boundaries": [shell_boundary]}
+    shell_plan = publish_process_graph_subdivision_plan(
+        tmp_path / "shell", (shell_record, shell_record), graph, unit_plan,
+    )
+    shell, = shell_plan["integrals"]
+    assert shell["function_references"] == [29]
+    assert shell["refused_dependencies"] == [refused_dependency]
+    assert shell["identity_token_chain"] == [
+        "process-graph-subdivision", "Compiler.parent", "function-shell",
+    ]
+
+def test_automatic_dtype_cut_uses_loop_target_identity_and_deduplicates(tmp_path):
+    import networkx as nx
+
+    from src.compiler.glsl_deployment_strategy import _unsettled_loop_input_boundaries
+
+    body = nx.DiGraph(function_ref=19)
+    body.add_node(2, type="Input", attributes={"binding_kind": "loop", "binding_name": "item"})
+    body.add_node(3, type="Input", attributes={"binding_kind": "loop", "binding_name": "item"})
+    body.add_node(10, type="For", attributes={"loop_target_bindings": {"item": 2, "other": 3}})
+    body.add_node(11, type="For", attributes={"loop_target_bindings": {"item": 4}})
+    authored = SimpleNamespace(G=body)
+    entry = SimpleNamespace(graph=authored, qualified_name="Compiler.loop_leaf")
+    graph = SimpleNamespace(G=body.copy(), function_table=SimpleNamespace(entry={19: entry}.__getitem__))
+
+    first = _unsettled_loop_input_boundaries(graph, 2, "untyped first input")
+    second = _unsettled_loop_input_boundaries(graph, 3, "untyped second input")
+    assert {item["kind"] for item in first} == {"loop-control-owner", "outside-loop"}
+    assert all(item["loop_node_id"] == 10 and "region_indices" not in item for item in first)
+    assert _unsettled_loop_input_boundaries(graph, 4, "not a known input") == ()
+    graph.G.add_node(12, type="For", attributes={"loop_target_bindings": {"item": 2}})
+    assert _unsettled_loop_input_boundaries(graph, 2, "ambiguous owner") == ()
+
+    frozen = tmp_path / "resolved.pkl"
+    unit_plan = tmp_path / "units.json"
+    frozen.write_bytes(b"resolved graph")
+    unit_plan.write_text(json.dumps({
+        "schema": "turing.compilation-unit-plan.v1",
+        "units": [{"qualified_names": ["Compiler.loop_leaf"], "function_references": [19]}],
+    }), encoding="utf-8")
+    failure = CompilationSubdivisionRequired("untyped loop", boundaries=first + second)
+    plan = publish_process_graph_subdivision_plan(
+        tmp_path / "product", (failure.to_failure_mapping(),), frozen, unit_plan,
+    )
+    assert len(plan["integrals"]) == 2
+    for cut in plan["integrals"]:
+        assert cut["function_references"] == [19]
+        assert cut["refused_value_ids"] == [2, 3]
+        assert cut["blockers"] == ["untyped first input", "untyped second input"]
+
+    payload = nx.DiGraph()
+    payload.add_node(3, attributes={
+        "extraction_rule": "python-pickle-stream-is-a-tensor-payload",
+    })
+    payload_entry = SimpleNamespace(graph=SimpleNamespace(G=payload))
+    body.graph["execution_contract"] = {
+        "host_runtime": "python", "unlowered_behavior": "execute_in_python",
+    }
+    body.add_node(5, attributes={"callee_ref": 20})
+    body.add_edges_from(((2, 5), (5, 10)))
+    graph = SimpleNamespace(
+        G=body.copy(),
+        function_table=SimpleNamespace(entry={19: entry, 20: payload_entry}.__getitem__),
+    )
+    boundary, = _unsettled_loop_input_boundaries(graph, 2, "untyped host input")
+    assert boundary["kind"] == "outside-loop"
+    assert boundary["python_loop_effect_calls"] == [5]
+    failure = CompilationSubdivisionRequired("untyped host loop", boundaries=(boundary,))
+    host_plan = publish_process_graph_subdivision_plan(
+        tmp_path / "host-product", (failure.to_failure_mapping(),), frozen, unit_plan,
+    )
+    assert [cut["kind"] for cut in host_plan["integrals"]] == ["outside-loop"]
+    assert host_plan["integrals"][0]["python_loop_effect_calls"] == [5]
+    body.graph["execution_contract"]["require_full_native"] = True
+    assert {item["kind"] for item in _unsettled_loop_input_boundaries(graph, 2, "untyped input")} == {
+        "loop-control-owner", "outside-loop",
+    }
 
 
 def test_resource_bound_scc_divides_into_name_correlated_function_shells(
@@ -3161,6 +3302,20 @@ class Builder:
     assert symbols == ("Builder", "category", "second")
 
 
+def test_constructor_partition_pursues_its_authored_dependencies():
+    source = """
+class Geometry:
+    pass
+
+class Algorithm:
+    def __init__(self):
+        self.geometry = Geometry()
+"""
+    partitioned, _ = partition_authored_source(source, "Algorithm.__init__")
+    assert "class Geometry:" in partitioned
+    assert "self.geometry = Geometry()" in partitioned
+
+
 def test_link_product_loads_the_selected_repository_ssa_unit(tmp_path):
     artifact = tmp_path / "units" / "leaf" / "repository-ssa.pkl"
     artifact.parent.mkdir(parents=True)
@@ -3854,3 +4009,64 @@ def test_recovered_structural_values_are_ssa_value_rows_of_their_function(tmp_pa
         (got,) = [np.asarray(execution.buffers[v.id]) for v in returned]
         assert got.reshape(-1).tolist() == [expected], (value, got, expected)
         assert got.dtype.kind == "b", (value, got.dtype)
+
+
+def test_repository_llvm_outputs_read_typed_buffers_in_source_return_order(tmp_path):
+    import numpy as np
+
+    from src.compiler.project_compilation_product import (
+        _dump_pickle_artifact,
+        _load_native_unit_interface,
+        _publish_native_unit_interface,
+        invoke_repository_llvm_outputs,
+    )
+    from src.compiler.ssa_llvm_backend import compile_artifact, emit_ssa_function_to_llvm
+    from src.transmogrifier.ssa import BasicBlock, Function, IRModule, Instr, SSAValue
+
+    matrix = SSAValue(0, "float64", (2, 3))
+    count = SSAValue(1, "int64", ())
+    doubled_matrix = SSAValue(2, "float64", (2, 3))
+    doubled_count = SSAValue(3, "int64", ())
+    function = Function("heterogeneous_return", [matrix, count], {
+        "entry": BasicBlock("entry", [
+            Instr("Br", [], None, attributes={"target": "work"}),
+        ], ["work"]),
+        "work": BasicBlock("work", [
+            Instr("Add", [matrix, matrix], doubled_matrix),
+            Instr("Add", [count, count], doubled_count),
+            Instr("Ret", [doubled_matrix, doubled_count], None),
+        ]),
+    })
+    function.metadata["native_output_paths"] = (((1,), 2), ((0,), 3))
+    function.metadata["native_return_container_kind"] = "tuple"
+    module = IRModule({function.name: function})
+    outputs = {function.name: (doubled_matrix, doubled_count)}
+    exports = (function.name,)
+    _dump_pickle_artifact(tmp_path / "repository-ssa.pkl", (module, outputs, exports))
+    receipt = _publish_native_unit_interface(module, outputs, exports, tmp_path, unit_index=0)
+    header, _outputs, _exports = _load_native_unit_interface(tmp_path / receipt["artifact"])
+    signature = header.functions[function.name].metadata["native_interface"]
+    wrapper = emit_ssa_function_to_llvm(
+        header, function.name, entry_name="heterogeneous_return_wrapper",
+    )
+    artifact = compile_artifact(wrapper, directory=tmp_path / "wrapper")
+
+    feeds = {
+        0: np.arange(6, dtype=np.float64).reshape(2, 3),
+        1: np.int64((1 << 54) + 1),
+    }
+
+    observed_count, observed_matrix = invoke_repository_llvm_outputs(
+        artifact, signature, feeds,
+    )
+    np.testing.assert_array_equal(observed_count, feeds[1] + feeds[1], strict=True)
+    np.testing.assert_array_equal(observed_matrix, feeds[0] + feeds[0], strict=True)
+
+    with pytest.raises(ValueError, match="native feed 0 has float32"):
+        invoke_repository_llvm_outputs(
+            artifact, signature, {**feeds, 0: feeds[0].astype(np.float32)},
+        )
+    with pytest.raises(ValueError, match="native feed 0 has float64"):
+        invoke_repository_llvm_outputs(
+            artifact, signature, {**feeds, 0: feeds[0].reshape(3, 2)},
+        )

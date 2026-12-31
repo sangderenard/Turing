@@ -79,7 +79,7 @@ def ingest_control_activity(graph, definition, scope):
             edge(tail, after, relation)
 
     def comprehension_clause(clause, owners, continuation):
-        """Evaluate one eager display clause before its nested body work.
+        """Describe one comprehension clause and its nested iteration work.
 
         In `canonical_codes_from_lengths`, the ListComp's `width in
         range(...)` clause is a process loop.  Its source activity previously
@@ -124,7 +124,7 @@ def ingest_control_activity(graph, definition, scope):
             book.post(SOURCE_ACTIVITY_CALL, (scope, occurrence),
                       (len(node.args), tuple(keyword.arg for keyword in node.keywords)), stage=REDUCTION,
                       provenance=Derived((enter, leave)), mode=Mode.CONCORD)
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             if any(clause.is_async for clause in node.generators):
                 raise UnadmittedSourceControlTopology(
                     type(node).__name__, 'async_comprehension_activity',
@@ -323,6 +323,18 @@ def ingest_graph_activity(graph, scope, *, stage):
 
 def bind_activity(identity, scope, occurrence):
     book = current_identity_book()
+    # Program: backward_registry.index_adjoint's ``for item in index:``.
+    # Wrong record: the reducer lowered the body's ``item is Ellipsis or
+    # isinstance(item, slice)`` after the For's ingestion cell derived from
+    # its SOURCE_SPAN, so post_source_span REVISED that row; the activity
+    # graph was written for the revision and the join here looked for points
+    # at the For's original cell, found none, and the loop had no control
+    # ownership ("loop exit state has no ingested control ownership").
+    # Rule: a span revision is the same row -- the row is the construct, the
+    # fact is what it says now -- so an occurrence binds the activity of its
+    # row's current revision.
+    if occurrence is not None and occurrence.page == SOURCE_SPAN:
+        occurrence = book.latest_ref(SOURCE_SPAN, occurrence.row) or occurrence
     enter = book.latest_ref(SOURCE_ACTIVITY_NODE, (scope, occurrence, 'enter'))
     leave = book.latest_ref(SOURCE_ACTIVITY_NODE, (scope, occurrence, 'exit'))
     if enter is None or leave is None:

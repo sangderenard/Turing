@@ -57,6 +57,93 @@ class CompilationSubdivisionRequired(ValueError):
             ],
         }
 
+
+class UnsettledRegionType(ValueError):
+    """A physical type refusal with its exact source function owner."""
+
+    def __init__(self, message: str, *, function_reference: int, value_id: int):
+        super().__init__(message)
+        self.function_reference = int(function_reference)
+        self.value_id = int(value_id)
+
+
+def _unsettled_loop_input_boundaries(
+    graph: Any, value_id: int, message: str,
+) -> tuple[dict[str, Any], ...]:
+    """Split an exact loop input, keeping authored payload I/O in Python."""
+    source = graph.G
+    reference = source.graph.get("function_ref")
+    table = getattr(graph, "function_table", None)
+    if reference is None or table is None:
+        return ()
+    try:
+        entry = table.entry(int(reference))
+    except (IndexError, KeyError, TypeError, ValueError):
+        return ()
+    authored = getattr(getattr(entry, "graph", None), "G", None)
+    if authored is None or authored.graph.get("function_ref") != reference:
+        return ()
+
+    def target_owner(body):
+        node = body.nodes.get(value_id) or {}
+        if (node.get("type") != "Input"
+                or (node.get("attributes") or {}).get("binding_kind") != "loop"):
+            return None
+        target = int(node.get("value_id", value_id))
+        owners = [
+            int(loop_id)
+            for loop_id, data in body.nodes(data=True)
+            if data.get("type") == "For"
+            and target in ((data.get("attributes") or {}).get("loop_target_bindings") or {}).values()
+        ]
+        return (target, owners[0]) if len(owners) == 1 else None
+
+    owner = target_owner(source)
+    if owner is None or (authored is not source and target_owner(authored) != owner):
+        return ()
+    target, loop = owner
+    # Use the authored argument and control dependencies, not names such as
+    # "map_name". The existing extraction receipt for a Python pickle
+    # stream identifies the effect even after source normalization replaced
+    # its with/open body by a tensor payload call.
+    payload_calls = []
+    policy = authored.graph.get("execution_contract") or {}
+    python_fallback = (
+        policy.get("host_runtime") == "python"
+        and policy.get("unlowered_behavior") == "execute_in_python"
+        and not policy.get("require_full_native")
+    )
+    body_nodes = (
+        nx.descendants(authored, value_id) & nx.ancestors(authored, loop)
+        if python_fallback else ()
+    )
+    for node_id in sorted(body_nodes):
+        attributes = authored.nodes[node_id].get("attributes") or {}
+        callee_reference = attributes.get("callee_ref")
+        if callee_reference is None:
+            continue
+        try:
+            callee = table.entry(int(callee_reference))
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+        if callee.graph is not None and any(
+            (node.get("attributes") or {}).get("extraction_rule")
+            == "python-pickle-stream-is-a-tensor-payload"
+            for _, node in callee.graph.G.nodes(data=True)
+        ):
+            payload_calls.append(int(node_id))
+    kinds = ("outside-loop",) if payload_calls else ("loop-control-owner", "outside-loop")
+    return tuple({
+        "kind": kind,
+        "loop_node_id": loop,
+        "function_reference": int(reference),
+        "qualified_name": str(entry.qualified_name),
+        "refused_value_id": target,
+        **({"python_loop_effect_calls": payload_calls} if payload_calls else {}),
+        "blockers": [message],
+    } for kind in kinds)
+
+
 from .deployment_fifo import DeploymentFIFO
 from .control_source import (
     AuthoredControlSite,
@@ -103,6 +190,7 @@ from .concordance_declarations import (
     CALLSITE_FOLD_LITERAL as _CALLSITE_FOLD_LITERAL,
     CALLSITE_FOLD_REMOVE_NODE as _CALLSITE_FOLD_REMOVE_NODE,
     CALLSITE_FOLD_REPLACE_ALIAS as _CALLSITE_FOLD_REPLACE_ALIAS,
+    CALLSITE_PROJECT_RECORD_FIELD as _CALLSITE_PROJECT_RECORD_FIELD,
     DISPATCH_STORE as _DISPATCH_STORE_TRANSFORM,
     PROJECTION_TO_LEAF as _PROJECTION_TO_LEAF,
     REGION_BOUNDARY_INPUT as _REGION_BOUNDARY_INPUT,
@@ -2764,6 +2852,8 @@ def _post_call_result_projections(graph, node_id):
             collect(projection_path, int(successor))
 
     collect((), int(node_id))
+    if not caller_paths:
+        return caller_paths
     from .concordance_declarations import (
         CALL_RESULT_PROJECTION, PLANNER_HIERARCHY,
     )
@@ -3733,6 +3823,7 @@ def _planned_scalar_dtypes_from_graph(
         REGION_MATH_FLOAT_FUNCTIONS, REGION_PREDICATE_OPS,
         REGION_SCALAR_CAST_DTYPES,
     )
+    from .resident_sequence_materialization import unrolled_generator_rows
 
     G = graph.G
     classes = {"int": "int64", "float": "float64", "bool": "bool"}
@@ -3834,6 +3925,22 @@ def _planned_scalar_dtypes_from_graph(
         return int(interval[0]), int(interval[1])
 
     scalar: dict[int, str] = {}
+    from .concordance_declarations import CLASS_FIELD_DECLARATION
+    from ..transmogrifier.dtype_layout import (
+        source_annotation_dtype, source_annotation_states_width,
+    )
+
+    field_page = _range_book().page(CLASS_FIELD_DECLARATION)
+    for node_id, data in G.nodes(data=True):
+        attributes = data.get("attributes") or {}
+        declaration = attributes.get("field_declaration_cell")
+        if (operation(data) != "getattr" or attributes.get("value_kind") != "scalar"
+                or declaration is None or declaration.page != CLASS_FIELD_DECLARATION):
+            continue
+        field = field_page.cell(declaration.row, declaration.column)
+        if field is not None and source_annotation_states_width(field.annotation):
+            scalar[int(node_id)] = source_annotation_dtype(field.annotation)
+
     element: dict[int, str] = dict(assumed_elements or {})
     # A list of lists holds one element class per row: ``row_element`` is
     # the class every row of a collection-of-collections shares.
@@ -3935,7 +4042,7 @@ def _planned_scalar_dtypes_from_graph(
     grown_receivers = {
         int(record.get("sequence_value_id", -1))
         for record in (G.graph.get("source_sequence_mutation_records") or {}).values()
-        if str(record.get("operator")) in {"append", "add", "insert"}
+        if str(record.get("operator")) in {"append", "add", "insert", "extend"}
     }
 
     def is_collection(node_id):
@@ -4007,6 +4114,11 @@ def _planned_scalar_dtypes_from_graph(
             scalar.setdefault(int(node_id), str(width))
 
     records = G.graph.get("source_sequence_mutation_records") or {}
+    generator_rows = {
+        int(node): layout[0] for node, data in G.nodes(data=True)
+        if isinstance(data.get("expr_obj"), ast.GeneratorExp)
+        and (layout := unrolled_generator_rows(G, int(node))) is not None
+    }
     # Program: ``xs = collect(n); return sum(xs)`` (corpus c152).  Wrong
     # record: the call result's element type was unread, so ``sum`` fell to
     # the float64 domain default though the linked callee's return contract
@@ -4093,6 +4205,13 @@ def _planned_scalar_dtypes_from_graph(
             node_id = int(node_id)
             op = operation(data)
             attributes = data.get("attributes") or {}
+            declared_columns = tuple(attributes.get("sequence_element_dtypes") or ())
+            if (
+                attributes.get("aggregate_kind") == "list"
+                and attributes.get("sequence_element_annotation_cell") is not None
+                and len(declared_columns) == 1
+            ):
+                settle(element, node_id, declared_columns[0])
             if op == "bitcast":
                 # A bit reinterpretation is its declared type; its operand's
                 # class says nothing about it (``bit_reinterpretation``).
@@ -4244,6 +4363,30 @@ def _planned_scalar_dtypes_from_graph(
             ):
                 settle(element, node_id, "int64")
                 continue
+            # Program: backward_registry.index_adjoint's ``inserted_axes =
+            # []; inserted_axes.append(output_axis)`` then ``for axis in
+            # reversed(inserted_axes)``.  Wrong record: the loop target read
+            # its iterable's element class off the ``reversed`` call, which
+            # held none, so ``axis`` had no dtype ("region value ... has no
+            # settled dtype"); ``for axis in inserted_axes`` was typed.  Rule:
+            # ``builtins.reversed`` yields its operand's elements (the loop
+            # composer binds the target as a projection of that operand), so
+            # the call holds the operand's element and row classes.
+            if op == "call" and str(
+                attributes.get("extraction_identity")
+                or attributes.get("static_python_reference") or ""
+            ) in {"reversed", "builtins.reversed"}:
+                reversed_operands = [
+                    int(parent) for parent, role in data.get("parents") or ()
+                    if str(role) in {"arg:0", "arg0"}
+                ]
+                if len(reversed_operands) == 1:
+                    if element.get(reversed_operands[0]):
+                        settle(element, node_id, element[reversed_operands[0]])
+                    if row_element.get(reversed_operands[0]):
+                        settle(row_element, node_id,
+                               row_element[reversed_operands[0]])
+                continue
             # Program: ``while (lim - total).item() > 0.5: ...`` over
             # ``AbstractTensor.tensor`` values (corpus c369).  Wrong record:
             # ``.item()`` reads one element of its receiver tensor, but its
@@ -4353,9 +4496,9 @@ def _planned_scalar_dtypes_from_graph(
                     for reader in G.successors(node_id)
                 )
             ):
-                elts = parents(data, "elt")
-                if len(elts) == 1:
-                    settle(element, node_id, scalar.get(elts[0]))
+                rows = generator_rows.get(node_id)
+                members = parents(data, "elt") if rows is None else rows
+                settle(element, node_id, join([scalar.get(member) for member in members]))
                 if op == "generatorexp":
                     continue
             if op == "input":
@@ -5212,14 +5355,18 @@ def _planned_scalar_dtypes_from_graph(
                 ):
                     writers.append(str(attributes["sequence_column_dtypes"][0]))
                 for record in records.values():
-                    if int(record.get("sequence_value_id", -1)) == int(
-                        data.get("value_id", node_id)
-                    ) and str(record.get("operator")) in {
-                        "append", "add", "insert",
-                    }:
-                        arguments = tuple(record.get("argument_value_ids") or ())
-                        if arguments:
-                            writers.append(scalar.get(int(arguments[-1])))
+                    if int(record.get("sequence_value_id", -1)) != int(data.get("value_id", node_id)):
+                        continue
+                    mutation = str(record.get("operator"))
+                    arguments = tuple(record.get("argument_value_ids") or ())
+                    if mutation in {"append", "add", "insert"} and arguments:
+                        writers.append(scalar.get(int(arguments[-1])))
+                    elif mutation == "extend" and len(arguments) == 1:
+                        iterable = int(arguments[0])
+                        source_kind = (G.nodes.get(iterable, {}).get("attributes") or {}).get("aggregate_kind")
+                        # Iterating a mapping yields keys. Its value column
+                        # cannot type the rows added by this writer.
+                        writers.append(None if source_kind == "dict" else element.get(iterable))
                 for child in G.successors(node_id):
                     child_data = G.nodes[child]
                     if operation(child_data) in {"indexedstore", "setitem"}:
@@ -6387,6 +6534,25 @@ def _dtype_producer_cells(graph: Any, value_id: int, *extra: Any) -> tuple:
         )
         if canonical is not None:
             cells.append(book.latest_ref(VALUE_TYPE_ABI, canonical.row))
+    node = graph.G.nodes.get(int(value_id), {})
+    operation = str(node.get("op") or node.get("type") or "").casefold()
+    if operation == "getattr":
+        field = (node.get("attributes") or {}).get("field_declaration_cell")
+        if field is not None:
+            cells.append(field)
+    if operation in {"indexed", "indexedstore", "phi", "loopresult"} or (
+        node.get("attributes") or {}
+    ).get("sequence_element_annotation_cell") is not None:
+        bases = tuple(int(parent) for parent, role in node.get("parents") or ()
+                      if role == "base" and parent in graph.G)
+        candidate = bases[0] if operation == "indexed" and len(bases) == 1 else int(value_id)
+        root, path = _indexed_store_source(graph.G, candidate, with_path=True)
+        root_attributes = graph.G.nodes.get(root, {}).get("attributes") or {}
+        annotation = root_attributes.get("sequence_element_annotation_cell")
+        if annotation is not None and root_attributes.get("sequence_element_dtypes"):
+            cells.append(annotation)
+            cells.append(node_identity_cell(graph, root))
+            cells.extend(node_identity_cell(graph, member) for member, _, _ in path)
     cells.extend(extra)
     return tuple(dict.fromkeys(
         cell for cell in cells if isinstance(cell, Ref)
@@ -7699,9 +7865,8 @@ def _build_shell_hierarchy_plan(
                 if (
                     operation == "einsum"
                     and str(role) == "arg:0"
-                    and (node_data.get("attributes") or {}).get(
-                        "static_python_reference"
-                    ) in {"np.einsum", "numpy.einsum"}
+                    and (node_data.get("attributes") or {}).get("tensor_geometry")
+                    == "trailing_contraction"
                     and isinstance(_constant_value(parent_data), str)
                     and planned_descriptor(int(node_id)) is not None
                 ):
@@ -8069,6 +8234,12 @@ def _build_shell_hierarchy_plan(
                     line_attributes["intrinsic_named_call_id"] = int(value)
             if int(value) in numerical_dtype_metadata:
                 line_attributes["dtype"] = numerical_dtype_metadata[int(value)]
+            if opcode == "get_tensor" and _host_scalar_get_tensor_cast(
+                graph, node_data, expression, parents,
+                numerical_dtype_metadata.get(int(value)),
+            ):
+                opcode = "Cast"
+                line_attributes["lowered_from"] = "get_tensor"
             line_attributes.update(
                 numerical_contract_keyword_metadata.get(int(value), {})
             )
@@ -8392,7 +8563,11 @@ def _build_shell_hierarchy_plan(
                     graph, int(current),
                 )
                 dtype = (
-                    declared_literal_dtype
+                    (
+                        numerical_dtype_metadata.get(int(current))
+                        if node.get("op") == "get_tensor" else None
+                    )
+                    or declared_literal_dtype
                     or (
                         None if tensor_dtype_unsettled
                         else local_tensor_dtype
@@ -9535,7 +9710,7 @@ def _build_shell_hierarchy_plan(
                     f"nodes={tuple((item, graph.G.nodes[item]) for item in _debug_nodes)!r}",
                     file=sys.stderr, flush=True,
                 )
-            raise ValueError(
+            message = (
                 f"region value {int(value_id)} "
                 f"({source}"
                 + (f" {binding!r}" if binding is not None else "")
@@ -9544,6 +9719,16 @@ def _build_shell_hierarchy_plan(
                 "scalar types, its operands, its call actuals or domain"
                 + missing_record
             )
+            if attributes.get("binding_kind") == "loop":
+                boundaries = _unsettled_loop_input_boundaries(graph, int(value_id), message)
+                if boundaries:
+                    raise CompilationSubdivisionRequired(message, boundaries=boundaries)
+            function_reference = graph.G.graph.get("function_ref")
+            if function_reference is not None:
+                raise UnsettledRegionType(
+                    message, function_reference=function_reference, value_id=value_id,
+                )
+            raise ValueError(message)
 
         def _typed_value_shape(value_id):
             """Single exit: every typed record settles its open obligation
@@ -13348,8 +13533,8 @@ def _dispatch_metadata_rule(graph: Any, node_id: int) -> Any:
             str(data.get("op") or node_type) == "einsum"
             and str(role) == "arg:0"
             and isinstance(contract_value, str)
-            and (data.get("attributes") or {}).get("static_python_reference")
-                in {"np.einsum", "numpy.einsum"}
+            and (data.get("attributes") or {}).get("tensor_geometry")
+            == "trailing_contraction"
             and _tensor_descriptor(graph, int(node_id)) is not None
         ):
             continue
@@ -13522,6 +13707,12 @@ def _dispatch_metadata_rule(graph: Any, node_id: int) -> Any:
         (data.get("attributes") or {}).get("python_scalar_intrinsic")
     ):
         return Rule.SCALAR_INTRINSIC
+    if (
+        attributes.get("extraction_identity") == "numpy.frombuffer"
+        and attributes.get("numpy_buffer_dtype") == "float64"
+        and node_type not in {"Input", "input"}
+    ):
+        return Rule.CATALOGUED_BUILTIN_CALL
     # The disjuncts of the former single ``return``, in their order: the
     # first that holds names the rule.
     if bool(
@@ -14017,11 +14208,11 @@ def _dispatch_subgraph(
         # ``literal.unsqueeze(1).unsqueeze(2)``) loses the first view's shape
         # exactly at the region seam.
         descriptor = graph_index.boundary_descriptor(int(node_id))
-        if descriptor_states_a_shape(descriptor):
+        if descriptor_states_a_shape(descriptor) or _runtime_sized_descriptor(descriptor):
             tensor = dict(data.get("tensor") or {})
             tensor.update({
                 key: copy.deepcopy(descriptor[key])
-                for key in ("shape", "dtype", "device", "rank")
+                for key in ("shape", "dtype", "device", "rank", "metadata_state")
                 if descriptor.get(key) is not None
             })
             data["tensor"] = tensor
@@ -24014,7 +24205,65 @@ def _canonical_planner_specialization_cells(contributions: Any) -> tuple:
     ), key=lambda cell: repr(cell.key)))
 
 
-def _propagate_callsite_planner_specializations(graph: Any) -> None:
+def _source_omitted_call_default(by_scope, reach, formal_id):
+    """Read a signature default only after proving the exact call omitted it."""
+    from .concordance_declarations import SOURCE_PARAMETER_DEFAULT, SpecializationFact, SpecializationSource
+    from .identity_concordance import current_identity_book
+    from .process_graph_facts import operands
+
+    caller_scope, call_id, callee_scope = reach
+    callers, callees = by_scope.get(caller_scope, ()), by_scope.get(callee_scope, ())
+    if len(callers) != 1 or len(callees) != 1:
+        return None, ()
+    caller, callee = callers[0], callees[0]
+    formal = callee.G.nodes.get(formal_id, {})
+    parameter = (formal.get("attributes") or {}).get("binding_name")
+    call = caller.G.nodes.get(call_id, {}).get("expr_obj")
+    if (formal.get("type") != "Input" or parameter is None or not isinstance(call, ast.Call)
+            or any(isinstance(argument, ast.Starred) for argument in call.args)
+            or any(keyword.arg is None for keyword in call.keywords)):
+        return None, ()
+    receiver, positional, _ = _method_parameter_layout(callee.G)
+    if parameter == receiver or parameter in positional[:len(call.args)] or any(
+        keyword.arg == parameter for keyword in call.keywords
+    ):
+        return None, ()
+    try:
+        edges, operand_cell = operands(caller, call_id)
+    except ValueError:
+        return None, ()
+    if any(_callsite_parameter_name(role, receiver, positional) == parameter for _, role in edges):
+        return None, ()
+    book = current_identity_book()
+    cell = book.latest_ref(SOURCE_PARAMETER_DEFAULT, (callee_scope, parameter))
+    if cell is None:
+        return None, ()
+    default = book.page(cell.page).cell(cell.row, cell.column)
+    if not isinstance(default, SpecializationFact) or default.source != SpecializationSource.DEFAULT:
+        return None, ()
+    return default.value, (operand_cell, cell)
+
+
+def _source_call_default_reader(graph):
+    by_scope = {}
+    for body in {
+        id(body): body for body in (
+            graph, *(entry.graph for entry in graph.function_table if entry.graph is not None),
+        )
+    }.values():
+        scope = body.G.graph.get("authored_function_identity")
+        if scope is not None:
+            by_scope.setdefault(tuple(scope), []).append(body)
+
+    def omitted_default(reach, formal_id):
+        return _source_omitted_call_default(by_scope, reach, formal_id)
+
+    return omitted_default
+
+
+def _propagate_callsite_planner_specializations(
+    graph: Any, *, omitted_default=None,
+) -> None:
     """Resolve consistent literal call arguments before any loop is planned."""
 
     function_table = getattr(graph, "function_table", None)
@@ -24092,13 +24341,32 @@ def _propagate_callsite_planner_specializations(graph: Any) -> None:
                 parameter = str(parameter)
                 bound_parameters.add(parameter)
                 role_cells: tuple = ()
-                if _source_static_value(
-                    caller, int(parent),
-                ) and _callsite_argument_is_initializer(
+                source_cells: tuple = ()
+                source_literal = None
+                source_static = _source_static_value(caller, int(parent))
+                source_node = caller.G.nodes[int(parent)]
+                if (omitted_default is not None and not source_static
+                        and source_node.get("type") == "Input"
+                        and (source_node.get("attributes") or {}).get("binding_kind") == "parameter"):
+                    from ..common.tensors.topological_reducer import node_identity_cell
+                    from .identity_concordance import current_identity_book
+                    from .source_field_state_transfer import _written_literal
+
+                    # The frozen whole-program book proves all authored
+                    # calls into this formal. Reuse that same proof rather
+                    # than treating its forwarded Input as a fresh unknown.
+                    source_literal, source_cells = _written_literal(
+                        current_identity_book(), node_identity_cell(caller, int(parent)),
+                        omitted_default=omitted_default,
+                    )
+                if (source_static or source_cells) and _callsite_argument_is_initializer(
                     caller, int(_node_id), int(parent),
                 ) and not _formal_is_mutated_in_place(callee.G, parameter):
                     try:
-                        value = _source_static_literal(caller, int(parent))
+                        value = (
+                            source_literal if source_cells
+                            else _source_static_literal(caller, int(parent))
+                        )
                     except ValueError:
                         value = not_source_static
                     else:
@@ -24149,7 +24417,7 @@ def _propagate_callsite_planner_specializations(graph: Any) -> None:
                     (int(reference), parameter), []
                 ).append((
                     value,
-                    (*_argument_identity_cells(caller, int(parent)), *role_cells),
+                    (*_argument_identity_cells(caller, int(parent)), *source_cells, *role_cells),
                     False,
                 ))
                 declared_dtypes.setdefault(
@@ -24364,46 +24632,49 @@ def _optional_aggregate_call(graph: Any, value_id: int, function_table: Any):
     return None if optional is None else int(value_id)
 
 
+def _post_owned_projection_identity(graph, value_id, sources, *, stage, owner=None):
+    """Post a minted node's identity from its real sources and, when it
+    has an owner, bind its source activity to that owner's.
+
+    A merge member, presence value or inactive filler is DERIVED from
+    sources that run in different arms (different activity contracts), so
+    ``control_activity.binding`` could not infer one.  The node runs where
+    its owner runs: the owner's SOURCE_ACTIVITY_BINDING row is posted for
+    the node DERIVED from the owner's row and the node's own cell.
+    """
+    from ..common.tensors.topological_reducer import (
+        node_identity_cell, post_derived_node_identity as _post_derived_node_identity,
+    )
+    cell = _post_derived_node_identity(graph, value_id, sources, stage=stage)
+    if owner is None:
+        return cell
+    from .concordance_declarations import SOURCE_ACTIVITY_BINDING
+    from .control_activity import binding as _activity_binding
+    from .identity_concordance import (
+        Derived as _OwnerDerived, Mode as _OwnerMode,
+        current_identity_book as _owner_book,
+    )
+
+    points, owner_binding = _activity_binding(graph, int(owner))
+    if points is not None:
+        node_cell = node_identity_cell(graph, int(value_id))
+        _owner_book().post(
+            SOURCE_ACTIVITY_BINDING, (owner_binding.row[0], node_cell), points,
+            stage=stage,
+            provenance=_OwnerDerived((owner_binding, node_cell, *points)),
+            mode=_OwnerMode.CONCORD,
+        )
+    return cell
+
+
 def _publish_conditional_tuple_members(
     graph: Any, function_table: Any = None,
 ) -> bool:
     """Publish position-matched tuple members as control-owned merge values."""
     from ..common.tensors.topological_reducer import (
         node_identity_cell,
-        post_derived_node_identity as _post_derived_node_identity,
     )
     from .concordance_declarations import PLANNER_TENSOR_SPECIALIZATION
-
-    def post_derived_node_identity(graph, value_id, sources, *, stage, owner=None):
-        """Post a minted node's identity from its real sources and, when it
-        has an owner, bind its source activity to that owner's.
-
-        A merge member, presence value or inactive filler is DERIVED from
-        sources that run in different arms (different activity contracts), so
-        ``control_activity.binding`` could not infer one.  The node runs where
-        its owner runs: the owner's SOURCE_ACTIVITY_BINDING row is posted for
-        the node DERIVED from the owner's row and the node's own cell.
-        """
-        cell = _post_derived_node_identity(graph, value_id, sources, stage=stage)
-        if owner is None:
-            return cell
-        from .concordance_declarations import SOURCE_ACTIVITY_BINDING
-        from .control_activity import binding as _activity_binding
-        from .identity_concordance import (
-            Derived as _OwnerDerived, Mode as _OwnerMode,
-            current_identity_book as _owner_book,
-        )
-
-        points, owner_binding = _activity_binding(graph, int(owner))
-        if points is not None:
-            node_cell = node_identity_cell(graph, int(value_id))
-            _owner_book().post(
-                SOURCE_ACTIVITY_BINDING, (owner_binding.row[0], node_cell), points,
-                stage=stage,
-                provenance=_OwnerDerived((owner_binding, node_cell, *points)),
-                mode=_OwnerMode.CONCORD,
-            )
-        return cell
 
     changed = False
     memberships = _branch_compartments(graph)
@@ -24589,7 +24860,7 @@ def _publish_conditional_tuple_members(
                     tensor={"shape": (), "dtype": "bool"},
                     attributes={"call_presence_of": int(present_id)},
                 )
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, comparison,
                     (
                         node_identity_cell(graph, present_id),
@@ -24611,7 +24882,7 @@ def _publish_conditional_tuple_members(
                         "optional_inactive_presence": True,
                     },
                 )
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, absent_presence,
                     (
                         node_identity_cell(graph, int(node_id)),
@@ -24637,7 +24908,7 @@ def _publish_conditional_tuple_members(
                         "optional_presence_member": True,
                     },
                 )
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, presence_member,
                     tuple(
                         node_identity_cell(graph, int(source))
@@ -24680,7 +24951,7 @@ def _publish_conditional_tuple_members(
                                  }}),
                                  attributes={"value": 0, "conditional_result_of": int(node_id),
                                              "optional_inactive_payload": True})
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, value_id,
                     (
                         node_identity_cell(graph, int(node_id)),
@@ -24718,7 +24989,7 @@ def _publish_conditional_tuple_members(
                              **({} if descriptor is None
                                 else {"tensor": copy.deepcopy(descriptor)}),
                              attributes={"conditional_result_of": int(node_id)})
-            post_derived_node_identity(
+            _post_owned_projection_identity(
                 graph, member,
                 tuple(
                     node_identity_cell(graph, int(source))
@@ -24778,7 +25049,7 @@ def _publish_conditional_tuple_members(
                 **({"optional_inactive_payload": True} if inactive else {}),
             },
         )
-        post_derived_node_identity(
+        _post_owned_projection_identity(
             graph, node, tuple(cell for cell in cells if cell is not None),
             stage=PLANNER_TENSOR_SPECIALIZATION,
             owner=origin,
@@ -24798,7 +25069,7 @@ def _publish_conditional_tuple_members(
         )
         edges = [(int(body_id), "body"), (int(orelse_id), "orelse"),
                  (int(test_id), "test")]
-        post_derived_node_identity(
+        _post_owned_projection_identity(
             graph, member,
             tuple(node_identity_cell(graph, source) for source, _ in edges),
             stage=PLANNER_TENSOR_SPECIALIZATION,
@@ -24880,7 +25151,7 @@ def _publish_conditional_tuple_members(
                     tensor={"shape": (), "dtype": "bool"},
                     attributes={"call_presence_of": int(arm_id)},
                 )
-                post_derived_node_identity(
+                _post_owned_projection_identity(
                     graph, comparison,
                     (arm_cell, node_identity_cell(graph, int(none_node))),
                     stage=PLANNER_TENSOR_SPECIALIZATION,
@@ -25903,7 +26174,7 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
         return None
 
     for loop_id, loop_data in G.nodes(data=True):
-        if not isinstance(loop_data.get("expr_obj"), ast.For):
+        if not isinstance(loop_data.get("expr_obj"), (ast.For, ast.comprehension)):
             continue
         target_bindings = tuple(dict(
             (loop_data.get("attributes") or {}).get("loop_target_bindings")
@@ -26009,6 +26280,22 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
                     continue
                 source_descriptor = _tensor_descriptor(graph, int(source_id))
                 if not isinstance(source_descriptor, Mapping):
+                    attributes = G.nodes[int(source_id)].get("attributes") or {}
+                    annotation = attributes.get("sequence_element_annotation_cell")
+                    dtype = {
+                        "builtins.float": "float64", "builtins.int": "int64", "builtins.bool": "bool",
+                    }.get(attributes.get("sequence_element_class_ref"))
+                    if annotation is None or dtype is None:
+                        continue
+                    scalar = {"shape": (), "dtype": dtype, "rank": 0}
+                    record_shape_transformation(
+                        scope, ("iterable_element", int(source_id)), scope, int(target_id),
+                        stage="projected_iterable_type", operation="projected_iterable_element",
+                        source_state=scalar, target_state=scalar, role="element",
+                        source_cells=(annotation, operands(graph, int(loop_id))[1],
+                                      operands(graph, iterable_nodes[0])[1]),
+                    )
+                    posted += 1
                     continue
                 source_rank = int(source_descriptor.get(
                     "rank", len(tuple(source_descriptor.get("shape") or ())),
@@ -26089,14 +26376,183 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     return posted
 
 
+def _structural_literal_value(value):
+    """Whether ``value`` is a literal the structural fold proves and copies.
+
+    None, bool, int, float, str, ``...``, a slice of such bounds, or a tuple
+    of these: the values ``proven_literal`` rows hold.
+    """
+    if value is None or value is Ellipsis or type(value) in {bool, int, float, str}:
+        return True
+    if type(value) is slice:
+        return all(
+            _structural_literal_value(bound)
+            for bound in (value.start, value.stop, value.step)
+        )
+    if type(value) is tuple:
+        return all(_structural_literal_value(item) for item in value)
+    return False
+
+
+def _normal_integer_return(graph, parameters, parameter_cells):
+    """Read a pure literal return on one proved path through a source copy.
+
+    Program: backward_registry.index_adjoint's ``_advanced(item)``, ``return
+    not isinstance(item, (int, np.integer, slice)) and item is not
+    Ellipsis``, called at ``item = slice(None)`` under ``if not
+    has_advanced_index``.  Wrong record: the rule admitted only int actuals,
+    an int result and integer arithmetic, so the specialized copy reduced to
+    ``False`` but the call kept its runtime value, the advanced-index branch
+    stayed live, and lowering stopped in ``normalize_index`` ("input 'size'
+    ... has no settled dtype").  Rule: any structural literal actual and
+    result; a call, attribute read or free-name read in the authored body is
+    pure when the fold left no call resident in the copy, so none of them
+    runs.
+    """
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import (
+        PROVEN_LITERAL, RETURN_SITE_SLOT, SOURCE_CONTROL_SPECIALIZATION,
+        SOURCE_EXCEPTION_INGESTION,
+    )
+    from .identity_concordance import current_identity_book
+    from .planner_concordance_posts import _control_specialization_scope
+    from .ssa_record_return_state import live_return_slot_values, return_site_cells, return_site_span
+
+    metadata = graph.G.graph
+    names = set(metadata.get("function_parameters") or ())
+    if not names or any(name not in parameters
+                        or not _structural_literal_value(parameters.get(name))
+                        or not parameter_cells.get(name)
+                        for name in names):
+        return None
+    # Names the function binds anywhere; every other name it reads is a
+    # free (global or builtin) read, which has no effect.
+    bound_names = set(names) | {
+        node.id
+        for statement in metadata.get("function_body") or ()
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+    # A call in the authored body runs only if the fold left it resident.
+    calls_folded = not any(
+        str(data.get("type") or "") == "Call"
+        or str(data.get("op") or "").casefold() == "call"
+        for _node_id, data in graph.G.nodes(data=True)
+    )
+    book = current_identity_book()
+    scope = _control_specialization_scope(graph)
+    controls = {}
+    for control_id, record in _source_control_records(graph.G).items():
+        if isinstance(record["expression"], ast.If):
+            controls.setdefault(_ast_source_signature(record["expression"]), []).append(control_id)
+    causes = [cell for name in sorted(names) for cell in parameter_cells[name]]
+    inactive_packets = set()
+
+    # Calls, stores, dynamic operations, and unresolved or exceptional paths
+    # cannot be replaced by a constant. The structural fold does the maths;
+    # this walk checks that the authored statements leading to it are pure.
+    allowed = (ast.Name, ast.Load, ast.Constant, ast.IfExp, ast.UnaryOp,
+               ast.UAdd, ast.USub, ast.Not, ast.BinOp, ast.Add, ast.Sub, ast.Compare,
+               ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq,
+               ast.Is, ast.IsNot, ast.In, ast.NotIn, ast.Tuple,
+               ast.BoolOp, ast.And, ast.Or)
+    # Only once the fold has replaced every call in the copy by its literal.
+    allowed_after_fold = (ast.Call, ast.Attribute) if calls_folded else ()
+
+    def pure(expression):
+        return expression is not None and all(
+            isinstance(node, (*allowed, *allowed_after_fold))
+            and (not isinstance(node, ast.Constant)
+                 or _structural_literal_value(node.value))
+            and (not isinstance(node, ast.Name) or (
+                node.id not in inactive_packets
+                and (node.id in names or node.id not in bound_names)
+            ))
+            for node in ast.walk(expression)
+        )
+
+    def exception_seed(expression):
+        if not isinstance(expression, ast.Call) or expression.args or expression.keywords:
+            return None
+        operation = getattr(expression, "_turing_dispatch_operation", {})
+        cell = getattr(expression, "_turing_ingestion_conversion_cell", None)
+        if (operation.get("source_identity") == "turing.exception_none"
+                and getattr(cell, "page", None) == SOURCE_EXCEPTION_INGESTION):
+            return cell
+        return None
+
+    remaining = list(metadata.get("function_body") or ())
+    while remaining:
+        statement = remaining.pop(0)
+        if isinstance(statement, ast.Assign) and all(
+            isinstance(target, ast.Name) for target in statement.targets
+        ):
+            seed = exception_seed(statement.value)
+            alias = isinstance(statement.value, ast.Name) and statement.value.id in inactive_packets
+            if seed is None and not alias and not pure(statement.value):
+                return None
+            if seed is not None:
+                causes.append(seed)
+            targets = {target.id for target in statement.targets}
+            names.update(targets)
+            inactive_packets.difference_update(targets)
+            if seed is not None or alias:
+                inactive_packets.update(targets)
+            continue
+        if isinstance(statement, ast.If) and pure(statement.test):
+            matches = controls.get(_ast_source_signature(statement), ())
+            if len(matches) != 1:
+                return None
+            cell = book.latest_ref(SOURCE_CONTROL_SPECIALIZATION, (scope, matches[0]))
+            if cell is None:
+                return None
+            decision = book.page(SOURCE_CONTROL_SPECIALIZATION).cell(cell.row, cell.column)
+            if not isinstance(decision, dict) or decision.get("proof") != "structural_constant_predicate":
+                return None
+            arm = decision.get("selected_role")
+            if arm not in {"body", "orelse"}:
+                return None
+            causes.append(cell)
+            remaining[:0] = getattr(statement, arm)
+            continue
+        if not isinstance(statement, ast.Return) or not pure(statement.value):
+            return None
+        span = return_site_span(statement.value)
+        site = return_site_cells(metadata).get(span)
+        slots = tuple((metadata.get("return_slot_values") or {}).get(span) or ())
+        if site is None or len(slots) != 1 or tuple(live_return_slot_values(graph)) != slots:
+            return None
+        value_id, = slots
+        value = _static_literal_value(graph, value_id)
+        literal_row = (str(metadata.get("function_name")), int(value_id))
+        literal_cell = book.latest_ref(PROVEN_LITERAL, literal_row)
+        slot_cell = book.latest_ref(RETURN_SITE_SLOT, (scope, site, 0))
+        value_cell = node_identity_cell(graph, value_id)
+        proven = (
+            book.page(PROVEN_LITERAL).latest(literal_row)
+            if literal_cell is not None else None
+        )
+        if (_structural_literal_value(value) and literal_cell is not None
+                and slot_cell is not None and value_cell is not None
+                and type(proven) is type(value) and proven == value):
+            return value, tuple(dict.fromkeys((*causes, slot_cell, value_cell, literal_cell)))
+        return None
+    return None
+
+
 def _propagate_callsite_tensor_specializations(
     graph: Any,
     *,
     runtime_references: frozenset[int] | None = None,
     publish_to_function_table: bool = True,
+    unrolled_calls_only: bool = False,
     _progress: Any = None,
 ) -> None:
     """Carry consistent tensor descriptors through the function table.
+
+    ``unrolled_calls_only`` settles only the calls a loop unroll cloned
+    (``unrolled_from``): the graph's other call edges were settled by the
+    pass before the unroll, and their decision rows are already posted.
 
     This is the descriptor analogue of literal planner specialization.  It
     settles to a fixed point so a root call can shape ``bw_matmul`` and that
@@ -26169,12 +26625,15 @@ def _propagate_callsite_tensor_specializations(
     #: (source graph, call node) -> the return members published on the
     #: isolated copy, replayed on the source graph once the rounds settle.
     isolated_return_members: dict[tuple[int, int], tuple] = {}
+    isolated_integer_returns: dict[tuple[int, int], tuple] = {}
+    integer_returns: dict[tuple[int, int], tuple] = {}
     isolated_origin = {
         id(clean.G): key for key, clean in isolated_callers.items()
     }
     #: (caller graph, call node) -> per-slot callee return value cells of
     #: the latest ``call_result_descriptor`` answer for that call.
     return_cells_by_call: dict[tuple[int, int], tuple] = {}
+    forwarded_kinds_by_call: dict[tuple[int, int], str] = {}
 
     from .concordance_declarations import (
         CALLSITE_DESCRIPTOR_REUSE, COMPILE_POLICY, POLICY_DECLARATION,
@@ -26323,6 +26782,12 @@ def _propagate_callsite_tensor_specializations(
         tensor_result_class, tensor_result_class_cell = (
             _concorded_tensor_result_class(caller, call_value)
         )
+        receiver_fields, receiver_field_cells = _callsite_receiver_fields(
+            caller, int(node_id), callee, receiver, positional,
+        )
+        receiver_proof = tuple(dict.fromkeys(
+            cell for cells in receiver_field_cells.values() for cell in cells
+        ))
         # Program: ``def mid(): ...; return a, e`` and ``def outer(): return
         # mid()``, then ``a, e = outer(); use(e, a)`` (scratch n3; YoungMan's
         # ``_configure_geometry`` returning ``configure_geometry(...)``).
@@ -26336,11 +26801,37 @@ def _propagate_callsite_tensor_specializations(
         # members are published on the call (the member ledger below), so
         # the output carries the callee's member identities.
         returned_aggregate_cell = None
+        call_node = caller.G.nodes[int(node_id)]
+        call_expression = call_node.get("expr_obj")
+        # A call of a source function whose every actual is a literal:
+        # its specialized copy may prove a literal return
+        # (``_normal_integer_return``).  This was limited to an int-valued
+        # ``dim=``/``axis=`` actual; index_adjoint's ``if not
+        # _advanced(item)`` guard is the same proof over a slice.
+        integer_candidate = (
+            isinstance(call_expression, ast.Call)
+            and isinstance(call_expression.func, ast.Name)
+            and all(not isinstance(argument, ast.Starred) for argument in call_expression.args)
+            and all(keyword.arg is not None for keyword in call_expression.keywords)
+            and len(bound_parameters) == len(call_expression.args) + len(call_expression.keywords)
+            and not receiver and bool(specializations)
+            and all(
+                _structural_literal_value(value) and specialization_cells.get(parameter)
+                for parameter, value in specializations.items()
+            )
+            and all(
+                str(caller.G.nodes[int(parent)].get("type")) in {"Constant", "Const"}
+                for parent, role in call_node.get("parents") or ()
+                if role != "callee"
+            )
+        )
         if (
             not descriptors
             and not aggregate_descriptors
             and not record_descriptors
             and not tensor_result_class
+            and not receiver_fields
+            and not integer_candidate
             # A literal sequence has already been bound to the exact formal.
             # Specialize the callee on that value to discover its return.
             and not any(
@@ -26360,7 +26851,7 @@ def _propagate_callsite_tensor_specializations(
             return item is not None
 
         def record_and_return(
-            output_descriptors: Any, output_cells: Any,
+            output_descriptors: Any, output_cells: Any, forwarded_kind: str | None,
         ) -> tuple[dict[str, Any] | None, ...]:
             # Record this round's decision in the concordance.  The
             # specialization fixed point below has no bound of its own: it
@@ -26467,11 +26958,19 @@ def _propagate_callsite_tensor_specializations(
             return_cells_by_call[(id(caller.G), int(node_id))] = tuple(
                 output_cells
             )
-            return (
-                tuple(copy.deepcopy(output_descriptors))
-                if any(any_descriptor(item) for item in output_descriptors)
-                else ()
-            )
+            if forwarded_kind is not None:
+                forwarded_kinds_by_call[(id(caller.G), int(node_id))] = forwarded_kind
+            else:
+                forwarded_kinds_by_call.pop((id(caller.G), int(node_id)), None)
+            if (
+                forwarded_kind is not None
+                or any(any_descriptor(item) for item in output_descriptors)
+                or (output_descriptors and _returned_aggregate_call_cell(
+                    caller, int(node_id), callee,
+                ) is not None)
+            ):
+                return tuple(copy.deepcopy(output_descriptors))
+            return ()
 
         # The callee copy below is a function of exactly these inputs: the
         # callee graph, the argument descriptors, the aggregate member
@@ -26494,6 +26993,10 @@ def _propagate_callsite_tensor_specializations(
             _stable_signature_value(record_descriptors),
             _stable_signature_value(specialization_dtypes),
         )
+        if receiver_fields:
+            signature = (*signature, _stable_signature_value(receiver_fields))
+        if integer_candidate:
+            signature = (*signature, "normal_integer_return")
         reuse_key = (id(callee.G), signature)
         signature_digest = hashlib.sha256(
             repr(signature).encode("utf-8")
@@ -26513,10 +27016,12 @@ def _propagate_callsite_tensor_specializations(
                 CALLSITE_DESCRIPTOR_REUSE, reuse_row,
                 ("reused", signature_digest),
                 stage=PLANNER_TENSOR_SPECIALIZATION,
-                provenance=Derived((reuse_policy_cell, held[3])),
+                provenance=Derived((reuse_policy_cell, held[3], *receiver_proof)),
                 mode=Mode.CONCORD,
             )
-            return record_and_return(copy.deepcopy(held[1]), tuple(held[2]))
+            if integer_candidate and held[5] is not None:
+                integer_returns[id(caller.G), int(node_id)] = held[5]
+            return record_and_return(copy.deepcopy(held[1]), tuple(held[2]), held[4])
         specialized = extract_clean_process_subgraph(callee, callee.G)
         # A propagation copy states the shapes of ITS callsite: its own shape
         # scope, never the callee's (or another callsite's).
@@ -26529,6 +27034,7 @@ def _propagate_callsite_tensor_specializations(
             specialized, specializations, specialization_cells,
             specialization_dtypes,
         )
+        _post_callsite_receiver_fields(specialized, receiver_fields, receiver_field_cells)
         specialized.G.graph["planner_tensor_descriptors"] = copy.deepcopy(
             _declared_formal_descriptors(specialized, descriptors)
         )
@@ -26552,6 +27058,12 @@ def _propagate_callsite_tensor_specializations(
         )
         if not _expand_specialized_unbroadcast_identity(specialized):
             _fold_callsite_structural_values(specialized)
+        integer_result = (
+            _normal_integer_return(specialized, specializations, specialization_cells)
+            if integer_candidate else None
+        )
+        if integer_result is not None:
+            integer_returns[id(caller.G), int(node_id)] = integer_result
         if reuse_key not in _CHILD_CALLS_IN_PROGRESS:
             # The specialized copy's own call edges must be settled before
             # its return is read, in both the outer catalogue pass and a
@@ -26577,6 +27089,7 @@ def _propagate_callsite_tensor_specializations(
         # cell and its shape-state cell, read after the descriptor query
         # that (re)states it.  The member publication derives from these.
         output_cells: list[tuple] = []
+        forwarded_kind = None
 
         def return_value_cells(value_id: int) -> tuple:
             from ..common.tensors.topological_reducer import node_identity_cell
@@ -26599,7 +27112,8 @@ def _propagate_callsite_tensor_specializations(
                 cells.append(state)
             return tuple(cells)
         identities = specialized.G.graph.get("identity_table") or {}
-        for output_name in specialized.G.graph.get("function_outputs") or ():
+        output_names = tuple(specialized.G.graph.get("function_outputs") or ())
+        for output_name in output_names:
             output_ids = tuple(identities.get(str(output_name), ()))
             value_id = next((
                 int(candidate)
@@ -26637,8 +27151,21 @@ def _propagate_callsite_tensor_specializations(
                 output_descriptors.extend(
                     copy.deepcopy(tuple(nested))
                 )
-                nested_cells = return_value_cells(value_id)
-                output_cells.extend(nested_cells for _item in tuple(nested))
+                from .structural_concordance import forwarded_return_member_cells
+
+                forwarded = (
+                    forwarded_return_member_cells(specialized, value_id)
+                    if len(output_names) == 1 else None
+                )
+                if forwarded is not None:
+                    # Each output of a forwarded product reads the matching
+                    # inner call member. Sharing the wrapper's value cell
+                    # loses the cause of a later refinement of one member.
+                    forwarded_kind, member_cells = forwarded
+                    output_cells.extend(member_cells)
+                else:
+                    nested_cells = return_value_cells(value_id)
+                    output_cells.extend(nested_cells for _item in tuple(nested))
             else:
                 described_id = value_id
                 descriptor = _structured_output_descriptor(
@@ -26853,7 +27380,7 @@ def _propagate_callsite_tensor_specializations(
             provenance=Derived(tuple(
                 cell for cell in (
                     reuse_policy_cell, tensor_result_class_cell,
-                    returned_aggregate_cell,
+                    returned_aggregate_cell, *receiver_proof,
                 ) if cell is not None
             )),
             mode=Mode.CONCORD,
@@ -26863,9 +27390,9 @@ def _propagate_callsite_tensor_specializations(
         ):
             signature_results[reuse_key] = (
                 callee.G, copy.deepcopy(output_descriptors),
-                tuple(output_cells), computing_cell,
+                tuple(output_cells), computing_cell, forwarded_kind, integer_result,
             )
-        return record_and_return(output_descriptors, output_cells)
+        return record_and_return(output_descriptors, output_cells, forwarded_kind)
 
     round_index = 0
     seen_round_states: dict[str, int] = {}
@@ -26899,6 +27426,9 @@ def _propagate_callsite_tensor_specializations(
             planner = item.G.graph.get("planner_tensor_descriptors") or {}
             facts.append((function_name, "planner", repr(planner)))
             for value_id, node in item.G.nodes(data=True):
+                integer_return = (node.get("attributes") or {}).get("proven_pure_integer_return")
+                if integer_return is not None:
+                    facts.append((function_name, int(value_id), "integer_return", integer_return[0]))
                 tensor = node.get("tensor")
                 if tensor:
                     tensor_fact_count += 1
@@ -27099,6 +27629,8 @@ def _propagate_callsite_tensor_specializations(
             mutation_counts["conditional_members"] += int(conditional_changed)
             for _node_id, data in tuple(caller.G.nodes(data=True)):
                 attributes = data.get("attributes") or {}
+                if unrolled_calls_only and attributes.get("unrolled_from") is None:
+                    continue
                 reference = attributes.get("callee_ref")
                 if reference is None:
                     reference = attributes.get("method_ref")
@@ -27169,6 +27701,12 @@ def _propagate_callsite_tensor_specializations(
                 result_descriptors = call_result_descriptor(
                     caller, int(_node_id), callee
                 )
+                integer_result = integer_returns.pop((id(caller.G), int(_node_id)), None)
+                if integer_result is not None and "proven_pure_integer_return" not in attributes:
+                    attributes["proven_pure_integer_return"] = integer_result
+                    if id(caller.G) in isolated_origin:
+                        isolated_integer_returns[isolated_origin[id(caller.G)], int(_node_id)] = integer_result
+                    changed = True
                 # whole.py: ``r = f(n, 1); if r is None: ...; p.cells[r]``
                 # with ``f`` returning ``None`` or ``(a, b)``.  The callee's
                 # one semantic output is an OPTIONAL_AGGREGATE (its
@@ -27278,6 +27816,9 @@ def _propagate_callsite_tensor_specializations(
                                 )),
                             )
                     return_kinds = set((callee.G.graph.get("return_container_kinds") or {}).values())
+                    forwarded_kind = forwarded_kinds_by_call.get((id(caller.G), int(_node_id)))
+                    if forwarded_kind is not None:
+                        return_kinds = {forwarded_kind}
                     declared_return_alternatives = tuple(dict.fromkeys(map(
                         str, (data.get("attributes") or {}).get(
                             "declared_return_class_refs", (),
@@ -27938,6 +28479,9 @@ def _propagate_callsite_tensor_specializations(
 
         for _node_id, data in tuple(source.G.nodes(data=True)):
             attributes = data.get("attributes") or {}
+            integer_result = isolated_integer_returns.get((id(source.G), int(_node_id)))
+            if integer_result is not None:
+                attributes["proven_pure_integer_return"] = integer_result
             reference = attributes.get("callee_ref")
             if reference is None:
                 reference = attributes.get("method_ref")
@@ -27976,8 +28520,202 @@ def _propagate_callsite_tensor_specializations(
                 ),
             )
         _publish_conditional_tuple_members(source, function_table)
-        if _publish_conditional_call_aggregate_merges(source, function_table):
+        if (_publish_conditional_call_aggregate_merges(source, function_table)
+                or any(key[0] == id(source.G) for key in isolated_integer_returns)):
             _fold_callsite_structural_values(source)
+
+
+def _tensor_unpack_extent(graph: Any, value_id: int, rank: int) -> tuple | None:
+    """Prove one leading extent without treating a dynamic width as static."""
+    from ..common.tensors.topological_reducer import (
+        _source_numeric_scope, node_identity_cell,
+    )
+    from .concordance_declarations import SOURCE_FUNCTION_REACHABILITY
+    from .identity_concordance import (
+        current_identity_book, shape_scope_of, SHAPE_STATE_PAGE, PROVEN_SHAPE_PAGE,
+    )
+
+    def reshape_extent(owner, producer_id):
+        producer = owner.G.nodes[producer_id]
+        expression = producer.get("expr_obj")
+        if not (
+            producer.get("op") == "reshape"
+            and isinstance(expression, ast.Call)
+            and len(expression.args) == rank == 2
+            and not expression.keywords
+            and not any(isinstance(arg, ast.Starred) for arg in expression.args)
+            and isinstance(expression.args[0], ast.Constant)
+            and type(expression.args[0].value) is int
+            and 0 < expression.args[0].value < 2**31
+        ):
+            return None
+        return expression.args[0].value, (node_identity_cell(owner, producer_id),)
+
+    book = current_identity_book()
+
+    def prove(node_id, seen):
+        if node_id in seen or node_id not in graph.G:
+            return None
+        descriptor = _tensor_descriptor(graph, node_id)
+        if not descriptor or int(descriptor.get("rank", 0)) != rank:
+            return None
+        row = (shape_scope_of(graph), int(graph.G.nodes[node_id].get("value_id", node_id)))
+        static_shape = tuple(descriptor.get("shape") or ())
+        if len(static_shape) == rank:
+            cells = tuple(
+                cell for page in (SHAPE_STATE_PAGE, PROVEN_SHAPE_PAGE)
+                if (cell := book.latest_ref(page, row)) is not None
+            )
+            return (static_shape[0], cells) if cells else None
+        direct = reshape_extent(graph, node_id)
+        if direct is not None:
+            return direct
+        node = graph.G.nodes[node_id]
+        operation = str(node.get("op") or node.get("type") or "").casefold()
+        if operation in _ELEMENTWISE_BINARY_OPERATIONS:
+            for operand in _elementwise_operands(node):
+                proof = prove(operand, seen | {node_id})
+                if proof is not None and proof[0] > 1:
+                    # In a successful broadcast a non-unit extent of an
+                    # operand with the result's rank fixes that result axis.
+                    extent, cells = proof
+                    return extent, (*cells, node_identity_cell(graph, node_id))
+        if operation != "call":
+            return None
+        attributes = node.get("attributes") or {}
+        reference = attributes.get("callee_ref", attributes.get("method_ref"))
+        if reference is None:
+            return None
+        try:
+            callee = graph.function_table.entry(int(reference)).graph
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if callee is None:
+            return None
+        identities = callee.G.graph.get("identity_table") or {}
+        outputs = tuple(callee.G.graph.get("function_outputs") or ())
+        history = tuple(identities.get(outputs[0], ())) if len(outputs) == 1 else ()
+        if len(history) != 1 or history[0] not in callee.G:
+            return None
+        scopes = tuple(
+            owner.G.graph.get("authored_function_identity") or _source_numeric_scope(owner.G)
+            for owner in (graph, callee)
+        )
+        binding = _call_reachability_cell(graph, node_id, *scopes)
+        if binding is None or book.page(SOURCE_FUNCTION_REACHABILITY).cell(
+            binding.row, binding.column,
+        ) is not True:
+            return None
+        proof = reshape_extent(callee, int(history[0]))
+        if proof is not None:
+            extent, cells = proof
+            return extent, (*cells, binding, node_identity_cell(graph, node_id))
+        return None
+
+    return prove(value_id, frozenset())
+
+
+def _bind_starred_tensor_slices(graph, protected_values, remove_node) -> None:
+    """Publish the exact row projections consumed by the ordinary call binder."""
+    from ..common.tensors.topological_reducer import (
+        node_identity_cell,
+    )
+    from .concordance_declarations import PLANNER_TENSOR_SPECIALIZATION
+
+    for starred_id, starred in tuple(graph.G.nodes(data=True)):
+        if not isinstance(starred.get("expr_obj"), ast.Starred):
+            continue
+        parents = tuple(starred.get("parents") or ())
+        if len(parents) != 1 or parents[0][1] != "value":
+            continue
+        slice_id = int(parents[0][0])
+        sliced = graph.G.nodes.get(slice_id, {})
+        if sliced.get("type") != "Indexed":
+            continue
+        sources = {role: parent for parent, role in sliced.get("parents") or ()}
+        if sources.keys() != {"base", "index"}:
+            continue
+        base_id, index_id = int(sources["base"]), int(sources["index"])
+        try:
+            index = _constant_value(graph.G.nodes[index_id])
+        except KeyError:
+            continue
+        if not (
+            isinstance(index, slice) and index.step != 0
+            and all(part is None or type(part) is int
+                    for part in (index.start, index.stop, index.step))
+        ):
+            continue
+        calls = tuple(
+            int(call_id) for call_id in graph.G.successors(starred_id)
+            if isinstance(graph.G.nodes[call_id].get("expr_obj"), ast.Call)
+            and any(
+                parent == starred_id and _positional_argument_index(role) is not None
+                for parent, role in graph.G.nodes[call_id].get("parents") or ()
+            )
+            and sum(
+                isinstance(graph.G.nodes[parent].get("expr_obj"), ast.Starred)
+                for parent, role in graph.G.nodes[call_id].get("parents") or ()
+                if _positional_argument_index(role) is not None
+            ) == 1
+        )
+        if not calls:
+            continue
+        descriptor = _tensor_descriptor(graph, base_id)
+        rank = int((descriptor or {}).get("rank", 0))
+        if rank < 2:
+            continue
+        proof = _tensor_unpack_extent(graph, base_id, rank)
+        if proof is None:
+            continue
+        extent, cells = proof
+        indices = range(*index.indices(extent))
+        if not indices or len(indices) > MAX_UNROLL_LIMIT:
+            continue
+        attributes = starred.setdefault("attributes", {})
+        if not attributes.get("aggregate_leaf_value_ids"):
+            cells = (
+                *cells, node_identity_cell(graph, int(starred_id)),
+                node_identity_cell(graph, slice_id), node_identity_cell(graph, index_id),
+            )
+            leaves = []
+            for index_value in indices:
+                ordinal = next_process_value_id(graph)
+                graph.G.add_node(
+                    ordinal, type="Constant", op="const", value_id=ordinal,
+                    constant=index_value, attributes={"value": index_value},
+                    parents=[], children=[],
+                )
+                member = next_process_value_id(graph)
+                graph.G.add_node(
+                    member, type="Indexed", op="Indexed", value_id=member,
+                    parents=[], children=[], attributes={},
+                )
+                for value in (ordinal, member):
+                    _post_owned_projection_identity(
+                        graph, value, cells, stage=PLANNER_TENSOR_SPECIALIZATION,
+                        owner=slice_id,
+                    )
+                _set_operands(
+                    graph, member, [(base_id, "base"), (ordinal, "index")],
+                    cause=_AGGREGATE_MEMBER,
+                )
+                leaves.append(member)
+            attributes["aggregate_leaf_value_ids"] = tuple(leaves)
+        for call_id in calls:
+            call = graph.G.nodes[call_id]
+            dispatch = tuple(
+                (parent, role) for parent, role in call.get("parents") or ()
+                if role in {"callee", "func", "definition"}
+            )
+            _set_operands(
+                graph, call_id,
+                (*dispatch, *_expanded_callsite_argument_edges(graph, call_id)),
+                cause=_AGGREGATE_MEMBER,
+            )
+        for value in (starred_id, slice_id):
+            if value not in protected_values and graph.G.out_degree(value) == 0:
+                remove_node(value)
 
 
 def _repair_missing_aggregate_leaf_projections(graph: Any) -> int:
@@ -28526,6 +29264,10 @@ def _structured_output_descriptor(graph: Any, value_id: int) -> Any:
             _structured_output_descriptor(graph, leaf) for leaf in leaves
         )
     descriptor = _tensor_descriptor(graph, value_id)
+    if _explicit_get_tensor_dtype_parent(graph.G.nodes[value_id]) is not None:
+        # A constructor whose explicit dtype is unresolved cannot borrow a
+        # scalar-class shape proof built from its input's incidental type.
+        return descriptor
     from .identity_concordance import (
         Unresolved as _Unresolved,
         authored_function_name,
@@ -29286,6 +30028,7 @@ def _tensor_descriptor(
             or (data.get("attributes") or {}).get("tensor_candidate")
             or data.get("op") or data.get("type") or ""
         ).casefold()
+        has_explicit_get_tensor_dtype = _explicit_get_tensor_dtype_parent(data) is not None
         materialized_row_dtype = None
         if descriptor_operation == "tensor":
             materialized_sources = tuple(dict.fromkeys(
@@ -29308,6 +30051,7 @@ def _tensor_descriptor(
         specialized_operator = bool(
             materialized_row_dtype is not None
             or primitive_scalar_descriptor is not None
+            or has_explicit_get_tensor_dtype
             or descriptor_operation in {
                 "flatten", "reshape", "view", "unsqueeze", "squeeze",
                 "expand", "broadcast_to",
@@ -29777,6 +30521,40 @@ def _dtype_argument_name(
     return str(literal) if isinstance(literal, str) else None
 
 
+def _explicit_get_tensor_dtype_parent(data):
+    if str(data.get("op") or "").casefold() != "get_tensor":
+        return None
+    return next((
+        int(parent) for parent, role in data.get("parents") or ()
+        if str(role).casefold() == "kw:dtype"
+    ), None)
+
+
+def _host_scalar_get_tensor_cast(graph, data, expression, parents, dtype):
+    """Admit a Python numeric scalar as a native CPU floating tensor."""
+    # Source normalization has already separated device placement from the
+    # numerical operation. Only the native host plan may make this rewrite.
+    backend = (graph.G.graph.get("loop_settings") or {}).get("backend")
+    if backend not in {"fortran", "llvm"}:
+        return False
+    if dtype not in {"float32", "float64"} or not isinstance(expression, ast.Call):
+        return False
+    if len(expression.args) != 1 or len(parents) != 1:
+        return False
+    attributes = data.get("attributes") or {}
+    if attributes.get("extraction_identity") != (
+        "src.common.tensors.abstraction.AbstractTensor.get_tensor"
+    ):
+        return False
+    if tuple(keyword.arg for keyword in expression.keywords) != ("dtype",):
+        return False
+    operand, role = parents[0]
+    if _positional_argument_index(str(role)) != 0:
+        return False
+    scalar, _ = _source_primitive_scalar_descriptor(graph, int(operand))
+    return scalar is not None and scalar["dtype"] in {"int64", "float32", "float64"}
+
+
 def _topk_named_member_descriptor(graph, receiver, field_name, seen=None):
     """The incumbent top-k named-member shape rule, shared by its producer."""
 
@@ -30019,16 +30797,27 @@ def _tensor_descriptor_rule(
     tensor = dict(data.get("tensor") or {})
     attributes = data.get("attributes") or {}
     reference = attributes.get("callee_ref", attributes.get("method_ref"))
+    if (
+        attributes.get("extraction_identity") == "numpy.frombuffer"
+        and attributes.get("numpy_buffer_dtype") == "float64"
+    ):
+        return {
+            "shape": (), "dtype": "float64", "rank": 1,
+            "metadata_state": "dynamic",
+        }
     scalar_cast_identity = str(
         attributes.get("extraction_identity")
         or attributes.get("static_python_reference")
         or ""
     )
-    if scalar_cast_identity in {"np.cross", "numpy.cross", "np.einsum", "numpy.einsum"}:
-        from .hierarchical_plan import static_numpy_cross_shape, static_trailing_einsum_shape
+    geometry = attributes.get("tensor_geometry")
+    if geometry in {"trailing_vector_cross", "trailing_contraction"}:
+        from .hierarchical_plan import (
+            static_trailing_cross_shape, static_trailing_einsum_shape, trailing_einsum_rank,
+        )
 
         roles = {str(role): int(parent) for parent, role in data.get("parents", ())}
-        is_cross = scalar_cast_identity.endswith(".cross")
+        is_cross = geometry == "trailing_vector_cross"
         expected = {"arg:0", "arg:1"} if is_cross else {"arg:0", "arg:1", "arg:2"}
         if set(roles) == expected:
             first, second = ("arg:0", "arg:1") if is_cross else ("arg:1", "arg:2")
@@ -30036,18 +30825,34 @@ def _tensor_descriptor_rule(
                           for role in (first, second))
             if all(side is not None
                    and side.get("dtype") == "float64"
-                   and descriptor_states_a_shape(side)
-                   and side.get("metadata_state") != "dynamic"
+                   and _descriptor_states_tensor_contract(side)
                    for side in sides):
                 shapes = [tuple(side.get("shape", ())) for side in sides]
-                if is_cross:
-                    result_shape = static_numpy_cross_shape(*shapes)
+                ranks = [int(side.get("rank", len(shape)))
+                         for side, shape in zip(sides, shapes, strict=True)]
+                dynamic = [side.get("metadata_state") == "dynamic" for side in sides]
+                equation = None if is_cross else graph.G.nodes[roles["arg:0"]].get("constant")
+                if not any(dynamic):
+                    result_shape = (static_trailing_cross_shape(*shapes) if is_cross
+                                    else static_trailing_einsum_shape(equation, *shapes))
+                    if result_shape is not None:
+                        return {"shape": result_shape, "dtype": "float64",
+                                "rank": len(result_shape)}
                 else:
-                    equation = graph.G.nodes[roles["arg:0"]].get("constant")
-                    result_shape = static_trailing_einsum_shape(equation, *shapes)
-                if result_shape is not None:
-                    return {"shape": result_shape, "dtype": "float64",
-                            "rank": len(result_shape)}
+                    # One known three-vector is sufficient for cross to retain
+                    # its vector axis. Two unknown widths can both be two and
+                    # therefore cannot prove the result rank by themselves.
+                    rank = trailing_einsum_rank(equation, *ranks) if not is_cross else None
+                    if is_cross and min(ranks) > 0:
+                        tails = [tuple(side.get("sequence_row_shape") or ())
+                                 if runtime else shape
+                                 for side, runtime, shape in zip(sides, dynamic, shapes, strict=True)]
+                        if any(tail and tail[-1] == 3 for tail in tails):
+                            rank = max(ranks)
+                    if rank is not None:
+                        return {"shape": (), "dtype": "float64", "rank": rank,
+                                **({"metadata_state": "dynamic"} if rank else {}),
+                                **({"sequence_row_shape": (3,)} if is_cross and rank == 2 else {})}
     scalar_cast_dtype = {
         "builtins.bool": "bool", "bool": "bool",
         "builtins.float": "float64", "float": "float64",
@@ -31003,6 +31808,37 @@ def _tensor_descriptor_rule(
                 tensor["rank"] = int(boundary["rank"])
             if boundary.get("metadata_state") is not None:
                 tensor["metadata_state"] = str(boundary["metadata_state"])
+    if str(data.get("op") or "").casefold() == "get_tensor":
+        # The operand states the geometry, but an authored dtype states the
+        # element type. In YoungMan the data is an integer vertex count and
+        # the result has the receiver's floating precision. Read the dtype
+        # before any primitive-class or provisional tensor answer can win.
+        from .concorded_literals import literal as concorded_literal
+
+        dtype_parent = _explicit_get_tensor_dtype_parent(data)
+        named = None
+        if dtype_parent is not None:
+            if dtype_parent not in graph.G:
+                return None
+            dtype_literal, _ = concorded_literal(graph, dtype_parent)
+            if dtype_literal is not None:
+                named = (
+                    dtype_literal if isinstance(dtype_literal, str)
+                    else _dtype_argument_name(graph, dtype_parent, seen)
+                )
+                if named is None:
+                    return None
+        if named is not None or "shape" not in tensor:
+            sources = tuple(
+                int(parent) for parent, role in data.get("parents") or ()
+                if _positional_argument_index(str(role)) == 0 and parent in graph.G
+            )
+            if len(sources) == 1:
+                stated = _tensor_descriptor(graph, sources[0], seen)
+                if stated is not None and stated.get("dtype"):
+                    return {**stated, "dtype": named or stated["dtype"]}
+            if named is not None:
+                return None
     if "shape" not in tensor:
         scalar_descriptor, _scalar_cells = _source_primitive_scalar_descriptor(graph, int(node_id))
         if (
@@ -31673,6 +32509,24 @@ def _tensor_descriptor_rule(
                 _tensor_descriptor(graph, source_id, seen)
                 if source_id is not None else None
             )
+            if (
+                operation == "reshape"
+                and _runtime_sized_descriptor(source)
+                and isinstance(expression, ast.Call)
+                and len(expression.args) == 2
+                and not expression.keywords
+                and not any(isinstance(arg, ast.Starred) for arg in expression.args)
+                and isinstance(expression.args[0], ast.Constant)
+                and type(expression.args[0].value) is int
+                and 0 < expression.args[0].value < 2**31
+            ):
+                # Two individually authored dimensions fix the rank. The
+                # target shape is usable only after the source count check,
+                # including when both dimensions are literals.
+                return {
+                    "shape": (), "dtype": source["dtype"], "rank": 2,
+                    "metadata_state": "dynamic",
+                }
             shape_receiver = next((
                 int(shape_receiver)
                 for shape_parent, role in parents
@@ -31978,6 +32832,13 @@ def _tensor_descriptor_rule(
                             "rank": len(settled),
                         }
         expression = data.get("expr_obj")
+        if (isinstance(expression, ast.Compare) and len(expression.ops) == 1
+                and isinstance(expression.ops[0], (ast.Is, ast.IsNot))
+                and any(isinstance(arm, ast.Constant) and arm.value is None
+                        for arm in (expression.left, *expression.comparators))):
+            # Presence is a test of the value's identity, even if the
+            # present arm is a tensor. It never broadcasts its payload.
+            return {"shape": (), "dtype": "bool", "rank": 0}
         variadic_builtin_selector = bool(
             operation in {"min", "max"}
             and isinstance(expression, ast.Call)
@@ -32320,6 +33181,8 @@ def _tensor_descriptor_rule(
                             == 1 + len(tuple(row))
                         ):
                             return (None, *map(int, row))
+                        if _runtime_sized_descriptor(side):
+                            return (None,) * int(side["rank"])
                         return None
 
                     stated = [_stated_extents(side) for side in sides]
@@ -32764,6 +33627,14 @@ def _tensor_descriptor_rule(
             if source is not None:
                 attributes = data.get("attributes") or {}
                 axis = attributes.get("axis", attributes.get("dim"))
+                explicit_axis = next((
+                    int(parent) for parent, role in data.get("parents") or ()
+                    if str(role).casefold() in {"kw:dim", "kw:axis", "dim", "axis"}
+                ), None)
+                if axis is None and explicit_axis is not None:
+                    axis = _static_literal_value(graph, explicit_axis)
+                    if axis is _STATIC_READ_MISSING:
+                        return None
                 if axis is None and static_form:
                     # Program: declared Sum(f(k, x), (k, 1, n)) reduces its
                     # masked term with ``AbstractTensor.sum(term, 0)``: the
@@ -33158,20 +34029,6 @@ def _tensor_descriptor_rule(
                     ):
                         result["dtype"] = reference_descriptor["dtype"]
                     return result
-        if operation == "get_tensor":
-            # ``AbstractTensor.get_tensor(data)`` is ``data`` as a tensor:
-            # the quadrature rule's node tuple, stated by its own literal
-            # (``compile_sympy_equations`` stamps no dtype on a declared
-            # tensor operation; its law states it).
-            data_parents = tuple(
-                int(parent) for parent, role in data.get("parents") or ()
-                if _positional_argument_index(str(role)) == 0
-                and int(parent) in graph.G
-            )
-            if len(data_parents) == 1:
-                stated = _tensor_descriptor(graph, data_parents[0], seen)
-                if stated is not None and stated.get("dtype"):
-                    return dict(stated)
         if operation in _DTYPE_CAST_OPERATIONS:
             # ``x.to_dtype("int64")`` preserves the shape exactly and only
             # changes the element type.  Leaving it descriptor-less made
@@ -34416,6 +35273,49 @@ def _entry_field_reads(graph: Any) -> set[tuple[str, str]]:
     }
 
 
+def _callsite_receiver_fields(caller, node_id, callee, receiver, positional):
+    """Select this receiver's field literals read before writes by this callee."""
+    specializations, sources = {}, {}
+    call = caller.G.nodes.get(node_id) or {}
+    if not (call.get("attributes") or {}).get("call_receiver_field_state_cells"):
+        return specializations, sources
+    entry_reads = _entry_field_reads(callee)
+    if not entry_reads:
+        return specializations, sources
+    for parent, role in _expanded_callsite_argument_edges(caller, node_id):
+        parameter = _callsite_parameter_name(str(role), receiver, positional)
+        fields = {field for formal, field in entry_reads if formal == parameter}
+        if not fields:
+            continue
+        literals = _caller_receiver_field_literals(caller, node_id, int(parent))
+        for field in sorted(fields & set(literals)):
+            key = (str(parameter), field)
+            specializations[key], sources[key] = literals[field]
+    return specializations, sources
+
+
+def _post_callsite_receiver_fields(specialized, specializations, sources):
+    """Materialize the call-local field state on the callee copy's ledger."""
+    from .concordance_declarations import PLANNER_RECEIVER_FIELD_SPECIALIZATION, PLANNER_SPECIALIZATION
+    from .identity_concordance import Derived, Mode, current_identity_book
+
+    specialized.G.graph["planner_receiver_field_specializations"] = dict(specializations)
+    if not specializations:
+        return
+    field_book = current_identity_book()
+    field_scope = tuple(specialized.G.graph.get("lexical_read_scope") or ())
+    specialized.G.graph["planner_receiver_field_cells"] = {
+        (formal, field): field_book.post(
+            PLANNER_RECEIVER_FIELD_SPECIALIZATION,
+            (field_scope, formal, field), copy.deepcopy(literal),
+            stage=PLANNER_SPECIALIZATION,
+            provenance=Derived(sources[(formal, field)]),
+            mode=Mode.CONCORD,
+        )
+        for (formal, field), literal in sorted(specializations.items())
+    }
+
+
 def _fold_callsite_structural_values(
     graph: Any, *, _progress: Any = None,
 ) -> None:
@@ -35059,14 +35959,12 @@ def _fold_callsite_structural_values(
             return None
         return str(fact[0])
 
-    def declared_record_field(
-        owner_fact: Any, attribute: str,
-    ) -> Any:
+    def declared_record_schema(owner_fact: Any) -> Mapping[str, Any] | None:
         if not (
             isinstance(owner_fact, _ProgramABIValueFact)
             and owner_fact.storage == "record"
         ):
-            return unresolved
+            return None
         candidate_records = [
             *(graph.G.graph.get("parameter_record_abi") or {}).values(),
             *dict(
@@ -35078,9 +35976,11 @@ def _fold_callsite_structural_values(
             for record in candidate_records
             if str(record.get("identity") or "") == owner_fact.python_type
         }.values())
-        if len(matching_records) != 1:
-            return unresolved
-        field = dict(matching_records[0].get("fields") or {}).get(attribute)
+        return matching_records[0] if len(matching_records) == 1 else None
+
+    def declared_record_field(owner_fact: Any, attribute: str) -> Any:
+        record = declared_record_schema(owner_fact)
+        field = None if record is None else (record.get("fields") or {}).get(attribute)
         if field is None:
             return unresolved
         if field.get("constant"):
@@ -35596,11 +36496,17 @@ def _fold_callsite_structural_values(
             # (``x.shape + (1,)``) but never sliced, so ``x.shape[:2] + (1,)``
             # left its reshape unresolved: the reshape kept the source extents
             # and the consuming operation saw incompatible operands.
+            # The constructor's only operands are its bounds.  The tensor
+            # ``slice`` op (``p[:, 0]`` in a graph-native motion graph) has
+            # the same type spelling and no expression, but its operand is
+            # the sliced tensor (role ``arg0``).  Folding it to
+            # ``slice(None)`` turned retained forward views into bare slice
+            # constants that reached LLVM with no address use.
             bounds: dict[str, Any] = {}
             for parent, role in (data.get("parents") or ()):
                 role = str(role)
                 if role not in {"lower", "upper", "step"}:
-                    continue
+                    return unresolved
                 bound = known.get(int(parent), unresolved)
                 if bound is unresolved or isinstance(
                     bound, _ProgramABIValueFact
@@ -35988,11 +36894,34 @@ def _fold_callsite_structural_values(
             selected_is_mutable_collection = str(
                 selected_attributes.get("aggregate_kind") or ""
             ) in {"list", "set", "dict"} or isinstance(fixed, (list, set, dict))
+            # Program: backward_registry.index_adjoint's ``if
+            # isinstance(index, tuple) and any(item is None for item in
+            # index): index = ...`` then ``result[index] = G``, specialized
+            # at ``index = (slice(None), slice(2, 3, 1))``.  Wrong record:
+            # the merge took the formal's literal VALUE and became a second
+            # Constant; the records the formal's specialization gives name
+            # only the formal's own value, so the copy had none and the
+            # region refused it ("has no settled dtype").  Rule: a merge
+            # selecting the specialized formal itself (or the literal the
+            # fold put in its place) is that value, so it aliases the arm;
+            # it does not copy its literal.
+            selected_data = (
+                graph.G.nodes[selected] if selected in graph.G else {}
+            )
+            selected_is_declared_specialization = (
+                str(selected_data.get("type") or "") == "Input"
+                and selected_attributes.get("binding_kind") == "parameter"
+            ) or (
+                str(selected_data.get("type") or "")
+                in {"Constant", "Const", "const"}
+                and bool(selected_attributes.get("structural_specialization"))
+            )
             return (
                 _StructuralValueAlias(selected)
                 if fixed is unresolved
                 or isinstance(fixed, _ProgramABIValueFact)
                 or selected_is_mutable_collection
+                or selected_is_declared_specialization
                 else fixed
             )
         if operation == "logical_not":
@@ -36022,9 +36951,9 @@ def _fold_callsite_structural_values(
             ):
                 return unresolved
             if isinstance(expression.op, ast.USub):
-                return -value
+                return -value if value is not None else unresolved
             if isinstance(expression.op, ast.UAdd):
-                return +value
+                return +value if value is not None else unresolved
             if isinstance(expression.op, ast.Not):
                 return not value
         if isinstance(expression, ast.BinOp):
@@ -36273,6 +37202,19 @@ def _fold_callsite_structural_values(
                 right, _ProgramABIValueFact
             ):
                 return unresolved
+            if isinstance(comparison_node, (ast.In, ast.NotIn)):
+                # A tuple of exact scalar literals needs no runtime
+                # equality method. Publishing the literal predicate lets
+                # the existing terminal-arm fold retire its lexical tail.
+                literal_types = (type(None), bool, int, float, complex, str, bytes)
+                if (
+                    type(left) not in literal_types
+                    or type(right) is not tuple
+                    or any(type(member) not in literal_types for member in right)
+                ):
+                    return unresolved
+                present = left in right
+                return not present if isinstance(comparison_node, ast.NotIn) else present
             comparison = {
                 ast.Eq: operator.eq, ast.NotEq: operator.ne,
                 ast.Lt: operator.lt, ast.LtE: operator.le,
@@ -36315,6 +37257,11 @@ def _fold_callsite_structural_values(
             return unresolved
         if not isinstance(expression, ast.Call):
             return unresolved
+        proven_return = (data.get("attributes") or {}).get("proven_pure_integer_return")
+        if proven_return is not None:
+            value, sources = proven_return
+            concordant_literal_sources[int(node_id)] = sources
+            return value
         name = (
             expression.func.id
             if isinstance(expression.func, ast.Name)
@@ -36324,6 +37271,43 @@ def _fold_callsite_structural_values(
         )
         arguments = positional(data)
         values = tuple(known.get(argument, unresolved) for argument in arguments)
+        # Program: backward_registry.index_adjoint's ``any(item is None for
+        # item in index)`` over ``index = (slice(0, 4, 1), slice(None))``.
+        # Wrong record: loop evaporation published the generator's ordered
+        # element producers on the generator node (its materializer), and
+        # each ``item is None`` folded to False, but ``any`` read the
+        # generator node itself, which held no value, so it stayed live; a
+        # tuple of slices has no runtime reduction, so lowering refused it
+        # as an incomplete whole object, and the newaxis branch it guards
+        # survived and left the rebound ``index`` with no element class.
+        # Rule: ``any``/``all`` over an unrolled generator reads its
+        # published element producers, as a subscript of it and
+        # ``tuple(...)`` over it already do.
+        if (
+            name in {"any", "all"}
+            and len(arguments) == 1
+            and values[0] is unresolved
+            and int(arguments[0]) in graph.G
+        ):
+            generator_attributes = (
+                graph.G.nodes[int(arguments[0])].get("attributes") or {}
+            )
+            if (
+                generator_attributes.get("materialization_kind")
+                == "unrolled_loop"
+            ):
+                elements = tuple(
+                    known.get(int(value_id), unresolved)
+                    for value_id in generator_attributes.get(
+                        "materialized_value_ids", ()
+                    )
+                )
+                if not any(
+                    element is unresolved
+                    or isinstance(element, _ProgramABIValueFact)
+                    for element in elements
+                ):
+                    values = (elements,)
         identity_actual = exact_return_formal_actual(node_id, data)
         if identity_actual is not None:
             attributes = data.setdefault("attributes", {})
@@ -36482,6 +37466,18 @@ def _fold_callsite_structural_values(
                     return field_fact
         if name == "getattr" and len(arguments) >= 2:
             attribute = values[1]
+            if not isinstance(attribute, str):
+                if (
+                    len(arguments) in {2, 3}
+                    and (data.get("attributes") or {}).get("extraction_identity") == "builtins.getattr"
+                    and isinstance(values[0], _ProgramABIValueFact)
+                    and values[0].storage == "record"
+                ):
+                    return select_declared_record_attribute(
+                        graph, int(node_id), arguments[0], arguments[1], values[0],
+                        arguments[2] if len(arguments) == 3 else None,
+                    )
+                return unresolved
             if isinstance(attribute, str) and not attribute.startswith("_"):
                 fixed = descriptor_attribute(arguments[0], attribute)
                 if fixed is not unresolved:
@@ -36778,6 +37774,207 @@ def _fold_callsite_structural_values(
             return unresolved
         return unresolved
 
+    def select_declared_record_attribute(graph, node, receiver, selector, owner_fact, default):
+        """Lower a closed iterable of field names as exact record projections."""
+        from .concordance_declarations import (
+            CLASS_DECLARATION, CLASS_FIELD_DECLARATION, SOURCE_ACTIVITY_BINDING,
+            SOURCE_CLOSED_ATTRIBUTE_NAMES, SOURCE_LITERAL_VALUE,
+        )
+        from .concorded_literals import literal
+        from .control_activity import binding as activity_binding
+        from .identity_concordance import Derived, Mode
+        from .loop_composer import exact_zip_projected_iterable_bindings
+        from .process_graph_facts import local_operands
+        from .string_table import string_token
+        from ..common.tensors.topological_reducer import (
+            node_identity_cell, post_derived_node_identity,
+        )
+
+        nonlocal abi_published, topology_changed
+        data = graph.G.nodes[node]
+        expression = data.get("expr_obj")
+        record = declared_record_schema(owner_fact)
+        if record is None:
+            return unresolved
+        record_fields = record.get("fields") or {}
+        class_row = record.get("source_record_view_schema")
+        if class_row is None:
+            class_rows = tuple(row for row in fold_book.page(CLASS_DECLARATION).rows()
+                               if owner_fact.python_type in {str(row[1]), f"{row[0]}.{row[1]}"})
+            if len(class_rows) != 1:
+                return unresolved
+            class_row, = class_rows
+        class_row = tuple(class_row)
+        if default is not None:
+            # The fallback is an eagerly evaluated Python argument. A bound
+            # literal can be used by the missing arm without moving effects.
+            default_value, default_proof = literal(graph, default)
+            if not default_proof:
+                return unresolved
+        else:
+            default_proof = ()
+        source = None
+        for loop_id, loop in graph.G.nodes.items():
+            bindings = (loop.get("attributes") or {}).get("loop_target_bindings") or {}
+            if selector not in bindings.values():
+                continue
+            incoming, loop_operands = local_operands(graph, loop_id)
+            iterables = tuple(parent for parent, role in incoming if role in {"iter", "iterable"})
+            if len(iterables) != 1:
+                return unresolved
+            iterable, = iterables
+            loop_expression = loop.get("expr_obj")
+            if not isinstance(loop_expression, (ast.For, ast.comprehension)):
+                return unresolved
+            domain_bindings = exact_zip_projected_iterable_bindings(
+                graph, loop_id, iterable, bindings.items(), "",
+            )
+            sources = tuple(parent for parent, target, _index, part in domain_bindings
+                            if target == selector and part is None)
+            if len(sources) != 1:
+                return unresolved
+            source, = sources
+            # A wholly static zip already binds each selected name to a
+            # literal during evaporation. Only the retained runtime zip
+            # needs a token compare for the constant column.
+            if all(type(literal(graph, parent)[0]) is tuple
+                   for parent, _target, _index, _part in domain_bindings):
+                return unresolved
+            break
+        if source is None:
+            return unresolved
+        keys, key_proof = literal(graph, source)
+        if type(keys) is not tuple or not keys or not all(type(key) is str for key in keys):
+            return unresolved
+        tokens = {key: string_token(key) for key in dict.fromkeys(keys)}
+        if len(set(tokens.values())) != len(tokens):
+            return unresolved
+        fields = {}
+        missing_proof = ()
+        closed_names = fold_book.page(SOURCE_CLOSED_ATTRIBUTE_NAMES).latest(class_row)
+        for key in tokens:
+            # The selected arm is identified by the receiver record's schema.
+            # Never take another class's field merely because the name matches.
+            field = fold_book.latest_ref(CLASS_FIELD_DECLARATION, (*class_row, key))
+            if field is not None and isinstance(declared_record_field(owner_fact, key), _ProgramABIValueFact):
+                fields[key] = field
+            elif (field is None and default is not None and closed_names is not None
+                  and key not in record_fields and key not in closed_names and not key.startswith("__")):
+                missing_proof = (fold_book.latest_ref(SOURCE_CLOSED_ATTRIBUTE_NAMES, class_row),)
+            else:
+                # A field may be present in Python and missing only from a
+                # projected ABI. The fallback must not silently replace it.
+                return unresolved
+        if not fields:
+            concordant_literal_sources[node] = (loop_operands, *key_proof, *default_proof, *missing_proof)
+            return default_value
+
+        topology_changed = True
+        abi_published = False
+        scope = graph.G.graph["lexical_read_scope"]
+        causes = tuple(dict.fromkeys((
+            node_identity_cell(graph, node), node_identity_cell(graph, receiver),
+            node_identity_cell(graph, selector), loop_operands, *key_proof, *fields.values(),
+            *default_proof, *missing_proof,
+        )))
+
+        # A member of this exact string tuple uses the resident string-table
+        # token width. Keep its Python class distinct from the physical slot.
+        from .identity_concordance import record_shape_transformation, shape_scope_of
+
+        shape_scope = shape_scope_of(graph)
+        token_shape = {"shape": (), "dtype": "int64", "rank": 0}
+        record_shape_transformation(
+            shape_scope, source, shape_scope, selector,
+            stage="projected_iterable_type", operation="projected_iterable_member",
+            source_state=token_shape, target_state=token_shape,
+            role="string_table_token", source_cells=causes,
+        )
+        points, owner_binding = activity_binding(graph, node, book=fold_book)
+
+        def add(kind, operation, syntax, operands=(), attributes=None, evidence=causes):
+            identifier = next_process_value_id(graph)
+            ast.copy_location(syntax, expression)
+            graph.G.add_node(
+                identifier, type=kind, op=operation, value_id=identifier,
+                expr_obj=syntax, parents=[], children=[], attributes=attributes or {},
+                source_span=data.get("source_span"),
+            )
+            identity = post_derived_node_identity(
+                graph, identifier, evidence, stage=PLANNER_STRUCTURAL_FOLD,
+                canonical_parents=tuple(operands),
+            )
+            if points is not None:
+                fold_book.post(
+                    SOURCE_ACTIVITY_BINDING, (owner_binding.row[0], identity), points,
+                    stage=PLANNER_STRUCTURAL_FOLD,
+                    provenance=Derived((owner_binding, identity, *points)), mode=Mode.CONCORD,
+                )
+            _set_operands(graph, identifier, operands, cause=_CALLSITE_PROJECT_RECORD_FIELD)
+            return identifier, syntax
+
+        arms = []
+        for key, cell in fields.items():
+            field_evidence = (node_identity_cell(graph, receiver), cell)
+            arm = add("GetAttr", "getattr", ast.Attribute(
+                value=copy.deepcopy(expression.args[0]), attr=key, ctx=ast.Load(),
+            ), ((receiver, "value"),), {"attribute": key, "field_declaration_cell": cell},
+                evidence=field_evidence)
+            arms.append(arm)
+        if missing_proof:
+            selected, selected_ast = default, copy.deepcopy(expression.args[2])
+            comparisons = len(arms)
+        else:
+            selected, selected_ast = arms[-1]
+            comparisons = len(arms) - 1
+        if comparisons == 0:
+            project_record_attribute(node, receiver, next(iter(fields)))
+            data["attributes"]["field_declaration_cell"] = next(iter(fields.values()))
+            return unresolved
+        for ordinal in range(comparisons - 1, -1, -1):
+            key = tuple(fields)[ordinal]
+            token = tokens[key]
+            key_id, key_ast = add("Constant", "const", ast.Constant(value=token),
+                                  attributes={"value": token})
+            graph.G.nodes[key_id]["tensor"] = token_shape
+            key_cell = node_identity_cell(graph, key_id)
+            fold_book.post(
+                SOURCE_LITERAL_VALUE, (scope, key_id), token, stage=PLANNER_STRUCTURAL_FOLD,
+                provenance=Derived((key_cell, *key_proof)), mode=Mode.CONCORD,
+            )
+            comparison, comparison_ast = add("equal", "equal", ast.Compare(
+                left=copy.deepcopy(expression.args[1]), ops=[ast.Eq()], comparators=[key_ast],
+            ), ((selector, "lhs"), (key_id, "rhs")))
+            field, field_ast = arms[ordinal]
+            conditional = ast.copy_location(
+                ast.IfExp(test=comparison_ast, body=field_ast, orelse=selected_ast), expression,
+            )
+            parents = ((comparison, "test"), (field, "body"), (selected, "orelse"))
+            if ordinal:
+                selected, selected_ast = add("IfExp", "IfExp", conditional, parents)
+            else:
+                data.update(type="IfExp", op="IfExp", expr_obj=conditional,
+                            authored_expr_obj=expression, attributes={})
+                _set_operands(graph, node, parents, cause=_CALLSITE_PROJECT_RECORD_FIELD)
+        return unresolved
+
+    def project_record_attribute(node_id: int, receiver_id: int, attribute: str) -> None:
+        nonlocal abi_published
+        data = graph.G.nodes[node_id]
+        expression = data["expr_obj"]
+        data.setdefault("authored_expr_obj", expression)
+        data.update(type="GetAttr", op="getattr", expr_obj=ast.copy_location(
+            ast.Attribute(value=expression.args[0], attr=attribute, ctx=ast.Load()), expression,
+        ))
+        attributes = data.setdefault("attributes", {})
+        for key in ("extraction_identity", "extraction_contract", "extraction_action",
+                    "extraction_rule", "extraction_classification", "static_python_reference",
+                    "source_python_identity_row", "backend_intrinsic_candidate"):
+            attributes.pop(key, None)
+        attributes["attribute"] = attribute
+        _set_operands(graph, node_id, [(receiver_id, "value")], cause=_CALLSITE_PROJECT_RECORD_FIELD)
+        abi_published = False
+
     def replace(node_id: int, value: Any) -> None:
         nonlocal topology_changed, abi_published
         data = graph.G.nodes[int(node_id)]
@@ -36933,7 +38130,17 @@ def _fold_callsite_structural_values(
         # expand_reduction's ``axis`` row went Unresolved(dynamic) ->
         # LITERAL(None) from the identical cell set ("REVISE without a
         # changed source").
-        if value is None or isinstance(value, (int, float, bool, str, tuple)):
+        # Program: backward_registry.index_adjoint's ``_advanced(item)``
+        # specialized at ``item = slice(None)``.  Wrong record: the fold
+        # made the formal the literal and removed the ``isinstance`` test
+        # that read it, but a slice posted no proven-literal row, so the
+        # terminal freeze could not retire the unconsumed literal and
+        # refused it as a host scalar with no dtype.  A tuple of slices
+        # (``bw_slice``'s index) already posted one.  Rule: a slice is a
+        # proven literal like the tuple that holds it.
+        if value is None or isinstance(
+            value, (int, float, bool, str, tuple, slice),
+        ):
             from .concordance_declarations import (
                 PLANNER_STRUCTURAL_FOLD, PROVEN_LITERAL,
             )
@@ -37737,6 +38944,58 @@ def _fold_callsite_structural_values(
                             == "int64"
                         ):
                             data["tensor"]["dtype"] = "int64"
+            if (
+                operation == "slice"
+                and (data.get("attributes") or {}).get("slices") is not None
+                and not (data.get("attributes") or {}).get("basic_index_axes")
+            ):
+                # The graph-native tensor view ``p[:, 0:1]``: the reverse's
+                # semantic bridge records the forward ``index_select_double``
+                # as ``slice`` with its index declared in ``slices``
+                # (process_graph_autograd).  ``slice`` and ``basic_index`` are
+                # one normalized index contract; without the contract the op
+                # reached LLVM with no emission.  The index is the node's own
+                # record, read through the shared normalizer, never its
+                # spelling.
+                tensor_parents = [
+                    int(parent) for parent, role in data.get("parents") or ()
+                    if str(role) in {"arg0", "base", "self", "source"}
+                ]
+                source_descriptor = (
+                    fold_descriptor(tensor_parents[0])
+                    if len(tensor_parents) == 1 else None
+                )
+                if source_descriptor is not None and source_descriptor.get(
+                    "shape"
+                ) is not None:
+                    try:
+                        from ..common.tensors.abstraction_methods.indexing import (
+                            normalize_basic_index,
+                        )
+
+                        slice_index = data["attributes"]["slices"]
+                        _axes, result_shape = normalize_basic_index(
+                            tuple(slice_index)
+                            if isinstance(slice_index, (list, tuple))
+                            else slice_index,
+                            tuple(source_descriptor["shape"]),
+                        )
+                    except (IndexError, TypeError, ValueError, NotImplementedError):
+                        result_shape = None
+                    if result_shape is not None:
+                        attributes = dict(data.get("attributes") or {})
+                        attributes["basic_index_axes"] = tuple(
+                            (tuple(map(int, indices)), bool(drop_axis))
+                            for indices, drop_axis in _axes
+                        )
+                        attributes["basic_index_source_shape"] = tuple(
+                            source_descriptor["shape"]
+                        )
+                        data["attributes"] = attributes
+                        data["tensor"] = {
+                            "shape": tuple(result_shape),
+                            "dtype": source_descriptor["dtype"],
+                        }
             if operation in {"indexed", "getitem", "subscript"}:
                 expression = data.get("expr_obj")
                 source_descriptor = None
@@ -38112,6 +39371,28 @@ def _fold_callsite_structural_values(
                         "shape": result_shape,
                         "dtype": source_descriptor["dtype"],
                     }
+            if tensor_candidate == "permute":
+                # BACKWARD_RULES["permute"], ``AbstractTensor.permute(g, order)``:
+                # the operand's axes in the order the call states, its dtype kept.
+                source_descriptor = next((
+                    fold_descriptor(int(parent))
+                    for parent, role in (data.get("parents") or ())
+                    if str(role) in {"operand", "arg:0", "value"}
+                    and fold_descriptor(int(parent)) is not None
+                ), None)
+                order = next((
+                    known[int(parent)]
+                    for parent, role in (data.get("parents") or ())
+                    if str(role) in {"dims", "arg:1", "kw:dims"}
+                    and isinstance(known.get(int(parent)), (list, tuple))
+                ), None)
+                if source_descriptor is not None and order is not None:
+                    source_shape = tuple(source_descriptor["shape"])
+                    if sorted(order) == list(range(len(source_shape))):
+                        data["tensor"] = {
+                            "shape": tuple(source_shape[axis] for axis in order),
+                            "dtype": source_descriptor["dtype"],
+                        }
             if tensor_candidate in {"matmul", "mm"}:
                 operand_descriptors = tuple(
                     descriptor
@@ -39352,6 +40633,7 @@ def _fold_callsite_structural_values(
         for value_id in slots
         if value_id is not None and int(value_id) in graph.G
     }
+    _bind_starred_tensor_slices(graph, protected_values, remove_node)
     _remove_dead_metadata_nodes(graph, protected_values, remove_node)
 
     # Program: ``def root(n, w): k = 0; while k < n: w = k + 10; k += 1;
@@ -42272,29 +43554,9 @@ def _callsite_literal_shell_type(
     # Receiver field literals (owner, 2026-11-13: per-geometry kernels): the
     # fields this callee reads on entry from a formal, keyed by the literal
     # the caller's object holds in them at this call.
-    receiver_field_specializations: dict[tuple[str, str], Any] = {}
-    receiver_field_cells: dict[tuple[str, str], tuple] = {}
-    entry_reads = _entry_field_reads(original)
-    if entry_reads:
-        for parent, role_value in _expanded_callsite_argument_edges(
-            caller, int(node_id),
-        ):
-            parameter = _callsite_parameter_name(
-                str(role_value), receiver, positional,
-            )
-            fields = {
-                field for formal, field in entry_reads
-                if parameter is not None and formal == str(parameter)
-            }
-            if not fields:
-                continue
-            literals = _caller_receiver_field_literals(
-                caller, int(node_id), int(parent),
-            )
-            for field in sorted(fields & set(literals)):
-                literal, cells = literals[field]
-                receiver_field_specializations[(str(parameter), field)] = literal
-                receiver_field_cells[(str(parameter), field)] = cells
+    receiver_field_specializations, receiver_field_cells = _callsite_receiver_fields(
+        caller, int(node_id), original, receiver, positional,
+    )
     for parameter, default in (
         original.G.graph.get("parameter_defaults") or {}
     ).items():
@@ -42711,29 +43973,9 @@ def _callsite_literal_shell_type(
         specialized, specializations, specialization_cells,
         specialization_dtypes,
     )
-    specialized.G.graph["planner_receiver_field_specializations"] = dict(
-        receiver_field_specializations
+    _post_callsite_receiver_fields(
+        specialized, receiver_field_specializations, receiver_field_cells,
     )
-    if receiver_field_specializations:
-        from .concordance_declarations import (
-            PLANNER_RECEIVER_FIELD_SPECIALIZATION, PLANNER_SPECIALIZATION,
-        )
-        from .identity_concordance import Derived, Mode
-
-        field_book = current_identity_book()
-        field_scope = tuple(specialized.G.graph.get("lexical_read_scope") or ())
-        field_cells = {}
-        for (formal, field), literal in sorted(
-            receiver_field_specializations.items()
-        ):
-            field_cells[(formal, field)] = field_book.post(
-                PLANNER_RECEIVER_FIELD_SPECIALIZATION,
-                (field_scope, formal, field), copy.deepcopy(literal),
-                stage=PLANNER_SPECIALIZATION,
-                provenance=Derived(receiver_field_cells[(formal, field)]),
-                mode=Mode.CONCORD,
-            )
-        specialized.G.graph["planner_receiver_field_cells"] = field_cells
     specialized.G.graph["planner_parameter_classes"] = dict(
         parameter_classes
     )
@@ -46710,6 +47952,7 @@ def strategize_shell_deployment(
     _function_table_stack: tuple[int, ...] = (),
     _selection_progress: Any = None,
     _selection_trace: dict[str, Any] | None = None,
+    _read_source_formals: bool = False,
 ) -> type:
     """Build a stateful shell around the graph's flat dispatch schedule.
 
@@ -46940,9 +48183,16 @@ def strategize_shell_deployment(
         "resolve-bound-function-references",
         lambda: _resolve_bound_function_references(graph),
     )
+    omitted_default = (
+        _source_call_default_reader(graph)
+        if _read_source_formals and getattr(graph, "function_table", None) is not None
+        else None
+    )
     selection_phase(
         "propagate-callsite-planner-specializations",
-        lambda: _propagate_callsite_planner_specializations(graph),
+        lambda: _propagate_callsite_planner_specializations(
+            graph, omitted_default=omitted_default,
+        ),
     )
     # A field written once reaches its observers through receiver aliases;
     # its literal needs the specializations just posted
@@ -46950,7 +48200,7 @@ def strategize_shell_deployment(
     from .source_field_state_transfer import post_receiver_field_transfers
     selection_phase(
         "post-receiver-field-transfers",
-        lambda: post_receiver_field_transfers(),
+        lambda: post_receiver_field_transfers(omitted_default=omitted_default),
     )
     # A concrete function graph always has literal structural facts that can
     # remove or alias nodes even when there is no callsite-specific scalar
@@ -47076,6 +48326,29 @@ def strategize_shell_deployment(
             if discovered_loop_plans else ()
         ),
     )
+
+    def _settle_unrolled_call_edges():
+        # Program: backward_registry.index_adjoint's ``any(_advanced(item)
+        # for item in index)`` at ``index = (slice(None), slice(2, 3, 1))``.
+        # Wrong record: call specialization (and its literal-return proof,
+        # ``_normal_integer_return``) ran before the unroll, when the
+        # generator held one ``_advanced(item)`` whose actual was the loop
+        # target; the clones the unroll made, ``_advanced(slice(None))`` and
+        # ``_advanced(slice(2, 3, 1))``, met only the planner pass, which
+        # specializes a function once when every callsite agrees.  So no
+        # clone had a copy or a literal return, ``has_advanced_index`` did
+        # not fold, and the advanced branch stayed live.  Rule: after an
+        # unroll the calls it cloned are settled, in the mode a specialized
+        # copy uses (this graph alone, nothing published to the function
+        # table), so each clone is specialized for its literal.  The graph's
+        # other calls keep the decisions the first pass posted.
+        _propagate_callsite_tensor_specializations(
+            graph,
+            runtime_references=frozenset(),
+            publish_to_function_table=False,
+            unrolled_calls_only=True,
+        )
+
     if evaporated_loop_plans and (
         graph.G.graph.get("planner_specializations")
         or graph.G.graph.get("planner_tensor_descriptors")
@@ -47091,7 +48364,11 @@ def strategize_shell_deployment(
         )
         selection_phase(
             "post-receiver-field-transfers-after-unroll",
-            lambda: post_receiver_field_transfers(),
+            lambda: post_receiver_field_transfers(omitted_default=omitted_default),
+        )
+        selection_phase(
+            "propagate-callsite-tensor-specializations-after-unroll",
+            lambda: _settle_unrolled_call_edges(),
         )
         selection_phase(
             "fold-callsite-structural-values-after-unroll",
@@ -47105,6 +48382,10 @@ def strategize_shell_deployment(
         # carved and removed a rejected arm's copy (``t += i`` at i = 1) that
         # a carved region still listed (KeyError 43).  Rule: the structural
         # fixed point an unroll makes decidable runs before regions are cut.
+        selection_phase(
+            "propagate-callsite-tensor-specializations-after-unroll",
+            lambda: _settle_unrolled_call_edges(),
+        )
         selection_phase(
             "fold-callsite-structural-values-after-unroll",
             lambda: _fold_callsite_structural_values(graph),

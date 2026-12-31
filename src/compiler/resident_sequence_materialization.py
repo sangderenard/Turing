@@ -122,6 +122,19 @@ def _source_glyph_sequence_materializations(
         int(data.get("value_id", node_id)): (int(node_id), data)
         for node_id, data in graph_obj.nodes(data=True)
     }
+    returned = {
+        int(value) for slots in (graph_obj.graph.get("return_slot_values") or {}).values()
+        for value in slots if value is not None
+    }
+    live_members: set[int] = set()
+    dead_folded_members: set[int] = set()
+    for value_id, (node_id, data) in nodes_by_value.items():
+        attributes = data.get("attributes") or {}
+        members = tuple(map(int, attributes.get("aggregate_leaf_value_ids") or ()))
+        if graph_obj.out_degree(node_id) or value_id in returned:
+            live_members.update(members)
+        elif attributes.get("structural_specialization"):
+            dead_folded_members.update(members)
     page = book.page(SOURCE_GLYPH_SEQUENCE)
     # A specialized graph retains authored/base scopes as historical
     # read-through while its JoinedStr node names the exact copy-local row.
@@ -170,6 +183,13 @@ def _source_glyph_sequence_materializations(
             and int(fact.components[0].component_value_id) == joined_id
         )
         if literal_alternate:
+            # A folded structural aggregate can retain its member identities
+            # after its last consumer is eliminated (for example membership
+            # of ord in (None, 2, 'fro')). These identities do not request
+            # storage for an unused literal in the callee's native frame.
+            if (joined_id in dead_folded_members and joined_id not in live_members
+                    and joined_id not in returned and graph_obj.out_degree(node_id) == 0):
+                continue
             if (
                 len(fact.components) != 1
                 or str(fact.components[0].kind) != "literal"
@@ -2787,6 +2807,27 @@ def _method_mutation_edges(graph_obj: Any) -> frozenset[tuple[int, int]]:
     return frozenset(mutated)
 
 
+def unrolled_generator_rows(graph_obj, value_id):
+    """The ordered rows and operand proof of a finite generator buffer."""
+    from types import SimpleNamespace
+
+    from .process_graph_facts import local_operands
+
+    data = graph_obj.nodes.get(int(value_id), {})
+    attributes = data.get("attributes") or {}
+    if (not isinstance(data.get("expr_obj"), ast.GeneratorExp)
+            or attributes.get("materialization_kind") != "unrolled_loop"):
+        return None
+    operands, cell = local_operands(SimpleNamespace(G=graph_obj), int(value_id))
+    rows_by_position = {
+        int(role[3:]): operand for operand, role in operands
+        if role.startswith("arg") and role[3:].isdigit()
+    }
+    if set(rows_by_position) != set(range(len(attributes["materialized_value_ids"]))):
+        raise ValueError(f"unrolled generator {value_id} has an incomplete ordered row layout")
+    return tuple(rows_by_position[index] for index in range(len(rows_by_position))), cell
+
+
 def _static_sequence_capacity_bounds(
     graph_obj: Any,
     *,
@@ -2837,6 +2878,13 @@ def _static_sequence_capacity_survey(
         for attributes in ((data.get("attributes") or {}),)
         if attributes.get("materialization_kind") == "unrolled_loop"
         and attributes.get("aggregate_kind") in {"list", "set"}
+    })
+    # An evaporated generator feeds its native consumer from a fixed
+    # compiler-owned sequence. The loop materializer has one ordered
+    # operand for each emitted row, which also bounds that sequence.
+    bounds.update({
+        int(node_id): len(layout[0]) for node_id in graph_obj.nodes
+        if (layout := unrolled_generator_rows(graph_obj, node_id)) is not None
     })
     # Program: ``xs = [1, 5, 9]; for x in xs: ...`` (c156).  Wrong record:
     # the structural fold turns an unchanged list display into a Constant
@@ -5058,13 +5106,15 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
                 )
         if (sequence_id in accepted
                 and attributes.get("materialization_kind") == "unrolled_loop"
-                and attributes.get("aggregate_kind") in {"list", "set"}):
+                and (attributes.get("aggregate_kind") in {"list", "set"}
+                     or isinstance(expression, ast.GeneratorExp))):
             is_set = attributes.get("aggregate_kind") == "set"
             call_rows = _unrolled_call_tuple_rows(graph_obj, attributes)
             rows = []
-            for ordinal, row_id in enumerate(
-                attributes.get("materialized_value_ids", ())
-            ):
+            row_ids = (unrolled_generator_rows(graph_obj, node_id)[0]
+                       if isinstance(expression, ast.GeneratorExp)
+                       else attributes["materialized_value_ids"])
+            for ordinal, row_id in enumerate(row_ids):
                 producers = nodes_by_value.get(int(row_id), ())
                 if len(producers) != 1:
                     raise ValueError(
@@ -5595,6 +5645,7 @@ def _list_rows_born_by_outer_display(
                     node_of_outer[outer],
                     (position << 16) | (1 + int(item.display_member[1])),
                 ),
+                display_row_position=(position, 1 + int(item.display_member[1])),
             ))
     rewritten = []
     for item in mutations:
@@ -5614,6 +5665,7 @@ def _list_rows_born_by_outer_display(
                     display_member=(
                         node_of_outer[outer], position << 16,
                     ),
+                    display_row_position=(position, 0),
                 ))
                 rewritten.extend(row_appends.get(inner, ()))
     return tuple(rewritten)

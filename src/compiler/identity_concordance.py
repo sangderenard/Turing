@@ -3583,6 +3583,7 @@ class CorrelationTable:
         from .concordance_declarations import CANONICAL_VALUE as _CANONICAL_VALUE
         from .source_constructor_field_demand import (
             candidate_constructor_receiver_aliases, source_constructor_declaration,
+            source_value_class_declaration,
         )
         table = getattr(module, "function_table", None)
         constructed = {} if table is None else {
@@ -3663,7 +3664,7 @@ class CorrelationTable:
                 and tuple(source.row[:2]) == tuple(declaration.row)
                 for source in memory_sources
             )
-            actual_declaration = source_constructor_declaration(book, actual_class)
+            actual_declaration = source_value_class_declaration(book, actual_class)
             valid = (
                 binding in sources
                 and all(cell in sources for cell in (
@@ -8055,9 +8056,10 @@ class CorrelationTable:
             fact = page.cell(ref.row, ref.column)
             valid = (
                 isinstance(row, tuple) and len(row) == 3
-                and isinstance(fact, tuple) and len(fact) == 12
+                and isinstance(fact, tuple) and len(fact) in (12, 13)
                 and all(type(item) is int for item in fact[:10])
-                and all(isinstance(item, str) for item in fact[10:])
+                and all(isinstance(item, str) for item in fact[10:12])
+                and (len(fact) == 12 or type(fact[12]) is int and 0 < fact[12] < 2**31)
             )
             function = module.functions.get(str(row[1])) if valid else None
             valid = (valid and function is not None
@@ -8067,7 +8069,8 @@ class CorrelationTable:
             if valid:
                 (source, width, narrowed, source_count, safe_width,
                  remainder, quotient, shape, rank, invalid,
-                 fault_name, pass_name) = fact
+                 fault_name, pass_name) = fact[:12]
+                fixed_rows = fact[12] if len(fact) == 13 else None
                 table = module.tensor_tables.get(function.name)
                 descriptor = None if table is None else table.by_id(row[2])
                 valid = (
@@ -8132,7 +8135,19 @@ class CorrelationTable:
 
                 cast = definition(narrowed, "Cast", (width,))
                 extent = definition(source_count, "extent", (source,))
-                safe = definition(safe_width, "Max")
+                # Extents that crossed a Call retain their exact source
+                # through the shared geometry proof used by tensor kernels.
+                from .tensor_ssa_lowering import _dynamic_tensor_geometry_evidence
+
+                inherited_geometry = (
+                    _dynamic_tensor_geometry_evidence(module, function, source)
+                    if extent is None else None
+                )
+                inherited_count = (
+                    inherited_geometry is not None
+                    and int(inherited_geometry[0][2].id) == source_count
+                )
+                safe = definition(safe_width, "Const" if fixed_rows is not None else "Max")
                 rem = definition(remainder, "Mod", (source_count, safe_width))
                 div = definition(quotient, "FloorDiv", (source_count, safe_width))
                 vector = definition(shape, "Const")
@@ -8144,13 +8159,20 @@ class CorrelationTable:
                     and cast.attributes.get("conversion_kind")
                     == "integer_conversion"
                     and cast.attributes.get("overflow") == "trap"
-                    and extent is not None
-                    and extent.attributes.get("extent_kind") == "element_count"
-                    and safe is not None and len(safe.args) == 2
-                    and int(safe.args[0].id) == narrowed
-                    and len(definitions.get(int(safe.args[1].id), ())) == 1
-                    and definitions[int(safe.args[1].id)][0][1].attributes.get(
-                        "constant") == 1
+                    and (
+                        extent is not None
+                        and extent.attributes.get("extent_kind") == "element_count"
+                        or inherited_count
+                    )
+                    and safe is not None and (
+                        safe.attributes.get("constant") == fixed_rows
+                        if fixed_rows is not None
+                        else len(safe.args) == 2
+                        and int(safe.args[0].id) == narrowed
+                        and len(definitions.get(int(safe.args[1].id), ())) == 1
+                        and definitions[int(safe.args[1].id)][0][1].attributes.get(
+                            "constant") == 1
+                    )
                     and rem is not None and div is not None
                     and vector is not None
                     and tuple(vector.attributes.get("values", ())) == (0, 0)
@@ -8166,22 +8188,29 @@ class CorrelationTable:
                 valid = all(len(items) == 1 for items in predicate_defs)
                 if valid:
                     predicates = tuple(items[0][1] for items in predicate_defs)
-                    width_guard = next((item for item in predicates
-                                        if item.op == "Le"), None)
+                    width_guard = next((
+                        item for item in predicates
+                        if item.op == ("And" if fixed_rows is not None else "Le")
+                    ), None)
                     remainder_guard = next((item for item in predicates
                                             if item.op == "Ne"), None)
                     valid = (
                         width_guard is not None and remainder_guard is not None
                         and len(width_guard.args) == len(remainder_guard.args) == 2
-                        and int(width_guard.args[0].id) == narrowed
                         and int(remainder_guard.args[0].id) == remainder
-                        and int(width_guard.args[1].id)
-                        == int(remainder_guard.args[1].id)
-                        and len(definitions.get(
-                            int(width_guard.args[1].id), ())) == 1
-                        and definitions[int(width_guard.args[1].id)][0][1]
-                        .attributes.get("constant") == 0
+                        and (zero := definition(int(remainder_guard.args[1].id), "Const")) is not None
+                        and zero.attributes.get("constant") == 0
                     )
+                    if valid:
+                        zero_id = int(remainder_guard.args[1].id)
+                        if fixed_rows is None:
+                            valid = tuple(int(arg.id) for arg in width_guard.args) == (narrowed, zero_id)
+                        else:
+                            explicit, mismatch = (int(arg.id) for arg in width_guard.args)
+                            valid = (
+                                definition(explicit, "Ge", (narrowed, zero_id)) is not None
+                                and definition(mismatch, "Ne", (narrowed, quotient)) is not None
+                            )
             if valid:
                 stores = tuple(
                     instruction for block in function.blocks.values()
@@ -8202,7 +8231,8 @@ class CorrelationTable:
                         slots.setdefault(index.attributes.get("constant"), []).append(
                             int(store.args[0].id)
                         )
-                valid = slots.get(0) == [quotient] and slots.get(1) == [narrowed]
+                dimensions = (quotient, narrowed) if fixed_rows is None else (safe_width, quotient)
+                valid = slots.get(0) == [dimensions[0]] and slots.get(1) == [dimensions[1]]
             if valid:
                 guarded = tuple(
                     (block, instruction) for block in function.blocks.values()
@@ -8274,12 +8304,12 @@ class CorrelationTable:
                         int, call.attributes.get("output_ids", ()),
                     ))
                 }
+
                 valid = set(result_bindings) == expected_bindings and all(
                     book.page(TENSOR_METADATA_RESULT_BINDING).latest(
                         binding_row)[1] == (shape, rank, source_count)
                     and ref in {source for source, _stage in book.edges_into(
-                        book.latest_ref(TENSOR_METADATA_RESULT_BINDING,
-                                        binding_row)
+                        book.latest_ref(TENSOR_METADATA_RESULT_BINDING, binding_row)
                     )}
                     for binding_row in result_bindings
                 )
@@ -11096,7 +11126,8 @@ class CorrelationTable:
                     or not all(isinstance(v, bool) for v in contract.get("read_only_arguments", {}).values())
                     or not set(piece.get("buffer_order", ())).issubset(ids)
                     or any(tuple(contract.get(key, ())) != tuple(piece.get(key, ()))
-                           for key in ("buffer_order", "extent_order", "buffer_shapes", "buffer_dtypes", "linked_objects"))
+                           for key in ("buffer_order", "extent_order", "buffer_shapes", "buffer_dtypes",
+                                       "buffer_element_dtypes", "buffer_ranks", "buffer_roles", "linked_objects"))
                     or contract.get("native_symbol") != piece.get("symbol")
                     or not piece.get("linked_objects")
                     or not contract.get("ssa_artifact_sha256")):
@@ -11952,6 +11983,7 @@ class CorrelationTable:
         """
         from .concordance_declarations import (
             BindingKind, CANONICAL_VALUE, CONTROL_VALUE_BINDING,
+            NAME_BINDING, PLANNER_SPECIALIZATION_PAGE, SpecializationFact,
             SSA_VALUE, SSAValueFact, VALUE_TYPE_ABI, ValueTypeABIFact,
         )
         from .ssa_record_return_state import function_scope_of
@@ -12010,14 +12042,30 @@ class CorrelationTable:
                                   if source.page in (CANONICAL_VALUE,
                                                      INGESTION_VALUE)
                                   and source.row == abi_cell.row)
+                token_sources = set()
+                if arm.identity == "builtins.str" and arm.dtype == "int64" and not formal.shape:
+                    parameter_names = {
+                        source.row[1] for source in binding_causes
+                        if source.page == NAME_BINDING
+                        and source.row[0] == abi_cell.row[0] and source.row[2] == 0
+                    }
+                    for source in binding_causes:
+                        if (source.page != PLANNER_SPECIALIZATION_PAGE
+                                or source.row[0] != abi_cell.row[0]
+                                or source.row[1] not in parameter_names):
+                            continue
+                        specialization = book.page(source.page).cell(source.row, source.column)
+                        if isinstance(specialization, SpecializationFact) and isinstance(specialization.value, str):
+                            token_sources.add(source)
+                expected_storage, expected_rank = ("scalar", 0) if token_sources else ("span", arm.rank)
                 valid = (
                     len(canonical) == 1
                     and value_cell is not None and value_cell.row == row
                     and isinstance(value_fact, SSAValueFact)
                     and value_fact.dtype == arm.dtype
                     and value_fact.physical_dtype == arm.dtype
-                    and value_fact.storage == "span"
-                    and value_fact.rank == arm.rank
+                    and value_fact.storage == expected_storage
+                    and value_fact.rank == expected_rank
                     # The ABI's dynamic (-1,) extent is a contract marker;
                     # the SSA display may remain ().  _contract_physical
                     # admits only dtype, storage and rank from this arm.
@@ -12025,6 +12073,7 @@ class CorrelationTable:
                     and bool(arm.source_cells)
                     and abi_cell in value_causes
                     and canonical[0] in value_causes
+                    and token_sources <= value_causes
                     and all(source in abi_causes
                             for source in arm.source_cells)
                 )
@@ -16104,9 +16153,27 @@ class CorrelationTable:
                     if layout is None or layout.name != dtype:
                         valid = False
                         break
+                    # A copied literal cites its prior literal cell. Follow
+                    # only exact read-scope copies to the identity that
+                    # originally proved it.
+                    origin = literal_cell
+                    seen = set()
+                    while origin not in seen:
+                        seen.add(origin)
+                        copies = [
+                            source for source, stage in book.edges_into(origin)
+                            if stage.name == "read_scope_fork"
+                            and source.page == origin.page
+                            and source.row[1:] == origin.row[1:]
+                            and book.page(source.page).cell(source.row, source.column)
+                            == book.page(origin.page).cell(origin.row, origin.column)
+                        ]
+                        if len(copies) != 1:
+                            break
+                        origin = copies[0]
                     if _canonical_identity_base(book, parent) not in {
                         _canonical_identity_base(book, source)
-                        for source, _stage in book.edges_into(literal_cell)
+                        for source, _stage in book.edges_into(origin)
                         if source.page == parent.page
                     }:
                         valid = False
@@ -21847,6 +21914,14 @@ class PackedCellPage(IdentityPage):
             # the fork's snapshot is taken (its row materialised) first.
             book._preserve_fork_snapshots(self, row, (row, column), fact)
         stamp = None if book is None else book.__dict__.get("_stamp_override")
+        if book is not None:
+            # An exactly equal earlier fact is that object (``intern_fact``).
+            from .packed_pages import intern_fact
+
+            table = book.__dict__.get("_fact_intern")
+            if table is None:
+                table = book.__dict__["_fact_intern"] = {}
+            fact = intern_fact(table, fact)
         store.write(row, column, fact, self.clock[0] if stamp is None else stamp)
 
     # ------------------------------------------------------------- readers
@@ -22210,6 +22285,7 @@ class IdentityBook:
         state["_spill"] = None
         state.pop("_tile_store", None)  # the serialized copy owns no tile file
         state.pop("_row_readers", None)  # live callbacks, not facts (await_row)
+        state.pop("_fact_intern", None)  # a lookup of facts the pages hold
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -24094,17 +24170,28 @@ def invalidate_shape_transformation(
             _shape_key(scope if source_scope is None else source_scope),
             source_id,
         ))
+        cells = tuple(dict.fromkeys((
+            *source_cells,
+            *(() if source_ref is None else (source_ref,)),
+        )))
         try:
             return _post_or_unsourced(
                 book, SHAPE_STATE_PAGE, row, fact,
                 book.registry.declare_stage(str(reason)),
-                tuple(dict.fromkeys((
-                    *source_cells,
-                    *(() if source_ref is None else (source_ref,)),
-                ))),
+                cells,
                 SHAPE_SOURCE_NOT_ON_BOOK,
             )
         except ConcordanceRefusal:
+            # Parallel regions can visit the same downstream shape cone.
+            # Reuse an identical withdrawal published after our first read
+            # only when the new cell cites the exact same upstream cells.
+            latest = book.latest_ref(SHAPE_STATE_PAGE, row)
+            if (
+                latest is not None
+                and page.cell(latest.row, latest.column) == fact
+                and {source for source, _stage in book.edges_into(latest)} == set(cells)
+            ):
+                return latest
             # Program: ``s = f"a@{n}"; return len(s)`` (corpus c57; also
             # c02, c58, c62).  Lane D, D3a.  The descriptor invalidation
             # cone withdrew the glyph helpers' rows a third time, under a

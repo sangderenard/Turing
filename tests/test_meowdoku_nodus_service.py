@@ -440,3 +440,45 @@ def test_edge_samples_only_for_nodus_access(server, fake):
         page.shutdown()
         page.server_close()
     assert _call(server.port, "/api/nodus/edge-samples", headers=_cookie(server, "late", "operator"))[0] == 503
+
+
+def test_graph_policy_only_for_administrators(server):
+    """Fusing and encapsidation from the graph page: an administrator's order reaches the page's own instance, nobody else's does."""
+    class Console(FakeConsole):
+        orders, reply = [], {"handled": True, "revision": 4, "canvas": "demo", "said": "fusing on\n" + "fused 0 1 2 a long name\n" * 600}
+
+        def _serve(self, conn):
+            f = conn.makefile("rb")
+            f.readline()
+            conn.sendall(b"OK console demo.nodus.txt read-only\n")
+            for raw in f:
+                words = raw.decode().split()
+                if words[0] != "ACTION":
+                    conn.sendall(b"REFUSED read-only\n")
+                    continue
+                self.orders.append(json.loads(f.read(int(words[1]))))
+                data = json.dumps(self.reply).encode()
+                conn.sendall(f"JSON ACTION {len(data)}\n".encode() + data)
+
+    where, order = "/api/nodus/graph-policy", {"order": "at House\nfusing on"}
+    boss = _cookie(server, "policy_boss", "admin")
+    assert _call(server.port, where, "POST", boss, order)[0] in (404, 503)       # the page's instance is not running
+    console = Console()
+    try:
+        _register(server, console.port, ns.GRAPH_PAGE_INSTANCE)
+        for name, role in (("policy_member", "member"), ("policy_operator", "operator")):
+            assert _call(server.port, where, "POST", {**_cookie(server, name, role), **OUTSIDE}, order)[0] == 403
+        assert _call(server.port, where, "POST", OUTSIDE, order)[0] in (401, 403)
+        assert _call(server.port, where, "POST", {**boss, "Origin": "https://elsewhere.example"}, order)[0] == 403
+        assert _call(server.port, where, "POST", {**boss, "Sec-Fetch-Site": "cross-site"}, order)[0] == 403
+        assert console.orders == []
+        status, _, answer = _call(server.port, where, "POST", boss, order)
+        assert status == 200 and answer == {"done": True, "said": Console.reply["said"]} and len(answer["said"]) > 4096
+        assert console.orders == [{"op": "instance_policy", "order": order["order"]}]
+        for bad in ({}, {"order": ""}, {"order": 3}, {"order": "x" * 3001}, {"order": "say\0"}, {"order": "say", "instance": "other"}):
+            assert _call(server.port, where, "POST", boss, bad)[0] == 400
+        assert len(console.orders) == 1
+        Console.reply = {"handled": False, "revision": 4, "canvas": "demo", "said": "nothing here is encapsidated"}
+        assert _call(server.port, where, "POST", boss, order)[2] == {"done": False, "said": "nothing here is encapsidated"}
+    finally:
+        console.close()

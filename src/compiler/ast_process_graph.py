@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 
 from ..common.tensors.fused_ir import ELEMENTWISE_BINARY, ELEMENTWISE_UNARY
+from ..common.tensors.operator_catalog import NUMPY_BINARY_ALIASES
 from ..transmogrifier.solver_types import DomainNode
 
 
@@ -26,8 +27,8 @@ _COMPARE = {
 }
 _CALLS = {
     **{name: name for name in ELEMENTWISE_UNARY | ELEMENTWISE_BINARY},
-    "absolute": "abs", "divide": "truediv", "subtract": "sub",
-    "multiply": "mul", "power": "pow", "concat": "cat",
+    **NUMPY_BINARY_ALIASES,
+    "absolute": "abs", "power": "pow", "concat": "cat",
     "concatenate": "cat", "arange": "arange", "broadcast_to": "broadcast_to",
     "cat": "cat", "clone": "clone", "cumsum": "cumsum",
     "flatten": "flatten", "full": "full", "gather": "gather",

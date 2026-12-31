@@ -11,6 +11,15 @@ from .abstract_ui_primitives import UIColor, UIPrimitive, div, input_, palette
 ABSTRACT_UI_TOOL_VERSION = "abstract-ui-tools-v0"
 
 
+def portable_control_permissions(item: dict, *, mounted: bool = False):
+    """Guest pickup and hold follow an authored loose inventory object."""
+    if not item.get("portable_bounds"):
+        return ()
+    allowed = not (mounted or item.get("chassis") or item.get("bench_parent")
+                   or item.get("cover") or item.get("requires_tool"))
+    return tuple((item["part"], verb, int(allowed)) for verb in ("pickup", "hold"))
+
+
 def color_selector(
     identity: str,
     *,

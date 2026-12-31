@@ -452,8 +452,13 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
     await switchLook();
     if(closed)throw Error('Live renderer canceled');
     for(const line of source.split(/\r?\n/)) {
-      if(line.startsWith('map_avatar_pose ')){const [,slot,pose]=line.split(/\s+/).map(Number);avatars.set(slot,pose);}
-      else if(line.startsWith('resident '))avatars.set(1,Number(line.split(/\s+/)[1]));
+      if(/^(map_avatar_pose|map_avatar_guest_pose|resident) /.test(line)){
+        const [kind,...fields]=line.split(/\s+/);
+        const slot=kind==='resident'?1:Number(fields[0]);
+        const pose=Number(fields[kind==='map_avatar_guest_pose'?2:kind==='resident'?0:1]);
+        if(!avatars.has(slot))avatars.set(slot,new Set());
+        avatars.get(slot).add(pose);
+      }
     }
     const placements=nativeStudioPlacements(source),groups=new Map();
     if(!placements.length)throw Error('Native scene contains no drawn instances');
@@ -507,7 +512,7 @@ export async function createStudioPhongLiveRenderer({canvas,request,status,signa
       const lens=lensPass&&finder;
       const camera=liveCamera(lens?{...view,fov:lensField(lens,width/height)}:view,width,height),own=view.through_camera?undefined:avatars.get(view.actor_slot),glass=[];
       const visible=item=>{
-        if(item.pose===own)return null;
+        if(own?.has(item.pose))return null;
         const at=item.pose*16;
         if(!poseScale[item.pose])return null;
         const center=affinePoint(poseData,at,item.boundCenter),delta=center.map((value,i)=>value-camera.eye[i]);

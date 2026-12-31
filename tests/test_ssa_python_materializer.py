@@ -72,6 +72,45 @@ def _one_block(*instructions, name="f", args=()):
     return Function(name, list(args), {"entry": BasicBlock("entry", list(instructions))})
 
 
+@pytest.mark.parametrize("attributes", [
+    {"text": "j,ij->i"},
+    {"token": -3308515377338344406},
+    {"token": 0},
+])
+def test_string_token_preserves_the_interned_integer(attributes):
+    from src.compiler.string_table import string_token
+
+    result = SSAValue(0, dtype="int64")
+    function = _one_block(
+        Instr("string_token", [], result, attributes=attributes),
+        Instr("Ret", [result], None),
+    )
+    body, _ = materialize_function_body(function, tensor_vocabulary=True)
+    expected = attributes.get("token", string_token("j,ij->i"))
+    assert ast.literal_eval(body[0].value) == expected
+
+
+def test_string_token_without_a_source_refuses():
+    function = _one_block(Instr("string_token", [], SSAValue(0, dtype="int64")))
+    with pytest.raises(MaterializationError, match="exact token or text"):
+        materialize_function_body(function)
+
+
+def test_basic_index_preserves_drop_and_reverse_slice():
+    x = SSAValue(0, dtype="float64", shape=(4, 2))
+    result = SSAValue(1, dtype="float64", shape=(4,))
+    index = Instr("Indexed", [x], result, attributes={
+        "basic_index_source_shape": x.shape,
+        "basic_index_axes": (((3, 2, 1, 0), False), ((1,), True)),
+    })
+    function = _one_block(index, Instr("Ret", [result], None), args=[x])
+    body, _ = materialize_function_body(function, parameter_names=("x",))
+    assert ast.unparse(body[0].value) == "x[3::-1, 1]"
+    index.attributes["basic_index_axes"] = (((3, 1, 0), False), ((1,), True))
+    with pytest.raises(MaterializationError, match="not a basic slice"):
+        materialize_function_body(function, parameter_names=("x",))
+
+
 def test_an_unknown_operation_raises_rather_than_emitting_something():
     result = SSAValue(1, dtype="float64")
     function = _one_block(

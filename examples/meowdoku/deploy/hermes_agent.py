@@ -428,11 +428,10 @@ def _healthy(port):
         return False
 
 
-def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=subprocess.Popen, sleep=time.sleep,
-          clock=time.monotonic):
-    """Tie every child to a kill-on-close job (as the hosted Llama runner does), start llama-server, wait for /health, run
-    prepare, then the sleep cycle in-process. llama-server and every Hermes turn are children of this process, so none
-    outlives it however it ends. Hooks are injectable for tests."""
+@contextlib.contextmanager
+def local_model(args, tie=None, listening=_port_listening, healthy=_healthy, popen=subprocess.Popen,
+                sleep=time.sleep, clock=time.monotonic):
+    """Own one loopback llama.cpp process for the duration of the caller's work."""
     if tie is None:
         from apache_supervisor import tie_children_to_this_process as tie
     bound = tie()
@@ -448,18 +447,34 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
     # mmap stays on (the default): never --load-mode none, it filled the page file on 2026-11-20.
     command = [str(args.llama_server), "--model", str(args.model_file), "--alias", args.alias, "--host", "127.0.0.1",
                "--port", str(args.port), "--device", args.device, "--fit", "on", "-c", str(args.context), "-np", "1", "--jinja"]
-    out = open(state / "llama-server.out.log", "ab")
-    err = open(state / "llama-server.err.log", "ab")
-    server = popen(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL, **spawn_kwargs())
+    if args.command == "narrate":
+        command.extend(("--reasoning", "off"))
+    with (state / "llama-server.out.log").open("ab") as out, (state / "llama-server.err.log").open("ab") as err:
+        server = popen(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL, **spawn_kwargs())
+        try:
+            deadline = clock() + args.health_seconds
+            while not healthy(args.port):
+                if server.poll() is not None:
+                    raise SystemExit(f"llama-server exited early with code {server.returncode}; see {state}")
+                if clock() > deadline:
+                    raise SystemExit(f"llama-server did not answer /health within {args.health_seconds:.0f} s; see {state}")
+                sleep(3)
+            yield
+        finally:
+            kill_tree(server)
+            server.wait()
+
+
+def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=subprocess.Popen, sleep=time.sleep,
+          clock=time.monotonic):
+    """Run the existing resident Hermes cycle with its model and optional gateway."""
+    with local_model(args, tie, listening, healthy, popen, sleep, clock):
+        return _serve_cycle(args, popen, sleep)
+
+
+def _serve_cycle(args, popen, sleep):
     gateway = None
     try:
-        deadline = clock() + args.health_seconds
-        while not healthy(args.port):
-            if server.poll() is not None:
-                raise SystemExit(f"llama-server exited early with code {server.returncode}; see {state}")
-            if clock() > deadline:
-                raise SystemExit(f"llama-server did not answer /health within {args.health_seconds:.0f} s; see {state}")
-            sleep(3)
         parser = build_parser()
         base = ["--account", args.account, "--hermes-root", str(args.hermes_root)]
         # Only the graph-owned HAL service supplies this deployment endpoint.
@@ -511,9 +526,100 @@ def serve(args, tie=None, listening=_port_listening, healthy=_healthy, popen=sub
         if gateway is not None:
             kill_tree(gateway)
             gateway.wait()
-        kill_tree(server)
-        for handle in (out, err):
-            handle.close()
+
+
+def read_narrator_soul():
+    return Path(__file__).with_name("house_narrator_soul.md").read_text(encoding="utf-8")
+
+
+def narrator_profile(args, home):
+    if args.gemini_model:
+        model = {"provider": "gemini", "default": args.gemini_model}
+    else:
+        model = {
+            "provider": "custom",
+            "base_url": f"http://127.0.0.1:{args.port}/v1",
+            "default": args.alias,
+        }
+    # JSON is valid YAML. This dedicated home has no MCP servers, toolsets,
+    # fallback providers, credentials or inherited resident character.
+    config = {
+        "model": model,
+        "platform_toolsets": {"cli": []},
+        "mcp_servers": {},
+        "agent": {"max_turns": 1},
+    }
+    hermes_soul.write_atomic(home / "config.yaml", json.dumps(config, indent=2) + "\n")
+    hermes_soul.write_atomic(home / "SOUL.md", read_narrator_soul())
+
+
+def narrate(args, *, stdin=None, **hooks):
+    prompt = (stdin if stdin is not None else sys.stdin).read(24577)
+    if not prompt.strip() or len(prompt.encode("utf-16-le")) > 49152:
+        raise SystemExit("Narration needs a nonempty prompt within the Hermes command-line budget")
+    gemini_key = None
+    if args.gemini_model:
+        if args.llama_server or args.model_file or args.alias:
+            raise SystemExit("Choose either Gemini or the local model for this narrator")
+        if args.gemini_key_file:
+            from gemini_agent import AgentError, read_key
+            try:
+                gemini_key = read_key(str(args.gemini_key_file))
+            except AgentError:
+                raise SystemExit("Could not open the Gemini key file for this Windows user") from None
+        elif not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            raise SystemExit("Gemini narration needs GEMINI_API_KEY, GOOGLE_API_KEY or --gemini-key-file")
+    elif not (args.llama_server and args.model_file and args.alias and args.state_dir):
+        raise SystemExit("Local narration needs --llama-server, --model-file, --alias and --state-dir")
+    elif args.gemini_key_file:
+        raise SystemExit("--gemini-key-file needs --gemini-model")
+    profile = "house-narrator-gemini" if args.gemini_model else "house-narrator"
+    home = Path(args.hermes_root) / profile
+    home.mkdir(parents=True, exist_ok=True)
+    lock = acquire_lock(home / "narrator.lock")
+    if lock is None:
+        raise SystemExit("The House narrator profile is already processing a turn")
+    try:
+        narrator_profile(args, home)
+        model = contextlib.nullcontext() if args.gemini_model else local_model(args, **hooks)
+        with model:
+            environment = hermes_environment(home)
+            for key in ("HERMES_INFERENCE_MODEL", "HERMES_INFERENCE_PROVIDER", "NODUS_REMOTE_TOKEN"):
+                environment.pop(key, None)
+            if gemini_key:
+                environment.pop("GOOGLE_API_KEY", None)
+                environment["GEMINI_API_KEY"] = gemini_key
+            # Hermes' one-shot mode returns just the final answer on stdout.
+            command = [str(_exe(args)), "--oneshot", prompt]
+            with subprocess.Popen(command, env=environment, cwd=str(home), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, text=True, encoding="utf-8", **spawn_kwargs()) as agent:
+                try:
+                    reply, _ = agent.communicate(timeout=args.timeout_seconds or None)
+                except subprocess.TimeoutExpired:
+                    kill_tree(agent)
+                    agent.wait()
+                    print(f"House narration exceeded {args.timeout_seconds:g} seconds.", file=sys.stderr)
+                    return TIMEOUT_EXIT
+                except BaseException:
+                    kill_tree(agent)
+                    agent.wait()
+                    raise
+                if agent.returncode == 0:
+                    sys.stdout.write(reply)
+                return agent.returncode
+    finally:
+        release_lock(lock)
+
+
+def local_model_arguments(parser, *, port, context, health, required=True):
+    parser.add_argument("--llama-server", type=Path, required=required)
+    parser.add_argument("--model-file", type=Path, required=required)
+    parser.add_argument("--alias", required=required)
+    parser.add_argument("--port", type=int, default=port)
+    parser.add_argument("--device", default="CUDA0")
+    parser.add_argument("--context", type=int, default=context)
+    parser.add_argument("--health-seconds", type=float, default=health)
+    parser.add_argument("--state-dir", type=Path, required=required, help="where the llama-server logs go")
 
 
 def build_parser():
@@ -558,15 +664,8 @@ def build_parser():
     v = sub.add_parser("serve", help="run the isolated account's model server and sleep cycle")
     v.add_argument("--account", required=True)
     v.add_argument("--hermes-root", type=Path, default=DEFAULT_HERMES_ROOT)
-    v.add_argument("--llama-server", type=Path, required=True)
-    v.add_argument("--model-file", type=Path, required=True)
-    v.add_argument("--alias", required=True)
-    v.add_argument("--port", type=int, default=11436)
-    v.add_argument("--device", default="CUDA0")
-    v.add_argument("--context", type=int, default=65536)
-    v.add_argument("--health-seconds", type=float, default=600)
+    local_model_arguments(v, port=11436, context=65536, health=600)
     v.add_argument("--ready-on-stdout", action="store_true", help="publish readiness to the owning HAL process row")
-    v.add_argument("--state-dir", type=Path, required=True, help="where the llama-server logs go")
     v.add_argument("--speaktome-hermes", type=Path, default=DEFAULT_SPEAKTOME / "speaktome_hermes")
     v.add_argument("--secrets-dir", type=Path, default=DEFAULT_SECRETS)
     v.add_argument("--speaktome-base", default=DEFAULT_BASE)
@@ -574,6 +673,15 @@ def build_parser():
     v.add_argument("--tools-include", default=DEFAULT_TOOLS, help="SpeakToMe MCP tools offered (comma list)")
     v.add_argument("--cycles", type=int, default=0, help="0 = forever")
     v.add_argument("--discord-token-file", type=Path, help="token file readable by the isolated account")
+    n = sub.add_parser("narrate", help="read one House turn from stdin and load the local model for that turn")
+    n.add_argument("--hermes-root", type=Path, default=DEFAULT_HERMES_ROOT)
+    n.add_argument("--program-dir", type=Path, default=DEFAULT_PROGRAM)
+    n.add_argument("--hermes-exe", type=Path, help="override the Hermes executable")
+    n.add_argument("--timeout-seconds", type=float, default=600,
+                   help="Maximum inference time after model startup, in seconds. Zero waits for completion (default: %(default)s)")
+    n.add_argument("--gemini-model", help="Use this remote Gemini model instead of loading llama.cpp")
+    n.add_argument("--gemini-key-file", type=Path, help="Existing Gemini DPAPI key file for the running Windows user")
+    local_model_arguments(n, port=11437, context=65536, health=90, required=False)
     return parser
 
 
@@ -583,6 +691,8 @@ def main(argv=None, **hooks):
         return serve(args, **hooks)
     if args.command == "cycle":
         return cycle(args, **hooks)
+    if args.command == "narrate":
+        return narrate(args, **hooks)
     return prepare(args) if args.command == "prepare" else run(args)
 
 

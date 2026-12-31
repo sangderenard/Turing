@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fountain3d hull law: WebGPU compile check</title>
+<style>
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 1rem; max-width: 46rem; color: #222; background: #fafafa; }
+  button { font: inherit; padding: .5rem .9rem; margin: .2rem .3rem .2rem 0; }
+  pre { background: #fff; border: 1px solid #ccc; padding: .6rem; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
+  .bad { color: #b00020; } .good { color: #116611; }
+</style>
+</head>
+<body>
+<h1>fountain3d hull law: WebGPU compile check</h1>
+<p>This page only checks whether this device's WebGPU can compile the fountain's hull-grain-pair law (256 grains, 46 dispatches,
+60 MB of WGSL). For comparison it can also compile today's flat fountain at the same size (4.8 MB). Nothing is simulated. The download
+comes first, then the shader module, then one compute pipeline per dispatch, each timed. If the tab crashes, the last line written before
+the crash is kept on this device and shown next time.</p>
+<button id="pose">Compile the hull law (60 MB)</button>
+<button id="split">Hull law, one module per pass</button>
+<button id="flat">Compile the flat law (4.8 MB)</button>
+<p>"One module per pass" cuts the same shader at its entry points: every pass is self-contained (the two binding declarations, then one
+<code>@compute</code> function), so each becomes its own small module with the binding header. It shows whether every pipeline was paying for the
+whole 60 MB module.</p>
+<pre id="log">ready</pre>
+<script type="module">
+const out = document.getElementById('log');
+const KEY = 'fountain3d-pose-compile:last';
+const previous = localStorage.getItem(KEY);
+if (previous) out.textContent = `previous run ended at: ${previous}\n\nready`;
+const say = (text, cls) => {
+  const line = document.createElement('span');
+  if (cls) line.className = cls;
+  line.textContent = '\n' + text;
+  out.appendChild(line);
+  localStorage.setItem(KEY, text);
+};
+const products = {
+  pose: './fountain3d_pose_256.wgsl',
+  split: './fountain3d_pose_256.wgsl',
+  flat: '../fountain3d_flat_small.wgsl',
+};
+// Each pass of the generated program is one top-level `@compute` function after the shared binding declarations.
+function splitPasses(source) {
+  const parts = ('\n' + source).split(/\n(?=[ \t]*@compute\b)/);
+  const header = parts[0].slice(1);  // Drop the leading newline used to match a pass at offset zero.
+  return parts.slice(1).map((body) => ({entry: body.match(/fn\s+([A-Za-z_][A-Za-z0-9_]*)/)[1], code: header + '\n' + body}));
+}
+async function runSplit(device, source) {
+  const passes = splitPasses(source);
+  if (!passes.length) {
+    say('No compute passes found in the downloaded shader. Check the WGSL file.', 'bad');
+    return;
+  }
+  say(`${passes.length} passes, one module each`);
+  let total = 0, slowest = ['', 0];
+  for (let k = 0; k < passes.length; k++) {
+    const start = performance.now();
+    say(`pass ${k + 1}/${passes.length} ${passes[k].entry} (${(passes[k].code.length / 1e6).toFixed(2)} MB) ...`);
+    device.pushErrorScope('validation');
+    const module = device.createShaderModule({code: passes[k].code});
+    const compiled = await module.getCompilationInfo();
+    const errors = compiled.messages.filter((m) => m.type === 'error');
+    try {
+      await device.createComputePipelineAsync({layout: 'auto', compute: {module, entryPoint: passes[k].entry}});
+    } catch (error) {
+      say(`pass ${passes[k].entry} failed after ${((performance.now() - start) / 1000).toFixed(1)} s: ${error.message}`, 'bad');
+      return;
+    }
+    const scoped = await device.popErrorScope();
+    if (errors.length || scoped) {
+      say(`pass ${passes[k].entry}: ${errors.length ? `line ${errors[0].lineNum}: ${errors[0].message}` : scoped.message}`, 'bad');
+      return;
+    }
+    const seconds = (performance.now() - start) / 1000;
+    total += seconds;
+    if (seconds > slowest[1]) slowest = [passes[k].entry, seconds];
+    out.lastChild.textContent = `\npass ${k + 1}/${passes.length} ${passes[k].entry} (${(passes[k].code.length / 1e6).toFixed(2)} MB): ${seconds.toFixed(2)} s`;
+  }
+  say(`all ${passes.length} passes compiled as their own modules: ${total.toFixed(1)} s in all, slowest ${slowest[0]} ${slowest[1].toFixed(1)} s`, 'good');
+}
+async function run(which) {
+  out.textContent = `${which}: ${navigator.userAgent}`;
+  if (!navigator.gpu) { say('no navigator.gpu: this browser has no WebGPU', 'bad'); return; }
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) { say('no WebGPU adapter', 'bad'); return; }
+  const info = adapter.info || {};
+  say(`adapter: ${info.vendor || '?'} ${info.architecture || ''} ${info.device || ''} ${info.description || ''}`);
+  const device = await adapter.requestDevice({requiredLimits: {
+    maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
+    maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+    maxBufferSize: adapter.limits.maxBufferSize}});
+  device.lost.then((lost) => {
+    if (lost.reason !== 'destroyed') say(`device lost: ${lost.reason} ${lost.message}`, 'bad');
+  });
+  device.addEventListener('uncapturederror', (event) => say(`uncaptured error: ${event.error.message}`, 'bad'));
+  let t = performance.now();
+  const response = await fetch(products[which], {cache: 'no-store'});
+  if (!response.ok) { say(`download failed: ${response.status}`, 'bad'); return; }
+  const source = await response.text();
+  say(`downloaded ${(source.length / 1e6).toFixed(2)} MB in ${((performance.now() - t) / 1000).toFixed(1)} s`);
+  if (which === 'split') { await runSplit(device, source); device.destroy(); return; }
+  const entries = [...source.matchAll(/@compute[^\n]*\n?\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]);
+  if (!entries.length) {
+    say('No compute entry points found in the downloaded shader. Check the WGSL file.', 'bad');
+    device.destroy();
+    return;
+  }
+  say(`${entries.length} compute entry points`);
+  t = performance.now();
+  device.pushErrorScope('validation');
+  const module = device.createShaderModule({code: source});
+  const compiled = await module.getCompilationInfo();
+  const scoped = await device.popErrorScope();
+  const errors = compiled.messages.filter((m) => m.type === 'error');
+  say(`shader module: ${((performance.now() - t) / 1000).toFixed(1)} s, ${errors.length} errors, ${compiled.messages.length - errors.length} other messages`,
+      errors.length || scoped ? 'bad' : 'good');
+  for (const m of errors.slice(0, 5)) say(`  line ${m.lineNum}: ${m.message}`, 'bad');
+  if (scoped) say(`  ${scoped.message}`, 'bad');
+  if (errors.length || scoped) return;
+  let total = 0, slowest = ['', 0];
+  for (let k = 0; k < entries.length; k++) {
+    const start = performance.now();
+    say(`pipeline ${k + 1}/${entries.length} ${entries[k]} ...`);
+    try {
+      await device.createComputePipelineAsync({layout: 'auto', compute: {module, entryPoint: entries[k]}});
+    } catch (error) {
+      say(`pipeline ${entries[k]} failed after ${((performance.now() - start) / 1000).toFixed(1)} s: ${error.message}`, 'bad');
+      return;
+    }
+    const seconds = (performance.now() - start) / 1000;
+    total += seconds;
+    if (seconds > slowest[1]) slowest = [entries[k], seconds];
+    out.lastChild.textContent = `\npipeline ${k + 1}/${entries.length} ${entries[k]}: ${seconds.toFixed(2)} s`;
+  }
+  say(`all ${entries.length} pipelines compiled: ${total.toFixed(1)} s in all, slowest ${slowest[0]} ${slowest[1].toFixed(1)} s`, 'good');
+  device.destroy();
+}
+for (const which of Object.keys(products)) {
+  document.getElementById(which).addEventListener('click', () => run(which).catch((error) => say(`failed: ${error.message}`, 'bad')));
+}
+</script>
+</body>
+</html>

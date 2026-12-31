@@ -451,6 +451,31 @@ def test_evaporation_ignores_stale_ids_from_retained_loop_plan():
     assert stale_id not in graph.G
 
 
+def test_unrolled_generator_keeps_each_conditional_owner():
+    from src.compiler.control_activity import binding, memberships
+
+    graph = _function_graph(
+        "def kernel(limit: int):\n"
+        "    out = []\n"
+        "    out.extend(10 + i if i < limit else 30 + i for i in (1, 2, 3))\n"
+        "    return out\n",
+        "kernel",
+    )
+    plans = _glsl_composer().discover(graph)
+    assert evaporate_unrolled_loops(graph, plans)
+    compartments = memberships(graph)
+    controls = {
+        node for node, data in graph.G.nodes(data=True)
+        if isinstance(data.get("expr_obj"), ast.IfExp)
+    }
+    assert len(controls) == 3
+    assert len({binding(graph, control)[0][0] for control in controls}) == 3
+    assert {
+        (owner, arm) for guards in compartments.values() for owner, arm in guards
+        if owner in controls
+    } == {(owner, arm) for owner in controls for arm in ("body", "orelse")}
+
+
 def test_static_mapping_generator_reduction_preserves_destructured_outputs():
     graph = _function_graph(
         "def kernel(mapping):\n"

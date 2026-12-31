@@ -224,7 +224,7 @@ def metadata_result_caller_value(module, caller, call, result_ref, *, book=None)
                       and len(view_fact) == 11):
                     source_id = int(view_fact[0])
                     view_metadata = tuple(map(int, view_fact[8:11]))
-                elif len(view_fact) == 12:
+                elif len(view_fact) in (12, 13):
                     source_id = int(view_fact[0])
                     view_metadata = (
                         int(view_fact[7]), int(view_fact[8]),

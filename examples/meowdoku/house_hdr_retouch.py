@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image
 
 from examples.meowdoku.house_camera_media import save_mode, store_exposure
+from examples.meowdoku.house_hdr_linear_denoise import reconstruct_exposure
 from examples.meowdoku.marble_photo import _display_metadata, _retonemap_linear, retouch_settings
 
 
@@ -32,12 +33,21 @@ def retouch_photo(packet):
             bundled = Path(package) / 'retouch.json'
             if bundled.is_file():
                 settings_path = bundled
-        params = retouch_settings(json.loads(Path(settings_path).read_text(encoding='utf-8'))
-                                  if settings_path else {})
+        settings = json.loads(Path(settings_path).read_text(encoding='utf-8')) if settings_path else {}
+        settings = {name: value for name, value in settings.items() if value is not None}  # null: the card's own
+        settings.update(receipt.get('retouch_settings', {}))  # the firing camera's control units
+        params = retouch_settings(settings)
+        use_denoise = settings.get('linear_denoise', True)
+        if type(use_denoise) is not bool:
+            raise ValueError('linear_denoise must be a boolean')
         with np.load(io.BytesIO(hdr), allow_pickle=False) as exposure:
             linear = exposure['linear_srgb_exposure']
             if 'color_profile_json' not in exposure:
                 raise ValueError('Completed exposure has no color profile')
+            if use_denoise and 'linear_denoise_version' in exposure:
+                result = reconstruct_exposure(exposure, json.loads(exposure['color_profile_json'].item()))
+                if result is not None:
+                    linear, receipt['linear_denoise'] = result
         if linear.ndim != 3 or linear.shape[2] != 3 or width > linear.shape[1] or height > linear.shape[0]:
             raise ValueError('Completed exposure does not cover the requested frame')
         pixels = _retonemap_linear(linear, params, colorimetric=True)

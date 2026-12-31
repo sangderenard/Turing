@@ -7844,14 +7844,34 @@ def propagate_repository_ssa_call_metadata(
                     return None
                 return fact if isinstance(fact, _EdgeSSAFact) else None
 
-            _cited_source = _cited_value_fact(source_value_cell)
-            if _cited_source is not None and isinstance(_cited_source.rank, int):
-                live_source_shape = tuple(_cited_source.shape or ())
-                source_rank = int(_cited_source.rank)
-            _cited_target = _cited_value_fact(target_value_cell)
-            if _cited_target is not None and isinstance(_cited_target.rank, int):
-                target_shape = tuple(_cited_target.shape or ())
-                target_rank = int(_cited_target.rank)
+            # Program: YoungMan ``configure_geometry`` reads ``edge_pairs``,
+            # a literal int64 list-of-pairs tensor whose resident root is
+            # sequence 95.  Wrong record: region capture rebinding gives the
+            # caller a ``(6, 2)`` view occurrence of 95 beside its two
+            # ``()`` handle occurrences, and the posted ``ssa_value`` row of
+            # 95 states ``()`` with no physical rank.  The rank guard below
+            # skipped that row, so the view occurrence re-posted the shared
+            # reverse edge in the same pass with no new cause.  Rule: a
+            # posted row also governs an occurrence that contradicts its
+            # shape; with no posted rank, the posted shape states the rank.
+            def _posted_geometry(fact: Any, shape: tuple, rank: int) -> tuple:
+                if fact is None:
+                    return shape, rank
+                posted = tuple(fact.shape or ())
+                if isinstance(fact.rank, int):
+                    return posted, int(fact.rank)
+                if posted != shape:
+                    return posted, len(posted)
+                return shape, rank
+
+            live_source_shape, source_rank = _posted_geometry(
+                _cited_value_fact(source_value_cell),
+                live_source_shape, source_rank,
+            )
+            target_shape, target_rank = _posted_geometry(
+                _cited_value_fact(target_value_cell),
+                target_shape, target_rank,
+            )
             # Program: arange -> shape-preserving cast -> sum.  The sum
             # region's input formal has a dynamic tensor descriptor and its
             # SSA_VALUE row posts span rank 1, but one region-feed occurrence
@@ -11332,6 +11352,7 @@ def lower_tensor_calls_to_repository_ssa(
                 if str(_instruction.op) in {"Ret", "Return"}:
                     leaving.update(int(_argument.id) for _argument in _instruction.args)
         pending_runtime_view_guards = []
+        pending_buffer_guards = []
         pending_runtime_broadcast_guards = []
         pending_runtime_scatter_guards = []
         mixed_runtime_geometry: dict[int, SSAValue] = {}
@@ -11749,6 +11770,17 @@ def lower_tensor_calls_to_repository_ssa(
                         else None
                     )
                 )
+                if (
+                    operation_value is None
+                    and instruction.op == "slice"
+                    and instruction.attributes.get("basic_index_axes")
+                    is not None
+                ):
+                    # A graph-native tensor view carries its normalized
+                    # index contract (the planner's basic_index_axes) and
+                    # no tensor-operation attribute; the contract itself
+                    # admits it to the shaped lowering below.
+                    operation_value = "slice"
                 # ProcessGraph spells Python arithmetic as ordinary SSA
                 # opcodes rather than attaching tensor metadata. Once shape
                 # propagation proves the operands are tensors, route those
@@ -11812,6 +11844,134 @@ def lower_tensor_calls_to_repository_ssa(
                 operation = str(operation_value)
                 result = instruction.res
                 args = list(instruction.args)
+                if operation == "tensor_frombuffer":
+                    from .native_faults import FROMBUFFER_INVALID_EXTENT
+                    from .ssa_call_input_adapters import _numeric_conversion_attributes
+
+                    operands = dict(zip(map(str, instruction.arg_roles), args))
+                    octets = operands.get("arg:0", operands.get("kw:buffer"))
+                    requested = operands.get("arg:2", operands.get("kw:count"))
+                    offset = operands.get("arg:3", operands.get("kw:offset"))
+                    octet_type = (octets.accounting or {}).get("native_exact_type") if octets else None
+                    region = (function.metadata or {}).get("source_region_integral") or {}
+                    if octets is not None and int(octets.id) in region.get("capture_value_ids", ()):
+                        owner_function = module.functions[source_owner]
+                        owner_formal = next((
+                            value for value in owner_function.args
+                            if int(value.id) == int(octets.id)
+                        ), None)
+                        if owner_formal is not None:
+                            octet_type = (owner_formal.accounting or {}).get("native_exact_type")
+                    if (
+                        instruction.attributes.get("numpy_buffer_dtype") != "float64"
+                        or octets is None or octets.dtype != "int64"
+                        or octet_type != "builtins.bytes"
+                        or (octets.accounting or {}).get("program_abi_storage") != "span"
+                        or (octets.accounting or {}).get("program_abi_rank") != 1
+                        or any(
+                            value is not None and (value.dtype != "int64" or value.shape)
+                            for value in (requested, offset)
+                        )
+                    ):
+                        shortfalls.append(TensorSSALoweringShortfall(
+                            function_name, block_name, operation,
+                            "frombuffer needs a bytes octet span, little-endian float64, and scalar int64 count and offset",
+                        ))
+                        rewritten.append(instruction)
+                        continue
+
+                    # The native ABI stores each byte in an int64 row. The
+                    # existing tensor extent reader gives its exact row count.
+                    prefix = []
+                    byte_count32 = ensure_dynamic(prefix, octets)["element_count"]
+                    scalar64 = {"physical_dtype": "int64", "storage": "scalar", "rank": 0}
+                    scalar32 = {"physical_dtype": "int32", "storage": "scalar", "rank": 0}
+
+                    def scalar(op, inputs, dtype="int64"):
+                        physical = {"physical_dtype": dtype, "storage": "scalar", "rank": 0}
+                        value = fresh(dtype=dtype, physical=physical)
+                        prefix.append(Instr(op, list(inputs), value))
+                        return value
+
+                    def literal(value, dtype="int64"):
+                        out, definition = constant(
+                            value, dtype, physical=scalar64 if dtype == "int64" else scalar32,
+                        )
+                        prefix.append(definition)
+                        return out
+
+                    zero, word_width = literal(0), literal(8)
+                    if requested is None:
+                        requested = literal(-1)
+                    if offset is None:
+                        offset = zero
+                    byte_count = fresh(dtype="int64", physical=scalar64)
+                    prefix.append(Instr("Cast", [byte_count32], byte_count, attributes={
+                        **_numeric_conversion_attributes("int32", "int64"),
+                        "source_dtype": "int32", "target_dtype": "int64",
+                    }))
+                    # Clamp before subtraction so a hostile offset cannot
+                    # overflow the available-length calculation.
+                    safe_offset = scalar("Min", [scalar("Max", [offset, zero]), byte_count])
+                    available = scalar("Sub", [byte_count, safe_offset])
+                    maximum = scalar("FloorDiv", [available, word_width])
+                    infer = scalar("Lt", [requested, zero], "bool")
+                    element_count = scalar("Select", [infer, maximum, requested])
+                    invalid_offset = scalar("Ne", [offset, safe_offset], "bool")
+                    invalid_remainder = scalar("And", [
+                        infer,
+                        scalar("Ne", [scalar("Mod", [available, word_width]), zero], "bool"),
+                    ], "bool")
+                    invalid_count = scalar("Gt", [element_count, maximum], "bool")
+                    invalid = scalar("Or", [
+                        invalid_offset, scalar("Or", [invalid_remainder, invalid_count], "bool"),
+                    ], "bool")
+                    safe_count = scalar("Select", [invalid, zero, element_count])
+                    count32 = fresh(dtype="int32", physical=scalar32)
+                    prefix.append(Instr("Cast", [safe_count], count32, attributes={
+                        **_numeric_conversion_attributes("int64", "int32"),
+                        "source_dtype": "int64", "target_dtype": "int32",
+                    }))
+                    shape, shape_definition = int_vector((0,), physical={
+                        "physical_dtype": "int32", "storage": "span", "rank": 1,
+                    })
+                    prefix.append(shape_definition)
+                    address = fresh(dtype="ptr")
+                    prefix.extend((
+                        Instr("GetElementPtr", [shape, zero], address),
+                        Instr("Store", [count32, address], None),
+                    ))
+                    rank = literal(1, "int32")
+                    result.accounting = {
+                        **dict(result.accounting or {}),
+                        "physical_dtype": "float64",
+                        "program_abi_storage": "span",
+                        "program_abi_rank": 1,
+                        "tensor_metadata_state": "dynamic",
+                        "tensor_shape_value_id": int(shape.id),
+                        "tensor_rank_value_id": int(rank.id),
+                        "tensor_element_count_value_id": int(count32.id),
+                    }
+                    if not private_dynamic_result(result):
+                        shortfalls.append(TensorSSALoweringShortfall(
+                            function_name, block_name, operation,
+                            "the decoded tensor requires private dynamic storage",
+                        ))
+                        rewritten.append(instruction)
+                        continue
+                    guard = Instr("CondBr", [invalid], None, attributes={
+                        "runtime_frombuffer_error": FROMBUFFER_INVALID_EXTENT,
+                    })
+                    prefix.append(guard)
+                    pending_buffer_guards.append((block, guard, octets))
+                    carrier = own_dynamic_tensor(result, count32, "float64", prefix)
+                    rewritten.extend(prefix)
+                    rewritten.append(call(
+                        "decode_octets_float64",
+                        [octets, safe_offset, count32, carrier],
+                        result, instruction, output_argument=3,
+                    ))
+                    continue
                 if result.dtype == "ssa.aggregate":
                     # The source layout has already selected these ordered
                     # result leaves. Use the passed repository reference's
@@ -12659,6 +12819,10 @@ def lower_tensor_calls_to_repository_ssa(
                         ),
                     ))
                     continue
+                if operation == "slice" and basic_axes is not None:
+                    # The other spelling of the same contract (see above):
+                    # a non-scalar view lowers through ``basic_index``.
+                    operation = "basic_index"
                 if (
                     len(args) == 2
                     and operation in {"min", "max"}
@@ -13877,6 +14041,61 @@ def lower_tensor_calls_to_repository_ssa(
                                 and value.step is None
                             )
                         )
+                        if (
+                            source_rank == 2
+                            and not source.shape
+                            and len(authored_indices) == 1
+                            and type(decoded_indices[0]) is int
+                            and source.dtype == result.dtype == "float64"
+                            and private_dynamic_result(result)
+                        ):
+                            # A leading scalar index drops the row axis. The
+                            # remaining extent is the live column count, not
+                            # the source matrix's full element count.
+                            register_tensor(source, storage="input")
+                            geometry = ensure_dynamic(prefix, source)
+                            scalar32 = {"physical_dtype": "int32", "storage": "scalar", "rank": 0}
+                            column_axis, column_axis_def = constant(1, "int64")
+                            column_address = fresh(dtype="ptr")
+                            count = fresh(dtype="int32", physical=scalar32)
+                            output_shape, output_shape_def = int_vector(
+                                (0,), physical={"physical_dtype": "int32", "storage": "span", "rank": 1},
+                            )
+                            output_axis, output_axis_def = constant(0, "int64")
+                            output_address = fresh(dtype="ptr")
+                            rank, rank_def = constant(1, "int32", physical=scalar32)
+                            axis, axis_def = constant(0, "int32", physical=scalar32)
+                            indices = fresh(shape=(1,), dtype="int64", physical={
+                                "physical_dtype": "int64", "storage": "span", "rank": 1,
+                            })
+                            prefix.extend((
+                                column_axis_def,
+                                Instr("GetElementPtr", [geometry["shape"], column_axis], column_address),
+                                Instr("Load", [column_address], count),
+                                output_shape_def, output_axis_def,
+                                Instr("GetElementPtr", [output_shape, output_axis], output_address),
+                                Instr("Store", [count, output_address], None),
+                                rank_def, axis_def,
+                                Instr("Const", [], indices, attributes={"values": (decoded_indices[0],)}),
+                            ))
+                            result.accounting = {
+                                **dict(result.accounting or {}),
+                                "physical_dtype": "float64",
+                                "program_abi_storage": "span",
+                                "program_abi_rank": 1,
+                                "tensor_metadata_state": "dynamic",
+                                "tensor_shape_value_id": int(output_shape.id),
+                                "tensor_rank_value_id": int(rank.id),
+                                "tensor_element_count_value_id": int(count.id),
+                            }
+                            carrier = own_dynamic_tensor(result, count, "float64", prefix)
+                            rewritten.extend(prefix)
+                            rewritten.append(call(
+                                "index_select_double_indices_int64",
+                                [source, carrier, geometry["shape"], geometry["rank"], axis, indices, rank],
+                                result, instruction, output_argument=1,
+                            ))
+                            continue
                         # A trailing scalar selection such as ``x[:, i]`` is
                         # the dynamic counterpart of the existing static
                         # basic-index path.  Its runtime shape/rank/count are
@@ -14984,9 +15203,13 @@ def lower_tensor_calls_to_repository_ssa(
                                 )
                             )
                         )
+                        first_extent = (
+                            constants.get(int(args[1].id)) if len(args) == 3 else None
+                        )
                         runtime_inferred_axis = (
                             len(args) == 3
-                            and constants.get(int(args[1].id)) == -1
+                            and type(first_extent) is int
+                            and (first_extent == -1 or 0 < first_extent < 2**31)
                             and str(args[2].dtype or "").lower()
                             in {"int", "int32", "i32", "int64", "i64", "long"}
                             and tuple(args[2].shape or ()) == ()
@@ -15001,9 +15224,13 @@ def lower_tensor_calls_to_repository_ssa(
                         )
                         if (
                             runtime_inferred_axis
-                            and not explicit_reshape_shape
-                            and not tuple(result.shape or ())
                             and not complete_dynamic
+                            and (
+                                # Literal target dimensions describe the view
+                                # only after the source's live count agrees.
+                                booked_element_count(source) is None
+                                or not (explicit_reshape_shape or result.shape)
+                            )
                         ):
                             from .native_faults import RESHAPE_INVALID_SHAPE
 
@@ -15017,6 +15244,14 @@ def lower_tensor_calls_to_repository_ssa(
                                     "rank": 1,
                                 },
                             )
+                            if (
+                                tensor_table.by_id(int(source.id)) is None
+                                and not _declared_local_span(module, function, source.id)
+                            ):
+                                register_tensor(source, storage=(
+                                    "input" if int(source.id) in function_argument_ids
+                                    else "temporary"
+                                ))
                             source_count = ensure_dynamic(
                                 rewritten, source,
                             )["element_count"]
@@ -15050,15 +15285,38 @@ def lower_tensor_calls_to_repository_ssa(
                                     "binding": "tensor-reshape-width",
                                 }),
                                 one_definition, zero_definition,
-                                Instr("Max", [width32, one], safe_width),
+                            ))
+                            if first_extent == -1:
+                                rewritten.append(Instr("Max", [width32, one], safe_width))
+                            else:
+                                rewritten.append(Instr(
+                                    "Const", [], safe_width, attributes={"constant": first_extent},
+                                ))
+                            rewritten.extend((
                                 Instr("Mod", [source_count, safe_width], remainder),
                                 Instr("FloorDiv", [source_count, safe_width], quotient),
-                                Instr("Le", [width32, zero], invalid_width),
+                            ))
+                            if first_extent == -1:
+                                rewritten.append(Instr("Le", [width32, zero], invalid_width))
+                                dimensions = (quotient, width32)
+                            else:
+                                # The constant row count is the divisor. A
+                                # nonnegative requested column count must
+                                # equal the exact quotient (including zero).
+                                mismatch = fresh(dtype="bool", physical=bool_scalar)
+                                explicit = fresh(dtype="bool", physical=bool_scalar)
+                                rewritten.extend((
+                                    Instr("Ne", [width32, quotient], mismatch),
+                                    Instr("Ge", [width32, zero], explicit),
+                                    Instr("And", [explicit, mismatch], invalid_width),
+                                ))
+                                dimensions = (safe_width, quotient)
+                            rewritten.extend((
                                 Instr("Ne", [remainder, zero], invalid_remainder),
                                 Instr("Or", [invalid_width, invalid_remainder], invalid),
                                 shape_definition,
                             ))
-                            for position, dimension in enumerate((quotient, width32)):
+                            for position, dimension in enumerate(dimensions):
                                 index, index_definition = constant(
                                     position, "int64",
                                 )
@@ -15098,9 +15356,16 @@ def lower_tensor_calls_to_repository_ssa(
                             pending_runtime_view_guards.append((
                                 block, guard, source, args[2], width32, result,
                                 source_count, safe_width, remainder, quotient,
-                                shape_value, rank, invalid,
+                                shape_value, rank, invalid, first_extent,
                             ))
                             complete_dynamic = True
+                            literal_width = constants.get(int(args[2].id))
+                            if (first_extent > 0 and type(literal_width) is int
+                                    and 0 <= literal_width < 2**31):
+                                # The passing branch makes this shape exact
+                                # for the view, without reshaping its carrier.
+                                result.shape = (first_extent, literal_width)
+                                explicit_reshape_shape = True
                         if (
                             not explicit_reshape_shape
                             and not tuple(result.shape or ())
@@ -16548,6 +16813,30 @@ def lower_tensor_calls_to_repository_ssa(
                             outer_extent = sequence_outer_extent(sequence)
                             if outer_extent is not None:
                                 result.shape = (outer_extent, *row_shape)
+                        # Program: ``AbstractTensor.tensor([[1, 1, 1],
+                        # [-1, -1, 1]], dtype="float64")``.  Wrong record:
+                        # only the identity view published the proven rows
+                        # on the column itself; a cast registered the int64
+                        # column as a dynamic input whose element count no
+                        # caller supplies (the entry asked the harness for
+                        # it).  Rule: a column whose sequence has an exact
+                        # producer extent, read whole by a result of that
+                        # extent, has that extent whatever dtype its tensor
+                        # is materialized in.
+                        outer_extent = sequence_outer_extent(sequence)
+                        if (
+                            outer_extent is not None
+                            and not tuple(source.shape or ())
+                            and tensor_table.by_id(int(source.id)) is None
+                            and tuple(result.shape or ())
+                            == (outer_extent, *row_shape)
+                        ):
+                            source.shape = (outer_extent, *row_shape)
+                            source.accounting = {
+                                **dict(source.accounting or {}),
+                                "sequence_id": int(sequence.sequence_id),
+                                "sequence_row_shape": row_shape,
+                            }
                     requested_dtype = str(
                         _attribute(instruction.attributes, "dtype", "target_dtype")
                         if operation == "to_dtype"
@@ -18265,11 +18554,23 @@ def lower_tensor_calls_to_repository_ssa(
                             # metadata from crossing the next region call.
                             # The existing dynamic descriptor is the source
                             # of the output's geometry; only dtype changes.
+                            # Program: ``AbstractTensor.tensor([[1, 1, 1],
+                            # ...], dtype="float64")`` in a method (YoungMan
+                            # ``define_offsets``).  Wrong record: the source
+                            # is the literal's flat rank-1 int64 arena, the
+                            # result's descriptor is static (4, 3); copying
+                            # the source's dynamic geometry made the result
+                            # rank 1 and the next region's static (4, 3)
+                            # formal refused it.  Rule: the source geometry
+                            # is adopted only by a result with no static
+                            # descriptor; a static result keeps its own
+                            # geometry and the kernel still writes ``count``.
                             live_source = tensor_table.by_id(int(source.id))
                             live_result = tensor_table.by_id(int(result.id))
                             if (
                                 live_source is not None
                                 and live_result is not None
+                                and live_result.metadata_state != "static"
                                 and live_source.metadata_state == "dynamic"
                                 and all(
                                     getattr(live_source, key) is not None
@@ -19259,7 +19560,16 @@ def lower_tensor_calls_to_repository_ssa(
                             )
                             prefix.append(code_def)
                         reduction_output = result
-                        if output_rank and has_private_region_result(result):
+                        # A result the planner proved static has compile-time
+                        # storage. Only a runtime extent takes an owned heap
+                        # carrier, whose descriptor needs that runtime extent
+                        # (holodeck_contact_row: rests.max(dim=0, keepdim=True)
+                        # after a loop is 1x1 whatever the loop carries).
+                        if (
+                            output_rank
+                            and not static_result
+                            and has_private_region_result(result)
+                        ):
                             # weighted_native_probe sum27 has a runtime axis-zero
                             # result count. The authored float64 sum and the
                             # reduce_dim_double output formal agree; its
@@ -21844,10 +22154,56 @@ def lower_tensor_calls_to_repository_ssa(
                 rewritten.append(instruction)
             block.instrs[:] = rewritten
 
+        for guarded_block, guard, octets in pending_buffer_guards:
+            from ..transmogrifier.ssa import BasicBlock
+            from .concordance_declarations import (
+                SSA_BLOCK, SSA_CONTROL_EDGE, SSABlockKind, TENSOR_SSA_LOWERING,
+            )
+            from .identity_concordance import Derived, Mode
+            from .ssa_record_return_state import function_scope_of, ssa_value_identity_cell
+
+            position = guarded_block.instrs.index(guard)
+            continuation = guarded_block.instrs[position + 1:]
+            if guarded_block.successors or not continuation or continuation[-1].op != "Ret":
+                raise ValueError("frombuffer requires a single-block validation continuation")
+            fault_name = guarded_block.name + ".frombuffer_fault"
+            pass_name = guarded_block.name + ".frombuffer_checked"
+            guard.attributes.update(true_target=fault_name, false_target=pass_name)
+            guarded_block.instrs[:] = guarded_block.instrs[:position + 1]
+            guarded_block.successors = [fault_name, pass_name]
+            function.blocks[fault_name] = BasicBlock(fault_name, [
+                Instr("Call", [], None, attributes={
+                    "callee": "turing_validation_error",
+                    "error_code": guard.attributes["runtime_frombuffer_error"],
+                    "failure": "frombuffer invalid extent",
+                }),
+                Instr("Trap", [], None, attributes={"fault_exit": True}),
+            ], [])
+            function.blocks[pass_name] = BasicBlock(pass_name, continuation, [])
+            scope = function_scope_of(function)
+            causes = tuple(
+                ssa_value_identity_cell(function, int(value.id), book=book)
+                for value in (octets, guard.args[0])
+            )
+            if any(cell is None for cell in causes):
+                raise ValueError("frombuffer guard is missing its source identities")
+            before = book.latest_ref(SSA_BLOCK, (scope, function.name, guarded_block.name))
+            for name, kind, arm in (
+                (fault_name, SSABlockKind.VALIDATION_FAIL, "body"),
+                (pass_name, SSABlockKind.VALIDATION_PASS, "orelse"),
+            ):
+                row = (scope, function.name, name)
+                book.post(SSA_BLOCK, row, kind, stage=TENSOR_SSA_LOWERING,
+                          provenance=Derived(causes), mode=Mode.CONCORD)
+                after = book.latest_ref(SSA_BLOCK, row)
+                book.post(SSA_CONTROL_EDGE, (scope, function.name, before, after, arm),
+                          True, stage=TENSOR_SSA_LOWERING,
+                          provenance=Derived((before, after, *causes)), mode=Mode.CONCORD)
+
         for (
             guarded_block, guard, source, width, width32, result,
             source_count, safe_width, remainder, quotient,
-            shape_value, rank, invalid,
+            shape_value, rank, invalid, first_extent,
         ) in pending_runtime_view_guards:
             from ..transmogrifier.ssa import BasicBlock
             from .concordance_declarations import (
@@ -21946,7 +22302,8 @@ def lower_tensor_calls_to_repository_ssa(
                  int(source_count.id), int(safe_width.id),
                  int(remainder.id), int(quotient.id),
                  int(shape_value.id), int(rank.id), int(invalid.id),
-                 fault_name, pass_name),
+                 fault_name, pass_name,
+                 *((first_extent,) if first_extent != -1 else ())),
                 stage=TENSOR_SSA_LOWERING,
                 provenance=Derived((*causes, before, fail_cell, pass_cell,
                                     *edge_cells)),

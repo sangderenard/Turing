@@ -220,6 +220,9 @@ class ControlSequenceMutation(TiledObject):
     # (``[k, 9]`` and ``[4, k]`` share ``k``; ``[n, 3, n]`` repeats ``n``)
     # nor positioned (a parameter has no authored coordinate).
     display_member: tuple[int, int] | None = None
+    # Nested row materialization shares the authored outer member's exit.
+    # The second coordinate orders the allocation and the row's writes.
+    display_row_position: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)

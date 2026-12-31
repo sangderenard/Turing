@@ -283,14 +283,40 @@ def initialize_source_tree(paths):
         raise ValueError("provenance core installation requires the complete module activation gate")
     products = {str(path): open_project_compilation_product(path) for path in paths}
     prepared = []
+    activation_refusals = []
     for tree in trees:
-        for name, cut in tree["selected_cuts"].items():
-            product = products[cut["product"]]
-            library = product.root / product.links[name]["native_library"]
-            receipt = json.loads((library.parent / "native-verification.json").read_text())
-            adapter = receipt["activation_adapter"]
-            owner, deployed = _ACTIVATION_ADAPTERS[adapter](product, name)
-            prepared.append((tree, name, product, owner, deployed, adapter))
+        accepted = {}
+        selected = tree["selected_cuts"]
+        while True:
+            refused = False
+            for name, cut in selected.items():
+                key = (name, cut["product"])
+                if key in accepted:
+                    continue
+                product = products[cut["product"]]
+                try:
+                    library = product.root / product.links[name]["native_library"]
+                    receipt = json.loads((library.parent / "native-verification.json").read_text())
+                    adapter = receipt["activation_adapter"]
+                    owner, deployed = _ACTIVATION_ADAPTERS[adapter](product, name)
+                except Exception as error:
+                    # An enclosure can lose admission at startup even when its
+                    # original receipt is intact. Retry any older proof, then
+                    # let the same tree expose its verified descendants.
+                    tree["nodes"][name]["available"].remove(cut)
+                    activation_refusals.append({
+                        "module": tree["module"], "qualified_name": name,
+                        "product": cut["product"],
+                        "error": f"{type(error).__name__}: {error}",
+                    })
+                    refused = True
+                    continue
+                accepted[key] = (tree, name, product, owner, deployed, adapter)
+            if not refused:
+                break
+            selected = select_tree_cuts(tree)
+        tree["selected_cuts"] = selected
+        prepared.extend(accepted[(name, cut["product"])] for name, cut in selected.items())
     old_cuts, old_rebuilt, old_installed = dict(_CUTS), dict(_REBUILT), dict(_INSTALLED)
     old_deployments = dict(_ACTIVE_DEPLOYMENTS)
     snapshots = []
@@ -332,7 +358,7 @@ def initialize_source_tree(paths):
         for tree in trees:
             initialize_nested_cuts(importlib.import_module(tree["module"]))
         return {"schema": "turing.initialized-source-tree.v1", "trees": trees,
-                "activations": activations}
+                "activations": activations, "activation_refusals": activation_refusals}
 
     except BaseException:
         for owner, attribute, value in reversed(snapshots):

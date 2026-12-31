@@ -71,6 +71,29 @@ def test_withdrawal_refuses_unknown_upstream_scope_instead_of_same_id_proxy():
         end_identity_book(token)
 
 
+def test_identical_withdrawal_published_between_read_and_post(monkeypatch):
+    from src.compiler import identity_concordance as concordance
+
+    book, token = begin_identity_book()
+    try:
+        scope = ("target",)
+        _state(book, scope, 3)
+        source = _state(book, scope, 7)
+        original_post = concordance._post_or_unsourced
+
+        def publish_twice(*arguments):
+            original_post(*arguments)
+            return original_post(*arguments)
+
+        monkeypatch.setattr(concordance, "_post_or_unsourced", publish_twice)
+        result = concordance.invalidate_shape_transformation(scope, 3, 7, "planner_hierarchy")
+        assert result == book.latest_ref(SHAPE_STATE_PAGE, (scope, 3))
+        assert {cell for cell, _ in book.edges_into(result)} == {source}
+        assert len(book.page(SHAPE_STATE_PAGE).history((scope, 3))) == 2
+    finally:
+        end_identity_book(token)
+
+
 def test_owned_byte_loop_return_shape_transport_finishes():
     # root's tuple-built bytearray reaches append helper through a borrowed
     # formal. Its reverse shape edge must withdraw from the helper's scope.

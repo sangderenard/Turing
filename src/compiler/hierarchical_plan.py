@@ -17,16 +17,16 @@ from ..transmogrifier.dtype_layout import python_float_result_dtype
 from ..transmogrifier.ssa import Instr, SSAValue
 
 
-def static_numpy_cross_shape(left, right):
-    """Default-axis NumPy three-vector cross geometry, for settled shapes."""
+def static_trailing_cross_shape(left, right):
+    """Three-vector cross geometry for settled trailing-axis shapes."""
     if not left or not right or left[-1] != 3 or right[-1] != 3:
         return None
-    from numpy import broadcast_shapes
-    return (*broadcast_shapes(left[:-1], right[:-1]), 3)
+    from ..common.tensors.abstraction import AbstractTensor
+    return (*AbstractTensor.broadcast_shapes(left[:-1], right[:-1]), 3)
 
 
-def static_trailing_einsum_shape(equation, left, right):
-    """A two-input explicit trailing contraction, with no diagonal axes."""
+def trailing_einsum_rank(equation, left_rank, right_rank):
+    """Rank of a two-input explicit trailing contraction, without diagonal axes."""
     if not isinstance(equation, str):
         return None
     import re
@@ -35,7 +35,7 @@ def static_trailing_einsum_shape(equation, left, right):
         return None
     left_labels, right_labels, output_labels = match.groups()
     if (
-        len(left_labels) != len(left) or len(right_labels) != len(right)
+        len(left_labels) != left_rank or len(right_labels) != right_rank
         or len(set(left_labels)) != len(left_labels)
         or len(set(right_labels)) != len(right_labels)
     ):
@@ -45,8 +45,14 @@ def static_trailing_einsum_shape(equation, left, right):
     )
     if not long_labels.endswith(short_labels) or output_labels != long_labels[:-1]:
         return None
-    from numpy import broadcast_shapes
-    return tuple(broadcast_shapes(left, right))[:-1]
+    return len(output_labels)
+
+
+def static_trailing_einsum_shape(equation, left, right):
+    if trailing_einsum_rank(equation, len(left), len(right)) is None:
+        return None
+    from ..common.tensors.abstraction import AbstractTensor
+    return AbstractTensor.broadcast_shapes(left, right)[:-1]
 
 
 @dataclass(frozen=True)
@@ -493,13 +499,13 @@ def plan_region_to_ssa_instrs(
             }
         )
 
-    def numpy_cross_shape(item: PlanLine) -> tuple[int, ...] | None:
+    def planned_cross_shape(item: PlanLine) -> tuple[int, ...] | None:
         """The default trailing-axis three-vector source contract."""
         attributes = dict(item.attributes)
         operands = semantic_input_ids(item)
         if (
             str(item.opcode).casefold() != "cross"
-            or attributes.get("static_python_reference") not in {"np.cross", "numpy.cross"}
+            or attributes.get("tensor_geometry") != "trailing_vector_cross"
             or len(operands) != 2
             or item.input_roles != ("arg:0", "arg:1")
         ):
@@ -512,14 +518,14 @@ def plan_region_to_ssa_instrs(
             for operand, shape in zip(operands, shapes, strict=True)
         ):
             return None
-        return static_numpy_cross_shape(*shapes)
+        return static_trailing_cross_shape(*shapes)
 
-    def numpy_einsum_shape(item: PlanLine) -> tuple[int, ...] | None:
+    def planned_contraction_shape(item: PlanLine) -> tuple[int, ...] | None:
         attributes = dict(item.attributes)
         operands = semantic_input_ids(item)
         if (
             str(item.opcode).casefold() != "einsum"
-            or attributes.get("static_python_reference") not in {"np.einsum", "numpy.einsum"}
+            or attributes.get("tensor_geometry") != "trailing_contraction"
             or len(operands) != 2
             or item.input_roles != ("arg:1", "arg:2")
         ):
@@ -840,13 +846,13 @@ def plan_region_to_ssa_instrs(
                     )
                 )
             elif opcode == "cross":
-                cross_shape = numpy_cross_shape(item)
+                cross_shape = planned_cross_shape(item)
                 if cross_shape is not None:
                     shape_of[output_id] = cross_shape
                     rank_of[output_id] = len(cross_shape)
                     inferred = "float64"
             elif opcode == "einsum":
-                einsum_shape = numpy_einsum_shape(item)
+                einsum_shape = planned_contraction_shape(item)
                 if einsum_shape is not None:
                     shape_of[output_id] = einsum_shape
                     rank_of[output_id] = len(einsum_shape)
@@ -990,10 +996,22 @@ def plan_region_to_ssa_instrs(
                 or _function_root_cell(book, function_scope)
             )
         component_shape = tuple(result.shape if shape is None else shape)
+        # For einsum("j,ij->i", x, y) the product has the proved broadcast
+        # shape (128, 3) even though the reduction returns (128,). The mint
+        # recorded that product's shape but left its physical span absent.
+        # Only the static tensor decompositions supply an explicit component
+        # shape here. An omitted shape carries no new storage evidence.
+        physical = None
+        if shape is not None:
+            physical = {
+                "physical_dtype": result.dtype,
+                "storage": "span" if component_shape else "scalar",
+                "rank": len(component_shape),
+            }
         value_id = _mint_ssa_id(
             book, function_scope, FRESH_LIKE, (source,),
             dtype=result.dtype, shape=component_shape,
-            stage=PLANNER_HIERARCHY,
+            stage=PLANNER_HIERARCHY, physical=physical,
         )
         made = SSAValue(
             value_id,
@@ -1213,12 +1231,12 @@ def plan_region_to_ssa_instrs(
 
         opcode = str(item.opcode)
         attributes = dict(item.attributes)
-        if opcode.casefold() == "einsum" and numpy_einsum_shape(item) is not None:
-            from numpy import broadcast_shapes
+        if opcode.casefold() == "einsum" and planned_contraction_shape(item) is not None:
+            from ..common.tensors.abstraction import AbstractTensor
 
             left, right = (value(value_id) for value_id in semantic_inputs)
             product = fresh_like(
-                result, shape=broadcast_shapes(left.shape, right.shape),
+                result, shape=AbstractTensor.broadcast_shapes(left.shape, right.shape),
             )
             instructions.append(Instr(
                 "Mul", [left, right], product,
@@ -1233,7 +1251,7 @@ def plan_region_to_ssa_instrs(
                             "source_operator": "einsum"},
             ))
             continue
-        if opcode.casefold() == "cross" and numpy_cross_shape(item) is not None:
+        if opcode.casefold() == "cross" and planned_cross_shape(item) is not None:
             from ..common.tensors.linalg import CROSS_COMPONENT_PAIRS
 
             operands = [value(value_id) for value_id in semantic_inputs]

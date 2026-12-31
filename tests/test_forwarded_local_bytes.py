@@ -1,4 +1,5 @@
 """The actual variadic octet header call must preserve its tuple and heap owner."""
+import json
 from inspect import getsource
 from pathlib import Path
 
@@ -49,6 +50,57 @@ def header_caller(n: int, groups: int, commands: bytes) -> bytes:
         broken.setitem(append.attributes, "source_effect_node_id", -1)
         assert validated_public_return(module, public) is None
         assert not public_owned_sequence_returns(module, name)
+
+
+def test_exact_bytes_in_two_return_slots_reuse_their_own_inputs(tmp_path):
+    import numpy as np
+
+    from src.compiler.ssa_c_backend import emit_ssa_module_to_c
+
+    repo = Path(__file__).resolve().parents[1]
+    case = json.loads(
+        (repo / "tools/python_rows/repro_cases.json").read_text(encoding="utf-8"),
+    )["bytes_of_bytes_two_results"]
+    contract = ExtractionContract(
+        repo / "extraction_contracts/program_extraction.yaml",
+    ).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "root", "parameter": name, "storage": "span",
+             "rank": 1, "dtype": "int64", "python_type": "builtins.bytes"}
+            for name in case["ports"]
+        ],
+    })
+    module, outputs, (entry,) = lower_ast_source_to_ssa(
+        case["source"], "root", extraction_contract=contract,
+        progress=lambda _: None, progress_bars=False,
+    )
+
+    assert CorrelationTable.build(module).findings(module) == []
+    root = module.functions[entry]
+    parameters = dict(root.metadata["parameter_names"])
+    state, rk_x, scalar = outputs[entry]
+    assert (state.id, rk_x.id) == (parameters["state"], parameters["rk_x"])
+    assert state.id != rk_x.id
+    assert not public_owned_sequence_returns(module, entry)
+
+    artifact = emit_ssa_module_to_c(module, entry)
+    assert artifact.complete, artifact.shortfalls
+    artifact.compile(tmp_path)
+    namespace = {}
+    exec(case["source"], namespace)
+
+    for left, right in ((b"\x00\xff", b"rk_x"), (b"", b"1234"), (bytes(range(256)), b"")):
+        feeds = {
+            state.id: np.asarray(list(left), dtype=np.int64),
+            rk_x.id: np.asarray(list(right), dtype=np.int64),
+        }
+        result = artifact.prepare_execution(feeds).run().buffers
+        actual = (
+            bytes(result[state.id].tolist()),
+            bytes(result[rk_x.id].tolist()),
+            result[scalar.id].item(),
+        )
+        assert actual == namespace["root"](left, right)
 
 
 # ``b = bytes(out); return b`` with no write after the snapshot shares out's

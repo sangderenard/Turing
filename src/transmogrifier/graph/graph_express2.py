@@ -2031,6 +2031,39 @@ def class_schema_identity(definition):
     )
 
 
+def _closed_class_attribute_names(definition):
+    """Read the complete namespace of a plain class with literal slots."""
+    if definition.bases or definition.keywords or definition.decorator_list:
+        return None
+    namespace = {}
+    for member in definition.body:
+        if isinstance(member, ast.Assign) and all(isinstance(t, ast.Name) for t in member.targets):
+            bindings = ((target.id, member.value) for target in member.targets)
+        elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+            bindings = ((member.target.id, member.value),)
+        elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bindings = ((member.name, None),)
+        elif isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant):
+            continue
+        else:
+            return None
+        namespace.update(bindings)
+    if namespace.keys() & {"__getattr__", "__getattribute__"}:
+        return None
+    slot_value = namespace.get("__slots__")
+    if isinstance(slot_value, ast.Constant) and type(slot_value.value) is str:
+        slots = (slot_value.value,)
+    elif isinstance(slot_value, (ast.List, ast.Tuple)) and all(
+        isinstance(item, ast.Constant) and type(item.value) is str for item in slot_value.elts
+    ):
+        slots = tuple(item.value for item in slot_value.elts)
+    else:
+        return None
+    if "__dict__" in slots or any(name.startswith("__") and not name.endswith("__") for name in slots):
+        return None
+    return tuple(sorted(set(namespace) | set(slots)))
+
+
 def _class_schema_from_ast(definition, *, carried_declarations=False):
     """Record only class syntax already being ingested by ``ProcessGraph``.
 
@@ -2050,7 +2083,8 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
 
     from ...compiler.concordance_declarations import (
         CLASS_DECLARATION, CLASS_FIELD_DECLARATION, CLASS_METHOD_DECLARATION,
-        SOURCE_ENUM_GLYPH_TABLE, SOURCE_SPAN, ClassFact, FieldFact, INGESTION,
+        SOURCE_CLOSED_ATTRIBUTE_NAMES, SOURCE_ENUM_GLYPH_TABLE, SOURCE_SPAN,
+        ClassFact, FieldFact, INGESTION,
         MethodFact, SourceEnumGlyphTable, SourceEnumMember,
     )
     from ...compiler.identity_concordance import (
@@ -2205,12 +2239,20 @@ def _class_schema_from_ast(definition, *, carried_declarations=False):
         for source, _stage in book.edges_into(incumbent_class)
         if source.page == SOURCE_SPAN
     } == {authored_place(class_span)}
-    book.post(
+    class_cell = book.post(
         CLASS_DECLARATION, declaration_row,
         class_fact,
         stage=INGESTION, provenance=Derived((class_span,)),
         mode=Mode.CONCORD,
     )
+    if not carried_declarations and not schema["declaration_fragment"]:
+        closed_names = _closed_class_attribute_names(definition)
+        if closed_names is not None:
+            book.post(
+                SOURCE_CLOSED_ATTRIBUTE_NAMES, declaration_row, closed_names,
+                stage=INGESTION, provenance=Derived((class_cell, class_span)),
+                mode=Mode.CONCORD,
+            )
     declaration_cells = []
     for attribute in attributes:
         name = attribute["name"]
@@ -2911,6 +2953,35 @@ def _ast_definition_bindings(value, definition=None):
                 if name in module_bindings
             }
         )
+        # Program: YoungMan's map cache, ``with open(file_path, 'wb') as f:``
+        # inside ``YoungManAlgorithm._save_map``.  Wrong record: a method of a
+        # discovered class is seeded from these class bindings, which held
+        # module globals only, so ``open`` resolved to nothing, carried no
+        # extraction receipt, and the pickle scope kept its ``With`` (refused
+        # as MissingResourceControlTopology).  Rule: a method's global name
+        # falls back to builtins, as Python resolves it and as the function
+        # branch above binds it; the builtins are the ones each method's own
+        # code (nested code objects included) names, never the module's.
+        for member in vars(value).values():
+            function = getattr(member, "__func__", member)
+            if not inspect.isfunction(function):
+                continue
+            used = set(inspect.getclosurevars(function).builtins)
+            pending_code = [function.__code__]
+            while pending_code:
+                code = pending_code.pop()
+                for constant in code.co_consts:
+                    if isinstance(constant, types.CodeType):
+                        used.update(map(str, constant.co_names))
+                        pending_code.append(constant)
+            function_globals = getattr(function, "__globals__", {})
+            for name in sorted(used):
+                if (
+                    name not in bindings
+                    and name not in function_globals
+                    and name in vars(builtins)
+                ):
+                    bindings[name] = vars(builtins)[name]
     return bindings
 
 
@@ -4340,6 +4411,48 @@ def _expand_unresolved_ast_parents(
             return referenced
 
         lexical_target = _resolve_ast_parent_reference(call.func, call_bindings)
+        if lexical_target is np.frombuffer and len(call.args) <= 4:
+            # The source binding identifies the real NumPy callable, even
+            # under an import alias. The dtype is representation metadata;
+            # only an exact little-endian binary64 declaration selects this
+            # tensor composition. Keep the authored buffer/count/offset.
+            parameter_names = ("buffer", "dtype", "count", "offset")
+            keywords = {item.arg: item.value for item in call.keywords}
+            if (
+                len(keywords) == len(call.keywords)
+                and keywords.keys() <= set(parameter_names[len(call.args):])
+                and (call.args or "buffer" in keywords)
+                and not any(isinstance(argument, ast.Starred) for argument in call.args)
+            ):
+                dtype_syntax = (
+                    call.args[1] if len(call.args) >= 2
+                    else keywords.get("dtype", ast.Constant(None))
+                )
+                from ...compiler.ast_control_normalization import _rebound_names
+
+                for symbol in (call.func, dtype_syntax):
+                    while isinstance(symbol, ast.Attribute):
+                        symbol = symbol.value
+                    if not isinstance(symbol, ast.Name):
+                        continue
+                    scope = call_owners.get(id(call))
+                    while scope is not None and scope is not module:
+                        if symbol.id in _rebound_names(scope):
+                            return lexical_target
+                        scope = lexical_parents.get(id(scope))
+                if isinstance(dtype_syntax, ast.Constant):
+                    dtype = dtype_syntax.value
+                    admitted = dtype is None or isinstance(dtype, str)
+                else:
+                    dtype = _resolve_ast_parent_reference(dtype_syntax, call_bindings)
+                    admitted = dtype is np.float64 or dtype is float
+                if admitted:
+                    try:
+                        format_code = np.dtype(dtype).str
+                    except (TypeError, ValueError):
+                        format_code = None
+                    if format_code == "<f8":
+                        call._turing_numpy_buffer_dtype = "float64"
         if (
             lexical_target is None
             and isinstance(call.func, ast.Attribute)
@@ -5408,6 +5521,27 @@ def _expand_unresolved_ast_parents(
             }
             if marker_names:
                 source_definition._turing_marker_names = marker_names
+            # Program: YoungMan ``CompositeGeometry.configure_geometry``
+            # pursued from ``from ...young_man_algorithm import
+            # CompositeGeometry``.  Wrong record: the discovered class had no
+            # imports, so the tensor-literal identity wash found no proven
+            # ``AbstractTensor`` spelling and ``AbstractTensor.tensor([(0, 1),
+            # ...])`` stayed a two-column resident arena that tensor
+            # materialization refuses; the same text given as the entry was
+            # washed.  Rule: as for the markers, the definition carries the
+            # names its defining module binds to the AbstractTensor class
+            # object itself (an identity test; never a spelling match).
+            abstraction = sys.modules.get("src.common.tensors.abstraction")
+            abstract_tensor = getattr(abstraction, "AbstractTensor", None)
+            if abstract_tensor is not None:
+                abstract_tensor_names = tuple(sorted(
+                    str(name) for name, value in vars(defining_module).items()
+                    if value is abstract_tensor
+                ))
+                if abstract_tensor_names:
+                    source_definition._turing_abstract_tensor_names = (
+                        abstract_tensor_names
+                    )
         # Program: the bootstrap pursues ``OctetCodebook.train`` from the call
         # ``OctetCodebook.train(...)`` (the method alone, line 2 of its own
         # source), then the class from ``cls(...)`` inside it.  Wrong record:
@@ -7941,10 +8075,23 @@ class ProcessGraph(TiledObject):
                 data.setdefault("extra_args", {})[
                     "extraction_occurrences"
                 ] = occurrence_receipts
+        def resident_source_occurrence(node):
+            # Exception normalization can replace a function's body after
+            # pursuit has linked its calls. Follow the recorded source copy
+            # so the surviving call retains the exact definition edge.
+            seen = set()
+            while isinstance(node, ast.AST) and id(node) not in seen:
+                node_id = id(node)
+                if node_id in self.G:
+                    return node_id
+                seen.add(node_id)
+                node = getattr(node, "_turing_source_copy", None)
+            return None
+
         for definition, call in parent_links:
-            definition_id = id(definition)
-            call_id = id(call)
-            if definition_id not in self.G or call_id not in self.G:
+            definition_id = resident_source_occurrence(definition)
+            call_id = resident_source_occurrence(call)
+            if definition_id is None or call_id is None:
                 continue
             self.connect(
                 definition_id,

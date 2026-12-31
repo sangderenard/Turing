@@ -1354,7 +1354,7 @@ def exact_zip_projected_iterable_bindings(
         or ""
     )
     if identity not in {"zip", "builtins.zip"} or not isinstance(
-        loop_expression, ast.For,
+        loop_expression, (ast.For, ast.comprehension),
     ) or not isinstance(loop_expression.target, (ast.Tuple, ast.List)):
         return ()
     numbered_sources: dict[int, int] = {}
@@ -1474,7 +1474,7 @@ def loops_never_iterate(graph: Any, plans: Iterable[LoopPlan]) -> bool:
 def _loop_activity_layout(
     graph: Any, loop_id: int, *, never_iterates: bool = False,
 ) -> tuple | None:
-    """``(scope, loop occurrence, body rows)`` when a ``for`` loop's ingested
+    """``(scope, loop occurrence, body rows)`` when ingested iteration
     activity can be unrolled per iteration; ``None`` otherwise.
 
     The ingested layout (``source_control_ingestion.visit``) is ``enter ->
@@ -1495,7 +1495,7 @@ def _loop_activity_layout(
     from .identity_concordance import current_identity_book
 
     if int(loop_id) not in graph.G or not isinstance(
-        graph.G.nodes[int(loop_id)].get("expr_obj"), ast.For,
+        graph.G.nodes[int(loop_id)].get("expr_obj"), (ast.For, ast.comprehension),
     ):
         return None
     book = current_identity_book()
@@ -1508,7 +1508,7 @@ def _loop_activity_layout(
         return None
     node_page = book.page(_NODE)
     enter = points[0]
-    if node_page.cell(enter.row, enter.column)[0] != "For":
+    if node_page.cell(enter.row, enter.column)[0] not in {"For", "comprehension"}:
         return None
     occurrence = enter.row[1]
     body = frozenset(
@@ -1552,8 +1552,8 @@ def _unroll_loop_activity(
     loop_id: int,
     layout: tuple,
     iteration_mappings: tuple[dict[int, int], ...],
-) -> Any:
-    """Give an evaporated ``for`` loop's copy its own unrolled activity graph.
+) -> frozenset[int]:
+    """Give an evaporated loop's copy its own unrolled activity graph.
 
     Program: ``for x in range(6): if x * 2 > n: total += x`` (corpus c65),
     and the AbstractTensor YoungMan's ``for map_name in map_names:
@@ -1595,6 +1595,14 @@ def _unroll_loop_activity(
     span_page = book.page(SOURCE_SPAN)
     body_occurrences = frozenset(row[1] for row in body)
     loop_path = str(occurrence.row[2])
+    # The fold may already have removed a guard from the process graph.
+    # Its retained control record still belongs to the original activity
+    # body and must retire with that body, just like a resident guard.
+    retired_controls = set()
+    for node_id in graph.G.graph.get("source_control_records") or {}:
+        old_points, _ = binding(graph, int(node_id), book=book, scope=scope)
+        if old_points is not None and any(point.row in body for point in old_points):
+            retired_controls.add(int(node_id))
 
     def unique(cells):
         return tuple(dict.fromkeys(cell for cell in cells if cell is not None))
@@ -1782,11 +1790,12 @@ def _unroll_loop_activity(
                 ))),
                 mode=Mode.CONCORD,
             )
-    return book.post(
+    book.post(
         SOURCE_ACTIVITY_SCOPE, (read_scope,), unrolled, stage=LOOP_COMPOSER,
         provenance=Derived(unique((scope_cell, occurrence))),
         mode=Mode.REVISE,
     )
+    return frozenset(retired_controls)
 
 
 def _failure_site_loops() -> frozenset[Any]:
@@ -2247,6 +2256,27 @@ def evaporate_unrolled_loops(
                     graph.G, int(node_id), storage_aliases,
                 ) is not None
             )
+            for node_id in plan.loop.body_nodes
+        ):
+            continue
+        # Program: ``def bump(xs: list[int], n: int) -> None: for i in
+        # range(4): xs[i % 2] += n`` called as ``bump(xs, n)`` (corpus c375).
+        # Wrong record: an in-place store into a list the loop does not
+        # rebind (a formal, or any list whose store is no carried binding's
+        # update) is neither a carried value nor a state effect, so nothing
+        # seeded the store for cloning; the ancestry pruning then deleted the
+        # whole body, ``bump`` lowered to a bare ``Ret`` and the caller's
+        # call was dropped (1011 for -4995).  Rule: a loop whose body holds
+        # an indexed store that no carried binding owns is not unrolled; the
+        # retained loop runs the store where the body states it.
+        carried_store_updates = {
+            int(updated)
+            for _name, _initial, updated in plan.loop.carried_bindings
+        }
+        if any(
+            int(node_id) in graph.G
+            and graph.G.nodes[int(node_id)].get("type") == "IndexedStore"
+            and int(node_id) not in carried_store_updates
             for node_id in plan.loop.body_nodes
         ):
             continue
@@ -2764,7 +2794,7 @@ def evaporate_unrolled_loops(
         last_mapping: dict[int, int] = {}
         iteration_lane_nodes: list[tuple[int, ...]] = []
 
-        # A single ``for`` loop whose ingested activity has the admitted
+        # A single loop whose ingested activity has the admitted
         # layout gets its own unrolled activity graph; its clones are bound
         # there (``_unroll_loop_activity``), not to the authored body points.
         activity_layout = (
@@ -3022,7 +3052,7 @@ def evaporate_unrolled_loops(
             )))
 
         if activity_layout is not None:
-            _unroll_loop_activity(
+            retired_controls = _unroll_loop_activity(
                 graph, int(loop.node_id), activity_layout,
                 tuple(iteration_mappings),
             )
@@ -3040,7 +3070,7 @@ def evaporate_unrolled_loops(
                 for node_id, record in (
                     graph.G.graph.get("source_control_records") or {}
                 ).items()
-                if int(node_id) not in body_ids
+                if int(node_id) not in retired_controls and int(node_id) not in body_ids
             }
         clone_activity_owned[0] = False
         for _name, _initial, updated in carried_bindings:
@@ -5521,13 +5551,18 @@ class LoopComposer:
                         continue
                     target_dependents.add(successor)
                     pending.append(successor)
+            # Lowered expressions can contribute nodes with no authored AST
+            # occurrence of their own. Their exact dependencies still place
+            # them in the expression body of this comprehension.
+            element_dependencies = {
+                int(member)
+                for root in element_roots
+                for member in nx.ancestors(graph.G, int(root))
+            }
             body_nodes = tuple(dict.fromkeys((
                 *element_roots,
-                *(
-                    member
-                    for member in element_nodes
-                    if int(member) in target_dependents
-                ),
+                *(member for member in element_nodes if int(member) in target_dependents),
+                *sorted(element_dependencies & target_dependents),
             )))
         if body_nodes:
             original_position = {
@@ -6848,6 +6883,20 @@ def analyze_shader_loop_reductions(
     plans_by_loop_id = {
         int(plan.loop.node_id): plan for plan in plans
     }
+    cloned_body_nodes: dict[int, list[int]] = {}
+    cloned_nodes = {
+        int(node) for node, data in graph.G.nodes(data=True)
+        if (data.get("attributes") or {}).get("unrolled_from") is not None
+    }
+    if plans_by_loop_id and cloned_nodes:
+        from .control_activity import memberships
+
+        for node, guards in memberships(graph).items():
+            if node not in cloned_nodes:
+                continue
+            for owner, arm in guards:
+                if owner in plans_by_loop_id and arm == "body":
+                    cloned_body_nodes.setdefault(owner, []).append(node)
 
     def expanded_loop_body_nodes(
         loop: LoopDescriptor,
@@ -6882,6 +6931,10 @@ def analyze_shader_loop_reductions(
                 expanded.extend(expanded_loop_body_nodes(
                     child.loop, visiting | {loop_id},
                 ))
+        # Discovery precedes evaporation. A retained outer loop owns the
+        # live copies of its unrolled inner body through their activity
+        # guards, even after the inner loop and its original nodes leave.
+        expanded.extend(cloned_body_nodes.get(loop_id, ()))
         return tuple(dict.fromkeys(expanded))
 
     routed_generator_mutations: dict[
@@ -7332,6 +7385,26 @@ def analyze_shader_loop_reductions(
         )
         if not iterable_extent_ids and iterable_extent_id is not None:
             iterable_extent_ids = (int(iterable_extent_id),)
+        # A static zip column still uses the shared runtime induction, but
+        # its storage and extent come from the literal rather than from a
+        # made-up span formal. Other columns keep their live lengths.
+        from .concorded_literals import literal
+        from .string_table import string_token
+
+        closed_string_columns = {}
+        for source_id, target_id, name, column in projected_iterable_bindings:
+            if column is not None or loop.iterable_constant is not None:
+                continue
+            items, _cells = literal(graph, source_id)
+            if type(items) is tuple and items and all(type(item) is str for item in items):
+                closed_string_columns[source_id, target_id, name] = tuple(map(string_token, items))
+        closed_lengths = {
+            source_id: len(items) for (source_id, _target_id, _name), items in closed_string_columns.items()
+        }
+        projected_iterable_bindings = tuple(
+            binding for binding in projected_iterable_bindings
+            if binding[:3] not in closed_string_columns
+        )
         dynamic_bounds = tuple(
             (
                 name,
@@ -7976,28 +8049,25 @@ def analyze_shader_loop_reductions(
             ):
                 policy = "unique"
             argument_kind = effect.argument_kind
-            if (
-                effect.operator == "extend"
-                and effect.argument_value_ids
-                and argument_kind == "value"
-            ):
+            if effect.operator == "extend" and len(effect.argument_value_ids) == 1:
+                from .resident_sequence_materialization import unrolled_generator_rows
+
+                argument_id = int(effect.argument_value_ids[0])
                 argument_node = graph.G.nodes.get(
-                    int(effect.argument_value_ids[0]), {}
+                    argument_id, {}
                 )
                 argument_expression = argument_node.get("expr_obj")
-                argument_kind = (
-                    "generator"
-                    if isinstance(argument_expression, ast.GeneratorExp)
-                    else (
-                        "filtered_sequence"
-                        if isinstance(argument_expression, ast.ListComp)
-                        and any(
-                            generator.ifs
-                            for generator in argument_expression.generators
-                        )
-                        else "sequence"
-                    )
-                )
+                if unrolled_generator_rows(graph.G, argument_id) is not None:
+                    argument_kind = "sequence"
+                elif argument_kind == "value":
+                    if isinstance(argument_expression, ast.GeneratorExp):
+                        argument_kind = "generator"
+                    elif isinstance(argument_expression, ast.ListComp) and any(
+                        clause.ifs for clause in argument_expression.generators
+                    ):
+                        argument_kind = "filtered_sequence"
+                    else:
+                        argument_kind = "sequence"
             mutation_arguments = expanded_row_arguments(
                 effect.argument_value_ids
             )
@@ -8717,7 +8787,8 @@ def analyze_shader_loop_reductions(
                     )
                     else (
                         "min(" + ", ".join(
-                            f"__iterable_extent_{source_id}__"
+                            str(closed_lengths[source_id]) if source_id in closed_lengths
+                            else f"__iterable_extent_{source_id}__"
                             for source_id in iterable_extent_ids
                         ) + ")"
                         if len(iterable_extent_ids) > 1
@@ -8831,6 +8902,8 @@ def analyze_shader_loop_reductions(
                     )
                     else (),
                     static_iterable_bindings=tuple(
+                        (*binding, items) for binding, items in closed_string_columns.items()
+                    ) + (tuple(
                         (
                             int(loop.iterable_node),
                             int(target_id),
@@ -8859,7 +8932,7 @@ def analyze_shader_loop_reductions(
                         and bool(loop.target_bindings)
                         and loop.iterable_constant is not None
                     )
-                    else (),
+                    else ()),
                     collection_bindings=(
                         ()
                         if loop.iteration_outputs

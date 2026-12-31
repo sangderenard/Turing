@@ -149,12 +149,14 @@ def _authored_sequence_annotation_contract(
     }
 
     def scalar_dtype(node: ast.AST) -> str | None:
+        from ..transmogrifier.dtype_layout import source_annotation_dtype
+
         spelling = (
             node.id if isinstance(node, ast.Name)
             else node.attr if isinstance(node, ast.Attribute)
             else ""
         )
-        return scalar_dtypes.get(str(spelling))
+        return scalar_dtypes.get(str(spelling)) or source_annotation_dtype(ast.unparse(node))
 
     # A collection of fixed tuples is a fixed-width row table.  The source
     # annotation is the declaration of every physical column; declining it

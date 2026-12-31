@@ -1788,6 +1788,24 @@ def _kernel_signature(symbol: str) -> tuple[str, tuple[str, ...]]:
     return returns, arguments
 
 
+def _scalar_i64_equality_literal(instruction: _Any, symbol: str) -> int | None:
+    """An exact integer predicate cannot use the double tensor storage ABI."""
+    result = instruction.res
+    if (symbol != "binary_scalar_double" or instruction.attributes.get("tensor_operation") != "equal"
+            or len(instruction.args) != 1 or result is None
+            or result.shape or _value_llvm_type(result) != "i1"):
+        return None
+    operand = instruction.args[0]
+    literal = instruction.attributes.get("right_scalar")
+    # The tensor IR may have normalized the literal through a double. Inside
+    # this range an integral value still identifies the exact authored integer.
+    if (operand.shape or operand.dtype != "int64" or _value_llvm_type(operand) != "i64"
+            or type(literal) not in (int, float) or not -(2 ** 53) < literal < 2 ** 53
+            or literal != int(literal)):
+        return None
+    return int(literal)
+
+
 def _double_literal(value: _Any) -> str:
     bits = _struct.unpack(">Q", _struct.pack(">d", float(value)))[0]
     return f"0x{bits:016X}"
@@ -2935,8 +2953,38 @@ def _emit_repository_call_module(
     emitted_functions: list[str] = []
     emitted_names: list[str] = []
     from .ssa_storage_requirements import module_storage_requirements
+    from .concordance_declarations import (
+        TENSOR_METADATA_RESULT_BINDING, TENSOR_RUNTIME_RESHAPE_VALIDITY,
+    )
+    from .identity_concordance import identity_book
+    from .ssa_record_return_state import function_scope_of, metadata_result_caller_value
 
     frame_storage_requirements = module_storage_requirements(module)
+    tensor_book = identity_book(module)
+    reshape_page = tensor_book.page(TENSOR_RUNTIME_RESHAPE_VALIDITY)
+    returned_reshape_views = {}
+    for row in reshape_page.rows():
+        _scope, callee_name, view_id = row
+        if callee_name == function_name or callee_name not in function_outputs:
+            continue
+        callee = module.functions[callee_name]
+        fact = reshape_page.latest(row)
+        table = module.tensor_tables.get(callee_name)
+        view = None if table is None else table.by_id(view_id)
+        source_id = int(fact[0])
+        output_slots = tuple(
+            position for position, output in enumerate(function_outputs[callee_name])
+            if int(output.id) == source_id
+        )
+        if (
+            view is not None and view.storage == "view"
+            and view.alias_of == view.data_value_id == source_id
+            and len(output_slots) == 1
+            and any(int(value.id) == source_id for value in callee.args)
+        ):
+            returned_reshape_views.setdefault(callee_name, {})[output_slots[0]] = (
+                int(view_id), source_id,
+            )
     for name in reachable:
         function = module.functions[name]
         outputs = function_outputs[name]
@@ -3039,8 +3087,24 @@ def _emit_repository_call_module(
                     for binding in owned_tensor_data_bindings(module, callee_name_)
                     if not binding.inherited
                 }
-                for caller_id_, callee_id_ in zip(caller_ids_, callee_ids_):
-                    if callee_id_ in callee_carriers_:
+                for slot_, (caller_id_, callee_id_) in enumerate(zip(caller_ids_, callee_ids_)):
+                    reshape_ = returned_reshape_views.get(callee_name_, {}).get(slot_)
+                    if reshape_ is not None:
+                        view_id_, source_id_ = reshape_
+                        result_cell_ = tensor_book.latest_ref(TENSOR_METADATA_RESULT_BINDING, (
+                            function_scope_of(function), int(instruction_.res.id),
+                            callee_name_, view_id_,
+                        ))
+                        projected_ = metadata_result_caller_value(
+                            module, function, instruction_, result_cell_, book=tensor_book,
+                        )
+                        if (callee_id_ != source_id_ or projected_ is None
+                                or projected_[0] != caller_id_):
+                            shortfalls.append(LLVMEmissionShortfall(
+                                name, "Call", "reshape view has no exact caller storage binding",
+                            ))
+                            continue
+                    if callee_id_ in callee_carriers_ or reshape_ is not None:
                         caller_heap_cells[caller_id_] = f"%heapcell.{caller_id_}"
                         caller_heap_producers[caller_id_] = id(instruction_)
         heap_view_loads = [0]
@@ -3560,6 +3624,12 @@ def _emit_repository_call_module(
                         ])
                     ))
                     continue
+                if output_index in returned_reshape_views.get(name, {}):
+                    # The checked view has its own geometry but its data is
+                    # the input's arena. Return that address through the same
+                    # pointer-cell convention as a computed owned carrier.
+                    body.append(f"  store ptr {source}, ptr {destination}, align 8")
+                    continue
                 if source == destination:
                     continue
                 llvm_type = _value_llvm_type(output)
@@ -3899,6 +3969,18 @@ def _emit_repository_call_module(
                             "a contiguous sequence-address use",
                         ))
                         continue
+                if isinstance(payload, str):
+                    if (_value_llvm_type(result) != "i64" or _declared_span_rank(result)
+                            or tuple(result.shape or ())):
+                        shortfalls.append(LLVMEmissionShortfall(
+                            name, operation, "a string constant needs a scalar i64 token slot",
+                        ))
+                        continue
+                    # Repository scalar string constants and explicit
+                    # string_token instructions share the native token ABI.
+                    from .string_table import string_token
+
+                    payload = string_token(payload)
                 # A tuple payload is an aggregate constant: one element per
                 # payload item, of the result's own element type, in storage
                 # sized by the payload -- the C lane's rule.  Writing every
@@ -4888,6 +4970,15 @@ def _emit_repository_call_module(
                     kernels_used.add(symbol)
                     continue
                 tensor_operation = instruction.attributes.get("tensor_operation")
+                exact_literal = _scalar_i64_equality_literal(instruction, symbol)
+                if exact_literal is not None:
+                    integer = load_as(instruction.args[0], "i64", f"scalar.eq.{tag}")
+                    comparison = f"%scalar.eq.result.{tag}"
+                    body.extend((
+                        f"  {comparison} = icmp eq i64 {integer}, {exact_literal}",
+                        f"  store i1 {comparison}, ptr {pointer(result)}, align 1",
+                    ))
+                    continue
                 if (
                     instruction.res is not None
                     and tensor_operation is not None
@@ -4985,6 +5076,12 @@ def _emit_repository_call_module(
                             name,
                             symbol,
                             "semantic scalar binary call has an invalid operand layout",
+                        ))
+                        continue
+                    if _value_llvm_type(array_argument) != "double" or _value_llvm_type(result) != "double":
+                        shortfalls.append(LLVMEmissionShortfall(
+                            name, symbol,
+                            "double tensor kernel requires double input and output storage",
                         ))
                         continue
                     source = pointer(array_argument)
@@ -9165,6 +9262,8 @@ def emit_ssa_function_to_llvm(
             buffer_shapes=tuple(piece["buffer_shapes"]),
             buffer_dtypes=tuple(piece["buffer_dtypes"]),
             buffer_element_dtypes=tuple(piece.get("buffer_element_dtypes", ())),
+            buffer_ranks=tuple(piece.get("buffer_ranks", ())),
+            buffer_roles=tuple(piece.get("buffer_roles", ())),
             extent_order=tuple(piece["extent_order"]), shortfalls=(),
             build_target=artifact_build_target,
             linked_objects=tuple(piece["linked_objects"]),
@@ -9298,6 +9397,9 @@ def emit_ssa_function_to_llvm(
         for argument in instruction.args
     }
     buffer_aliases: dict[int, int] = shared_table.get("buffer_aliases", {})
+    #: value id -> its ``@const.vec`` definition line, shared by every part.
+    constant_globals: dict[int, str] = shared_table.setdefault(
+        "constant_globals", {})
 
     # Plan 100, 4.3: the single-block lane posts each unit beside the lines
     # that hold it, on the module's attached book; the text is untouched.
@@ -9350,6 +9452,32 @@ def emit_ssa_function_to_llvm(
                 raise ValueError("cyclic SSA buffer alias")
             seen.add(value_id)
             value_id = int(buffer_aliases[value_id])
+        # Program: ``k = tensor([5., 1., 2., 3.]); k.unsqueeze(0) + row``.
+        # Wrong record: the view aliased the Const's value id, and this
+        # resolver gave that id a runtime buffer slot; the Const's data lives
+        # in its ``@const.vec`` global, so the slot was never written and the
+        # sum read zeros.  Rule: a value whose storage is a constant global
+        # is that global -- the alias chain ends at its storage, not at a
+        # new slot (as the clone path and call arguments already read it).
+        known = scalars.get(value_id)
+        if known is not None and known[1] == "ptr" and str(known[0]).startswith("@const.vec."):
+            return str(known[0])
+        # Program: a (32, 1) literal assembled from one scalar Const per row
+        # (``tensor([[s + 1.] for s in range(32)])``), in a program the
+        # bounded emission divides into parts.  Wrong record: rows whose
+        # Const was emitted in an earlier part were read in a later one
+        # through the shared buffer table, as slots nothing wrote, and the
+        # literal came out partly or wholly zero (32 rows: 21 nonzero; 64:
+        # none).  Rule: a constant global is the value's storage in every
+        # part that reads it; each part is its own module and the global is
+        # private, so the reading part states the same definition.
+        definition = constant_globals.get(value_id)
+        if definition is not None:
+            symbol = f"@const.vec.{value_id}"
+            if definition not in globals_out:
+                globals_out.append(definition)
+            scalars[value_id] = (symbol, "ptr")
+            return symbol
         if value_id not in buffer_index:
             buffer_index[value_id] = len(buffer_ids)
             buffer_ids.append(value_id)
@@ -9450,6 +9578,17 @@ def emit_ssa_function_to_llvm(
             c_tensor_opcode,
         )
 
+        exact_literal = _scalar_i64_equality_literal(instruction, symbol)
+        if exact_literal is not None:
+            result_id = int(instruction.res.id)
+            operand = as_type(int(instruction.args[0].id), "i64", f"scalar.eq.{result_id}")
+            if operand is None:
+                return "integer predicate has no scalar i64 operand"
+            comparison = f"%scalar.eq.{result_id}"
+            lines.append(f"  {comparison} = icmp eq i64 {operand}, {exact_literal}")
+            scalars[result_id] = (comparison, "i1")
+            return ""
+
         opcode = c_tensor_opcode(str(tensor_operation))
         if opcode is None:
             return f"no C tensor opcode for {tensor_operation!r}"
@@ -9514,6 +9653,8 @@ def emit_ssa_function_to_llvm(
                     )
         if array_argument is None or scalar_rendering is None:
             return "semantic scalar binary call has an invalid operand layout"
+        if _value_llvm_type(array_argument) != "double" or _value_llvm_type(instruction.res) != "double":
+            return "double tensor kernel requires double input and output storage"
         source = buffer(int(array_argument.id))
         lines.append(
             f"  call void @binary_scalar_double(ptr {source}, "
@@ -9647,6 +9788,7 @@ def emit_ssa_function_to_llvm(
                     globals_out.append(
                         f"{symbol} = private constant [{len(payload)} x {element_type}] [{elements}]"
                     )
+                    constant_globals[result_id] = globals_out[-1]
                     recorder.unit(
                         UnitKind.DECLARATION, globals_out[-1],
                         result=instruction.res, spelling=symbol,
@@ -10702,9 +10844,13 @@ def compile_artifact(
         # definition file makes the artifact's canonical entry identity an
         # explicit input to the same link, independent of auto-export policy.
         export_definition = build_dir / f"{artifact.name}.def"
+        exports = [artifact.name, artifact.release_entry_name]
+        if artifact.external_slots:
+            exports.extend((f"{artifact.name}__bind_external",
+                            f"{artifact.name}__external_fault_take"))
         export_definition.write_text(
             "EXPORTS\n" + "".join(
-                f"    {symbol}\n" for symbol in (artifact.name, artifact.release_entry_name)
+                f"    {symbol}\n" for symbol in exports
                 if symbol is not None
             ), encoding="utf-8",
         )

@@ -99,6 +99,8 @@ from meowdoku.rest_api import routes as shared_rest   # noqa: E402  SpeakToMe ow
 from meowdoku.rest_api import reports as shared_reports
 from meowdoku.rest_api import groups as shared_groups
 from meowdoku import account_content
+from meowdoku import kit_registry
+from meowdoku import graph_link, play_identity, play_link
 from meowdoku import authored_pages, publication_reconciliation as page_releases
 from meowdoku.game_pages import GAMES
 from meowdoku.rest_api import catalog as shared_catalog   # noqa: E402  the declared REST index (None on an older checkout)
@@ -444,6 +446,7 @@ class Sessions:
         self.anim_misses: dict[str, list] = {}            # [STUDIO] wrong owner tokens per address
         self.accounts = accounts_mod.Accounts(self.state.accounts_db)   # [ACCOUNTS] real password login
         self.accounts_db = self.state.accounts_db
+        play_identity.prepare(self.accounts_db)
         public_origin = os.environ.get("SPEAKTOME_PUBLIC_ORIGIN")
         public_aliases = [x.strip() for x in os.environ.get("SPEAKTOME_PUBLIC_ORIGIN_ALIASES", "").split(",") if x.strip()]
         self.oauth_mcp = OAuthMCP(self.accounts, self.accounts_db, public_origin, SHADER_LIFT,
@@ -599,6 +602,13 @@ def make_handler(sessions: Sessions):
                 self._classify()
             return isinstance(self.connection, ssl.SSLSocket) or self._scheme == "https"
 
+        def _play_front_origin(self):
+            # The TLS relay keeps the upstream certificate's Host. Only a
+            # configured external authority, via the trusted proxy, can replace it.
+            if not self._via_proxy or sessions.oauth_mcp is None:
+                return None
+            return sessions.oauth_mcp.origin_for(self)
+
         def _account(self) -> dict | None:
             """The logged-in account for this request (accounts.py), or None.
             Inspect cookie and explicit token independently; the token decides identity
@@ -611,7 +621,10 @@ def make_handler(sessions: Sessions):
             self._cookie_account = cookie_user
             self._token_account = None
             authorization = self.headers.get_all("Authorization", [])
-            if (sessions.oauth_mcp is not None and self.path.partition("?")[0].startswith("/api/") and
+            account_path = self.path.partition("?")[0]
+            own_graph = account_path == "/api/nodus/own-graph" or account_path.startswith("/api/nodus/own-graph/")
+            kit_path = kit_registry.matches(account_path)
+            if (sessions.oauth_mcp is not None and account_path.startswith("/api/") and not own_graph and not kit_path and
                 self.client_address[0] in ("127.0.0.1", "::1") and not getattr(self, "_via_proxy", False) and
                 len(authorization) == 1 and authorization[0].startswith("Bearer ")):
                 user = sessions.oauth_mcp.user_for_token(authorization[0][7:])
@@ -622,7 +635,7 @@ def make_handler(sessions: Sessions):
                         agent_presence_mod.note_inbound(user["username"], mcp=True)
                     return user
                 return None
-            if (sessions.oauth_mcp is not None and self.path.partition("?")[0].startswith("/api/") and
+            if (sessions.oauth_mcp is not None and account_path.startswith("/api/") and not kit_path and
                 self.client_address[0] in ("127.0.0.1", "::1") and not getattr(self, "_via_proxy", False) and
                 len(authorization) == 1 and authorization[0].startswith("Preview ")):
                 user = sessions.accounts.user_for_token(authorization[0][8:])
@@ -633,7 +646,7 @@ def make_handler(sessions: Sessions):
                         agent_presence_mod.note_inbound(user["username"], mcp=True)
                     return user
                 return None
-            if self.path.partition("?")[0].startswith("/api/messages/"):
+            if account_path.startswith("/api/messages/") or own_graph or kit_path:
                 if authorization:
                     # Explicit credentials win, including invalid ones: never silently
                     # fall back to an ambient browser cookie for another account.
@@ -3068,6 +3081,196 @@ def make_handler(sessions: Sessions):
             import sqlite3
             return sqlite3.connect(Path(sessions.accounts_db).as_uri() + "?mode=ro", uri=True, timeout=5)
 
+        def _own_nodus_play(self, path, method, database, owner):
+            import sqlite3
+            from meowdoku import own_nodus_play as play
+            from meowdoku.own_nodus_graph import RegistrationMissing, instance_id
+
+            parts = path.removeprefix(play.PATH + "/").split("/")
+            instance, tail = parts[0], parts[1:]
+            try:
+                if method == "GET" and path == play.PROFILES:
+                    if not self._caps().intersection({"account_manage", "lifecycle_admin"}):
+                        return self._json({"profiles": []})
+                    from contextlib import closing
+                    with closing(self._nodus_db()) as db:
+                        profiles = play.launch_profiles(db, HERE / "deploy" / "instances.json",
+                                                        self._principal().username)
+                    return self._json({"profiles": profiles})
+                launch = path == play.NEW
+                if not launch:
+                    instance_id(instance)
+                if method == "GET" and not tail:
+                    if launch:
+                        raise play.PlayError("Unknown play endpoint", 404)
+                    body = play.page(instance, play.target(database, owner, instance))
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                                     "connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if method == "GET" and len(tail) == 2 and tail[0] == "turns":
+                    return self._json(play.status(database, owner, instance, instance_id(tail[1])))
+                if method != "POST":
+                    raise play.PlayError("Unknown play endpoint", 404)
+                origin = ("https://" if self._is_secure() else "http://") + self.headers.get("Host", "")
+                if self.headers.get("Origin") not in (None, origin) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    raise play.PlayError("Same-origin request required", 403)
+                if (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
+                    raise play.PlayError("JSON only", 415)
+                browser = launch or tail == ["turns"]
+                if not browser and not self.headers.get("Authorization", "").startswith("Bearer "):
+                    raise play.PlayError("Host publication credentials required", 403)
+                if not (browser or tail == ["claim"] or
+                        (len(tail) == 3 and tail[0] == "turns" and tail[2] == "result")):
+                    raise play.PlayError("Unknown play endpoint", 404)
+                body = self._body_json(2048 if browser or tail == ["claim"] else 128 * 1024)
+                if body is None:
+                    return
+                if not isinstance(body, dict):
+                    raise play.PlayError("Expected a play request")
+                if launch:
+                    if set(body) != {"instance"}:
+                        raise play.PlayError("Expected a private instance")
+                    if not self._caps().intersection({"account_manage", "lifecycle_admin"}):
+                        raise play.PlayError("Instance management permission required", 403)
+                    from contextlib import closing
+                    from meowdoku import instance_control
+                    try:
+                        with closing(sqlite3.connect(sessions.accounts_db, timeout=5, isolation_level=None)) as db:
+                            request = play.request_launch(db, HERE / "deploy" / "instances.json",
+                                                          self._principal(), body["instance"])
+                    except instance_control.ControlError as error:
+                        return self._json({"error": error.message}, error.status)
+                    return self._json({"request": request["id"]}, HTTPStatus.ACCEPTED)
+                if browser and set(body) == {"command"}:
+                    ticket = play.submit(database, owner, instance, body["command"])
+                    return self._json({"ticket": ticket}, HTTPStatus.ACCEPTED)
+                if tail == ["claim"] and not body:
+                    return self._json({"turn": play.claim(database, owner, instance)})
+                if len(tail) == 3:
+                    play.finish(database, owner, instance, instance_id(tail[1]), body)
+                    return self._json({"accepted": True})
+                raise play.PlayError("Invalid play request")
+            except RegistrationMissing:
+                return self._json({"error": "Graph registration not found"}, HTTPStatus.NOT_FOUND)
+            except play.PlayError as error:
+                return self._json({"error": str(error)}, error.status)
+            except ValueError:
+                return self._json({"error": "Invalid play request"}, HTTPStatus.BAD_REQUEST)
+            except (OSError, sqlite3.Error):
+                return self._json({"error": "Play storage is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+
+        def _own_nodus_graph(self, path: str, method: str) -> None:
+            import sqlite3
+            from urllib.parse import parse_qs
+            from meowdoku import own_nodus_graph as own
+
+            principal = self._principal()
+            if principal.user_id is None or principal.role in ("guest", "trial"):
+                self.close_connection = True
+                return self._json({"error": "A signed-in account is required"}, HTTPStatus.FORBIDDEN)
+            if not self._require("view_site"):
+                return
+            if self._is_viewer():
+                return self._refuse_viewer()
+            if method == "POST" and path != own.FEED:
+                direct_loopback = not self._via_proxy and self.client_address[0] in ("127.0.0.1", "::1")
+                if not (self._is_secure() or direct_loopback):
+                    self.close_connection = True
+                    return self._json({"error": "HTTPS required"}, HTTPStatus.FORBIDDEN)
+            self._set_cookie = []
+            path_db = sessions.state.sql_dir / "own_nodus_graph.sqlite"
+            owner = str(principal.user_id)
+            if path.startswith(own.FEED + "/play/"):
+                return self._own_nodus_play(path, method, path_db, owner)
+            if path == own.VIEW:
+                try:
+                    query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+                    selection = query.get("instance")
+                    if selection is not None and len(selection) != 1:
+                        return self._json({"error": "Expected one instance"}, HTTPStatus.BAD_REQUEST)
+                    instance = own.instance_id(selection[0]) if selection and selection[0] else None
+                    registrations = own.instances(path_db, owner)
+                    meowdoku_fallback = False
+                    if instance is not None:
+                        own.reading(path_db, owner, instance)
+                    elif own.reading(path_db, owner) is None:
+                        instance = next((row["instance"] for row in registrations if row["ready"]), None)
+                        meowdoku_fallback = instance is None
+                except own.RegistrationMissing:
+                    return self._json({"error": "Graph registration not found"}, HTTPStatus.NOT_FOUND)
+                except ValueError:
+                    return self._json({"error": "Invalid instance ID"}, HTTPStatus.BAD_REQUEST)
+                except sqlite3.Error:
+                    return self._json({"error": "Graph storage is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                try:
+                    profiles = []
+                    if self._caps().intersection({"account_manage", "lifecycle_admin"}):
+                        from contextlib import closing
+                        from meowdoku import own_nodus_play as play
+                        with closing(self._nodus_db()) as db:
+                            profiles = play.launch_profiles(db, HERE / "deploy" / "instances.json", principal.username)
+                    page = own.viewer(sessions.nodus_graph_page_port, instance, registrations, profiles,
+                                      meowdoku_fallback=meowdoku_fallback)
+                except (ValueError, OSError, sqlite3.Error):
+                    return self._json({"error": "Graph viewer is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(page)))
+                self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; "
+                                 "style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+                self.end_headers()
+                self.wfile.write(page)
+                return
+            try:
+                if path == own.INSTANCES:
+                    return self._json({"instances": own.instances(path_db, owner)})
+                instance = own.instance_id(path.rsplit("/", 1)[1]) if path not in (own.FEED, own.REGISTER) else None
+                if method == "GET":
+                    snapshot = own.reading(path_db, owner, instance)
+                    if snapshot is None:
+                        return self._json({"state": "waiting"}, HTTPStatus.ACCEPTED)
+                    return self._json(snapshot)
+                expected_origin = ("https://" if self._is_secure() else "http://") + self.headers.get("Host", "")
+                if self.headers.get("Origin") not in (None, expected_origin) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    self.close_connection = True
+                    return self._json({"error": "Same-origin request required"}, HTTPStatus.FORBIDDEN)
+                if (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
+                    self.close_connection = True
+                    return self._json({"error": "JSON only"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                body = self._body_json(2048 if path == own.REGISTER else own.MAX_BYTES)
+                if body is None:
+                    return
+                if not isinstance(body, dict):
+                    raise ValueError("Expected a graph object")
+                if path == own.REGISTER:
+                    if set(body) != {"instance", "label"}:
+                        raise ValueError("Expected instance and label")
+                    instance = own.instance_id(body["instance"])
+                    own.register(path_db, owner, instance, body["label"])
+                    return self._json({"instance": instance, "feed": f"{own.FEED}/{instance}",
+                                       "view": f"{own.VIEW}?instance={instance}"}, HTTPStatus.CREATED)
+                published = (own.publish(path_db, owner, body) if instance is None
+                             else own.publish_instance(path_db, owner, instance, body))
+                if not published:
+                    return self._json({"error": "Publish at most once a second"}, HTTPStatus.TOO_MANY_REQUESTS)
+                return self._json({"view": own.VIEW if instance is None else f"{own.VIEW}?instance={instance}"},
+                                  HTTPStatus.ACCEPTED)
+            except own.RegistrationMissing:
+                return self._json({"error": "Graph registration not found"}, HTTPStatus.NOT_FOUND)
+            except own.RegistrationLimit:
+                return self._json({"error": "Too many active graph instances"}, HTTPStatus.TOO_MANY_REQUESTS)
+            except (ValueError, TypeError):
+                return self._json({"error": "Invalid local graph snapshot"}, HTTPStatus.BAD_REQUEST)
+            except sqlite3.Error:
+                return self._json({"error": "Graph storage is unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+
         def _nodus_get(self, path: str, instance_override=None) -> None:
             from urllib.parse import parse_qs, quote
             if not ({"dev_ui", "nodus_edit"} & self._caps()) and not self._require("nodus_edit"):
@@ -3150,8 +3353,11 @@ def make_handler(sessions: Sessions):
                 db.close()
 
         def _nodus_post(self, path: str) -> None:
-            if path == "/api/nodus/action":
-                if not self._require("nodus_edit"):
+            if path in ("/api/nodus/action", "/api/nodus/graph-policy"):
+                if not self._require("account_manage"):
+                    return
+                # The graph page's controls are the administrator's own; editing a canvas also needs the nodus group.
+                if path == "/api/nodus/action" and not self._require("nodus_edit"):
                     return
                 expected_origin = ("https://" if self._is_secure() else "http://") + self.headers.get("Host", "")
                 if self.headers.get("Origin") not in (None, expected_origin) or self.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -3160,6 +3366,8 @@ def make_handler(sessions: Sessions):
                 if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
                     return self._json({"error": "JSON only"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                 body = self._body_json(4096)
+                if path == "/api/nodus/graph-policy":
+                    return self._nodus_graph_policy(body) if body is not None else None
                 return self._nodus_action(body) if body is not None else None
             if path != "/api/nodus/share":
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
@@ -3184,8 +3392,23 @@ def make_handler(sessions: Sessions):
             finally:
                 db.close()
 
+        # The graph page's administrator controls: fusing and encapsidation, on any instance the page shows.
+        def _nodus_graph_policy(self, body: dict) -> None:
+            if not isinstance(body, dict) or set(body) != {"order"}:
+                return self._json({"error": "expected order"}, HTTPStatus.BAD_REQUEST)
+            try:
+                db = self._nodus_db()
+            except Exception:
+                return self._json({"error": "the supervisor records are unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            try:
+                return self._json(nodus_mod.graph_policy(db, sessions.state, body["order"]))
+            except nodus_mod.NodusError as error:
+                return self._json({"error": error.message}, error.status)
+            finally:
+                db.close()
+
         def _nodus_action(self, body: dict) -> None:
-            if not self._require("nodus_edit"):
+            if not self._require("account_manage") or not self._require("nodus_edit"):
                 return
             if (not isinstance(body, dict) or set(body) != {"instance", "action"}
                     or not isinstance(body["instance"], str) or not isinstance(body["action"], dict)):
@@ -3437,6 +3660,8 @@ def make_handler(sessions: Sessions):
             self.wfile.write(body)
 
         def end_headers(self):
+            if getattr(self, "path", "").partition("?")[0] in (play_identity.PATH, play_link.PATH, graph_link.PATH) and self.close_connection:
+                self.send_header("Connection", "close")
             if getattr(self, "command", "") == "POST" and getattr(self, "path", "").split("?", 1)[0].startswith(("/api/issues", "/api/reports", "/api/account/groups")) and self.close_connection:
                 self.send_header("Connection", "close")
             # A malformed request (e.g. TLS bytes on this http port) is answered
@@ -3850,6 +4075,10 @@ def make_handler(sessions: Sessions):
                 return
             if self._route_gate(path, "GET"):                     # [ROUTE]
                 return
+            if path == play_identity.PATH:
+                return play_identity.route(self, sessions.accounts_db, PLAYER_COOKIE_SECONDS)
+            if kit_registry.matches(path):
+                return kit_registry.route(self, sessions, path, "GET")
             if path.startswith("/api/guest/"):
                 return self._guest_route(path, "GET")
             if path == "/api/palette":
@@ -4085,6 +4314,10 @@ def make_handler(sessions: Sessions):
                 return self._profile_route(path, "GET")
             if path.startswith("/api/worldmap/"):                 # [WORLDMAP]
                 return self._worldmap_get(path)
+            if (path in ("/api/nodus/own-graph", "/api/nodus/own-graph/view", "/api/nodus/own-graph/instances")
+                    or re.fullmatch(r"/api/nodus/own-graph/[0-9a-f]{32}", path)
+                    or path.startswith("/api/nodus/own-graph/play/")):
+                return self._own_nodus_graph(path, "GET")
             if path.startswith("/api/nodus/"):                    # [NODUS]
                 return self._nodus_get(path)
             if path.startswith("/api/mathlab/"):                  # [MATHLAB]
@@ -4617,6 +4850,7 @@ def make_handler(sessions: Sessions):
                 if path0 == "/mcp/guest":
                     return sessions.oauth_mcp.mcp(self, "POST", guest=True)
             if self._principal().role == "trial" and path0 not in (
+                    play_identity.PATH, play_link.PATH, graph_link.PATH,
                     "/api/account/keep", "/api/account/recover", "/api/account/logout", "/api/account/login", "/api/account/signup",
                     "/api/guest/tests", "/api/guest/submissions", "/api/guest/inbound-request", "/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
                     "/api/palette/round", "/api/palette/clear", "/api/scratch") and not _TRIAL_NEWSLETTER_POST.fullmatch(path0):
@@ -4625,6 +4859,14 @@ def make_handler(sessions: Sessions):
                 return
             if self._route_gate(path0, "POST"):                   # [ROUTE]
                 return
+            if path0 == play_identity.PATH:
+                return play_identity.route(self, sessions.accounts_db, PLAYER_COOKIE_SECONDS)
+            if path0 == play_link.PATH:
+                return play_link.route(self, sessions)
+            if path0 == graph_link.PATH:                          # [GRAPH LINK] a run on the shared graph (graph_link.py)
+                return graph_link.route(self, sessions)
+            if kit_registry.matches(path0):
+                return kit_registry.route(self, sessions, path0, "POST")
             if path0.startswith("/api/guest/"):
                 return self._guest_route(path0, "POST")
             if path0 in ("/api/palette/rank", "/api/palette/feedback", "/api/palette/select",
@@ -4934,6 +5176,10 @@ def make_handler(sessions: Sessions):
                 return self._paper_credentials_route("POST")
             if path0.startswith("/api/paper/"):
                 return self._paper_route(path0, "POST")
+            if (path0 in ("/api/nodus/own-graph", "/api/nodus/own-graph/register")
+                    or re.fullmatch(r"/api/nodus/own-graph/[0-9a-f]{32}", path0)
+                    or path0.startswith("/api/nodus/own-graph/play/")):
+                return self._own_nodus_graph(path0, "POST")
             if path0.startswith("/api/nodus/"):                # [NODUS]
                 return self._nodus_post(path0)
             if path0.startswith("/api/profile/"):              # [PROFILE]
@@ -5603,6 +5849,11 @@ def install_shell(web_dir: Path) -> None:
     import shutil
     shell = ROOT / "examples" / "mobile_reference_app" / "web" / "turing-wasm-shell.js"
     shutil.copyfile(shell, web_dir / "turing-wasm-shell.js")
+    # [PUBLIC-STATIC] the declared one-file pages, so a pull and a restart publish them without a full export
+    for name in access_mod.PUBLIC_STATIC_FILES:
+        page = Path(__file__).resolve().parent / "web" / name.lstrip("/")
+        if page.is_file():
+            shutil.copyfile(page, web_dir / page.name)
 
 
 def prepare_predictor(web_dir: Path, ctx=None) -> None:
@@ -5937,6 +6188,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task-engine-id", type=int, default=7204, help="[REVIEWS] this server's engine id on that table")
     parser.add_argument("--studio-nodus-port", type=int, default=None,
                         help="[SHOW] the local Nodus host's 127.0.0.1 contract port of the Studio prefix (with --studio-assets)")
+    parser.add_argument("--graph-link-guests", action="store_true",
+                        help="[GRAPH LINK] guest players and preview accounts may also arm a run on the shared graph "
+                             "(POST /api/nodus/graph-link); without it only signed-in accounts may")
     parser.add_argument("--nodus-ui", action="append", default=[], metavar="INSTANCE:PORT",
                         help="loopback Nodus UI feed for an instance's inner console wall; repeat for multiple instances")
     parser.add_argument("--studio-nodus-prefix", default="studio.product", help="[SHOW] the Studio contract prefix on that port")
@@ -6046,6 +6300,7 @@ def main(argv: list[str] | None = None) -> int:
     sessions.jobs = service_jobs.Registry(sessions.accounts_db, sessions.instance)
     sessions.marble_photos.registry = sessions.jobs
     sessions.federation_port, sessions.federation_canvas = args.federation_port, args.federation_canvas      # [FEDERATE]
+    sessions.graph_link_guests = args.graph_link_guests                                                      # [GRAPH LINK]
     if args.mail_port and args.mail_jobs_dir:                        # [MAIL] a send asks the Nodus mail table to route it
         from meowdoku import mail as mail_mod
         sessions.mail_submit = mail_mod.table_submitter(port=args.mail_port, jobs_dir=args.mail_jobs_dir,

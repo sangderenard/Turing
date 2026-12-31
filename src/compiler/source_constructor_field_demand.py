@@ -1,9 +1,10 @@
 """Name an unproved constructor receiver/effect bridge at its exact Call."""
 
 import ast
+from functools import cache
 
 from .concordance_declarations import (
-    CANONICAL_RELABEL, CLASS_DECLARATION, CLASS_METHOD_DECLARATION,
+    CANONICAL_RELABEL, CLASS_DECLARATION, CLASS_FIELD_DECLARATION, CLASS_METHOD_DECLARATION,
     FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS, REDUCTION, SOURCE_ACTIVITY_CALL,
     SOURCE_CALL_OBJECT_ALIAS, SOURCE_CONSTRUCTOR_FIELD_EFFECT_DEMAND,
     SOURCE_FUNCTION_EXIT_FIELD_STATE,
@@ -14,16 +15,9 @@ from .identity_concordance import Derived, Mode, current_identity_book
 from ..transmogrifier.function_table import function_address_identity
 
 
-def source_constructor_declaration(book, class_cell):
-    """Read the class declaration that proved a source construction."""
+def source_value_class_declaration(book, class_cell):
+    """Read the unique declaration in a value's class proof."""
     if class_cell is None or class_cell.page != SOURCE_VALUE_CLASS:
-        return None
-    fact = book.page(SOURCE_VALUE_CLASS).cell(class_cell.row, class_cell.column)
-    if (
-        not isinstance(fact, tuple)
-        or len(fact) != 3
-        or fact[2] != 'source class construction'
-    ):
         return None
     declarations = set()
     pending = [class_cell]
@@ -39,6 +33,16 @@ def source_constructor_declaration(book, class_cell):
             elif stage == CANONICAL_RELABEL and source.page == SOURCE_VALUE_CLASS:
                 pending.append(source)
     return next(iter(declarations)) if len(declarations) == 1 else None
+
+
+def source_constructor_declaration(book, class_cell):
+    """Read the class declaration that proved a source construction."""
+    if class_cell is None or class_cell.page != SOURCE_VALUE_CLASS:
+        return None
+    fact = book.page(SOURCE_VALUE_CLASS).cell(class_cell.row, class_cell.column)
+    if not isinstance(fact, tuple) or len(fact) != 3 or fact[2] != 'source class construction':
+        return None
+    return source_value_class_declaration(book, class_cell)
 
 
 def candidate_constructor_field_demands(function_table, *, book):
@@ -168,12 +172,12 @@ def constructor_initializer(caller, scope, call_id, by_scope, *, book):
     """The ``__init__`` a source class Call runs, and the cells that prove it.
 
     A Call whose SOURCE_VALUE_CLASS is a ``source class construction`` of
-    class C, whose only callee operand is C's Name, where C declares
+    class C, whose static target is C's Name, where C declares
     ``__init__`` with a ``self`` receiver and no ``__new__``, runs that
     ``__init__`` (FunctionTable entry by its authored identity, at its
     published FUNCTION_ADDRESS).  Returns ``(entry, init_scope, (call_cell,
     class_cell, class_declaration, method_declaration, address, operand,
-    callee_cell))`` or None.
+    *callee_cells))`` or None.
     """
     from ..common.tensors.topological_reducer import node_identity_cell
 
@@ -219,13 +223,21 @@ def constructor_initializer(caller, scope, call_id, by_scope, *, book):
             operand.row, operand.column)
         if role == 'callee'
     )
-    if (len(callees) != 1 or callees[0].row[0] != call_cell.row[0]
-            or not isinstance(expression.func, ast.Name)
+    if (not isinstance(expression.func, ast.Name)
             or expression.func.id != class_name
             or call_cell.row[-1] != int(call_id)):
         return None
+    if callees:
+        if len(callees) != 1 or callees[0].row[0] != call_cell.row[0]:
+            return None
+    elif (data.get('attributes') or {}).get('class_ref') != class_name:
+        # Static class resolution can discharge an imported Name operand
+        # before canonicalization. Its exact class declaration still reaches
+        # this Call through SOURCE_VALUE_CLASS, and class_ref marks this as a
+        # class call whose target is no longer a runtime operand.
+        return None
     return init_entry, init_scope, (
-        call_cell, class_cell, class_decl, method, address, operand, callees[0])
+        call_cell, class_cell, class_decl, method, address, operand, *callees)
 
 
 def candidate_constructor_receiver_aliases(function_table, *, book):
@@ -239,8 +251,8 @@ def candidate_constructor_receiver_aliases(function_table, *, book):
     joined ``__init__``'s ``self`` to the constructed value and the
     single-write transfer stopped at ``__init__`` (define_offsets region
     value 80 had no settled dtype).  Rule: a Call whose value class is a
-    ``source class construction`` of class C, whose only callee operand is
-    C's Name, where C declares ``__init__`` (and no ``__new__``) with a
+    ``source class construction`` of class C with C's Name as its static
+    target, where C declares ``__init__`` (and no ``__new__``) with a
     ``self`` receiver whose memory contract is the caller's record alias,
     posts SOURCE_CALL_OBJECT_ALIAS (caller, Call, __init__, self) with the
     Call's own value as the actual: the object ``__init__`` receives as
@@ -271,7 +283,7 @@ def candidate_constructor_receiver_aliases(function_table, *, book):
             if constructed is None:
                 continue
             init_entry, init_scope, cells = constructed
-            call_cell, class_cell, class_decl, method, address, operand, callee = cells
+            call_cell, class_cell, class_decl, method, address, operand, *callees = cells
             self_id, self_cell, self_binding = _initializer_self_binding(
                 init_entry, book=book)
             if self_binding is None:
@@ -296,7 +308,7 @@ def candidate_constructor_receiver_aliases(function_table, *, book):
             row = (scope, call_id, init_scope, int(self_id))
             fact = (call_cell, self_binding, memory, class_cell, class_decl)
             causes = (call_cell, self_cell, self_binding, memory, class_cell,
-                      class_decl, method, address, operand, callee)
+                      class_decl, method, address, operand, *callees)
             yield row, fact, causes
 
 
@@ -320,3 +332,103 @@ def post_constructor_field_demands(function_table, *, book=None):
         book.post(SOURCE_CONSTRUCTOR_FIELD_EFFECT_DEMAND, row, fact,
                   stage=REDUCTION, provenance=Derived(causes),
                   mode=Mode.CONCORD)
+
+
+def authored_constructor_helper_layouts(initializer, methods, class_row, field_layout, *, book):
+    """Summarize definite field layout effects of exact same-receiver calls.
+
+    This is used during source schema ingestion, when the caller may take an
+    existing record and the initializer has no runtime FunctionTable entry.
+    A helper's writes use the same declaration/layout rule as the initializer
+    and retain the exact method and call spans through each enclosing call.
+    """
+    from ..transmogrifier.graph.graph_express2 import post_source_span
+    from ..transmogrifier.graph.python_special_cases import method_receiver_formal
+
+    if (initializer is None or not class_row
+            or methods.keys() & {"__getattr__", "__getattribute__", "__setattr__"}):
+        return {}
+    methods = {
+        name: method for name, method in methods.items()
+        if isinstance(method, ast.FunctionDef) and not method.decorator_list
+        and method_receiver_formal(method) is not None
+        and book.latest_ref(CLASS_FIELD_DECLARATION, (*class_row, name)) is None
+    }
+
+    def receiver_attribute(value, receiver):
+        return (isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name)
+                and value.value.id == receiver)
+
+    @cache
+    def field_effects(method, visited):
+        if method in visited:
+            return {}
+        receiver = method_receiver_formal(method)
+        if any(isinstance(node, ast.Name) and node.id == receiver
+               and isinstance(node.ctx, (ast.Store, ast.Del)) for node in ast.walk(method)):
+            return {}
+
+        def called(value):
+            if (not isinstance(value, ast.Call)
+                    or not receiver_attribute(value.func, receiver)):
+                return {}
+            callee = methods.get(value.func.attr)
+            if callee is None or callee in visited or callee is method:
+                return {}
+            declaration = book.latest_ref(CLASS_METHOD_DECLARATION, (*class_row, callee.name))
+            call = post_source_span(method, value)
+            if declaration is None or call is None:
+                return {}
+            return {
+                field: (layout, tuple(dict.fromkeys((*cells, declaration, call)))) if layout is not None else (None, ())
+                for field, (layout, cells) in field_effects(callee, visited | {method}).items()
+            }
+
+        def block(statements, incoming):
+            fields = dict(incoming)
+            for statement in statements:
+                if isinstance(statement, ast.If):
+                    left, right = block(statement.body, fields), block(statement.orelse, fields)
+                    condition = post_source_span(method, statement)
+                    fields = {
+                        name: (a[0], tuple(dict.fromkeys((*a[1], *b[1], condition))))
+                        if a is not None and b is not None and a[0] is not None and a[0] == b[0]
+                        else (None, ())
+                        for name in sorted(left.keys() | right.keys())
+                        for a, b in ((left.get(name), right.get(name)),)
+                    }
+                elif isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Expr)):
+                    fields.update(called(statement.value))
+                    targets = (statement.targets if isinstance(statement, ast.Assign)
+                               else (statement.target,) if isinstance(statement, ast.AnnAssign) else ())
+                    for target in targets:
+                        if not receiver_attribute(target, receiver) or statement.value is None:
+                            continue
+                        layout, cells = field_layout(statement.value, method)
+                        source = post_source_span(method, statement)
+                        fields[target.attr] = ((layout, (*cells, source))
+                                               if layout is not None and source is not None else (None, ()))
+                else:
+                    # An effect in an unsupported block cannot be used to
+                    # prove a field's shape. Keep unrelated fields available.
+                    for value in ast.walk(statement):
+                        if receiver_attribute(value, receiver) and isinstance(value.ctx, (ast.Store, ast.Del)):
+                            fields[value.attr] = (None, ())
+                        elif isinstance(value, ast.Call):
+                            for field in called(value):
+                                fields[field] = (None, ())
+            return fields
+
+        # A return before the end may skip a write. Leave that method to
+        # the reducer's ordinary exit/control evidence instead.
+        body = method.body[:-1] if method.body and isinstance(method.body[-1], ast.Return) else method.body
+        if any(isinstance(value, ast.Return) for statement in body for value in ast.walk(statement)):
+            return {}
+        return block(body, {})
+
+    fields = field_effects(initializer, frozenset())
+    return {
+        name: (layout, tuple(cell for cell in cells if cell is not None))
+        for name, (layout, cells) in fields.items()
+        if layout is not None and any(cell is not None and cell.page == CLASS_METHOD_DECLARATION for cell in cells)
+    }

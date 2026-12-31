@@ -780,8 +780,8 @@ def test_backend_neutral_c_shell_links_a_c_object(tmp_path):
 
 def test_unused_private_sequence_does_not_survive_as_native_workspace():
     from src.transmogrifier.ssa import (
-        BasicBlock, Function, Instr, SSASequenceDescriptor,
-        SSASequenceTable, SSAValue,
+        BasicBlock, Function, Instr, SSARecordDescriptor, SSARecordFieldDescriptor,
+        SSARecordTable, SSASequenceDescriptor, SSASequenceTable, SSAValue, _owner_cell,
     )
 
     column = SSAValue(10, accounting={"compiler_frame_storage": "root"})
@@ -816,8 +816,14 @@ def test_unused_private_sequence_does_not_survive_as_native_workspace():
         column_dtypes=("float64",),
         capacity_policy="fixed",
         writable=True,
-    ))
+    ), sources=(_owner_cell(table),))
 
+    descriptor = SSARecordDescriptor(
+        record_id=99, identity="RecordWithSequence",
+        fields=(SSARecordFieldDescriptor("items", "sequence", sequence_id=10),),
+    )
+    records = SSARecordTable({99: descriptor})
+    assert _drop_unused_private_sequences(function, table, records) == 0
     assert _drop_unused_private_sequences(function, table) == 1
     assert function.args == []
     assert table.sequences == {}
@@ -825,6 +831,60 @@ def test_unused_private_sequence_does_not_survive_as_native_workspace():
         instruction.op not in {"GetElementPtr", "Store"}
         for instruction in function.blocks["entry"].instrs
     )
+
+
+@pytest.mark.parametrize("escapes", (False, True))
+def test_absent_constructor_sequence_only_retires_for_private_record(escapes):
+    from src.common.tensors.topological_reducer import reduce_abstract_tensor_topology
+    from src.compiler.fortran_c_shell import _retire_absent_private_record_sequences
+    from src.compiler.identity_concordance import begin_identity_book, end_identity_book
+    from src.transmogrifier.graph.graph_express2 import ProcessGraph
+    from src.transmogrifier.ssa import (
+        BasicBlock, Function, Instr, SSARecordDescriptor, SSARecordFieldDescriptor,
+        SSARecordTable, SSASequenceDescriptor, SSASequenceTable, SSAValue, _owner_cell,
+    )
+
+    _, token = begin_identity_book()
+    try:
+        graph = ProcessGraph(materialize_memory=False)
+        graph.build_from_ast(
+            "class Box:\n"
+            "    def __init__(self):\n"
+            "        self.items = None\n"
+            "def entry():\n"
+            "    box = Box()\n"
+            "    return 1\n",
+            resolve_unresolved_parents=True,
+            pursuit_roots=("entry",),
+        )
+        reduce_abstract_tensor_topology(graph)
+        constructor = graph.function_table.entry("Box.__init__").graph.G
+        record_id = 99
+        accounting = {"linked_call_frame_storage": "constructor", "constructor_callsite_id": record_id}
+        handle, scalar, address = SSAValue(record_id), SSAValue(15, "int64"), SSAValue(16, "ptr")
+        function = Function("root", [
+            handle, SSAValue(10, accounting=accounting), SSAValue(11, "int64", accounting=accounting),
+            SSAValue(12, "int64", accounting=accounting),
+        ], {"entry": BasicBlock("entry", [
+            Instr("Const", [], scalar, attributes={"value": 0}),
+            Instr("GetElementPtr", [handle, scalar], address),
+            Instr("Store", [scalar, address], None),
+            Instr("Ret", [handle] if escapes else [scalar], None),
+        ])})
+        sequence = SSASequenceTable()
+        sequence.register(SSASequenceDescriptor(
+            sequence_id=10, column_value_ids=(10,), length_address_id=11, capacity_value_id=12,
+            column_dtypes=("unknown",),
+        ), sources=(_owner_cell(sequence),))
+        field = SSARecordFieldDescriptor("items", "sequence", sequence_id=10)
+        records = SSARecordTable({record_id: SSARecordDescriptor(record_id, "Box", (field,))})
+
+        _retire_absent_private_record_sequences(
+            function, sequence, records, {"constructor": constructor}, {"root": function},
+        )
+        assert records.records[record_id].fields == ((field,) if escapes else ())
+    finally:
+        end_identity_book(token)
 
 
 def test_unused_unbound_variant_formal_does_not_reach_root_abi():

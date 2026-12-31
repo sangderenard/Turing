@@ -418,3 +418,98 @@ def test_token_acl_failure_preserves_previous_installation():
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr or done.stdout
     assert "ACL failure preserved previous token" in done.stdout
+
+
+def test_narrator_loads_model_only_for_a_turn_and_uses_its_own_profile(tmp_path, monkeypatch, capsys):
+    import json
+    from io import StringIO
+
+    model_args = _serve_args(tmp_path)
+    args = A.build_parser().parse_args([
+        "narrate", "--hermes-root", str(model_args.hermes_root),
+        "--hermes-exe", str(tmp_path / "hermes.exe"),
+        "--llama-server", str(model_args.llama_server), "--model-file", str(model_args.model_file),
+        "--alias", model_args.alias, "--state-dir", str(model_args.state_dir),
+    ])
+    events = []
+
+    class FakeAgent:
+        returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def communicate(self, timeout):
+            assert timeout == 600
+            return "Framed prose\n", ""
+
+    def start_agent(command, **options):
+        home = tmp_path / "h" / "house-narrator"
+        assert command[1:] == ["--oneshot", "A House turn"]
+        assert options["env"]["HERMES_HOME"] == str(home)
+        assert options["cwd"] == str(home)
+        assert json.loads((home / "config.yaml").read_text())["platform_toolsets"]["cli"] == []
+        soul = (home / "SOUL.md").read_text(encoding="utf-8")
+        assert soul == A.read_narrator_soul()
+        assert "the evening's host" in soul
+        events.append("agent")
+        return FakeAgent()
+
+    monkeypatch.setattr(A.subprocess, "Popen", start_agent)
+    monkeypatch.setattr(A, "kill_tree", lambda _: events.append("stop model"))
+    def start_model(command, **_):
+        assert command[-2:] == ["--reasoning", "off"]
+        events.append("start model")
+        return _FakeServer()
+
+    hooks = dict(tie=lambda: "children are tied", listening=lambda _: False, healthy=lambda _: True,
+                 popen=start_model)
+    with pytest.raises(SystemExit, match="nonempty prompt"):
+        A.narrate(args, stdin=StringIO(""), **hooks)
+    assert events == []
+    assert A.narrate(args, stdin=StringIO("A House turn"), **hooks) == 0
+    assert events == ["start model", "agent", "stop model"]
+    assert capsys.readouterr().out == "Framed prose\n"
+
+
+def test_gemini_narrator_uses_remote_profile_without_launching_llama(tmp_path, monkeypatch, capsys):
+    import json
+    from io import StringIO
+
+    args = A.build_parser().parse_args([
+        "narrate", "--hermes-root", str(tmp_path), "--gemini-model", "gemini-test-model",
+    ])
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="Gemini narration needs"):
+        A.narrate(args, stdin=StringIO("A House turn"))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only")
+    monkeypatch.setattr(A, "local_model", lambda *a, **k: pytest.fail("remote narration started llama.cpp"))
+
+    class FakeAgent:
+        returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def communicate(self, timeout):
+            return "Gemini prose\n", ""
+
+    def start_agent(command, **options):
+        home = tmp_path / "house-narrator-gemini"
+        assert options["cwd"] == str(home)
+        assert options["env"]["GEMINI_API_KEY"] == "test-only"
+        config = (home / "config.yaml").read_text()
+        assert json.loads(config)["model"] == {"provider": "gemini", "default": "gemini-test-model"}
+        assert "test-only" not in config
+        return FakeAgent()
+
+    monkeypatch.setattr(A.subprocess, "Popen", start_agent)
+    assert A.narrate(args, stdin=StringIO("A House turn")) == 0
+    assert capsys.readouterr().out == "Gemini prose\n"

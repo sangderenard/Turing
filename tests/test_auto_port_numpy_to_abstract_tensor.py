@@ -76,6 +76,140 @@ def wavelet_lengths(freqs, sr, filter_scale, alpha):
 """
 
 
+def test_binary_ufunc_aliases_use_existing_tensor_ops(tmp_path):
+    from src.common.tensors.numpy_backend import NumPyTensorOperations
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.identity_concordance import concordance_report
+    from tests.test_runtime_sized_spans import _run
+
+    source = """import numpy as arrays
+def f(x, y, a, b):
+    return arrays.subtract(x, y), arrays.multiply(x, y), arrays.divide(x, y), arrays.bitwise_and(a, b)
+"""
+    x = np.arange(-64., 64.)
+    y = np.arange(1., 129.)
+    data = dict(x=x, y=y, a=x > 0, b=y % 2 == 0)
+    contract = ExtractionContract(CONTRACT).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "f", "parameter": name, "storage": "span",
+             "rank": 1, "dtype": str(value.dtype), "shape": list(value.shape),
+             "python_type": "numpy.ndarray"}
+            for name, value in data.items()
+        ],
+    })
+    module, outputs, (entry,) = lower_ast_source_to_ssa(
+        source, "f", name="binary_ufunc", extraction_contract=contract,
+        progress=lambda _: None, progress_bars=False,
+    )
+    assert "0 finding(s)" in concordance_report(module)
+    original = {}
+    exec(source, original)
+    expected = original["f"](**data)
+    tree, skipped = materialize_ir_module(module, tensor_vocabulary=True)
+    assert not skipped
+    ns = {"AbstractTensor": AbstractTensor}
+    exec(compile(tree, "<binary ufuncs>", "exec"), ns)
+    got = ns[entry](**{k: NumPyTensorOperations.tensor(v) for k, v in data.items()})
+    for value, reference in zip(got, expected, strict=True):
+        assert isinstance(value, AbstractTensor)
+        np.testing.assert_array_equal(value.data, reference, strict=True)
+    parameters = dict(module.functions[entry].metadata["parameter_names"])
+    _, execution = _run("llvm", module, entry, {
+        parameters[k]: v for k, v in data.items()
+    }, tmp_path)
+    for output, reference in zip(outputs[entry], expected, strict=True):
+        np.testing.assert_array_equal(execution.buffers[output.id], reference, strict=True)
+
+
+def test_binary_ufunc_aliases_require_numpy_and_two_plain_operands():
+    from src.compiler.ast_control_normalization import _filter_torch_device_placement
+
+    tree = ast.parse("""import numpy as arrays
+import numpy as hidden
+def f(x, y, hidden):
+    arrays.multiply(x, y)
+    arrays.multiply(x, y, x)
+    arrays.multiply(x, y, where=x)
+    arrays.multiply(*x, y)
+    hidden.multiply(x, y)
+    x.multiply(x, y)
+""")
+    _filter_torch_device_placement(tree)
+    converted, *untouched = [s.value for s in tree.body[-1].body]
+    assert converted._abstract_tensor_frontend_reference == "mul"
+    assert all(not hasattr(c, "_abstract_tensor_frontend_reference") for c in untouched)
+
+
+@pytest.mark.parametrize("target", ["abstract_tensor", "llvm"])
+def test_cross_and_trailing_contraction_regions_keep_the_batch(target, tmp_path):
+    from src.common.tensors.numpy_backend import NumPyTensorOperations
+    from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (
+        c_backend_repository_ssa_reference,
+    )
+    from src.compiler.extraction_contract import ExtractionContract
+    from src.compiler.identity_concordance import concordance_report
+
+    source = """import numpy as arrays
+def f(x, y):
+    return arrays.cross(x, y), arrays.einsum("j,ij->i", x, y), arrays.einsum("ij,ij->i", y, y)
+"""
+    data = {"x": np.array([3., 4., 5.]), "y": np.arange(384.).reshape(128, 3)}
+    contract = ExtractionContract(CONTRACT).with_program_abi({
+        "records": {}, "bindings": [], "values": [
+            {"function": "f", "parameter": name, "storage": "span",
+             "rank": value.ndim, "dtype": str(value.dtype), "shape": list(value.shape),
+             "python_type": "numpy.ndarray"}
+            for name, value in data.items()
+        ],
+    })
+    module, outputs, (entry,) = lower_ast_source_to_ssa(
+        source, "f", name="tensor_geometry", extraction_contract=contract,
+        progress=lambda _: None, progress_bars=False,
+        tensor_ssa_reference=c_backend_repository_ssa_reference() if target == "llvm" else None,
+    )
+    assert "0 finding(s)" in concordance_report(module)
+    original = {}
+    exec(source, original)
+    expected = original["f"](**data)
+    parameters = dict(module.functions[entry].metadata["parameter_names"])
+    if target == "llvm":
+        # Exercise the complete entry, including the equation strings' storage,
+        # component selections and final stack. Keep the inputs exactly
+        # representable so this tests address and shape handling independently
+        # of the floating-point reduction order.
+        from src.compiler.ssa_llvm_backend import (
+            compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
+        )
+        artifact = emit_ssa_function_to_llvm(module, entry)
+        assert artifact.complete, artifact.shortfalls
+        compiled = compile_artifact(artifact, directory=tmp_path)
+        run = prepare_artifact_execution(
+            compiled, {parameters[k]: v for k, v in data.items()},
+        ).run()
+        for output, reference in zip(outputs[entry], expected, strict=True):
+            np.testing.assert_array_equal(run.buffers[output.id], reference, strict=True)
+        return
+    tree, skipped = materialize_ir_module(module, tensor_vocabulary=True)
+    # The Python materializer handles the numerical regions separately.
+    assert not (set(skipped) - {entry})
+    assert all(
+        not (isinstance(node, ast.Name) and node.id in {"arrays", "numpy"})
+        for node in ast.walk(tree)
+    )
+    ns = {"AbstractTensor": AbstractTensor}
+    exec(compile(tree, "<tensor geometry>", "exec"), ns)
+    values = {parameters[k]: NumPyTensorOperations.tensor(v) for k, v in data.items()}
+    actual = {}
+    for block in module.functions[entry].blocks.values():
+        for call in block.instrs:
+            if call.op != "Call":
+                continue
+            result = ns[call.attributes["callee"]](*(values[arg.id] for arg in call.args))
+            actual.update(zip(call.attributes["output_ids"], result, strict=True))
+    for output, reference in zip(outputs[entry], expected, strict=True):
+        np.testing.assert_array_equal(actual[output.id].data, reference, strict=True)
+
+
 def test_numpy_arange_is_emitted_as_an_abstract_tensor_call():
     """The whole point: numpy went in, AbstractTensor came out."""
 

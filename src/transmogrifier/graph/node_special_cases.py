@@ -26,10 +26,12 @@ from __future__ import annotations
 import ast
 import copy
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Any, Optional
 
 from ...common.tensors.operator_catalog import (
     CANONICAL_ABSTRACT_TENSOR_OPERATORS,
+    NUMPY_BINARY_ALIASES,
     REDUCTION_AND_LINALG_OPERATORS,
     canonical_operator_name,
 )
@@ -173,6 +175,10 @@ def interpret_special_case(node: Any) -> Optional[SpecialCase]:
     # The un-expanded form of the same span; dissolved in O(1) so it never
     # becomes a literal aggregate in the first place.
     if kind == "BinOp":
+        # A private source-language array owns storage even when its
+        # initializer has the same syntax as an immutable span fill.
+        if getattr(node, "_turing_resident_sequence", False):
+            return None
         return _broadcast_literal(node)
 
     # ── (future cases go here) ───────────────────────────────────────────
@@ -811,7 +817,10 @@ def expand_ellipsis_subscripts(tree: ast.AST) -> ast.AST:
     return tree
 
 
-def tensor_operation_name(node: Any) -> Optional[str]:
+def tensor_operation_name(
+    node: Any, *, frontend_aliases: frozenset[str] = frozenset(),
+    numpy_aliases: frozenset[str] = frozenset(),
+) -> Optional[str]:
     """Canonical tensor-op name for a call node, else ``None``.
 
     Recognises ``x.op(...)`` (method) and ``op(...)`` (free function) against
@@ -828,7 +837,17 @@ def tensor_operation_name(node: Any) -> Optional[str]:
         name = func.id
     else:
         return None
-    canonical = canonical_operator_name(name)
+    # Posed Triangle's np.multiply reached SSA as an external call with
+    # no result dtype. Only a proved NumPy import and the two-input ufunc
+    # contract identify the existing binary tensor operation. In particular
+    # a third positional out buffer, masks and casts are different programs.
+    binary_alias = (
+        name in NUMPY_BINARY_ALIASES and isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name) and func.value.id in numpy_aliases
+        and len(node.args) == 2 and not node.keywords
+        and not any(isinstance(arg, ast.Starred) for arg in node.args)
+    )
+    canonical = NUMPY_BINARY_ALIASES[name] if binary_alias else canonical_operator_name(name)
     if canonical in CANONICAL_ABSTRACT_TENSOR_OPERATORS:
         # Canonicalize the call at the ingestion seam itself.  In particular,
         # a frontend-qualified constructor has already become ``Tensor(...)``
@@ -841,16 +860,23 @@ def tensor_operation_name(node: Any) -> Optional[str]:
         frontend_qualified = (
             isinstance(func, ast.Attribute)
             and isinstance(frontend_root, ast.Name)
-            and frontend_root.id in {"torch", "numpy", "np"}
+            and (
+                frontend_root.id in {"torch", "numpy", "np"}
+                or frontend_root.id in frontend_aliases
+            )
         )
         if frontend_qualified:
+            if canonical == "hypot" and node.keywords:
+                # Ufunc output, masking and dtype options have a different
+                # contract from the two-operand tensor composition.
+                return None
             # Concrete frontend namespaces are syntax, not numerical
             # identity.  Strip torch/numpy (including nested namespaces such
             # as ``torch.linalg``) at ingestion so their operation is pursued
             # or lowered through the AbstractTensor vocabulary and the
             # concrete package never survives into ProcessGraph/SSA.
             node._abstract_tensor_frontend_reference = canonical
-            if canonical == "tensor":
+            if canonical == "tensor" or binary_alias:
                 replacement = ast.copy_location(
                     ast.Name(id=canonical, ctx=ast.Load()), func,
                 )
@@ -885,21 +911,27 @@ def tensor_annotation_identity(
 ) -> Optional[str]:
     """Return the abstract identity stated by a tensor annotation spelling.
 
-    This is deliberately syntax-only.  AST ingestion has no permission to
-    import, inspect, or preserve a frontend tensor class.  A terminal
-    ``Tensor`` annotation is the frontend spelling of ``AbstractTensor``.
+    AST ingestion does not load frontend classes. A NumPy module alias may
+    already be known from source binding resolution. Like Torch's Tensor,
+    the ndarray annotation states tensor storage but no dtype or extents.
     """
 
-    del bindings
-    name = (
-        annotation.id if isinstance(annotation, ast.Name)
-        else annotation.attr if isinstance(annotation, ast.Attribute)
-        else ""
-    )
-    return (
-        FRONTEND_TENSOR_IDENTITY
-        if name in {"Tensor", "AbstractTensor"} else None
-    )
+    if isinstance(annotation, ast.Name):
+        if annotation.id in {"Tensor", "AbstractTensor"}:
+            return FRONTEND_TENSOR_IDENTITY
+    if not isinstance(annotation, ast.Attribute):
+        return None
+    if annotation.attr in {"Tensor", "AbstractTensor"}:
+        return FRONTEND_TENSOR_IDENTITY
+    if annotation.attr != "ndarray" or not isinstance(annotation.value, ast.Name):
+        return None
+    qualifier = annotation.value.id
+    if bindings is not None and qualifier in bindings:
+        module = bindings[qualifier]
+        is_numpy = isinstance(module, ModuleType) and module.__name__ == "numpy"
+    else:
+        is_numpy = qualifier in {"numpy", "np"}
+    return FRONTEND_TENSOR_IDENTITY if is_numpy else None
 
 
 # The abstract identity a tensor annotation states (``tensor_annotation_

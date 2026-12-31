@@ -14,7 +14,7 @@ from .concordance_declarations import (
     SCALAR_INTRINSIC_RECEIVER as _SCALAR_INTRINSIC_RECEIVER,
 )
 from ..transmogrifier.function_table import FunctionReference
-from .loop_ir import SEQUENCE_MUTATION_OPERATORS
+from .loop_ir import MAPPING_MUTATION_OPERATORS, SEQUENCE_MUTATION_OPERATORS
 
 
 def _syntax_copy(node: Any) -> Any:
@@ -916,6 +916,14 @@ def _resolve_grounded_method_references(graph: Any) -> None:
         )
 
     def forwarded_effect(effect):
+        if (
+            effect.get("effect_mode", "opaque") == "opaque"
+            and str(effect["operator"]) in MAPPING_MUTATION_OPERATORS
+            and int(effect["effect_node_id"]) not in linked_calls
+        ):
+            mapping = _concord_record_mapping_effect(graph, effect)
+            if mapping is not None:
+                return mapping
         actual = returned_actuals.get(int(effect["state_input_id"]))
         if (
             actual is None
@@ -956,6 +964,109 @@ def _resolve_grounded_method_references(graph: Any) -> None:
         )
         if retained != tuple(effects):
             data["attributes"] = {**attributes, "loop_state_effects": retained}
+
+
+def _concord_record_mapping_effect(graph: Any, effect: dict) -> dict | None:
+    """Resolve a deferred mapping mutation on the field's own value."""
+
+    from ..common.tensors.topological_reducer import (
+        _concord_source_value_class, _source_numeric_scope, node_identity_cell,
+    )
+    from .concordance_declarations import (
+        CLASS_FIELD_DECLARATION, PLANNER_TENSOR_SPECIALIZATION,
+        SOURCE_RECORD_VIEW_SCHEMA, SOURCE_SEQUENCE_MUTATION,
+    )
+    from .glsl_deployment_strategy import _source_value_record_view_with_cell
+    from .identity_concordance import Derived, Mode, current_identity_book
+    from .source_evidence_resolver import ClassEvidence, require_class
+
+    G = graph.G
+    field_id = int(effect["state_input_id"])
+    call_id = int(effect["effect_node_id"])
+    projection = G.nodes.get(field_id, {})
+    call = G.nodes.get(call_id, {})
+    if str(projection.get("op") or projection.get("type")).casefold() != "getattr":
+        return None
+    if (field_id, "operand") not in (call.get("parents") or ()):
+        return None
+    owners = tuple(
+        int(parent) for parent, role in projection.get("parents") or ()
+        if role in {"value", "base", "object", "receiver"} and parent in G
+    )
+    if len(owners) != 1:
+        return None
+    owner, = owners
+    attrs = projection.get("attributes") or {}
+    field_name = str(attrs.get("attribute") or "")
+    scope = _source_numeric_scope(G)
+    book = current_identity_book()
+    evidence = require_class(scope, owner, book=book)
+    if not field_name or not isinstance(evidence, ClassEvidence):
+        return None
+    record, record_cell = _source_value_record_view_with_cell(graph, owner)
+    if record is None:
+        binding = (G.nodes[owner].get("attributes") or {}).get("binding_name")
+        record = (G.graph.get("parameter_record_abi") or {}).get(binding)
+        schema = (record or {}).get("source_record_view_schema")
+        if schema is not None:
+            record_cell = book.latest_ref(SOURCE_RECORD_VIEW_SCHEMA, tuple(schema))
+    class_identity = str(evidence.class_identity)
+    schema = (record or {}).get("source_record_view_schema")
+    if schema is None:
+        module, separator, owner_name = class_identity.rpartition(".")
+        if not separator:
+            module, owner_name = scope[0], class_identity
+            if isinstance(module, tuple):
+                module = module[0]
+        schema = (module, owner_name)
+    if class_identity not in {str(schema[1]), f"{schema[0]}.{schema[1]}"}:
+        return None
+    declaration = book.latest_ref(CLASS_FIELD_DECLARATION, (*schema, field_name))
+    if declaration is None:
+        return None
+    declaration_fact = book.page(CLASS_FIELD_DECLARATION).cell(
+        declaration.row, declaration.column,
+    )
+    field = ((record or {}).get("fields") or {}).get(field_name, {})
+    keyed = field.get("storage") == "keyed"
+    if keyed:
+        if not field.get("mutable"):
+            return None
+    elif str(declaration_fact.annotation or "").split("[", 1)[0].strip() not in {
+        "dict", "builtins.dict",
+    }:
+        return None
+
+    arguments = tuple(effect["argument_value_ids"])
+    sources = tuple(dict.fromkeys(filter(None, (
+        declaration, record_cell, evidence.subject_cell, *evidence.proof_cells,
+        *(node_identity_cell(graph, value) for value in (field_id, call_id, *arguments)),
+    ))))
+    _concord_source_value_class(
+        scope, field_id, "builtins.dict", source="record mapping field",
+        provenance=Derived(sources),
+    )
+    mutation = book.post(
+        SOURCE_SEQUENCE_MUTATION, (scope, call_id),
+        (field_id, str(effect["operator"]), "unique", arguments, "mapping"),
+        stage=PLANNER_TENSOR_SPECIALIZATION, provenance=Derived(sources),
+        mode=Mode.CONCORD,
+    )
+    projection.setdefault("attributes", {}).update({
+        "field_declaration_cell": declaration,
+        "producer_kind": "record_field",
+        "aggregate_kind": "dict",
+        "sequence_key_columns": (0,),
+        "sequence_column_count": 2,
+        "sequence_writable": True,
+        "record_field": (class_identity, field_name),
+        **({"mapping_key_dtype": "int64", "mapping_value_dtype": field["dtype"]}
+           if keyed else {}),
+    })
+    return {
+        **effect, "effect_mode": "mapping_mutation", "sequence_policy": "unique",
+        "source_contract_cell": mutation,
+    }
 
 
 #: ``max_semantics`` values (docs: "What max means in Turing").  Each names

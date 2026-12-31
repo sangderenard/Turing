@@ -340,12 +340,15 @@ def test_shader_tier_serves_declared_public_static_pages(tiered):
     port, set_tier, sessions = tiered
     web = sessions.web_dir
     (web / "ascii-motion.html").write_text("<html>ASCII-PAGE</html>", encoding="utf-8")
+    (web / "shove-the-creatures.html").write_text("<html>SHOVE-PAGE</html>", encoding="utf-8")
     (web / "crt-scope" / "stages").mkdir(parents=True)
     (web / "crt-scope" / "index.html").write_text("<html>SCOPE-PAGE</html>", encoding="utf-8")
     (web / "crt-scope" / "stages" / "crt_flight.wasm").write_bytes(b"WASM-BYTES")
     set_tier("shader")
     status, body = _get(port, "/ascii-motion.html")
     assert status == 200 and "ASCII-PAGE" in body
+    status, body = _get(port, "/shove-the-creatures.html")
+    assert status == 200 and "SHOVE-PAGE" in body
     for path in ("/crt-scope/index.html", "/crt-scope/stages/crt_flight.wasm", "/crt-scope/"):
         status, body = _get(port, path)
         assert status == 200 and "SHADER-PAGE" not in body, path

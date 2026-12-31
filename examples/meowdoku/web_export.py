@@ -707,7 +707,7 @@ def main(argv: list[str] | None = None) -> int:
     vertex = (SPECTRAL_ROOT / "csrc" / "shaders" / "base_material.vert.glsl").read_text(encoding="utf-8")
     export_material_stage(out / "shaders" / "base_material.webgl.studio.vert.glsl", vertex, "base_material_vertex", "vertex")
     export_shadow_fragment(out / "shaders" / "base_material.webgl.shadow.frag.glsl")
-    for asset in ("ascii-motion.html", "ascii-motion-pass.js", "ascii-motion-kernels.zip"):
+    for asset in ("ascii-motion.html", "ascii-motion-pass.js", "ascii-motion-kernels.zip", "shove-the-creatures.html"):
         shutil.copyfile(HERE / "web" / asset, out / asset)
     # [CRT-SCOPE] engine_toy's CRT lab scope: the law stages of its installed modules as Wasm, built by the
     # workspace's engine_toy/build_crt_scope_page.py (version v8-896f3a4928e16193, stages.json names the
@@ -723,6 +723,10 @@ def main(argv: list[str] | None = None) -> int:
     shutil.copytree(HERE / "web" / "crt-bench", out / "crt-bench", dirs_exist_ok=True)
     shutil.copyfile(HERE.parent / "mobile_reference_app" / "web" / "turing-wasm-shell.js",
                     out / "crt-bench" / "turing-wasm-shell.js")
+    # [FOUNTAIN3D-POSE-COMPILE] a device check: does this browser's WebGPU compile the fountain's hull-grain-pair law
+    # (make_law(pose=True, hulls=...)), per dispatch, timed.  The page only; its fountain3d_pose_256.wgsl is a build
+    # product, lowered by fountain3d's own trace and emit_tensor_program_passes and placed beside it.
+    shutil.copytree(HERE / "web" / "fountain3d-pose-compile", out / "fountain3d-pose-compile", dirs_exist_ok=True)
     for name in ("index.html", "pages.js", "palette.html", "palette.js", "palette-theme.js", "play.html", "app.js", "marble_controls.js", "marble_mesh.js", "dice_mesh.js", "marble_mass.js", "marble_roll.js", "marble_studio.html", "marble_studio.js", "bodies.js", "pilot_timeline.js", "pilot_clock.js", "game_clock.js", "world_zoom.js", "world_curve.js", "compute.js", "compute_state.js", "recording.js", "replay_layers.js", "gravity.js", "particle_styles.js", "noise_filter.js", "share.js", "lifecycle.js", "wheel_blur.js", "tipjar.js", "qr_wall.js", "wordle_layout.js", "mobroad.js", "loading_panel.js", "loading_anim.js", "loading_record.js", "octet_codec.js", "access.js", "shader.html", "loading_params.js", "loading_view.html", "studio.html", "studio.js", "log.html", "log.js", "log_view.js", "local_log.js", "settings_reset.js", "tickets.html", "tickets.js"):
         shutil.copyfile(HERE / "web" / name, out / name)
     shutil.copyfile(HERE.parent / "mobile_reference_app" / "web" / "turing-wasm-shell.js", out / "turing-wasm-shell.js")

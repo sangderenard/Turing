@@ -22,7 +22,7 @@ from ...common.tensors.operator_catalog import (
 
 _PROCESS_GRAPH_OPERATORS = frozenset({
     "Call", "Constant", "Deploy", "Deepcopy", "GetAttr", "Indexed",
-    "IndexedStore", "Join", "SetAttr", "stream_publish",
+    "IndexedStore", "Join", "SetAttr", "stream_publish", "tensor_frombuffer",
 })
 _KNOWN_OPERATORS = CANONICAL_ABSTRACT_TENSOR_OPERATORS | _PROCESS_GRAPH_OPERATORS
 
@@ -128,6 +128,22 @@ def _operator(
 
 PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
     _operator(
+        "numpy.cross", operator="cross", inputs=("$arg0", "$arg1"),
+        attributes={"tensor_geometry": "trailing_vector_cross"},
+        description="trailing vector cross product in AbstractTensor operations",
+    ),
+    _operator(
+        "numpy.einsum", operator="einsum", inputs=("$arg0", "$arg1", "$arg2"),
+        attributes={"tensor_geometry": "trailing_contraction"},
+        description="explicit trailing contraction in AbstractTensor operations",
+    ),
+    _operator(
+        "numpy.frombuffer",
+        operator="tensor_frombuffer",
+        inputs=("$args",),
+        description="interpret an octet buffer as a rank-one tensor",
+    ),
+    _operator(
         "src.common.tensors.abstraction.AbstractTensor.matmul",
         "src.common.tensors.abstraction.AbstractTensor.__matmul__",
         "src.common.tensors.abstraction.AbstractTensor.__rmatmul__",
@@ -199,6 +215,8 @@ PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
             ("int_bits_to_float", ("int32", "float32")),
             ("int_bits_to_uint", ("int32", "uint32")),
             ("uint_bits_to_int", ("uint32", "int32")),
+            ("int64_bits_to_float64", ("int64", "float64")),
+            ("float64_bits_to_int64", ("float64", "int64")),
         )
     ),
     _operator("builtins.float", operator="float", description="scalar extraction/cast"),

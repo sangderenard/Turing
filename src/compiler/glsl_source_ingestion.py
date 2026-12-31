@@ -151,10 +151,10 @@ def _tokenize(text: str, *, start_line: int = 1) -> list[_Token]:
         spelling = match.group(0)
         if match.lastgroup != "space":
             tokens.append(_Token(spelling, line, column))
-        lines = spelling.splitlines(keepends=True)
-        if len(lines) > 1:
-            line += len(lines) - 1
-            column = len(lines[-1]) + 1
+        newlines = spelling.count("\n")
+        if newlines:
+            line += newlines
+            column = len(spelling) - spelling.rfind("\n")
         else:
             column += len(spelling)
         position = match.end()

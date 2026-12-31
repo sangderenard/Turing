@@ -842,7 +842,7 @@ def admit_process_graph_function(graph: Any, *, stage: Any) -> Any:
 
     for node_id in tuple(graph.G.nodes):
         post_law_scalar_class(graph, int(node_id))
-    _admit_graph_tensor_classes(graph)
+    _admit_graph_tensor_classes(graph, stage=stage)
     _admit_graph_call_reachability(graph, stage=stage)
     return scope
 
@@ -911,7 +911,7 @@ def _admit_graph_call_reachability(graph: Any, *, stage: Any) -> None:
         )
 
 
-def _admit_graph_tensor_classes(graph: Any) -> None:
+def _admit_graph_tensor_classes(graph: Any, *, stage: Any) -> None:
     """Post the class of every graph-native tensor value.
 
     A graph body's values are AbstractTensor values when the book says so:
@@ -932,6 +932,18 @@ def _admit_graph_tensor_classes(graph: Any) -> None:
     non-call value with a ``graph_tensor_descriptor`` row and no incumbent
     class is AbstractTensor, DERIVED from that row and its identity cell.  A
     call node is the callee's result and keeps the class its callee states.
+
+    Program: the graph reverse of ``x*x`` over ``x = p[:, 0]``.  The adjoint
+    binds ``bw_slice(g, x, slices)``'s ``slices`` from the forward slice's
+    metadata as a graph-native constant ``(slice(None), slice(0, 1, 1))``.
+    Wrong record: it has no tensor descriptor (it is no number), so it got no
+    class here; a formal takes its class from its actual's row, so neither
+    ``bw_slice``'s ``slices`` nor ``index_adjoint``'s ``index`` had one, and
+    the store ``result[index] = G`` stopped with "region value 2 (const in
+    function 'index_adjoint') has no settled dtype".  Rule: a constant with
+    no descriptor and a builtin literal has its literal's own class, DERIVED
+    from its ``source_literal_value`` row, which derives from its identity
+    cell -- as an authored literal's class derives from its literal row.
     """
 
     from ..common.tensors.abstraction import AbstractTensor
@@ -939,9 +951,9 @@ def _admit_graph_tensor_classes(graph: Any) -> None:
         _concord_source_value_class, _source_numeric_scope, node_identity_cell,
     )
     from .concordance_declarations import (
-        GRAPH_TENSOR_DESCRIPTOR, SOURCE_VALUE_CLASS,
+        GRAPH_TENSOR_DESCRIPTOR, SOURCE_LITERAL_VALUE, SOURCE_VALUE_CLASS,
     )
-    from .identity_concordance import Derived, current_identity_book
+    from .identity_concordance import Derived, Mode, current_identity_book
 
     book = current_identity_book()
     numeric_scope = _source_numeric_scope(graph)
@@ -954,9 +966,30 @@ def _admit_graph_tensor_classes(graph: Any) -> None:
         descriptor = book.latest_ref(
             GRAPH_TENSOR_DESCRIPTOR, (descriptor_scope, value_id),
         )
-        if descriptor is None:
-            continue
         if book.latest_ref(SOURCE_VALUE_CLASS, (numeric_scope, value_id)):
+            continue
+        if descriptor is None:
+            literal = data.get(
+                "constant", (data.get("attributes") or {}).get("values"),
+            )
+            identity = node_identity_cell(graph, int(node_id))
+            if (
+                str(data.get("op") or "").casefold() != "const"
+                or identity is None
+                or type(literal).__module__ != "builtins"
+            ):
+                continue
+            literal_cell = book.post(
+                SOURCE_LITERAL_VALUE, (numeric_scope, value_id), literal,
+                stage=stage,
+                provenance=Derived((identity,)), mode=Mode.CONCORD,
+            )
+            _concord_source_value_class(
+                numeric_scope, value_id,
+                f"builtins.{type(literal).__name__}",
+                source="graph-native literal value",
+                provenance=Derived((literal_cell,)),
+            )
             continue
         _concord_source_value_class(
             numeric_scope, value_id, tensor_class,

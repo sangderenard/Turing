@@ -11,7 +11,7 @@ const userAgent = navigator.userAgent;
 const attachUA = byId("attach-ua");
 if (attachUA) attachUA.textContent = userAgent;
 
-async function request(path, body) {
+async function request(path, body, readRetry = "Refresh and try again.") {
   const response = await fetch(path, { credentials: "same-origin", cache: "no-store",
     ...(body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Issue": "1" }, body: JSON.stringify(body) }) });
   // A proxy or gateway error (502/504) answers with an HTML page: report its HTTP status, not a JSON SyntaxError.
@@ -19,8 +19,11 @@ async function request(path, body) {
   try { result = await response.json(); }
   catch {
     if (response.ok) {
-      if (body === undefined) throw new Error("The server sent an unreadable answer. Refresh and try again.");
-      if (path === "/api/issues") throw new Error("Could not read the submission result. Retry here without changing the report or reloading");
+      if (body === undefined) {
+        const message = "The server sent an unreadable answer";
+        throw new Error(readRetry ? `${message}. ${readRetry}` : message);
+      }
+      if (path === "/api/issues") throw new Error("Could not read the submission result");
       throw new Error("Could not read the save result");
     }
     result = {};
@@ -38,7 +41,8 @@ function openForm() {
   byId("create-panel").hidden = false;
   byId("new-ticket").textContent = "Report issue";
   syncLeaveWarning();
-  byId("title").focus();
+  // While sending, Title is disabled and Send ticket remains focusable.
+  byId(sending ? "send" : "title").focus();
 }
 
 const validPeople = people => Array.isArray(people) &&
@@ -58,7 +62,8 @@ async function load(append = false) {
   try {
     const offset = append ? nextOffset ?? 0 : 0;
     const query = new URLSearchParams({ scope: byId("scope").value, status: byId("filter").value, offset: String(offset) });
-    const result = await request(`/api/issues?${query}`);
+    const result = await request(`/api/issues?${query}`, undefined,
+      append ? "Select Load more to try again." : undefined);
     if (generation !== listGeneration) return;
     if (!Array.isArray(result?.tickets) ||
         result.tickets.some(ticket => typeof ticket?.id !== "string" || !/^[a-f0-9]{32}$/.test(ticket.id)) ||
@@ -107,6 +112,7 @@ async function load(append = false) {
       byId("list").replaceChildren();
     }
     // Inserts ahead of an offset can repeat a ticket on the next page.
+    const previousCount = listedRows.size;
     let firstAdded;
     for (const [id, row] of rows) {
       const previous = listedRows.get(id);
@@ -130,9 +136,14 @@ async function load(append = false) {
     }
     more.hidden = nextOffset === null;
     if (!listedRows.size && nextOffset === null) byId("list").append(el("p", "No matching tickets."));
-    status(!listedRows.size && nextOffset !== null
-      ? "No tickets on this page. Select Load more to keep looking."
-      : "Tickets are up to date.");
+    const count = listedRows.size;
+    if (!count) {
+      status(nextOffset === null ? "No matching tickets." : "No tickets on this page. Select Load more to keep looking.");
+    } else {
+      const unchanged = append && count === previousCount ? "No additional tickets on this page. " : "";
+      const paging = nextOffset !== null ? " Select Load more to continue." : append ? " End of list." : "";
+      status(`${unchanged}${count} ${count === 1 ? "ticket" : "tickets"} shown.${paging}`);
+    }
     return generation;
   } catch (error) { if (generation === listGeneration) status(error.message); }
   finally { if (generation === listGeneration) more.removeAttribute("aria-disabled"); }
@@ -182,7 +193,8 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     (refresh !== undefined && refresh !== listGeneration) ||
     (automatic && submission !== submissionGeneration);
   try {
-    const { ticket, can_assign, max_assignees } = (await request(`/api/issues/${encodeURIComponent(id)}`)) ?? {};
+    const { ticket, can_assign, max_assignees } = (await request(`/api/issues/${encodeURIComponent(id)}`, undefined,
+      switching ? "Try selecting that ticket again in the list." : (automatic || statusDraft || statusSave) ? null : undefined)) ?? {};
     if (superseded()) return;
     if (ticket?.id !== id) throw new Error("The reply did not match the requested ticket. Try opening the ticket again.");
     if (!Number.isSafeInteger(ticket.version) || ticket.version < 1) {
@@ -203,11 +215,15 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     label.htmlFor = "ticket-status"; select.id = "ticket-status";
     for (const value of statuses) { const option = el("option", value); option.value = value; select.append(option); }
     select.value = ticket.status;
+    const noteHelp = el("p", "Saved notes are part of the ticket history. The ticket owner, site administrators and assigned operators can read them. Leave out passwords, session tokens and other secrets.");
+    noteHelp.id = "update-note-help"; noteHelp.className = "muted";
     const noteLabel = el("label", "Investigation or resolution note"), note = document.createElement("textarea");
     noteLabel.htmlFor = "update-note"; note.id = "update-note"; note.maxLength = 4000; note.rows = 4; note.required = true;
+    note.setAttribute("aria-describedby", noteHelp.id);
     const save = el("button", "Save status and note"); save.type = "submit";
     const feedback = el("p", "Resolving preserves the report and its history; it does not delete the ticket."); feedback.setAttribute("role", "status");
-    form.append(label, select, noteLabel, note, save, feedback);
+    form.append(label, select, noteHelp, noteLabel, note, save, feedback);
+    const checkboxes = [];
     let updating = false, assigning = false, currentTeamDraft = null;
     form.onsubmit = async event => {
       event.preventDefault(); if (updating) return;
@@ -215,12 +231,14 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       // `required` accepts a note of only spaces; say why nothing is sent instead of doing nothing.
       if (!note.value.trim()) { feedback.textContent = "Write a note before saving: it says what you found or changed."; note.focus(); return; }
       updating = true;
+      feedback.textContent = "Saving status and note…";
       syncLeaveWarning();
       // Keep both Save buttons focusable for retry. The submit guards prevent concurrent saves.
       save.setAttribute("aria-disabled", "true"); select.disabled = true; note.disabled = true;
       try {
         await request(`/api/issues/${id}/status`, { status: select.value, note: note.value, version: ticket.version });
-        if (generation === detailGeneration) await show(id, null, { readTeamDraft: currentTeamDraft });
+        feedback.textContent = "Status and note saved.";
+        if (generation === detailGeneration) await show(id, null, { checkboxes, readTeamDraft: currentTeamDraft });
         await load();
       } catch (error) { feedback.textContent = `${error.message}. Your note is kept. ${reopenAdvice}`; }
       finally { updating = false; save.removeAttribute("aria-disabled"); select.disabled = false; note.disabled = false; syncLeaveWarning(); }
@@ -241,23 +259,33 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         const available = new Set(roster.operators.map(person => person.id));
         if (ticket.assignees.some(person => !available.has(person.id))) throw new Error(incompleteTeam);
         const teamForm = document.createElement("form");
-        const checkboxes = [];
         const assigned = new Set(ticket.assignees.map(person => person.id));
         const limit = max_assignees ?? roster.max_assignees;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit < assigned.size ||
             (roster.max_assignees != null && roster.max_assignees !== limit)) {
           throw new Error(incompleteTeam);
         }
-        const count = el("p", `${assigned.size} of ${limit} operator slots used`);
-        const teamFeedback = el("p", "Check every operator who should work this ticket.");
+        const slotLabel = `${limit} operator ${limit === 1 ? "slot" : "slots"}`;
+        const count = el("p", `${assigned.size} of ${slotLabel} used`);
+        const teamHelp = el("p", "Saving replaces the ticket team with the checked operators. Unchecked operators leave the team. Assigned operators can read the report and its history and update the ticket.");
+        teamHelp.id = "team-access-help";
+        teamForm.append(teamHelp);
+        const teamPrompt = "Check every operator who should work this ticket.";
+        const restoredWarning = "Team changes are still unsaved. Choose Save ticket team to apply them.";
+        const teamFeedback = el("p", roster.operators.length === 0
+          ? "No operators are available to assign. Use Open latest ticket to check again in a new tab."
+          : teamPrompt);
         teamFeedback.setAttribute("role", "status");
         for (const person of roster.operators) {
           const label = document.createElement("label"), checkbox = document.createElement("input");
           checkbox.type = "checkbox"; checkbox.value = String(person.id); checkbox.checked = assigned.has(person.id);
           checkbox.onchange = () => {
             const chosen = checkboxes.filter(item => item.checked).length;
-            if (chosen > limit) { checkbox.checked = false; teamFeedback.textContent = `A ticket has at most ${limit} operator slots.`; }
-            count.textContent = `${checkboxes.filter(item => item.checked).length} of ${limit} operator slots used`;
+            if (chosen > limit) { checkbox.checked = false; teamFeedback.textContent = `A ticket has at most ${slotLabel}.`; }
+            else if (teamFeedback.textContent === restoredWarning && !currentTeamDraft()) {
+              teamFeedback.textContent = teamPrompt;
+            }
+            count.textContent = `${checkboxes.filter(item => item.checked).length} of ${slotLabel} used`;
           };
           label.append(checkbox, document.createTextNode(person.username));
           teamForm.append(label); checkboxes.push(checkbox);
@@ -272,17 +300,19 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           const chosen = draft.chosen;
           if (chosen.size > limit || checkboxes.filter(box => chosen.has(Number(box.value))).length !== chosen.size) return false;
           for (const box of checkboxes) box.checked = chosen.has(Number(box.value));
-          count.textContent = `${chosen.size} of ${limit} operator slots used`;
-          teamFeedback.textContent = "Team changes are still unsaved. Choose Save ticket team to apply them.";
+          count.textContent = `${chosen.size} of ${slotLabel} used`;
+          teamFeedback.textContent = restoredWarning;
           return true;
         };
         const saveTeam = el("button", "Save ticket team"); saveTeam.type = "submit";
+        saveTeam.setAttribute("aria-describedby", teamHelp.id);
         saveTeam.disabled = roster.operators.length === 0;
         teamForm.append(count, saveTeam, teamFeedback);
         teamForm.onsubmit = async event => {
           event.preventDefault(); if (assigning || saveTeam.disabled) return;
           if (updating) { teamFeedback.textContent = "Wait for the status save to finish, then save your ticket team."; return; }
           assigning = true;
+          teamFeedback.textContent = "Saving ticket team…";
           syncLeaveWarning();
           saveTeam.setAttribute("aria-disabled", "true");
           for (const checkbox of checkboxes) checkbox.disabled = true;
@@ -291,6 +321,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
               operator_ids: checkboxes.filter(item => item.checked).map(item => Number(item.value)),
               version: ticket.version,
             });
+            teamFeedback.textContent = "Ticket team saved.";
             if (generation === detailGeneration) await show(id, { note, select, original: ticket.status, teamFeedback });
             await load();
           } catch (error) { teamFeedback.textContent = `${error.message}. Your selections are kept. ${reopenAdvice}`; }
@@ -326,9 +357,10 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     for (const event of events) entries.append(historyEntry(event));
     older.onclick = async () => {
       if (older.hidden || older.getAttribute("aria-disabled") === "true") return;
-      older.setAttribute("aria-disabled", "true"); historyFeedback.textContent = "";
+      older.setAttribute("aria-disabled", "true"); historyFeedback.textContent = "Loading older history…";
       try {
-        const previous = (await request(`/api/issues/${id}?before_version=${before}`))?.ticket;
+        // The local catch supplies the retry action for every history error.
+        const previous = (await request(`/api/issues/${id}?before_version=${before}`, undefined, null))?.ticket;
         const next = previous?.next_before_version;
         if (previous?.id !== id || !Array.isArray(previous.events) || !previous.events.every(validHistoryEvent) ||
             (next !== null && (!validCursor(next) || next >= before))) {
@@ -337,6 +369,9 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         // Render the whole page before changing the history or its retry cursor.
         const page = previous.events.map(historyEntry);
         entries.prepend(...page);
+        const count = page.length === 1 ? "1 older entry" : `${page.length} older entries`;
+        historyFeedback.textContent = `Loaded ${count}. ` +
+          (next === null ? "End of history." : "More history is available.");
         if (next === null && document.activeElement === older) {
           const target = page[0] ?? historyHeading;
           target.tabIndex = -1;
@@ -377,7 +412,26 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         select.value !== ticket.status || currentTeamDraft?.(),
     };
     syncLeaveWarning();
-    byId("detail").replaceChildren(heading, meta, latest, description, details, team, form, history);
+    // Check after the ticket and roster reads so moving away during a save wins.
+    const active = document.activeElement;
+    const focusedBox = statusSave?.checkboxes.includes(active)
+      ? checkboxes.find(box => box.value === active.value) : null;
+    const selection = statusDraft && active === statusDraft.note
+      ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+    const detail = byId("detail");
+    const replacingFocus = active !== detail && detail.contains(active);
+    detail.replaceChildren(heading, meta, latest, description, details, team, form, history);
+    if (selection) {
+      note.focus();
+      note.setSelectionRange(...selection);
+    } else if (statusDraft && active === statusDraft.select) {
+      select.focus();
+    } else if (focusedBox) {
+      focusedBox.focus();
+    } else if (replacingFocus) {
+      heading.tabIndex = -1;
+      heading.focus();
+    }
     const url = new URL(location.href);
     if (url.searchParams.get("id") !== ticket.id) {
       url.searchParams.set("id", ticket.id);
@@ -396,18 +450,25 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       return;
     }
     if (statusDraft) {
-      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
+      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload (${error.message}). ${reopenAdvice}`;
       return;
     }
     const draft = statusSave?.readTeamDraft?.();
     if (draft) {
-      draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
+      draft.feedback.textContent = `Status saved, but the ticket could not reload (${error.message}). ${reopenAdvice}`;
       return;
     }
     activeEditor = null;
     syncLeaveWarning();
     if (statusSave) {
-      byId("detail").replaceChildren(el("p", `Status and note saved, but the ticket could not reload. ${error.message}`), latestTicketLink(id));
+      const message = el("p", `Status and note saved, but the ticket could not reload. ${error.message}`);
+      const detail = byId("detail"), active = document.activeElement;
+      const focusMessage = active !== detail && detail.contains(active);
+      detail.replaceChildren(message, latestTicketLink(id));
+      if (focusMessage) {
+        message.tabIndex = -1;
+        message.focus();
+      }
       return;
     }
     byId("detail").replaceChildren(el("p", error.message));
@@ -475,10 +536,16 @@ byId("create-form").onsubmit = async event => {
       throw new Error("The server did not confirm a ticket ID");
     }
     focusReceipt = byId("create-panel").contains(document.activeElement);
-    pendingSubmission = null; byId("create-form").reset(); byId("create-panel").hidden = true;
+    pendingSubmission = null;
+    // Reset the report text without opting the visitor back into diagnostics.
+    const attachment = byId("attach-details");
+    const checked = attachment.checked;
+    byId("create-form").reset();
+    attachment.checked = checked;
+    byId("create-panel").hidden = true;
     byId("create-status").textContent = "";
     addressWarning = consumeNewFlag();
-  } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. Retrying unchanged content uses the same submission key.`; return; }
+  } catch (error) { byId("create-status").textContent = `${error.message}. Your draft is kept. To reuse the same submission key, select Send ticket again without changing the report or reloading this page. Resubmitting after a reload could create a duplicate.`; return; }
   finally {
     sending = false; syncLeaveWarning();
     byId("send").removeAttribute("aria-disabled");
@@ -488,7 +555,11 @@ byId("create-form").onsubmit = async event => {
   const receipt = byId("receipt");
   const confirmation = `Ticket ${result.id} submitted.` + addressWarning;
   // List and detail reads can stall or overwrite the shared status.
-  if (receipt) receipt.textContent = confirmation;
+  if (receipt) {
+    const link = latestTicketLink(result.id);
+    link.textContent = "Open submitted ticket (new tab)";
+    receipt.replaceChildren(confirmation + " ", link);
+  }
   status(receipt ? "Refreshing tickets…" : confirmation);
   // Move focus out of the hidden form before the list request can stall.
   if (focusReceipt) {
@@ -503,7 +574,8 @@ byId("create-form").onsubmit = async event => {
   if (submission !== submissionGeneration) return;
   // A superseded load also returns undefined. Only warn for our own failed read.
   const stale = listGeneration === previousList + 1 && refreshedList === undefined;
-  const warning = opened?.openError ? ` Could not open the submitted ticket. ${opened.openError}` : "";
+  const retry = receipt ? " Use the “Open submitted ticket” link in your receipt." : "";
+  const warning = opened?.openError ? ` Could not open the submitted ticket.${retry} ${opened.openError}` : "";
   const warnings = warning + (stale ? " The ticket list could not reload. Use Refresh to update it." : "");
   if (!receipt) status(confirmation + warnings);
   else if (warnings) status(warnings.trim());
@@ -512,7 +584,17 @@ byId("create-form").onsubmit = async event => {
 function showSignIn() {
   byId("signin-link").href = "/login.html?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
   byId("signin").hidden = false;
-  byId("account-content").hidden = true;
+  const account = byId("account-content");
+  // Expiry hides Resume draft. Warn without revealing whether a draft exists.
+  if (!account.hidden) {
+    const warning = el("span", " Leaving this page to sign in will discard any unsaved changes.");
+    warning.id = "signin-warning";
+    byId("signin").append(warning);
+    byId("signin-link").setAttribute("aria-describedby", warning.id);
+  }
+  const moveFocus = account.contains(document.activeElement);
+  account.hidden = true;
+  if (moveFocus) byId("signin-link").focus();
 }
 byId("new-ticket").onclick = openForm;
 byId("cancel").onclick = () => {
@@ -525,6 +607,7 @@ byId("cancel").onclick = () => {
   byId("new-ticket").focus();
 };
 byId("refresh").onclick = async () => {
+  status("Refreshing tickets…");
   const detailAtRefresh = detailGeneration;
   const refreshedList = await load();
   if (refreshedList !== listGeneration) return;
@@ -541,10 +624,12 @@ byId("scope").onchange = byId("filter").onchange = () => {
   return load();
 };
 byId("more").onclick = event => {
-  if (!event.currentTarget.hasAttribute("aria-disabled")) return load(true);
+  if (event.currentTarget.hasAttribute("aria-disabled")) return;
+  status("Loading more tickets…");
+  return load(true);
 };
 try {
-  const who = await request("/api/whoami");
+  const who = await request("/api/whoami", undefined, "Select Reload to check your account again.");
   if (typeof who?.signed_in !== "boolean") {
     throw new Error("Could not confirm your sign-in status. Reload the page to try again.");
   }
@@ -555,6 +640,7 @@ try {
     const detailAtStartup = detailGeneration, submissionAtStartup = submissionGeneration;
     // Apply the one-time request before the visitor can cancel or move focus.
     if (params.get("new") === "1") openForm();
+    status("Loading tickets…");
     await load();
     // A later selection or submission takes priority over the initial link.
     const id = params.get("id");
@@ -563,4 +649,12 @@ try {
       else byId("detail").replaceChildren(el("p", "This ticket link is invalid. Check the link or select a ticket from the list."));
     }
   }
-} catch (error) { status(error.message); }
+} catch (error) {
+  status(error.message);
+  if (byId("account-content").hidden && byId("signin").hidden) {
+    const retry = el("button", "Reload to check your account again");
+    retry.type = "button";
+    retry.onclick = () => location.reload();
+    byId("message").after(retry);
+  }
+}
