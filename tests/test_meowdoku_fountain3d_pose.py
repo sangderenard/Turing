@@ -28,8 +28,8 @@ def test_the_default_and_body_argument_lists_are_unchanged_and_the_pose_lists_ex
     assert state == F.STATE + F.POSE_STATE
     assert arguments == state + F.CONSTANTS + F.UNIFORMS + F.POSE_UNIFORMS
     assert outputs[:len(state)] == tuple(f"{name}_next" for name in state) and outputs[len(state):] == F.OUTPUTS[len(F.STATE):]
-    assert len(F.POSE_UNIFORMS) == 9 * len(F.SPECIES) + 1 and F.POSE_UNIFORMS[-1] == "settle_spring"
-    assert F.POSE_STATE == F.QUAT_STATE + F.ANCHOR_STATE
+    assert len(F.POSE_UNIFORMS) == 9 * len(F.SPECIES) + 2 and F.POSE_UNIFORMS[-2:] == ("settle_spring", "settle_turn")
+    assert F.POSE_STATE == F.QUAT_STATE + F.ANCHOR_STATE + F.TWIST_STATE
 
 
 def test_an_inertia_shape_must_be_a_symmetric_positive_definite_tensor_per_species():
