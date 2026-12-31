@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -128,13 +129,41 @@ DEPTH_DEFAULT = 0.18                   # about nine grain diameters: a visibly t
 LID_OFF = 1.0e9
 LID_ABOVE = 1.45                       # the lid the page closes while a sensor drives gravity: this far above the nozzle (the jet's apex is ~1.34)
 
-#: species: name, radius, density, sliding friction, rolling resistance, irregularity (the DEFAULTS of the page's table)
+#: species: name, radius, density, sliding friction, MATERIAL, irregularity (the DEFAULTS of the page's table).  The material is a surface of
+#: engine_toy's material database (``material_physics.SURFACES``); the species' rolling resistance is that surface's (``species_rolling``).
 SPECIES = (
-    ("grain", 0.0090, 1.0, 0.35, 0.0, 0.0),
-    ("bead",  0.0105, 1.6, 0.20, 0.0, 0.0),
-    ("dust",  0.0120, 0.7, 0.55, 0.0, 0.0),
-    ("pearl", 0.0140, 2.2, 0.10, 0.0, 0.0),
+    ("grain", 0.0090, 1.0, 0.35, "quartz-grain", 0.0),       # a natural quartz sand grain
+    ("bead",  0.0105, 1.6, 0.20, "soda-lime-glass", 0.0),    # a glass bead
+    ("dust",  0.0120, 0.7, 0.55, "plaster", 0.0),            # a gypsum crumb
+    ("pearl", 0.0140, 2.2, 0.10, "porcelain", 0.0),          # a glazed porcelain bead
 )
+
+
+def _material_physics():
+    """engine_toy's material database, imported at build (the owner, 2026-12-31: "Import at build"): from the path, or from engine_toy
+    beside the repository (entity_motion's and scroller.py's rule)."""
+    import sys
+    try:
+        import material_physics
+    except ImportError:
+        sys.path.append(str(Path(__file__).resolve().parents[3] / "engine_toy"))
+        import material_physics
+    return material_physics
+
+
+def species_rolling() -> tuple[float, ...]:
+    """Each species' rolling resistance: the database's BREAKAWAY rolling resistance (``material_physics.rolling_breakaway``: the rigid
+    step of the two surfaces' combined roughness, plus the plastic dimple past first yield) of a grain of its material resting on another
+    of the same material under its own weight, its radius the species radius.  The law's lengths are read as metres and the load is the
+    grain's weight at its material's density in standard gravity (the law's own density and gravity are in the page's units).  This is
+    the hold of the held turn (``settle_turn``), and the cap of the rolling damper."""
+    mp = _material_physics()
+    out = []
+    for _name, r, _rho, _mu, material, _irr in SPECIES:
+        bulk = mp.SURFACES[material].body or material
+        load = mp.substance(bulk).density_kg_m3 * 4.0 / 3.0 * math.pi * r ** 3 * mp.STANDARD_GRAVITY
+        out.append(float(mp.rolling_breakaway((material, None), (material, None), r, load)))
+    return tuple(out)
 MONO_WEIGHT = (0.6, 0.4, 0.0, 0.0)       # mix 0: near-monodisperse grains and beads (a crystal wants to form)
 POLY_WEIGHT = (0.15, 0.15, 0.35, 0.35)   # mix 1: all four species, widely polydisperse
 CELL = 2.0 * max(s[1] for s in SPECIES)  # the reference grid cell; the running one is ``cell_of(params)``
@@ -177,12 +206,14 @@ def restitution_of(zeta: float) -> float:
 #: new run.  The others are RUNTIME INPUTS of the law, applied at a step boundary and logged with their step.
 def _params() -> dict[str, tuple]:
     out: dict[str, tuple] = {}
-    for s, (name, r, rho, mu, roll, irr) in enumerate(SPECIES):
+    rolling = species_rolling()
+    for s, (name, r, rho, mu, _material, irr) in enumerate(SPECIES):
+        roll = rolling[s]
         out[f"r{s}"] = (f"{name} radius", 0.005, 0.020, 0.0005, r, True, "Grains")
         out[f"rho{s}"] = (f"{name} density", 0.2, 5.0, 0.1, rho, False, "Grains")
         out[f"mu{s}"] = (f"{name} friction", 0.0, 1.0, 0.05, mu, False, "Grains")
         out[f"e{s}"] = (f"{name} restitution", 0.02, 0.95, 0.01, restitution_of(ZETA), False, "Grains")
-        out[f"roll{s}"] = (f"{name} roughness", 0.0, 0.3, 0.01, roll, False, "Grains")
+        out[f"roll{s}"] = (f"{name} rolling resistance", 0.0, 0.3, 0.001, roll, False, "Grains")
         out[f"irr{s}"] = (f"{name} irregularity", 0.0, 0.3, 0.01, irr, True, "Grains")
         # swell / swmax size the GRID (the largest radius a grain can reach), which is fixed when a run starts: a new run
         out[f"swell{s}"] = (f"{name} swell rate (orbeez, 1/s)", 0.0, SWELL_RATE_MAX, 0.01, 0.0, True, "Grains")
@@ -2172,7 +2203,11 @@ def make_law(n: int, active: int | None = None, sdf: bool = True, body: bool = F
             rolling_n = _dot(rolling, across)
             rolling = tuple(rolling[k] - rolling_n * across[k] for k in range(3))
             k_turn = omega * omega * tally[19] * pressed
-            turn_dashpot = 2.0 * omega * tally[20] * pressed
+            # its dashpot removes at most ``friction_share`` of the relative spin per step, as the rolling damper's stick limit does.  At
+            # the full 2 zeta omega it removed 0.78 per step, on top of the corners' rolling dampers (0.6) and the settle spring's dashpot
+            # on the contact point a turning hull slides (about 1.2): over 2, so the explicit step reversed the spin every step instead
+            # of damping it (measured compiled, 2026-12-31: a cube under a cube chattered at +-0.19 rad/s, its tilt still)
+            turn_dashpot = _cap(2.0 * omega * tally[20] * pressed, (FOUNTAIN_SCALES.friction_share / dt) * tally[19] * pressed)
             unbend = tuple(-k_turn * bent[k] - turn_dashpot * rolling[k] for k in range(3))
             unbend_size = (_dot(unbend, unbend) + 1.0e-30).sqrt()
             turn_grip = (tally[14] - tally[15]).clamp(0.0, 1.0e30)

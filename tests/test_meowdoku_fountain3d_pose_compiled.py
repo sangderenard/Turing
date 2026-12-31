@@ -113,6 +113,19 @@ def _momenta(state, masses, radius):
     return P, L
 
 
+def test_species_rolling_comes_from_the_material_database():
+    """Each species' default rolling resistance is its material's breakaway value (engine_toy ``material_physics``), not a typed number."""
+    mp = F._material_physics()
+    rolling = F.species_rolling()
+    defaults = dict(F.initial_columns(2, mix=1.0, pose=True, inertia_shapes=[SHAPE] * 4))
+    for s, (_name, r, _rho, _mu, material, _irr) in enumerate(F.SPECIES):
+        assert material in mp.SURFACES
+        assert 0.0 < rolling[s] < 0.3
+        assert float(defaults[f"roll{s}"]) == pytest.approx(rolling[s])
+    # a rough natural sand grain holds on a slope a polished glass bead rolls down
+    assert rolling[0] > 10.0 * rolling[1]
+
+
 def test_the_compiled_law_is_this_checkouts():
     """``examples/meowdoku`` puts its own repository root first on ``sys.path``: the compiler that builds the product is this one."""
     import src.compiler.ssa_llvm_backend as backend
@@ -205,8 +218,8 @@ def _sphere_on_cube(turn):
     q0 = _quat([0, 0, 1], 0.0)
     _place(cols, ((0.0, h - 1e-5, 0.0), (0.001, 2 * h + radius + 0.0003, 0.0)), (np.zeros(3), np.zeros(3)), (np.zeros(3), np.zeros(3)), (q0, q0))
     cols["settle_turn"] = np.float64(turn)
-    # every SPECIES has rolling resistance 0, and the held turn holds up to the rolling resistance: give both grains some (the slope torque
-    # of the cube's 0.14 degree tilt is 0.0024 m g r)
+    # the held turn holds up to the rolling resistance: the test gives both grains 0.02 (the slope torque of the cube's 0.14 degree tilt is
+    # 0.0024 m g r), above the species' own (species 1 is a polished glass bead, 0.0003: it would roll down that tilt)
     cols["roll0"] = cols["roll1"] = np.float64(0.02)
     return hulls, cols, radius
 
