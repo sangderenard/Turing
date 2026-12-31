@@ -26376,8 +26376,39 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     return posted
 
 
+def _structural_literal_value(value):
+    """Whether ``value`` is a literal the structural fold proves and copies.
+
+    None, bool, int, float, str, ``...``, a slice of such bounds, or a tuple
+    of these: the values ``proven_literal`` rows hold.
+    """
+    if value is None or value is Ellipsis or type(value) in {bool, int, float, str}:
+        return True
+    if type(value) is slice:
+        return all(
+            _structural_literal_value(bound)
+            for bound in (value.start, value.stop, value.step)
+        )
+    if type(value) is tuple:
+        return all(_structural_literal_value(item) for item in value)
+    return False
+
+
 def _normal_integer_return(graph, parameters, parameter_cells):
-    """Read a pure integer return on one proved path through a source copy."""
+    """Read a pure literal return on one proved path through a source copy.
+
+    Program: backward_registry.index_adjoint's ``_advanced(item)``, ``return
+    not isinstance(item, (int, np.integer, slice)) and item is not
+    Ellipsis``, called at ``item = slice(None)`` under ``if not
+    has_advanced_index``.  Wrong record: the rule admitted only int actuals,
+    an int result and integer arithmetic, so the specialized copy reduced to
+    ``False`` but the call kept its runtime value, the advanced-index branch
+    stayed live, and lowering stopped in ``normalize_index`` ("input 'size'
+    ... has no settled dtype").  Rule: any structural literal actual and
+    result; a call, attribute read or free-name read in the authored body is
+    pure when the fold left no call resident in the copy, so none of them
+    runs.
+    """
     from ..common.tensors.topological_reducer import node_identity_cell
     from .concordance_declarations import (
         PROVEN_LITERAL, RETURN_SITE_SLOT, SOURCE_CONTROL_SPECIALIZATION,
@@ -26389,9 +26420,25 @@ def _normal_integer_return(graph, parameters, parameter_cells):
 
     metadata = graph.G.graph
     names = set(metadata.get("function_parameters") or ())
-    if not names or any(type(parameters.get(name)) is not int or not parameter_cells.get(name)
+    if not names or any(name not in parameters
+                        or not _structural_literal_value(parameters.get(name))
+                        or not parameter_cells.get(name)
                         for name in names):
         return None
+    # Names the function binds anywhere; every other name it reads is a
+    # free (global or builtin) read, which has no effect.
+    bound_names = set(names) | {
+        node.id
+        for statement in metadata.get("function_body") or ()
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+    # A call in the authored body runs only if the fold left it resident.
+    calls_folded = not any(
+        str(data.get("type") or "") == "Call"
+        or str(data.get("op") or "").casefold() == "call"
+        for _node_id, data in graph.G.nodes(data=True)
+    )
     book = current_identity_book()
     scope = _control_specialization_scope(graph)
     controls = {}
@@ -26407,13 +26454,20 @@ def _normal_integer_return(graph, parameters, parameter_cells):
     allowed = (ast.Name, ast.Load, ast.Constant, ast.IfExp, ast.UnaryOp,
                ast.UAdd, ast.USub, ast.Not, ast.BinOp, ast.Add, ast.Sub, ast.Compare,
                ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq,
+               ast.Is, ast.IsNot, ast.In, ast.NotIn, ast.Tuple,
                ast.BoolOp, ast.And, ast.Or)
+    # Only once the fold has replaced every call in the copy by its literal.
+    allowed_after_fold = (ast.Call, ast.Attribute) if calls_folded else ()
 
     def pure(expression):
         return expression is not None and all(
-            isinstance(node, allowed)
-            and (not isinstance(node, ast.Constant) or type(node.value) in {int, bool})
-            and (not isinstance(node, ast.Name) or (node.id in names and node.id not in inactive_packets))
+            isinstance(node, (*allowed, *allowed_after_fold))
+            and (not isinstance(node, ast.Constant)
+                 or _structural_literal_value(node.value))
+            and (not isinstance(node, ast.Name) or (
+                node.id not in inactive_packets
+                and (node.id in names or node.id not in bound_names)
+            ))
             for node in ast.walk(expression)
         )
 
@@ -26474,9 +26528,13 @@ def _normal_integer_return(graph, parameters, parameter_cells):
         literal_cell = book.latest_ref(PROVEN_LITERAL, literal_row)
         slot_cell = book.latest_ref(RETURN_SITE_SLOT, (scope, site, 0))
         value_cell = node_identity_cell(graph, value_id)
-        if (type(value) is int and literal_cell is not None and slot_cell is not None
-                and value_cell is not None
-                and book.page(PROVEN_LITERAL).latest(literal_row) == value):
+        proven = (
+            book.page(PROVEN_LITERAL).latest(literal_row)
+            if literal_cell is not None else None
+        )
+        if (_structural_literal_value(value) and literal_cell is not None
+                and slot_cell is not None and value_cell is not None
+                and type(proven) is type(value) and proven == value):
             return value, tuple(dict.fromkeys((*causes, slot_cell, value_cell, literal_cell)))
         return None
     return None
@@ -26487,9 +26545,14 @@ def _propagate_callsite_tensor_specializations(
     *,
     runtime_references: frozenset[int] | None = None,
     publish_to_function_table: bool = True,
+    unrolled_calls_only: bool = False,
     _progress: Any = None,
 ) -> None:
     """Carry consistent tensor descriptors through the function table.
+
+    ``unrolled_calls_only`` settles only the calls a loop unroll cloned
+    (``unrolled_from``): the graph's other call edges were settled by the
+    pass before the unroll, and their decision rows are already posted.
 
     This is the descriptor analogue of literal planner specialization.  It
     settles to a fixed point so a root call can shape ``bw_matmul`` and that
@@ -26738,22 +26801,22 @@ def _propagate_callsite_tensor_specializations(
         # members are published on the call (the member ledger below), so
         # the output carries the callee's member identities.
         returned_aggregate_cell = None
-        structural_axis = any(
-            int(parent) == int(node_id) and str(role) in {"kw:dim", "kw:axis"}
-            for successor in caller.G.successors(int(node_id))
-            for parent, role in caller.G.nodes[successor].get("parents", ())
-        )
         call_node = caller.G.nodes[int(node_id)]
         call_expression = call_node.get("expr_obj")
+        # A call of a source function whose every actual is a literal:
+        # its specialized copy may prove a literal return
+        # (``_normal_integer_return``).  This was limited to an int-valued
+        # ``dim=``/``axis=`` actual; index_adjoint's ``if not
+        # _advanced(item)`` guard is the same proof over a slice.
         integer_candidate = (
-            structural_axis and isinstance(call_expression, ast.Call)
+            isinstance(call_expression, ast.Call)
             and isinstance(call_expression.func, ast.Name)
             and all(not isinstance(argument, ast.Starred) for argument in call_expression.args)
             and all(keyword.arg is not None for keyword in call_expression.keywords)
             and len(bound_parameters) == len(call_expression.args) + len(call_expression.keywords)
             and not receiver and bool(specializations)
             and all(
-                type(value) is int and specialization_cells.get(parameter)
+                _structural_literal_value(value) and specialization_cells.get(parameter)
                 for parameter, value in specializations.items()
             )
             and all(
@@ -27566,6 +27629,8 @@ def _propagate_callsite_tensor_specializations(
             mutation_counts["conditional_members"] += int(conditional_changed)
             for _node_id, data in tuple(caller.G.nodes(data=True)):
                 attributes = data.get("attributes") or {}
+                if unrolled_calls_only and attributes.get("unrolled_from") is None:
+                    continue
                 reference = attributes.get("callee_ref")
                 if reference is None:
                     reference = attributes.get("method_ref")
@@ -48203,6 +48268,29 @@ def strategize_shell_deployment(
             if discovered_loop_plans else ()
         ),
     )
+
+    def _settle_unrolled_call_edges():
+        # Program: backward_registry.index_adjoint's ``any(_advanced(item)
+        # for item in index)`` at ``index = (slice(None), slice(2, 3, 1))``.
+        # Wrong record: call specialization (and its literal-return proof,
+        # ``_normal_integer_return``) ran before the unroll, when the
+        # generator held one ``_advanced(item)`` whose actual was the loop
+        # target; the clones the unroll made, ``_advanced(slice(None))`` and
+        # ``_advanced(slice(2, 3, 1))``, met only the planner pass, which
+        # specializes a function once when every callsite agrees.  So no
+        # clone had a copy or a literal return, ``has_advanced_index`` did
+        # not fold, and the advanced branch stayed live.  Rule: after an
+        # unroll the calls it cloned are settled, in the mode a specialized
+        # copy uses (this graph alone, nothing published to the function
+        # table), so each clone is specialized for its literal.  The graph's
+        # other calls keep the decisions the first pass posted.
+        _propagate_callsite_tensor_specializations(
+            graph,
+            runtime_references=frozenset(),
+            publish_to_function_table=False,
+            unrolled_calls_only=True,
+        )
+
     if evaporated_loop_plans and (
         graph.G.graph.get("planner_specializations")
         or graph.G.graph.get("planner_tensor_descriptors")
@@ -48221,6 +48309,10 @@ def strategize_shell_deployment(
             lambda: post_receiver_field_transfers(omitted_default=omitted_default),
         )
         selection_phase(
+            "propagate-callsite-tensor-specializations-after-unroll",
+            lambda: _settle_unrolled_call_edges(),
+        )
+        selection_phase(
             "fold-callsite-structural-values-after-unroll",
             lambda: _fold_callsite_structural_values(graph),
         )
@@ -48232,6 +48324,10 @@ def strategize_shell_deployment(
         # carved and removed a rejected arm's copy (``t += i`` at i = 1) that
         # a carved region still listed (KeyError 43).  Rule: the structural
         # fixed point an unroll makes decidable runs before regions are cut.
+        selection_phase(
+            "propagate-callsite-tensor-specializations-after-unroll",
+            lambda: _settle_unrolled_call_edges(),
+        )
         selection_phase(
             "fold-callsite-structural-values-after-unroll",
             lambda: _fold_callsite_structural_values(graph),
