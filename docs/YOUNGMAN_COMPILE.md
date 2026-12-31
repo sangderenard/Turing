@@ -75,7 +75,7 @@ Neither operation ran in these attempts.
 | 7 | `MissingResourceControlTopology` on the map cache `with open(...)` | methods of an imported class were bound to module globals only; `open` resolved to None | 4fb93bfd, `tests/test_class_method_builtin_bindings.py` |
 | 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
 | 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `f26b076a`, `tests/test_specialized_field_merge.py`. |
-| 10 | **open**. Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | — |
+| 10 | Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | `Cite the held class declaration in the receiver field proof` (this commit), `tests/test_held_receiver_class_proof.py`. |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -122,6 +122,13 @@ In the stop 10 book the geometry selection is correct. In
 names the wrapper field declaration and the operand identities but lacks
 the held class declaration. The alias from `configure_geometry` to
 `define_offsets` exists. The chain from the constructor breaks earlier.
+
+The reducer now includes the unique Map IR declaration of the field's
+class among the causes of its value class. The existing alias writer
+and field transfer then carry the precision through the held object.
+The 24 s test checks the alias's actual, its declaration and the
+literal at the nested reader. It stops at the compilation-unit plan.
+The next full-constructor stop awaits the retry.
 
 ## Trainer-card reverse stops
 
@@ -176,6 +183,17 @@ The trainer card's BACKWARD slot is the graph backward of its forward
     `re`: compile it once; failing that, switch each use to the backend's
     own regex; an executable call (an `exec()` row in Nodus) is the last
     resort;
+  - remeasured tetrahedron float64 at `f26b076a` (746.9 s, directory
+    `evaluate-f26b076a`). The lexical reducer sees an IfExp selecting
+    `State()` or the incoming parameter. `state.flags = flags` needs
+    that object's storage. The default is declared but there is no
+    complete caller binding inventory at this point. Both commands
+    below reproduce the refusal through the public entry. Neither emits
+    dual IR or runs any regex implementation.
+
+        py -3.11 -u $s/observe_regex.py evaluate $s/evaluate-retry
+        py -3.11 -u $s/observe_regex.py $s/parser_state.py
+
   - the plan for writing dual IR as Nodus rows, with the owner's D1–D3
     answers, is `F:/scratch/youngman-dual-ir/DUAL_IR_TO_NODUS_PLAN_2026-12-30.md`.
     Neither the writer nor the audit of what Python constructs become once
