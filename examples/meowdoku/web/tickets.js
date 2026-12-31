@@ -9,9 +9,12 @@ const el = (tag, text, className) => { const node = document.createElement(tag);
 // Refresh or reselection can replace the form while its save is still pending.
 // Keep the draft until POST succeeds, then keep the ticket locked through reload.
 const pendingSaves = new Map();
+// A detail response can arrive after a failed POST and replace the retry fields.
+const failedDrafts = new Map();
 let renderedForm;
-function updateForm({ id, status, note, save }) {
+function updateForm({ id, status, note, save, discard }) {
   save.disabled = status.disabled = note.readOnly = !canEdit || pendingSaves.has(id);
+  discard.hidden = !canEdit || !failedDrafts.has(id);
 }
 const detailMessage = el("span", "");
 detailMessage.setAttribute("role", "status");
@@ -32,7 +35,10 @@ async function load() {
   try {
     const [who, result] = await Promise.all([request("/api/whoami"), request("/api/tickets")]);
     if (generation !== loadGeneration) return;
-    canEdit = !!who.edit; list.replaceChildren();
+    canEdit = !!who.edit;
+    if (!canEdit) failedDrafts.clear();
+    if (renderedForm) updateForm(renderedForm);
+    list.replaceChildren();
     for (const ticket of result.tickets) {
       const row = el("button", `${ticket.status.toUpperCase()} · ${ticket.id}\n${(ticket.note || "(no note)").slice(0, 85)}`, "row");
       row.append(el("small", new Date(ticket.created * 1000).toLocaleString() + ` · ${ticket.peer}`));
@@ -61,13 +67,22 @@ async function show(id) {
     const status = document.createElement("select"); for (const value of ["open", "investigating", "resolved"]) { const opt = el("option", value); opt.value = value; status.append(opt); } status.value = ticket.status;
     note.setAttribute("aria-label", "Investigation notes"); status.setAttribute("aria-label", "Ticket status");
     const save = el("button", "Save status and note"); save.type = "button";
-    const draft = pendingSaves.get(id);
+    const discard = el("button", "Discard unsaved changes");
+    discard.type = "button";
+    discard.onclick = () => {
+      failedDrafts.delete(id);
+      status.value = ticket.status;
+      note.value = ticket.handling_note || "";
+      discard.hidden = true;
+    };
+    const draft = canEdit && (pendingSaves.get(id) || failedDrafts.get(id));
     if (draft) { status.value = draft.status; note.value = draft.note; }
     // A disabled button alone does not say why; name the missing permission.
     if (!canEdit) { save.title = "Your account may read tickets but not change them (it lacks edit)."; }
     save.onclick = async () => {
       if (save.disabled || !canEdit || pendingSaves.has(id)) return;
       const payload = { id, status: status.value, note: note.value };
+      failedDrafts.delete(id);
       pendingSaves.set(id, payload);
       updateForm(renderedForm);
       try {
@@ -76,6 +91,7 @@ async function show(id) {
         message.textContent = "Saved";
         await load();
       } catch (error) {
+        if (canEdit) failedDrafts.set(id, payload);
         message.textContent = error.message;
       } finally {
         pendingSaves.delete(id);
@@ -97,8 +113,8 @@ async function show(id) {
     ]) { const box = el("div", ""); box.append(el("strong", name), el("span", value)); facts.append(box); }
     const raw = el("pre", JSON.stringify({ report: ticket.report, server_state: ticket.server_state, server_log: ticket.server_log }, null, 2));
     const rawDetails = document.createElement("details"); rawDetails.append(el("summary", "Full state and logs"), raw);
-    detail.replaceChildren(heading, meta, facts, logLink, actions, note, rawDetails);
-    renderedForm = { id, status, note, save };
+    detail.replaceChildren(heading, meta, facts, logLink, actions, note, discard, rawDetails);
+    renderedForm = { id, status, note, save, discard };
     updateForm(renderedForm);
     rendered = id; markCurrent();
     detailMessage.textContent = "";
