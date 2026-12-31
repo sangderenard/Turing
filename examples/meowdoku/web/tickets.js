@@ -77,6 +77,15 @@ async function show(id) {
     };
     const draft = canEdit && (pendingSaves.get(id) || failedDrafts.get(id));
     if (draft) { status.value = draft.status; note.value = draft.note; }
+    // A late detail response may rebuild this form before the user retries.
+    function reviseFailedDraft() {
+      if (!canEdit || renderedForm?.note !== note || pendingSaves.has(id)) return;
+      const failed = failedDrafts.get(id);
+      if (!failed) return;
+      failed.note = note.value;
+      failed.status = status.value;
+    }
+    note.oninput = status.onchange = reviseFailedDraft;
     // A disabled button alone does not say why; name the missing permission.
     if (!canEdit) { save.title = "Your account may read tickets but not change them (it lacks edit)."; }
     save.onclick = async () => {
