@@ -9,12 +9,12 @@ const el = (tag, text, className) => { const node = document.createElement(tag);
 // Refresh or reselection can replace the form while its save is still pending.
 // Keep the draft until POST succeeds, then keep the ticket locked through reload.
 const pendingSaves = new Map();
-// A detail response can arrive after a failed POST and replace the retry fields.
-const failedDrafts = new Map();
+// Keep unsaved edits across in-page refreshes and ticket switches.
+const drafts = new Map();
 let renderedForm;
 function updateForm({ id, status, note, save, discard }) {
   save.disabled = status.disabled = note.readOnly = !canEdit || pendingSaves.has(id);
-  discard.hidden = !canEdit || !failedDrafts.has(id);
+  discard.hidden = !canEdit || !drafts.has(id);
 }
 const detailMessage = el("span", "");
 detailMessage.setAttribute("role", "status");
@@ -38,7 +38,7 @@ async function load() {
     if (canEdit !== !!who.edit) {
       canEdit = !!who.edit;
       if (!canEdit) {
-        failedDrafts.clear();
+        drafts.clear();
         // Forget submitted values, but keep each ticket locked until its POST settles.
         for (const id of pendingSaves.keys()) pendingSaves.set(id, null);
       }
@@ -82,28 +82,31 @@ async function show(id) {
     const discard = el("button", "Discard unsaved changes");
     discard.type = "button";
     discard.onclick = () => {
-      failedDrafts.delete(id);
+      if (renderedForm?.discard !== discard || discard.hidden) return;
+      drafts.delete(id);
       status.value = ticket.status;
       note.value = ticket.handling_note || "";
       discard.hidden = true;
     };
-    const draft = canEdit && (pendingSaves.get(id) || failedDrafts.get(id));
+    const draft = canEdit && (pendingSaves.get(id) || drafts.get(id));
     if (draft) { status.value = draft.status; note.value = draft.note; }
-    // A late detail response may rebuild this form before the user retries.
-    function reviseFailedDraft() {
+    // Only the current editable form may change the draft.
+    function reviseDraft() {
       if (!canEdit || renderedForm?.note !== note || pendingSaves.has(id)) return;
-      const failed = failedDrafts.get(id);
-      if (!failed) return;
-      failed.note = note.value;
-      failed.status = status.value;
+      if (note.value === (ticket.handling_note || "") && status.value === ticket.status) {
+        drafts.delete(id);
+      } else {
+        drafts.set(id, { note: note.value, status: status.value });
+      }
+      discard.hidden = !drafts.has(id);
     }
-    note.oninput = status.onchange = reviseFailedDraft;
+    note.oninput = status.onchange = reviseDraft;
     // A disabled button alone does not say why; name the missing permission.
     if (!canEdit) { save.title = "Your account may read tickets but not change them (it lacks edit)."; }
     save.onclick = async () => {
       if (renderedForm?.save !== save || save.disabled || !canEdit || pendingSaves.has(id)) return;
       const payload = { id, status: status.value, note: note.value };
-      failedDrafts.delete(id);
+      drafts.delete(id);
       pendingSaves.set(id, payload);
       updateForm(renderedForm);
       try {
@@ -112,7 +115,7 @@ async function show(id) {
         message.textContent = "Saved";
         await load();
       } catch (error) {
-        if (canEdit && pendingSaves.get(id) === payload) failedDrafts.set(id, payload);
+        if (canEdit && pendingSaves.get(id) === payload) drafts.set(id, payload);
         message.textContent = error.message;
       } finally {
         pendingSaves.delete(id);

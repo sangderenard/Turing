@@ -212,6 +212,28 @@ def _package_material_library(out, data, material_ids, assignments):
     rows.tofile(out / "material-assignments.bin")
 
 
+def _add_engine_finishes(finishes, assets):
+    """A model's own finish (engine_mesh.Material) becomes a material after the installed ones: the matte grey, with its records."""
+    import numpy as np
+
+    index, tables = assets["material_index"], assets["materials"]
+    for key, finish in finishes.items():
+        if key in index or not key.startswith("engine_sim_"):
+            raise ValueError(f"Duplicate or invalid Engine Sim finish {key}")
+        neutral = index["reference_gray18_matte"]
+        index[key] = tables["pbr"]["records"]
+        for name, table in tables.items():
+            stride = table["floats_per_record"]
+            row = table["data"][neutral*stride:(neutral+1)*stride]
+            if name in finish:
+                values = finish[name]
+                if len(values) != (16 if name == "pbr" else 8) or len(values) > stride or not np.isfinite(values).all():
+                    raise ValueError(f"Invalid {name} record for {key}")
+                row[:len(values)] = values
+            table["data"].extend(row)
+            table["records"] += 1
+
+
 def _package_emissive_lights(placements, coordinates, assets, add):
     """Run Marble Studio's mesh-light registration on the placed triangles."""
     import numpy as np
@@ -264,7 +286,7 @@ def _package_camera_optics(optics, out, spectral_root=None):
     # A named lens is a product of the lens collection. As on the lens itself, its iris stops at its widest opening
     # and its focus ring at its nearest distance, whatever the dial asks for beyond them.
     names = optics.get("lenses") or [None]*len(optics["focal_mm"])
-    root = spectral_root or SPECTRAL_ROOT
+    root = spectral_root or Path(os.environ.get("SPECTRAL_ANALYZER_ROOT", SPECTRAL_ROOT))
     products = {row["key"]:row for row in lens_catalog(root)["profiles"]} if any(names) else {}
     lenses = {}
     for focal, name in zip(optics["focal_mm"],names,strict=True):
@@ -1718,6 +1740,7 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
 
         avatar_templates, avatar_geometry = prepare_avatar_bodies(
             avatar_bodies.resolve(), data["float_count"], assets)
+    _add_engine_finishes(data.get("engine_finishes", {}), assets)
     if data.get("sodium_luminaires") and "sodium_arc_envelope" not in assets["material_index"]:
         # Append the spectral material from the canonical material exporter.
         # The installed asset table's other row identities are retained.
