@@ -35,6 +35,7 @@ def retouch_photo(packet):
                 settings_path = bundled
         settings = json.loads(Path(settings_path).read_text(encoding='utf-8')) if settings_path else {}
         settings = {name: value for name, value in settings.items() if value is not None}  # null: the card's own
+        settings.update(receipt.get('retouch_settings', {}))  # the firing camera's control units
         params = retouch_settings(settings)
         use_denoise = settings.get('linear_denoise', True)
         if type(use_denoise) is not bool:

@@ -1426,12 +1426,27 @@ def _package_photo_desk(data, add, quoted):
                 "shortest_mm", "longest_mm", "gate_width_mm", "gate_height_mm", "nearest_m")))
     for lamp in data.get("studio_lamps", ()):
         add("studio_lamp", json.dumps(lamp["group"]), json.dumps(lamp["profile"]), lamp["full"], lamp["level"])
+    for laser in data.get("studio_lasers", ()):
+        add("photo_laser", quoted(laser["group"]), quoted(laser["room"]), quoted(laser["profile"]), laser["gain"],
+            *laser["face_m"], *laser["direction"], laser["diameter_m"])
     if rack := data.get("photo_rack"):          # its card, then each switch's lamp and the sync output that fires it
         add("map_photo_rack", quoted(rack["board"]))
         for lamp in rack["lamps"]:
             add("photo_rack_lamp", json.dumps(lamp["group"]), lamp["output"])
         for group, channel in rack.get("fresnel_channels", {}).items():
             add("photo_rack_fresnel", quoted(group), channel)
+    for camera in data.get("camera_wifi", ()):  # the card its spool runs on, and whether the player carries it
+        add("map_camera_wifi", quoted(camera["owner"]), quoted(camera["board"]), int(camera["carried"]))
+    if units := data.get("photo_settings"):     # the rack's control units, and the cameras their selector names
+        for unit in units["units"]:
+            add("map_photo_settings", quoted(unit["board"]), quoted(unit["selector"]))
+            for control in unit["controls"]:
+                positions = control["positions"]
+                add("photo_setting", quoted(unit["board"]), quoted(control["field"]), quoted(control["name"]),
+                    control["start"], int(control["whole"]), len(positions),
+                    *(json.dumps(json.dumps(value)) for value in positions))
+        for camera in units["cameras"]:
+            add("photo_setting_camera", quoted(camera))
     for screen in data.get("panel_screens", ()):
         add("panel_screen", quoted(screen["identity"]), *screen["center"], *screen["right"], *screen["up"],
             *screen["half"], *screen["pixels"], quoted(screen.get("shows", "")))
@@ -3592,6 +3607,8 @@ void main() {""")
                 *(value for axis in axes for value in axis), *readout[:2])
             if len(readout)>7 and readout[5] and readout[7] and any(pbr["data"][base+8:base+11]):
                 add("emitter_surface", quoted(readout[7]), quoted(readout[5]))
+            if glass := data.get("optical_media", {}).get(readout[9] if len(readout) > 9 else None):
+                add("photo_medium", quoted(glass))      # what fills the part just drawn
             # The part this mesh is: the export writes every placement's part identity after its material
             # profile; a placement that carries none is named by its owner.
             identity = readout[8] if len(readout) > 8 and readout[8] else part
