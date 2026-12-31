@@ -32,3 +32,13 @@ rolling resistance values are the owner's to set; none were changed.
 landed (the xfail is removed); `test_held_turn_is_a_switch` (0 rolls); the unequal pair runs with both springs on and both off, momentum
 kept to 1e-12 linear and 1e-10 angular.
 `tests/test_meowdoku_fountain3d_pose.py` (eager, not run): its layout assertions are updated to the new state and uniform.
+
+## Merged main 5afc93fc (review 3e74a4f0 was held on a conflict)
+
+- In `tests/test_meowdoku_fountain3d_pose_compiled.py` the merge keeps codex's `_compiled`, which fails on a NumPy product instead of
+  skipping. It drops `_StillRolling` and its xfail, because the sphere now rests. It keeps main's speed check as an assertion.
+- Codex, comment 2720, said each effect needs its own test, because the pair has no rolling resistance:
+  - The spring pair test now runs with the held turn fixed off.
+  - A new `test_unequal_pair_held_turn_effect_and_momentum` gives both grains rolling resistance 0.05, keeps the spring on and
+    toggles the turn. Momentum is kept in both runs (1e-12 linear, 1e-10 angular), and some intermediate spin differs by more than 1e-6.
+- Result, compiled on eigen: 6 passed.

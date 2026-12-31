@@ -194,7 +194,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
     (automatic && submission !== submissionGeneration);
   try {
     const { ticket, can_assign, max_assignees } = (await request(`/api/issues/${encodeURIComponent(id)}`, undefined,
-      switching ? "Try selecting that ticket again in the list." : automatic ? null : undefined)) ?? {};
+      switching ? "Try selecting that ticket again in the list." : (automatic || statusDraft || statusSave) ? null : undefined)) ?? {};
     if (superseded()) return;
     if (ticket?.id !== id) throw new Error("The reply did not match the requested ticket. Try opening the ticket again.");
     if (!Number.isSafeInteger(ticket.version) || ticket.version < 1) {
@@ -270,7 +270,11 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
         const teamHelp = el("p", "Saving replaces the ticket team with the checked operators. Unchecked operators leave the team. Assigned operators can read the report and its history and update the ticket.");
         teamHelp.id = "team-access-help";
         teamForm.append(teamHelp);
-        const teamFeedback = el("p", "Check every operator who should work this ticket.");
+        const teamPrompt = "Check every operator who should work this ticket.";
+        const restoredWarning = "Team changes are still unsaved. Choose Save ticket team to apply them.";
+        const teamFeedback = el("p", roster.operators.length === 0
+          ? "No operators are available to assign. Use Open latest ticket to check again in a new tab."
+          : teamPrompt);
         teamFeedback.setAttribute("role", "status");
         for (const person of roster.operators) {
           const label = document.createElement("label"), checkbox = document.createElement("input");
@@ -278,6 +282,9 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           checkbox.onchange = () => {
             const chosen = checkboxes.filter(item => item.checked).length;
             if (chosen > limit) { checkbox.checked = false; teamFeedback.textContent = `A ticket has at most ${slotLabel}.`; }
+            else if (teamFeedback.textContent === restoredWarning && !currentTeamDraft()) {
+              teamFeedback.textContent = teamPrompt;
+            }
             count.textContent = `${checkboxes.filter(item => item.checked).length} of ${slotLabel} used`;
           };
           label.append(checkbox, document.createTextNode(person.username));
@@ -294,7 +301,7 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
           if (chosen.size > limit || checkboxes.filter(box => chosen.has(Number(box.value))).length !== chosen.size) return false;
           for (const box of checkboxes) box.checked = chosen.has(Number(box.value));
           count.textContent = `${chosen.size} of ${slotLabel} used`;
-          teamFeedback.textContent = "Team changes are still unsaved. Choose Save ticket team to apply them.";
+          teamFeedback.textContent = restoredWarning;
           return true;
         };
         const saveTeam = el("button", "Save ticket team"); saveTeam.type = "submit";
@@ -443,12 +450,12 @@ async function show(id, statusDraft = null, statusSave = null, { refresh, submis
       return;
     }
     if (statusDraft) {
-      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
+      statusDraft.teamFeedback.textContent = `Team saved, but the ticket could not reload (${error.message}). ${reopenAdvice}`;
       return;
     }
     const draft = statusSave?.readTeamDraft?.();
     if (draft) {
-      draft.feedback.textContent = `Status saved, but the ticket could not reload. ${error.message} ${reopenAdvice}`;
+      draft.feedback.textContent = `Status saved, but the ticket could not reload (${error.message}). ${reopenAdvice}`;
       return;
     }
     activeEditor = null;

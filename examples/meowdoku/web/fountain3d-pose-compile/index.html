@@ -43,12 +43,16 @@ const products = {
 };
 // Each pass of the generated program is one top-level `@compute` function after the shared binding declarations.
 function splitPasses(source) {
-  const parts = source.split(/\n(?=@compute)/);
-  const header = parts[0];
+  const parts = ('\n' + source).split(/\n(?=[ \t]*@compute\b)/);
+  const header = parts[0].slice(1);  // Drop the leading newline used to match a pass at offset zero.
   return parts.slice(1).map((body) => ({entry: body.match(/fn\s+([A-Za-z_][A-Za-z0-9_]*)/)[1], code: header + '\n' + body}));
 }
 async function runSplit(device, source) {
   const passes = splitPasses(source);
+  if (!passes.length) {
+    say('No compute passes found in the downloaded shader. Check the WGSL file.', 'bad');
+    return;
+  }
   say(`${passes.length} passes, one module each`);
   let total = 0, slowest = ['', 0];
   for (let k = 0; k < passes.length; k++) {
@@ -87,7 +91,9 @@ async function run(which) {
     maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
     maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
     maxBufferSize: adapter.limits.maxBufferSize}});
-  device.lost.then((lost) => say(`device lost: ${lost.reason} ${lost.message}`, 'bad'));
+  device.lost.then((lost) => {
+    if (lost.reason !== 'destroyed') say(`device lost: ${lost.reason} ${lost.message}`, 'bad');
+  });
   device.addEventListener('uncapturederror', (event) => say(`uncaptured error: ${event.error.message}`, 'bad'));
   let t = performance.now();
   const response = await fetch(products[which], {cache: 'no-store'});
@@ -96,6 +102,11 @@ async function run(which) {
   say(`downloaded ${(source.length / 1e6).toFixed(2)} MB in ${((performance.now() - t) / 1000).toFixed(1)} s`);
   if (which === 'split') { await runSplit(device, source); device.destroy(); return; }
   const entries = [...source.matchAll(/@compute[^\n]*\n?\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]);
+  if (!entries.length) {
+    say('No compute entry points found in the downloaded shader. Check the WGSL file.', 'bad');
+    device.destroy();
+    return;
+  }
   say(`${entries.length} compute entry points`);
   t = performance.now();
   device.pushErrorScope('validation');
