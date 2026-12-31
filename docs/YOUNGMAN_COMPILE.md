@@ -50,8 +50,8 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 
 | Entry | State |
 |---|---|
-| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | Ran on LLVM in g64-e2 (2026-12-30). Regressed to stop 9 on `c5e557e5` in `geo-69f01e0d` (327.7 s). |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Stop 8 reproduced on `1754add9` and cleared on the full retry. Stop 9 is in `configure_geometry`. No accepted SSA or native result. |
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `f26b076a` in `geo-f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Cleared stops 8 and 9. On `f26b076a`, `ctor-f26b076a` reached stop 10 in 718.9 s. No accepted SSA or native result. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
@@ -74,7 +74,8 @@ Neither operation ran in these attempts.
 | 6 | `dynamic-growth-unavailable: private sequence 69 has no proven capacity` | the display's fixed arena took rows only from a consumer's shape | landed; g64-e2 ran |
 | 7 | `MissingResourceControlTopology` on the map cache `with open(...)` | methods of an imported class were bound to module globals only; `open` resolved to None | 4fb93bfd, `tests/test_class_method_builtin_bindings.py` |
 | 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
-| 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `Preserve the concorded identity of a specialized scalar field merge` (this commit), `tests/test_specialized_field_merge.py`. |
+| 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `f26b076a`, `tests/test_specialized_field_merge.py`. |
+| 10 | **open**. Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | — |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -104,6 +105,23 @@ scalar. It leaves mutable storage and the R7 slice aliases alone.
 The clone is retired. The short form with a `None` network field also
 exposes a later record-slot ABI refusal. Full attempts decide the next
 numbered stop.
+
+Geometry ran in g64-e2 on 2026-12-30, then regressed to 9 on
+`c5e557e5` in `geo-69f01e0d` (327.7 s). For the restored run see
+`geo-f26b076a/check.log`. The saved SSA has no external references.
+Re-emitting it and running the resulting LLVM artifact gave the four
+authored sign triples, scalar 4.0, all six ordered pairs with i < j,
+six lengths of sqrt(8) and tile size (2, 2, 2). The check uses NumPy
+array equality with strict shape and dtype checks.
+
+    py -3.11 -u $s/check_geometry.py $s/geo-f26b076a
+
+In the stop 10 book the geometry selection is correct. In
+`YoungManAlgorithm._configure_geometry`, call 6 binds value 4 to
+`CompositeGeometry.configure_geometry` formal 3. The class proof on 4
+names the wrapper field declaration and the operand identities but lacks
+the held class declaration. The alias from `configure_geometry` to
+`define_offsets` exists. The chain from the constructor breaks earlier.
 
 ## Trainer-card reverse stops
 
