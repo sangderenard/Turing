@@ -1408,6 +1408,22 @@ BACKWARD_RULES: Dict[str, Dict[str, Any]] = {
         "notes": "Pure reindexing; inverse permutation for backward.",
         "tags": ["shape", "linear"],
     },
+    "transpose": {
+        "arity": "unary",
+        "signature": "y = transpose(x, dims)",
+        "latex": r"y_{i_{\pi(1)},\ldots,i_{\pi(n)}} = x_{i_1,\ldots,i_n}",
+        "backward": {
+            "x": "gx = permute(g, inverse)"
+        },
+        "python": {
+            "parameters": ["g", "x", "inverse"],
+            "body": "return AbstractTensor.permute(g, inverse)"
+        },
+        "domain": "Any rank",
+        "notes": "``permute``'s rule with the inverse order already worked out, as the graph inverse binds it from the node's dims. "
+                 "The tape records transposes as ``permute``.",
+        "tags": ["shape", "linear"],
+    },
     "broadcast_to": {
         "arity": "unary",
         "signature": "y = broadcast_to(x, shape)",

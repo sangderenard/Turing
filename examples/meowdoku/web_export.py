@@ -707,7 +707,7 @@ def main(argv: list[str] | None = None) -> int:
     vertex = (SPECTRAL_ROOT / "csrc" / "shaders" / "base_material.vert.glsl").read_text(encoding="utf-8")
     export_material_stage(out / "shaders" / "base_material.webgl.studio.vert.glsl", vertex, "base_material_vertex", "vertex")
     export_shadow_fragment(out / "shaders" / "base_material.webgl.shadow.frag.glsl")
-    for asset in ("ascii-motion.html", "ascii-motion-pass.js", "ascii-motion-kernels.zip"):
+    for asset in ("ascii-motion.html", "ascii-motion-pass.js", "ascii-motion-kernels.zip", "shove-the-creatures.html"):
         shutil.copyfile(HERE / "web" / asset, out / asset)
     # [CRT-SCOPE] engine_toy's CRT lab scope: the law stages of its installed modules as Wasm, built by the
     # workspace's engine_toy/build_crt_scope_page.py (version v8-896f3a4928e16193, stages.json names the
