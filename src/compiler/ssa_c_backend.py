@@ -4166,7 +4166,11 @@ def emit_ssa_module_to_c(
                     result_id = int(instruction.res.id)
                     kind = buffer_type(instruction.res)
                     phi_buffer_types[result_id] = kind
-                    if tuple(instruction.res.shape or ()) or _declared_span_rank(instruction.res) > 0:
+                    if (
+                        tuple(instruction.res.shape or ())
+                        or _declared_span_rank(instruction.res) > 0
+                        or (instruction.res.accounting or {}).get("record_field_reference")
+                    ):
                         # Array SSA values denote spans. A merge selects the
                         # incoming storage, not its first scalar element.
                         span_phi_ids.add(result_id)
@@ -9139,6 +9143,7 @@ def emit_ssa_module_to_c(
         public_sequence_capacity_sources,
         public_sequence_input_ports,
         public_owned_sequence_returns,
+        static_child_pool_dimensions,
     )
 
     storage_requirements = function_storage_requirements(module, function_name)
@@ -9580,13 +9585,8 @@ def emit_ssa_module_to_c(
     # publish the pool's proven capacity and stride, as the outer capacity
     # cell above is, before any row is allocated.
     if root_sequences is not None:
-        for outer_id, rows, stride in tuple(
-            root.metadata.get("child_pool_static_extents", ())
-        ):
-            outer = root_sequences.sequences.get(int(outer_id))
-            pool = None if outer is None else outer.child_table_pool
-            if pool is None:
-                continue
+        for outer, rows, stride in static_child_pool_dimensions(root, root_sequences):
+            pool = outer.child_table_pool
             for member_id, value in (
                 (pool.capacity_value_id, int(rows) * int(stride)),
                 (pool.row_stride_value_id, int(stride)),

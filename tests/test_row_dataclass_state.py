@@ -26,12 +26,14 @@ INTS = (-3, 0, 4, 11)
 FLOATS = (-1., .5, 2.5, 300.)
 
 
-def _answers_as_python(source, kinds, name, directory):
+def _answers_as_python(source, kinds, name, directory, *, contract=None):
     """Compile ``root`` and compare it with Python over a grid of ports."""
 
+    if contract is None:
+        contract = ExtractionContract(CONTRACT)
     module, outputs, exports = lower_ast_source_to_ssa(
         source, "root", name=name, source_module=name,
-        extraction_contract=ExtractionContract(CONTRACT).with_program_abi({
+        extraction_contract=contract.with_program_abi({
             "records": {}, "bindings": [], "values": [
                 {
                     "function": "root", "parameter": parameter,
@@ -819,6 +821,137 @@ def test_collection_of_a_returned_object_is_refused(kind, make, rows, reader):
             extraction_contract=str(CONTRACT),
             progress=lambda _message: None, progress_bars=False,
         )
+
+
+def test_rebound_list_is_not_returned_using_the_constructors_storage():
+    source = '''\
+from dataclasses import dataclass
+
+@dataclass
+class Result:
+    values: list[int]
+
+def build(n: int) -> Result:
+    result = Result([n])
+    if n > 0:
+        result.values = [n, n + 1]
+    return result
+
+def root(n: int) -> int:
+    return len(build(n).values)
+'''
+    with pytest.raises(ValueError, match="returned_collection_read"):
+        lower_ast_source_to_ssa(
+            source, "root", name="rebound_list_return",
+            extraction_contract=str(CONTRACT), progress=lambda _message: None,
+            progress_bars=False,
+        )
+
+
+def test_loop_effect_keeps_the_list_bound_at_its_lexical_call():
+    source = '''\
+def root(n: int) -> int:
+    total = 0
+    for index in range(n):
+        if index > 1:
+            items = [index, index + 1]
+            items.extend([index + 2])
+            total += len(items) * 10 + items[-1]
+            continue
+        for column in range(2):
+            items = [column]
+            items.append(index + 3)
+            total += len(items) * 10 + items[-1]
+    return total
+'''
+    lower_ast_source_to_ssa(
+        source, "root", name="lexical_mutation_receiver",
+        extraction_contract=str(CONTRACT), stop_after_compilation_unit_plan=True,
+        progress=lambda _message: None, progress_bars=False,
+    )
+
+
+@pytest.mark.parametrize("row_type, imported", [("list", False), ("list[Group]", False), ("list", True)])
+def test_owned_record_list_crosses_the_return_frame(row_type, imported, tmp_path, monkeypatch):
+    from src.compiler.concordance_declarations import SOURCE_CALL_POSITIONAL_FIELD_DEMAND
+    from src.transmogrifier.ssa import sequence_member_roles
+
+    source = f'''\
+from dataclasses import dataclass
+
+@dataclass
+class Group:
+    value: int
+
+@dataclass
+class Plan:
+    groups: {row_type}
+    serial: int
+
+def build(n: int) -> Plan:
+    plan = Plan([], n + 10)
+    if n > 0:
+        plan.groups.append(Group(n))
+        plan.groups.append(Group(n + 20))
+    return plan
+
+def root(n: int) -> int:
+    plan = build(n)
+    result = -1
+    for item in plan.groups:
+        result = result * 13 + item.value
+    return result
+'''
+    contract = None
+    if imported:
+        definitions, _, consumer = source.partition("def root(")
+        builder = tmp_path / "owned_record_list_builder.py"
+        builder.write_text(definitions, encoding="utf-8")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        source = f"from {builder.stem} import build\n\ndef root({consumer}"
+        contract = ExtractionContract(CONTRACT).with_sources(((builder.stem, builder),))
+    module = _answers_as_python(
+        source, {"n": "int64"}, "owned_record_list_return", tmp_path, contract=contract,
+    )
+    book = module.metadata["identity_book"]
+    assert any(row[-1] == "groups" for row in book.page(SOURCE_CALL_POSITIONAL_FIELD_DEMAND).rows())
+    checked = set()
+    for symbol, table in module.record_tables.items():
+        for record in table.records.values():
+            if record.identity.rsplit(".", 1)[-1] != "Plan":
+                continue
+            field, = (field for field in record.fields if field.name == "groups")
+            descriptor = module.sequence_tables[symbol].by_id(field.sequence_id)
+            assert descriptor.heap_owner_value_id in field.value_ids
+            assert set(field.value_ids) == {
+                member for member, claims in sequence_member_roles(descriptor).items()
+                if any(role != ("handle",) for _sequence, role in claims)
+            }
+            checked.add(symbol)
+    assert len(checked) >= 2
+
+
+def test_repeated_reads_of_a_returned_list_keep_one_heap_owner(tmp_path):
+    source = '''\
+from dataclasses import dataclass
+
+@dataclass
+class Result:
+    values: list[int]
+
+def build(n: int) -> Result:
+    result = Result([])
+    if n > 0:
+        result.values.append(n)
+    return result
+
+def root(n: int) -> int:
+    result = build(n)
+    if result.values:
+        return result.values[0]
+    return -1
+'''
+    _answers_as_python(source, {"n": "int64"}, "repeated_owned_list_reads", tmp_path)
 
 
 def test_identity_return_keeps_the_callers_keyed_field(tmp_path):

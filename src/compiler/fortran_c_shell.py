@@ -182,6 +182,9 @@ from .resident_sequence_materialization import (
     list_row_displays as list_row_displays,
     dict_row_displays as dict_row_displays,
     list_row_reads as list_row_reads,
+    keyed_child_row_reads,
+    owned_keyed_child_layouts,
+    post_owned_keyed_child_layouts,
     list_row_pool_extents as list_row_pool_extents,
     _list_merged_from_branches as _list_merged_from_branches,
     _list_rebound_on_one_branch as _list_rebound_on_one_branch,
@@ -3895,6 +3898,23 @@ def _is_call_bound_type_tag_formal(formal: Any) -> bool:
     )
 
 
+def _is_call_bound_union_payload_formal(formal: Any) -> bool:
+    accounting = formal.accounting or {}
+    return (
+        accounting.get("native_value_union_source_id") is not None
+        and accounting.get("native_value_union_alternative") is not None
+        and not any(
+            accounting.get(key) for key in (
+                "compiler_frame_storage", "linked_call_frame_storage", "returned_record_storage",
+            )
+        )
+    )
+
+
+def _is_deferred_union_companion(formal: Any) -> bool:
+    return _is_call_bound_type_tag_formal(formal) or _is_call_bound_union_payload_formal(formal)
+
+
 def _graph_node_records_constant_none(node: Any) -> bool:
     """Whether a graph node is a Constant that explicitly records None.
 
@@ -5907,6 +5927,40 @@ def _record_field_read(graph: Any, node_id: Any, data: Mapping[str, Any]):
     )
 
 
+def _record_selection_inputs(graph, node):
+    """Read the record arms of a source conditional in their authored roles."""
+    from .process_graph_facts import local_operands
+
+    data = graph.nodes.get(node, {})
+    if str(data.get("type") or "").casefold() not in {"phi", "ifexp"}:
+        return None
+    operands, cell = local_operands(SimpleNamespace(G=graph), node)
+    sources = dict((role, value) for value, role in operands)
+    if cell is None or len(operands) != 3 or set(sources) != {"test", "body", "orelse"}:
+        return None
+    return (sources["body"], sources["orelse"]), cell
+
+
+def _record_field_read_through_selection(graph, owner):
+    """Find reads of one resident record and reads for which it is a Phi arm."""
+    pending = [(int(owner), ())]
+    visited = set()
+    while pending:
+        value, selections = pending.pop()
+        if value in visited:
+            continue
+        visited.add(value)
+        for use in graph.successors(value):
+            data = graph.nodes[use]
+            read = _record_field_read(graph, use, data)
+            if read is not None and read[1] == value:
+                yield int(use), read[2], selections
+            else:
+                selection = _record_selection_inputs(graph, use)
+                if selection is not None and value in selection[0]:
+                    pending.append((int(use), (*selections, selection[1])))
+
+
 @dataclass(frozen=True)
 class _FieldReadVersions:
     """The reads of one field that a later store must not reach.
@@ -5939,9 +5993,22 @@ def _field_read_versions(
     order.  None when no read needs one: the field's storage then holds the
     same value wherever it is read.
     """
+    from functools import cache
+    from .process_graph_facts import local_operands
 
     def value_of(node_id: Any) -> int:
         return int(graph.nodes[node_id].get("value_id", node_id))
+
+    @cache
+    def can_store_through(node_id: int, ancestors: frozenset = frozenset()) -> bool:
+        if value_of(node_id) in owners:
+            return True
+        if node_id in ancestors:
+            return False
+        selection = _record_selection_inputs(graph, node_id)
+        return selection is not None and any(
+            can_store_through(arm, ancestors | {node_id}) for arm in selection[0]
+        )
 
     reads: list[tuple[int, int]] = []
     stores: list[int] = []
@@ -5959,7 +6026,7 @@ def _field_read_versions(
                 reads.append((int(node_id), value_of(node_id)))
         elif operation == "setattr":
             if str(attributes.get("attribute")) == field_name and any(
-                parent in graph and value_of(parent) in owners
+                parent in graph and can_store_through(parent)
                 and str(role) in {"object", "base", "receiver"}
                 for parent, role in parents
             ):
@@ -5977,6 +6044,17 @@ def _field_read_versions(
         return None
     schedule = activity()
     place = {store: schedule.position(store) for store in stores}
+    view = SimpleNamespace(G=graph)
+    for store in writes.values():
+        operands, _cell = local_operands(view, store)
+        values_written = [value for value, role in operands if role == "value"]
+        if len(values_written) == 1:
+            # SetAttr is bound to the target's evaluation point. The store
+            # takes effect after its right-hand value, including the load and
+            # arithmetic of an augmented assignment, is available.
+            value_end = schedule.position(values_written[0])
+            end = max(place[store], value_end)
+            place[store] = (*end[:-1], end[-1] + 1)
     users: dict[int, set[int]] = {}
     for node_id, data in graph.nodes(data=True):
         for parent, role in data.get("parents") or ():
@@ -6762,9 +6840,34 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
         graph.graph.get("optional_record_presence_receipts", ())
     )
     completed_fields = {
-        (str(receipt.get("parameter")), str(receipt.get("field")))
+        (str(receipt["parameter"]), str(receipt["field"])): int(receipt["presence_value_id"])
         for receipt in receipts
     }
+    records = (graph.graph.get("program_abi") or {}).get("records") or {}
+
+    def optional_fields(record, prefix=(), owners=frozenset()):
+        for name, field in (record.get("fields") or {}).items():
+            path = (*prefix, str(name))
+            if field.get("optional"):
+                yield path, record, field
+            child = field.get("record")
+            if field.get("storage") == "record" and child in records and child not in owners:
+                yield from optional_fields(records[child], path, owners | {child})
+
+    def observed_path(owner_id, field_name):
+        parts = [field_name]
+        visited = set()
+        while owner_id in graph and owner_id not in visited:
+            visited.add(owner_id)
+            owner = graph.nodes[owner_id]
+            enclosing = _record_field_read(graph, owner_id, owner)
+            if enclosing is None:
+                break
+            if any(role == "after_write" for _parent, role in owner.get("parents") or ()):
+                return None, ()
+            _result, owner_id, path_part = enclosing
+            parts.append(path_part)
+        return _exact_structural_value_origin(graph, int(owner_id)), tuple(reversed(parts))
     newly_lowered = 0
 
     def value_id(node_id: Any) -> int:
@@ -6784,12 +6887,15 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
     from ..common.tensors.topological_reducer import (
         _set_operands, node_identity_cell, post_derived_node_identity,
     )
-    from .concordance_declarations import PLANNER_STRUCTURAL_FOLD
+    from .concordance_declarations import PLANNER_STRUCTURAL_FOLD, SOURCE_ACTIVITY_BINDING
+    from .control_activity import binding as activity_binding
     from .frame_identity_book import _record_field_declaration_cell
-    from .identity_concordance import ConcordanceRefusal
+    from .identity_concordance import ConcordanceRefusal, Derived, Mode, current_identity_book
     from .planner_concordance_posts import _formal_identity_cells
+    from .process_graph_facts import local_operands
 
     view = SimpleNamespace(G=graph)
+    parameter_records = {}
 
     def detach_inputs(node_id: Any) -> None:
         data = graph.nodes[node_id]
@@ -6820,6 +6926,41 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
 
     from .process_graph_value_ids import next_process_value_id
 
+    def use_attribute_presence(getter_id, owner, name, default, presence, declaration):
+        getter = graph.nodes[getter_id]
+        expression = getter["expr_obj"]
+        book = current_identity_book()
+        _, operands = local_operands(view, getter_id)
+        points, activity = activity_binding(view, getter_id, book=book)
+        causes = tuple(filter(None, (
+            node_identity_cell(view, getter_id), declaration, operands,
+            node_identity_cell(view, presence), activity,
+        )))
+        payload = next_process_value_id(graph)
+        projection = ast.copy_location(ast.Attribute(
+            value=copy.deepcopy(expression.args[0]), attr=name, ctx=ast.Load(),
+        ), expression)
+        graph.add_node(payload, type="GetAttr", op="getattr", value_id=payload,
+                       expr_obj=projection, parents=[], children=[], attributes={
+                           "attribute": name, "field_declaration_cell": declaration,
+                           "instance_present_payload": True,
+                       })
+        payload_cell = post_derived_node_identity(
+            view, payload, causes, stage=PLANNER_STRUCTURAL_FOLD,
+            canonical_parents=((owner, "value"),),
+        )
+        if points is not None:
+            book.post(SOURCE_ACTIVITY_BINDING, (activity.row[0], payload_cell), points,
+                      stage=PLANNER_STRUCTURAL_FOLD, provenance=Derived((activity, payload_cell, *points)),
+                      mode=Mode.CONCORD)
+        _set_operands(view, payload, [(owner, "value")], cause="instance_present_payload")
+        test = ast.copy_location(ast.Name(id="_turing_instance_attribute_present", ctx=ast.Load()), expression)
+        selector = ast.copy_location(ast.IfExp(test=test, body=projection,
+                                              orelse=copy.deepcopy(expression.args[2])), expression)
+        getter.update(type="IfExp", op="IfExp", expr_obj=selector, authored_expr_obj=expression, attributes={})
+        _set_operands(view, getter_id, [(presence, "test"), (payload, "body"), (default, "orelse")],
+                      cause="instance_attribute_default")
+
     for parameter, record in dict(
         graph.graph.get("parameter_record_abi") or {}
     ).items():
@@ -6838,13 +6979,15 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
         owner_ids = {int(cell.row[1]) for cell in owner_cells}
         if not owner_ids:
             continue
-        for field_name, field in dict(record.get("fields") or {}).items():
-            if not bool(field.get("optional", False)):
+        parameter_records.update((owner_id, record) for owner_id in owner_ids)
+        for path, declaring_record, field in optional_fields(record):
+            if len(path) > 1 and field.get("mutable"):
                 continue
-            if (str(parameter), str(field_name)) in completed_fields:
-                continue
+            field_name = ".".join(path)
+            previous = completed_fields.get((str(parameter), field_name))
             comparisons: list[tuple[Any, bool]] = []
             payload_reads: list[Any] = []
+            deferred = []
             for getter_id, getter in tuple(graph.nodes(data=True)):
                 field_read = _record_field_read(
                     graph, getter_id, getter
@@ -6852,13 +6995,24 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
                 if field_read is None:
                     continue
                 _result_id, owner_id, read_field = field_read
-                owner_origin = _exact_structural_value_origin(
-                    graph, int(owner_id)
-                )
-                if (
-                    read_field != str(field_name)
-                    or owner_origin not in owner_ids
-                ):
+                owner_origin, read_path = observed_path(owner_id, read_field)
+                if read_path != path or owner_origin not in owner_ids:
+                    continue
+                if field.get("instance_attribute_presence"):
+                    attributes = getter.get("attributes") or {}
+                    if attributes.get("instance_present_payload"):
+                        continue
+                    expression = getter.get("expr_obj")
+                    if isinstance(expression, ast.Attribute):
+                        raise ConcordanceRefusal(
+                            f"source attribute {read_field!r} may be absent at this unguarded field read"
+                        )
+                    operands, _ = local_operands(view, getter_id)
+                    defaults = tuple(value for value, role in operands if role == "arg:2")
+                    if (attributes.get("extraction_identity") == "builtins.getattr" and len(defaults) == 1
+                            and isinstance(expression, ast.Call) and len(expression.args) == 3
+                            and isinstance(expression.args[2], (ast.Name, ast.Constant))):
+                        deferred.append((getter_id, owner_id, defaults[0]))
                     continue
                 payload_reads.append(getter_id)
                 for compare_id in tuple(graph.successors(getter_id)):
@@ -6878,6 +7032,18 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
                     comparisons.append((
                         compare_id, isinstance(expression.ops[0], ast.IsNot),
                     ))
+            if previous is not None:
+                for getter_id in payload_reads:
+                    graph.nodes[getter_id].setdefault("attributes", {})[
+                        "program_abi_optional_presence_value_id"
+                    ] = previous
+                if deferred:
+                    declaration = _record_field_declaration_cell(declaring_record, path[-1])
+                    for getter_id, owner_id, default in deferred:
+                        use_attribute_presence(getter_id, owner_id, path[-1], default, previous, declaration)
+                continue
+            if len(path) > 1 and not payload_reads and not deferred:
+                continue
             comparisons = list(dict.fromkeys(comparisons))
             # The presence Input stands for the optional field of the
             # parameter's record: its identity row is posted DERIVED from
@@ -6888,7 +7054,7 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
             # refused before any node is added: a node with no row is a
             # creation that skipped the book, which ``node_identity_cell``
             # would name at the first read, far from its cause.
-            field_cell = _record_field_declaration_cell(record, field_name)
+            field_cell = _record_field_declaration_cell(declaring_record, path[-1])
             if field_cell is None:
                 raise ConcordanceRefusal(
                     "optional record field has no class_field_declaration "
@@ -7010,6 +7176,8 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
                         positive
                     ),
                 }
+            for getter_id, owner_id, default in deferred:
+                use_attribute_presence(getter_id, owner_id, path[-1], default, positive, field_cell)
             receipts.append({
                 "parameter": str(parameter),
                 "field": str(field_name),
@@ -7018,9 +7186,153 @@ def _lower_optional_record_presence_graph(graph_obj: Any) -> int:
                 "mutable": bool(field.get("mutable", False)),
             })
             newly_lowered += 1
+    _lower_selected_record_presence(
+        view, parameter_records, records, observed_path, is_none_node,
+    )
     graph.graph["optional_record_presence_receipts"] = tuple(receipts)
     graph.graph["optional_record_presence_lowered"] = len(receipts)
     return newly_lowered
+
+
+def _lower_selected_record_presence(view, parameter_records, records, observed_path, is_none_node):
+    """Select the presence of a borrowed record on the same edge as its fields."""
+    from ..common.tensors.topological_reducer import (
+        _set_operands, node_identity_cell, post_derived_node_identity,
+    )
+    from .concordance_declarations import PLANNER_STRUCTURAL_FOLD, SELECTED_RECORD_PRESENCE
+    from .frame_identity_book import _record_field_declaration_cell
+    from .identity_concordance import Derived, Mode, current_identity_book
+    from .process_graph_facts import local_operands
+    from .process_graph_value_ids import next_process_value_id
+
+    graph = view.G
+
+    def record_arm(arm):
+        data = graph.nodes[arm]
+        read = _record_field_read(graph, arm, data)
+        if read is None or any(role == "after_write" for _, role in data.get("parents", ())):
+            return None
+        _, owner, field = read
+        root, path = observed_path(owner, field)
+        schema = parameter_records.get(root)
+        if schema is None:
+            return None
+        for index, name in enumerate(path):
+            field = (schema.get("fields") or {}).get(name)
+            if not field or field.get("storage") != "record" or field.get("mutable"):
+                return None
+            declaration = _record_field_declaration_cell(schema, name)
+            schema = records.get(field.get("record"))
+            if declaration is None or schema is None:
+                return None
+            if field.get("optional") and index < len(path) - 1:
+                return None
+        presence = (data.get("attributes") or {}).get("program_abi_optional_presence_value_id")
+        if field.get("optional") and presence not in graph:
+            return None
+        return str(schema.get("identity") or field["record"]), presence, declaration
+
+    for compare_id, data in tuple(graph.nodes(data=True)):
+        expression = data.get("expr_obj")
+        if (not isinstance(expression, ast.Compare) or len(expression.ops) != 1
+                or not isinstance(expression.ops[0], (ast.Is, ast.IsNot))):
+            continue
+        comparison_operands, comparison_cell = local_operands(view, compare_id)
+        if len(comparison_operands) != 2:
+            continue
+        operands = [operand for operand, _ in comparison_operands if not is_none_node(operand)]
+        if len(operands) != 1:
+            continue
+        merge, = operands
+        if str(graph.nodes[merge].get("type") or "").casefold() not in {"phi", "ifexp"}:
+            continue
+        incoming, merge_cell = local_operands(view, merge)
+        arms = {role: operand for operand, role in incoming}
+        if len(incoming) != 3 or set(arms) != {"test", "body", "orelse"}:
+            continue
+        true_arm = record_arm(arms["body"])
+        false_arm = record_arm(arms["orelse"])
+        if true_arm is None or false_arm is None or true_arm[0] != false_arm[0]:
+            continue
+        if true_arm[1] is None and false_arm[1] is None:
+            continue
+
+        present_when = isinstance(expression.ops[0], ast.IsNot)
+        sources = (
+            node_identity_cell(view, compare_id), comparison_cell, merge_cell,
+            true_arm[2], false_arm[2],
+        )
+
+        def boolean_value(op, operands, syntax, *, result_id=None):
+            if syntax is not None:
+                ast.copy_location(syntax, expression)
+            if result_id is not None:
+                data.update(
+                    type=op, op=op, expr_obj=syntax, authored_expr_obj=expression,
+                    tensor={"shape": (), "dtype": "bool"},
+                )
+                _set_operands(view, result_id, operands, cause="selected_record_presence")
+                return result_id
+            value_id = next_process_value_id(graph)
+            graph.add_node(
+                value_id, type=op, op=op, expr_obj=syntax,
+                value_id=value_id, parents=[], children=[], attributes={},
+                tensor={"shape": (), "dtype": "bool"},
+            )
+            post_derived_node_identity(
+                view, value_id, sources, stage=PLANNER_STRUCTURAL_FOLD,
+                canonical_parents=operands,
+            )
+            _set_operands(view, value_id, operands, cause="selected_record_presence_arm")
+            return value_id
+
+        def negate(value, *, result_id=None):
+            # This is a numeric producer when the inverse is consumed by the
+            # merge. An authored UnaryOp(Not) denotes coordinator metadata.
+            return boolean_value(
+                "logical_not", ((value, "operand"),), None,
+                result_id=result_id,
+            )
+
+        def combine(operation, syntax, left, right, *, result_id=None):
+            return boolean_value(
+                operation, ((left, "lhs"), (right, "rhs")),
+                ast.BinOp(
+                    left=ast.Name(id="_presence_left", ctx=ast.Load()), op=syntax,
+                    right=ast.Name(id="_presence_right", ctx=ast.Load()),
+                ),
+                result_id=result_id,
+            )
+
+        # The edge predicates and optional slots are already Boolean values.
+        # Select presence with scalar operations in the original test's block.
+        predicate = arms["test"]
+        true_flag, false_flag = true_arm[1], false_arm[1]
+        if true_flag is None:
+            left, right = predicate, false_flag
+        elif false_flag is None:
+            left, right = negate(predicate), true_flag
+        else:
+            left = combine("logical_and", ast.BitAnd(), predicate, true_flag)
+            right = combine("logical_and", ast.BitAnd(), negate(predicate), false_flag)
+        present = combine(
+            "logical_or", ast.BitOr(), left, right,
+            result_id=compare_id if present_when else None,
+        )
+        if not present_when:
+            negate(present, result_id=compare_id)
+        test = node_identity_cell(view, compare_id)
+        record = node_identity_cell(view, merge)
+        attributes = data.setdefault("attributes", {})
+        attributes["selected_record_presence"] = current_identity_book().post(
+            SELECTED_RECORD_PRESENCE, (test,), record,
+            stage=PLANNER_STRUCTURAL_FOLD, mode=Mode.CONCORD,
+            provenance=Derived(tuple(dict.fromkeys((
+                *sources, record,
+                *(node_identity_cell(view, flag) for flag in (true_flag, false_flag)
+                  if flag is not None),
+            )))),
+        )
 
 
 def _lower_optional_record_presence_catalogue(graph: Any) -> int:
@@ -8412,7 +8724,8 @@ def _complete_program_abi_declared_fields(
 
     from .concordance_declarations import (
         ANNOTATION_DECLARATION,
-        CLASS_FIELD_DECLARATION, SOURCE_FIELD_ANNOTATION_CLASS, source_field_annotation,
+        CLASS_FIELD_DECLARATION, SOURCE_FIELD_ANNOTATION_CLASS, SOURCE_FIELD_IDENTITY,
+        SOURCE_RECORD_VIEW_SCHEMA, source_field_annotation,
     )
 
     field_page = book.pages.get(CLASS_FIELD_DECLARATION.name)
@@ -8470,9 +8783,10 @@ def _complete_program_abi_declared_fields(
             field_aliases.setdefault(row[:3], {})[row[3]] = record_name
     for row in field_page.rows():
         class_identity = str(row[1])
+        qualified_owner = f"{row[0]}.{class_identity}"
+        exact_owner_record = record_aliases.get(qualified_owner) or records_by_class_row.get(row[:2])
         record_name = (
-            record_aliases.get(f"{row[0]}.{class_identity}")
-            or records_by_class_row.get(row[:2])
+            exact_owner_record
             or record_aliases.get(class_identity)
             or record_aliases.get(class_identity.rsplit(".", 1)[-1])
         )
@@ -8481,6 +8795,37 @@ def _complete_program_abi_declared_fields(
         declaration = book.latest_ref(CLASS_FIELD_DECLARATION, row)
         annotation_text, _ = source_field_annotation(book, declaration)
         if not annotation_text:
+            if record_name != exact_owner_record or str(row[2]) in completed[record_name]["fields"]:
+                continue
+            schema_cell = book.latest_ref(SOURCE_RECORD_VIEW_SCHEMA, row[:2])
+            if schema_cell is not None:
+                schema = book.page(SOURCE_RECORD_VIEW_SCHEMA).cell(schema_cell.row, schema_cell.column)
+                field = dict(dict(schema[1]).get(str(row[2]), ()))
+                if field.get("storage") == "scalar":
+                    completed[record_name]["fields"][str(row[2])] = {
+                        **field, "type_expectation_source_cells": (declaration, schema_cell),
+                    }
+                    continue
+            # Source pursuit has already joined the writes of this field.
+            # Consume its exact class even when the owner lacks an annotation.
+            field_row = (qualified_owner, str(row[2]))
+            field_class = book.page(SOURCE_FIELD_IDENTITY).latest(field_row)
+            if inspect.isclass(field_class):
+                nested = _program_abi_record_for_type_identity(
+                    f"{field_class.__module__}.{field_class.__qualname__}",
+                    program_abi,
+                )
+                field = None
+                if nested is not None:
+                    field = {"storage": "record", "record": nested, "rank": 0, "mutable": False}
+                elif field_class in {float, int, bool}:
+                    field = _authored_annotation_field_receipt(ast.Name(id=field_class.__name__))
+                if field is not None:
+                    completed[record_name]["fields"][str(row[2])] = {
+                        **field, "type_expectation_source_cells": (
+                            declaration, book.latest_ref(SOURCE_FIELD_IDENTITY, field_row),
+                        ),
+                    }
             continue
         try:
             annotation = ast.parse(annotation_text, mode="eval").body
@@ -8506,6 +8851,84 @@ def _complete_program_abi_declared_fields(
     result = dict(program_abi)
     result["records"] = completed
     return result
+
+
+def _complete_returned_positional_fields(program_abi, book, function_table):
+    """Give a demanded list field the existing table ABI, including its extent."""
+    from .concordance_declarations import (
+        CLASS_FIELD_DECLARATION, SOURCE_CALL_POSITIONAL_FIELD_DEMAND,
+    )
+    from .source_returned_list_fields import returned_list_births, returned_list_element_classes
+
+    demands = book.page(SOURCE_CALL_POSITIONAL_FIELD_DEMAND)
+    if not demands.rows():
+        return program_abi
+    initial_records = program_abi.get("records") or {}
+    records = dict(initial_records)
+    declarations = book.page(CLASS_FIELD_DECLARATION)
+    for row in demands.rows():
+        demand = book.latest_ref(SOURCE_CALL_POSITIONAL_FIELD_DEMAND, row)
+        declaration, callee = demands.cell(demand.row, demand.column)
+        source_module, owner, name = declaration.row
+        exact = tuple(key for key, record in records.items()
+                      if record.get("identity") == f"{source_module}.{owner}"
+                      or record.get("source_record_view_schema") == (source_module, owner))
+        if not exact and sum(candidate[1:] == (owner, name) for candidate in declarations.rows()) == 1:
+            exact = tuple(key for key, record in records.items() if record.get("identity") == owner)
+        if len(exact) != 1:
+            raise ValueError(f"returned_collection_read: {owner}.{name} has no exact record schema")
+        record_key, = exact
+        record = records[record_key]
+        fields = dict(record.get("fields") or {})
+        field = fields.get(name) or {}
+        initial_field = (initial_records[record_key].get("fields") or {}).get(name) or {}
+        if initial_field.get("storage") == "table":
+            fields[name] = {**field, "type_expectation_source_cells": tuple(dict.fromkeys((
+                *(field.get("type_expectation_source_cells") or ()), declaration, demand,
+            )))}
+            records[record_key] = {**record, "fields": fields}
+            continue
+        if not record.get("source_derived") or field.get("optional"):
+            raise ValueError(f"returned_collection_read: {owner}.{name} has no proved positional row layout")
+        address = book.page(callee.page).cell(callee.row, callee.column)
+        entry = function_table.entry(int(address))
+        origins = None if entry.graph is None else returned_list_births(
+            entry, declaration, tuple(fields), book=book,
+        )
+        if origins is None:
+            raise ValueError(f"returned_collection_read: {owner}.{name} has no proved list birth at return")
+        dtype = initial_field.get("dtype")
+        layout, evidence = None, origins[-1]
+        if (initial_field.get("storage") == "span" and initial_field.get("aggregate_kind") == "list"
+                and dtype in {"bool", "int64", "float64"}):
+            layout = {"columns": ({"name": "value", "dtype": dtype},)}
+        elif initial_field.get("storage") == "reference":
+            proven = returned_list_element_classes(entry, declaration, origins, book=book)
+            if proven is not None:
+                identity, evidence = proven
+                dtype = {"builtins.bool": "bool", "builtins.int": "int64",
+                         "builtins.float": "float64"}.get(identity)
+                if dtype is not None:
+                    layout = {"columns": ({"name": "value", "dtype": dtype},)}
+                else:
+                    row_record = _program_abi_record_for_type_identity(identity, {"records": records})
+                    if row_record is not None:
+                        layout = {"row_record": row_record}
+        if layout is None:
+            raise ValueError(f"returned_collection_read: {owner}.{name} has no proved positional row layout")
+        if field.get("storage") == "table" and any(field.get(role) != layout.get(role)
+                                                  for role in ("columns", "row_record")):
+            raise ValueError(f"returned_collection_read: {owner}.{name} has conflicting positional row layouts")
+        field = dict(field)
+        field.pop("dtype", None)
+        fields[name] = {
+            **field, **layout, "storage": "table", "rank": 1, "mutable": True, "aggregate_kind": "list",
+            "type_expectation_source_cells": tuple(dict.fromkeys((
+                *(field.get("type_expectation_source_cells") or ()), declaration, demand, *evidence,
+            ))),
+        }
+        records[record_key] = {**record, "fields": fields}
+    return {**program_abi, "records": records}
 
 
 def _reduce_record_templates(
@@ -9640,19 +10063,31 @@ def _homogeneous_aggregate_layout(book, attrs, scope):
     return dtypes.pop(), layout, (cell, *member_cells)
 
 
-def _reduced_initializer_fields(graph: Any) -> dict:
-    """Read record field layouts from the reducer's exact initializer writes."""
+def _reduced_receiver_field_layouts(graph: Any) -> tuple[dict, dict]:
+    """Read typed receiver writes by declaration and exact authored target.
 
-    from ..common.tensors.topological_reducer import _source_numeric_scope
+    Only direct initializer writes can supply a layout by declaration alone.
+    Helper writes must also pass the constructor's definite call/effect proof.
+    """
+
+    from ..common.tensors.topological_reducer import _source_numeric_scope, node_identity_cell
+    from .concordance_declarations import SOURCE_AUTHORED_ATTRIBUTE_STORE, SOURCE_SPAN
+    from .concorded_literals import origin_cell
     from .identity_concordance import current_identity_book
-    from .thread_operations import PROCESS_OPERATORS, PROCESS_RESULT_DTYPES
-    from ..common.tensors.topological_reducer import node_identity_cell
     from .source_evidence_resolver import ClassEvidence, require_class
-    from .process_graph_facts import local_value, operands
-
+    from .process_graph_facts import local_operands, local_value, operands, operation as process_operation
     book = current_identity_book()
-    proven = {}
-    unproved = set()
+    proven, unproved = {}, set()
+    writes, unproved_writes = {}, set()
+
+    def record(layouts, conflicts, key, receipt, sources):
+        previous = layouts.get(key)
+        if previous is not None and previous[0] != receipt:
+            conflicts.add(key)
+            return
+        layouts[key] = receipt, tuple(dict.fromkeys((
+            *((previous[1]) if previous else ()), *sources,
+        )))
 
     def initializer_scalar(wrapper, scope, value_id):
         answer = require_class(scope, value_id, book=book)
@@ -9684,8 +10119,10 @@ def _reduced_initializer_fields(graph: Any) -> dict:
 
     for entry in graph.function_table:
         target = getattr(getattr(entry, "graph", None), "G", None)
-        if target is None or target.graph.get("function_name") not in {"__init__", "__post_init__"}:
+        receiver_formal = None if target is None else _graph_receiver_formal(target)
+        if receiver_formal is None:
             continue
+        initializer = target.graph.get("function_name") in {"__init__", "__post_init__"}
         scope = _source_numeric_scope(target)
         for _node_id, data in target.nodes(data=True):
             if str(data.get("op") or "").lower() != "setattr":
@@ -9693,32 +10130,38 @@ def _reduced_initializer_fields(graph: Any) -> dict:
             field_cell = (data.get("attributes") or {}).get("field_declaration_cell")
             if field_cell is None:
                 continue
-            receivers = [source for source, _dest, edge in target.in_edges(_node_id, data=True)
-                         if edge.get("role") == "object"]
+            links, write_operands = local_operands(entry.graph, _node_id)
+            receivers = [source for source, role in links if role == "object"]
             if len(receivers) != 1 or (
                 target.nodes[receivers[0]].get("attributes") or {}
-            ).get("binding_name") != _graph_receiver_formal(target):
+            ).get("binding_name") != receiver_formal:
                 continue
-            sources = [source for source, _dest, edge in target.in_edges(_node_id, data=True)
-                       if edge.get("role") == "value"]
+            sources = [source for source, role in links if role == "value"]
             if len(sources) != 1:
                 continue
+            write = node_identity_cell(entry.graph, int(_node_id))
+            if initializer:
+                layouts, conflicts, key = proven, unproved, field_cell
+            else:
+                try:
+                    origin = origin_cell(book, write)
+                except ValueError:
+                    continue
+                origins = tuple(cell for cell, _stage in book.edges_into(origin))
+                spans = tuple(cell for cell in origins if cell.page == SOURCE_AUTHORED_ATTRIBUTE_STORE)
+                if not spans:
+                    spans = tuple(cell for cell in origins if cell.page == SOURCE_SPAN)
+                if len(spans) != 1:
+                    continue
+                layouts, conflicts, key = writes, unproved_writes, (field_cell, spans[0])
             attrs = target.nodes[sources[0]].get("attributes") or {}
-            from .process_graph_facts import operation as process_operation
             process_fact, process_cell = process_operation(entry.graph, int(sources[0]))
             if process_fact is not None and process_fact[2] == "opaque_ref":
                 receipt = {"storage": "reference", "dtype": "opaque_ref", "rank": 0,
                            "mutable": True}
-                previous = proven.get(field_cell)
-                if previous is not None and previous[0] != receipt:
-                    unproved.add(field_cell)
-                else:
-                    cells = tuple(dict.fromkeys((
-                        *((previous[1]) if previous else ()),
-                        node_identity_cell(entry.graph, int(sources[0])),
-                        process_cell,
-                    )))
-                    proven[field_cell] = receipt, cells
+                record(layouts, conflicts, key, receipt, (
+                    write, write_operands, node_identity_cell(entry.graph, int(sources[0])), process_cell,
+                ))
                 continue
             # The constructor can establish a scalar slot through any value
             # whose exact source class is proved, including a call result or
@@ -9742,37 +10185,26 @@ def _reduced_initializer_fields(graph: Any) -> dict:
                     "mutable": False,
                     "python_type": f"builtins.{identity.rsplit('.', 1)[-1]}",
                 }
-                previous = proven.get(field_cell)
-                if previous is not None and previous[0] != receipt:
-                    unproved.add(field_cell)
-                    continue
-                cells = tuple(dict.fromkeys((
-                    *((previous[1]) if previous else ()),
-                    node_identity_cell(entry.graph, int(_node_id)),
-                    *projection_cells,
+                record(layouts, conflicts, key, receipt, (
+                    write, write_operands, *projection_cells,
                     *(cell for answer in answers for cell in (answer.subject_cell, *answer.proof_cells)),
-                )))
-                proven[field_cell] = receipt, cells
+                ))
                 continue
             if attrs.get("aggregate_kind") != "list":
-                unproved.add(field_cell)
+                conflicts.add(key)
                 continue
             homogeneous = _homogeneous_aggregate_layout(book, attrs, scope)
             if homogeneous is None:
-                unproved.add(field_cell)
+                conflicts.add(key)
                 continue
             dtype, _, proof = homogeneous
             receipt = {"storage": "span", "dtype": dtype, "rank": 1,
                        "mutable": True, "aggregate_kind": "list"}
-            previous = proven.get(field_cell)
-            if previous is not None and previous[0] != receipt:
-                unproved.add(field_cell)
-                continue
-            cells = tuple(dict.fromkeys((
-                *((previous[1]) if previous else ()), *proof,
-            )))
-            proven[field_cell] = receipt, cells
-    return {cell: fact for cell, fact in proven.items() if cell not in unproved}
+            record(layouts, conflicts, key, receipt, (write, write_operands, *proof))
+    return (
+        {cell: fact for cell, fact in proven.items() if cell not in unproved},
+        {site: fact for site, fact in writes.items() if site not in unproved_writes},
+    )
 
 
 def _authored_dataclass_record_views(
@@ -9782,6 +10214,7 @@ def _authored_dataclass_record_views(
     source_module: str | Path | None = None,
     carried_declarations: bool = False,
     reduced_initializer_fields: Mapping[Any, tuple[Mapping[str, Any], tuple]] | None = None,
+    reduced_receiver_writes: Mapping[Any, tuple[Mapping[str, Any], tuple]] | None = None,
 ) -> dict[str, dict[str, Mapping[str, Any]]]:
     """Derive exact per-method record views from authored class fields.
 
@@ -9811,7 +10244,15 @@ def _authored_dataclass_record_views(
     from ..transmogrifier.graph.graph_express2 import (
         _annotate_visual_source_owners,
         _class_schema_from_ast,
+        _resolved_ast_literal,
+        _source_ast_definition,
         _source_module_identity,
+        post_source_future_imports,
+        post_source_span,
+    )
+    from .identity_concordance import current_identity_book
+    from .source_constructor_field_demand import (
+        authored_constructor_helper_layouts, deferred_scalar_attribute_layouts,
     )
 
     tree._turing_source_module = _source_module_identity(
@@ -9820,6 +10261,7 @@ def _authored_dataclass_record_views(
     _annotate_visual_source_owners(
         tree, module_name=tree._turing_source_module,
     )
+    post_source_future_imports(tree)
     class_declaration_rows: dict[str, tuple[str, str]] = {}
     for class_name, definition in classes.items():
         declaration = _class_schema_from_ast(
@@ -9947,6 +10389,74 @@ def _authored_dataclass_record_views(
 
     class_fields: dict[str, dict[str, Mapping[str, Any]]] = {}
     class_methods: dict[str, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    field_layout_proofs = {}
+    from .ast_control_normalization import _rebound_names
+
+    dataclass_imports = tuple(
+        statement for statement in tree.body
+        if isinstance(statement, ast.ImportFrom) and statement.module == "dataclasses" and not statement.level
+    )
+    dataclass_decorators = {
+        alias.asname or alias.name
+        for statement in dataclass_imports
+        for alias in statement.names if alias.name == "dataclass"
+    }
+    if dataclass_decorators:
+        dataclass_decorators.difference_update(_rebound_names(ast.Module(
+            body=[statement for statement in tree.body if statement not in dataclass_imports],
+            type_ignores=[],
+        )))
+    source_functions = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.FunctionDef):
+            source_functions[statement.name] = (statement, None)
+        elif isinstance(statement, ast.ImportFrom) and not statement.level:
+            for alias in statement.names:
+                source_functions[alias.asname or alias.name] = ((statement.module, alias.name), statement)
+        else:
+            for name in _rebound_names(statement):
+                source_functions.pop(name, None)
+
+    def helper_scalar_layout(value, method):
+        if isinstance(value, ast.IfExp):
+            left, left_cells = helper_scalar_layout(value.body, method)
+            right, right_cells = helper_scalar_layout(value.orelse, method)
+            if left is not None and left == right:
+                return left, (*left_cells, *right_cells)
+            return None, ()
+        if not any(isinstance(node, (ast.Name, ast.Call)) for node in ast.walk(value)):
+            literal = _resolved_ast_literal(value, {})
+            if type(literal) in {float, int, bool}:
+                return initialized_field_receipt(ast.Constant(value=literal)), ()
+        if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name):
+            return None, ()
+        name = value.func.id
+        source = source_functions.get(name)
+        if source is None or name in _rebound_names(method):
+            return None, ()
+        definition, import_statement = source
+        import_cell = None
+        if import_statement is not None:
+            module, symbol = definition
+            # Source pursuit owns imports. Use an already discovered function
+            # and its source annotation without running a constructor/module.
+            loaded = sys.modules.get(module)
+            bound = None if loaded is None else vars(loaded).get(symbol)
+            if not inspect.isfunction(bound):
+                return None, ()
+            definition = _source_ast_definition(bound)
+            if not isinstance(definition, ast.FunctionDef):
+                return None, ()
+            definition._turing_source_module = bound.__module__
+            definition._turing_source_qualname = bound.__qualname__
+            import_cell = post_source_span(tree, import_statement)
+        receipt = field_receipt(definition.returns) if definition.returns is not None else None
+        if receipt is None or receipt.get("storage") != "scalar":
+            return None, ()
+        annotation = post_source_span(definition, definition.returns)
+        if annotation is None:
+            return None, ()
+        return receipt, tuple(cell for cell in (annotation, import_cell) if cell is not None)
     for class_name, definition in classes.items():
         fields = {}
         methods = {}
@@ -9962,7 +10472,26 @@ def _authored_dataclass_record_views(
                     fields[statement.target.id] = receipt
             elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 methods[statement.name] = statement
+        declared_fields = set(fields)
         initializer = methods.get("__init__")
+        post_initializer = False
+        if initializer is None and "__post_init__" in methods:
+            # The generated dataclass initializer calls this method as part
+            # of construction. Read its unconditional scalar assignments
+            # through the same declarations as an authored initializer.
+            for decorator in definition.decorator_list:
+                target = decorator.func if isinstance(decorator, ast.Call) else decorator
+                if (isinstance(target, ast.Name) and target.id in dataclass_decorators
+                        and (not isinstance(decorator, ast.Call) or all(
+                            kw.arg is not None and (kw.arg != "init"
+                            or (isinstance(kw.value, ast.Constant) and kw.value.value is True))
+                            for kw in decorator.keywords
+                        ))):
+                    candidate = methods["__post_init__"]
+                    if not any(isinstance(node, ast.Return) for node in ast.walk(candidate)):
+                        initializer = candidate
+                        post_initializer = True
+                    break
         initializer_receiver = method_receiver_formal(initializer)
         if initializer is not None:
             # ``self.scale = scale`` stores the parameter's authored
@@ -9995,12 +10524,15 @@ def _authored_dataclass_record_views(
                 if argument.annotation is not None
                 and argument.arg not in rebound_names
             }
-            for node in ast.walk(initializer):
+            for node in initializer.body if post_initializer else ast.walk(initializer):
                 target = None
                 receipt = None
                 if isinstance(node, ast.AnnAssign):
                     target = node.target
                     receipt = field_receipt(node.annotation)
+                    if (receipt is not None and isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name) and target.value.id == initializer_receiver):
+                        declared_fields.add(target.attr)
                     # Program: ``self._d: dict[int, int] = {}`` then
                     # ``self._d[k] = v`` in a method.  Wrong record: the
                     # annotation alone chose the caller-supplied keyed view
@@ -10034,6 +10566,8 @@ def _authored_dataclass_record_views(
                             ),
                         )
                     )
+                if post_initializer and receipt is not None and receipt.get("storage") != "scalar":
+                    continue
                 if not (
                     isinstance(target, ast.Attribute)
                     and isinstance(target.value, ast.Name)
@@ -10047,12 +10581,33 @@ def _authored_dataclass_record_views(
                 elif dict(previous) != dict(receipt):
                     # Conflicting physical declarations are not a proven ABI.
                     fields.pop(target.attr, None)
+        def constructor_write_layout(value, method, declaration, site):
+            reduced = (reduced_receiver_writes or {}).get((declaration, site))
+            return reduced if reduced is not None else helper_scalar_layout(value, method)
+
+        helper_fields = authored_constructor_helper_layouts(
+            initializer, methods, class_declaration_rows.get(class_name),
+            constructor_write_layout, book=current_identity_book(),
+        )
+        field_layout_proofs[class_name] = {}
+        for field_name, (receipt, cells) in helper_fields.items():
+            if field_name not in declared_fields:
+                fields[field_name] = receipt
+                field_layout_proofs[class_name][field_name] = cells
+        if reduced_receiver_writes:
+            late_fields = deferred_scalar_attribute_layouts(
+                definition, class_declaration_rows.get(class_name), dataclass_decorators,
+                fields, reduced_receiver_writes, book=current_identity_book(),
+            )
+            for field_name, (receipt, cells) in late_fields.items():
+                fields[field_name] = receipt
+                field_layout_proofs[class_name][field_name] = cells
         # ``self._c = []`` states a list and nothing about its rows; the
         # rows' class is what every method appends.  Join the appended
         # values each method proves (an annotated parameter of that method,
         # or a literal); any unproven or disagreeing writer proves nothing
         # and the field stays undeclared, as before.
-        if initializer is not None:
+        if initializer is not None and not post_initializer:
             scalar_classes = {"int": "int64", "float": "float64", "bool": "bool"}
 
             def literal_class(value: Any) -> str | None:
@@ -10246,26 +10801,34 @@ def _authored_dataclass_record_views(
                     field_cell, ({}, ()),
                 )[1]
             ))
-            if carried_declarations and incumbent_schema_cell is not None and not reduced_cells:
-                fact = book.page(SOURCE_RECORD_VIEW_SCHEMA).cell(
-                    incumbent_schema_cell.row,
-                    incumbent_schema_cell.column,
-                )
+            helper_proofs = field_layout_proofs[class_name]
+            incumbent_fact = None if incumbent_schema_cell is None else book.page(SOURCE_RECORD_VIEW_SCHEMA).cell(
+                incumbent_schema_cell.row, incumbent_schema_cell.column,
+            )
+            if carried_declarations and incumbent_fact is not None and not reduced_cells:
+                # A carried declaration may now have an imported return
+                # contract. Revise the original schema only for the fields
+                # with complete new constructor-call evidence.
+                booked_fields = {**dict(incumbent_fact[1]), **{
+                    name: frozen_receipt(fields[name]) for name in helper_proofs
+                }}
+                fact = (incumbent_fact[0], tuple(sorted(booked_fields.items())), incumbent_fact[2])
+            revised = incumbent_fact is not None and fact != incumbent_fact and bool(
+                reduced_cells or helper_proofs
+            )
             book.post(
                 SOURCE_RECORD_VIEW_SCHEMA, row, fact,
-                stage=REDUCTION if reduced_cells else INGESTION,
+                stage=REDUCTION if carried_declarations or reduced_cells else INGESTION,
                 provenance=Derived(tuple(dict.fromkeys((
                     class_cell, *field_cells,
+                    *(cell for cells in helper_proofs.values() for cell in cells),
                     *reduced_cells,
                     *(cell for cell in nested_class_cells if cell is not None),
                     *((incumbent_schema_cell,)
                       if incumbent_schema_cell is not None
                       and (carried_declarations or reduced_cells) else ()),
                 )))),
-                mode=(Mode.REVISE if reduced_cells and incumbent_schema_cell is not None
-                      and book.page(SOURCE_RECORD_VIEW_SCHEMA).cell(
-                          incumbent_schema_cell.row, incumbent_schema_cell.column,
-                      ) != fact else Mode.CONCORD),
+                mode=Mode.REVISE if revised else Mode.CONCORD,
             )
             projection_schemas[class_name] = {
                 "identity": class_name,
@@ -11323,6 +11886,11 @@ def emit_native_c_shell_source(
 
     allocation_lines = []
     input_read_lines = []
+    fixed_child_values = {
+        name: int(value)
+        for binding in (module.api.metadata.get("sequence_runtime_bindings") or {}).get(entry.name, ())
+        for name, value in binding.get("fixed_child_workspace", {}).items()
+    }
     for index, parameter in enumerate(values):
         c_type = str(parameter.c_type)
         file_port = next((port for port in file_ports if port["data"].name == parameter.name), None)
@@ -11331,6 +11899,12 @@ def emit_native_c_shell_source(
             f"    slots[{index}] = calloc({count}, sizeof({c_type}));",
             f"    if (!slots[{index}]) return 3;",
         ))
+        if parameter.name in fixed_child_values:
+            if parameter.role != "workspace" or count != 1 or c_type != "int64_t":
+                raise ValueError(f"fixed child extent {parameter.name} lacks a scalar workspace slot")
+            allocation_lines.append(
+                f"    *((int64_t *)slots[{index}]) = {fixed_child_values[parameter.name]};"
+            )
         if parameter.role in {"input", "inout"} and parameter.name not in system_parameters:
             if len(
                 tuple(getattr(parameter, "extents", ()) or parameter.shape or ())
@@ -12845,6 +13419,8 @@ def _field_slot_ops(
     * ``field_count`` -- the arena length, so ``self`` is a sized array.
     """
 
+    from .process_graph_facts import operands as source_operands
+
     class_table = dict(graph_obj.graph.get("class_table") or {})
     owner = graph_obj.graph.get("method_owner")
     receiver = _graph_receiver_formal(graph_obj)
@@ -13680,6 +14256,8 @@ def _field_slot_ops(
         if mutation.operator == "update"
     }
 
+    keyed_child_reads = keyed_child_row_reads(graph_obj)
+
     def table_sequence(base_id: int) -> tuple[int | None, str | None]:
         base_id = int(mapping_storage_aliases.get(int(base_id), base_id))
         # A defensive ``mapping or {}`` keeps the mapping's exact contents:
@@ -13723,6 +14301,8 @@ def _field_slot_ops(
             return None, None
         base_data = graph_obj.nodes[base_id]
         value_id = int(base_data.get("value_id", base_id))
+        if value_id in keyed_child_reads:
+            return value_id, f"selected-keyed-child:{value_id}"
         if value_id in native_object_value_ids:
             # The source {} constructor already owns this exact handle.
             # Omitting it here left item[key]=value as a raw IndexedStore in
@@ -14299,6 +14879,14 @@ def _field_slot_ops(
                 # (silent 77 for 70).  Rule: an empty list is the same empty
                 # alternative.
                 table_lookup_defaults[result_id] = ()
+            else:
+                # Carry the evaluated argument into the native lookup. An
+                # authored fallback that is not literal is still an argument.
+                operands, _ = source_operands(SimpleNamespace(G=graph_obj), int(node_id))
+                fallback = tuple(value for value, role in operands if role == "arg:1")
+                if len(fallback) != 1 or fallback[0].row[-1] != default_node:
+                    raise ValueError(f"mapping lookup {result_id} does not bind its fallback operand")
+                table_lookup_defaults[result_id] = fallback[0]
     for node_id in sorted(graph_obj.nodes(), key=lambda value: int(value)):
         data = graph_obj.nodes[node_id]
         if node_operation(data) != "indexedstore":
@@ -15306,7 +15894,7 @@ _TRUTHINESS_AGGREGATE_KINDS = frozenset({
 
 
 def _graph_control_expression(
-    graph_obj: Any, node_id: int, visiting: frozenset[int] = frozenset(),
+    graph: Any, node_id: int, visiting: frozenset[int] = frozenset(),
     *, resident: frozenset[int] = frozenset(),
     read: tuple | None = None,
     _carried: frozenset[int] | None = None,
@@ -15321,6 +15909,7 @@ def _graph_control_expression(
 
     from .control_source import ControlExpression
     from ..common.tensors.topological_reducer import _operand_positions
+    graph_obj = getattr(graph, "G", graph)
 
     # Program: ``best = 0; for k in range(n): d = k - 2; if d != 0 and
     # 12 // d > best: best = 12 // d`` (c47_and_guard_carried_in_for).
@@ -15342,7 +15931,8 @@ def _graph_control_expression(
     # Full-content string equality is a structural operation with its own
     # sequence helper, not a scalar predicate over pointers or truth values.
     from .glsl_deployment_strategy import _resident_string_comparison_cells
-    if _resident_string_comparison_cells(SimpleNamespace(G=graph_obj), node_id):
+    view = graph if hasattr(graph, "G") else SimpleNamespace(G=graph_obj)
+    if _resident_string_comparison_cells(view, node_id):
         return ControlExpression("value", value_id=node_id, read=read)
     expression = data.get("expr_obj")
     attributes = data.get("attributes") or {}
@@ -15408,7 +15998,7 @@ def _graph_control_expression(
     def operand(position: int):
         parent, parent_read = ordered_reads[position]
         return _graph_control_expression(
-            graph_obj, parent, visiting | {node_id}, resident=resident,
+            graph, parent, visiting | {node_id}, resident=resident,
             read=parent_read, _carried=_carried,
         )
     if isinstance(expression, ast.BoolOp):
@@ -15550,7 +16140,7 @@ def _verify_optional_glyph_work(
 
 
 def _attach_graph_control_expressions(
-    control: Any, graph_obj: Any, *, resident: frozenset[int] = frozenset(),
+    control: Any, graph: Any, *, resident: frozenset[int] = frozenset(),
     require_optional_glyph_work: bool = False,
 ):
     """Recover structured predicates for every retained conditional."""
@@ -15559,6 +16149,8 @@ def _attach_graph_control_expressions(
         CallBlock, ConditionalBlock, ControlExpression, LoopBlock,
         SequenceBlock, SequenceMutationBlock, ValidationBlock, WhileBlock,
     )
+    graph_obj = getattr(graph, "G", graph)
+    view = graph if hasattr(graph, "G") else SimpleNamespace(G=graph_obj)
 
     def owns_optional_presence(expression: Any) -> bool:
         if expression is None:
@@ -15611,7 +16203,7 @@ def _attach_graph_control_expressions(
             return ControlExpression("value", value_id=int(expression.value_id))
         if expression.value_id is not None and int(expression.value_id) in graph_obj:
             from .glsl_deployment_strategy import _resident_string_comparison_cells
-            if _resident_string_comparison_cells(SimpleNamespace(G=graph_obj), int(expression.value_id)):
+            if _resident_string_comparison_cells(view, int(expression.value_id)):
                 return ControlExpression("value", value_id=int(expression.value_id), read=expression.read)
         operands = tuple(read_merges(operand) for operand in expression.operands)
         if operands == tuple(expression.operands):
@@ -15753,7 +16345,7 @@ def _attach_graph_control_expressions(
                     )
                 )
                 else _graph_control_expression(
-                    graph_obj, int(block.predicate_value_id),
+                    graph, int(block.predicate_value_id),
                     resident=resident,
                 )
             )
@@ -15946,7 +16538,7 @@ def _attach_graph_control_expressions(
                         nested_predicate
                         if nested_predicate is not None else
                         _graph_control_expression(
-                            graph_obj, int(fact.conditional_value_id),
+                            graph, int(fact.conditional_value_id),
                             resident=resident,
                         )
                     ),
@@ -16009,7 +16601,7 @@ def _attach_graph_control_expressions(
                     ).get("aggregate_kind") in _TRUTHINESS_AGGREGATE_KINDS:
                         continue
                     expression = _graph_control_expression(
-                        graph_obj, value_id, resident=resident,
+                        graph, value_id, resident=resident,
                     )
                     if (
                         expression is not None
@@ -16054,7 +16646,7 @@ def _attach_graph_control_expressions(
                 if block.predicate_expression is not None
                 and block.predicate_expression.op == "const"
                 else _graph_control_expression(
-                    graph_obj, int(block.predicate_value_id),
+                    graph, int(block.predicate_value_id),
                     resident=resident,
                 )
             )
@@ -18073,7 +18665,7 @@ def _install_lexical_sequence_mutations(
                 inner if arm == "body" else empty,
                 inner if arm == "orelse" else None,
                 predicate_expression=_graph_control_expression(
-                    graph.G, int(predicate_id),
+                    graph, int(predicate_id),
                     resident=_region_resident_value_ids(dispatch_subgraphs),
                 ),
                 source_node_id=int(owner_id),
@@ -18959,10 +19551,20 @@ def _install_lexical_sequence_queries(
             return ()
         return tuple(int(member.value_id) for member in layout.members)
 
+    keyed_selections = keyed_child_row_reads(graph_obj)
     queries = []
     unsupported = []
     for node_id, data in sorted(graph_obj.nodes(data=True)):
         expression = data.get("expr_obj")
+        value_id = int(data.get("value_id", node_id))
+        if value_id in keyed_selections:
+            index, = (parent for parent, role in data.get("parents", ()) if role == "index")
+            queries.append(SequenceQueryBlock(
+                value_id, keyed_selections[value_id], "row_select",
+                source_call_node_id=int(node_id),
+                key_value_ids=(int(graph_obj.nodes[index].get("value_id", index)),),
+            ))
+            continue
         # Program: ``xs = [6, 6, 6, n]; xs.count(6) * 10 + xs.index(6)``
         # (fuzzer p3_7).  Wrong record: nothing lowered the two list
         # methods, so their results became public inputs (the native
@@ -20710,6 +21312,7 @@ def _sequence_row_operations(
     if not widths:
         return ()
     nested_row_reads = set(map(int, list_row_reads(graph_obj)))
+    keyed_child_reads = keyed_child_row_reads(graph_obj)
     identities = graph_obj.graph.get("identity_table") or {}
     resident_by_value = {
         int(value_id): int(sequence_id)
@@ -20836,6 +21439,8 @@ def _sequence_row_operations(
             outer_id = node_roles.get("base")
             column_node = node_roles.get("index")
             if outer_id is None or column_node is None:
+                continue
+            if value_id(outer_id) in keyed_child_reads:
                 continue
             if (
                 not any(True for _ in graph_obj.successors(node_id))
@@ -22093,6 +22698,7 @@ def _propagate_record_field_demand(
 
 def _propagate_native_type_tag_demand(
     all_functions: Mapping[str, Any], mint_value: Callable[..., int],
+    *, scheduled_actuals: Any = None,
 ) -> None:
     """Append each union formal's exact native tag actual at every call.
 
@@ -22133,6 +22739,21 @@ def _propagate_native_type_tag_demand(
                         "native type tag call receipt and operands disagree"
                     )
                 bound = dict(zip(map(int, declared), instruction.args))
+
+                def union_subject(formal_id):
+                    if formal_id is None:
+                        return None
+                    actual = bound.get(int(formal_id))
+                    callsite = instruction.attributes.get("plan_callsite_id")
+                    if actual is None and callsite is not None and scheduled_actuals is not None:
+                        # A union may have no standalone payload formal. Its
+                        # semantic argument still exists on the lexical call
+                        # occurrence and owns its tag and exact arm payloads.
+                        actual = scheduled_actuals.get((caller.name, int(callsite), int(formal_id)))
+                        if actual is not None:
+                            actual = caller_values.get(int(actual.id), actual)
+                    return actual
+
                 physical_additions = []
                 caller_union_table = caller.metadata.get("value_union_table")
                 for formal in callee.args:
@@ -22146,11 +22767,9 @@ def _propagate_native_type_tag_demand(
                     subject_formal_id = formal_accounting.get(
                         "native_value_union_source_id"
                     )
-                    subject_actual = (
-                        None if subject_formal_id is None else
-                        bound.get(int(subject_formal_id))
-                    )
-                    if actual is None and subject_actual is not None:
+                    subject_actual = union_subject(subject_formal_id)
+                    arm = None
+                    if subject_actual is not None:
                         descriptor = (
                             None if caller_union_table is None else
                             caller_union_table.by_id(int(subject_actual.id))
@@ -22172,6 +22791,7 @@ def _propagate_native_type_tag_demand(
                             )
                             if str(candidate.name) == str(alternative)
                         ), None)
+                    if actual is None and subject_actual is not None:
                         if arm is not None:
                             if arm.storage.value == "sequence":
                                 sequence_table = caller.metadata.get(
@@ -22471,8 +23091,19 @@ def _propagate_native_type_tag_demand(
                         None if actual is None else
                         (actual.accounting or {}).get("native_exact_type")
                     )
+                    # The posted union descriptor owns the selected scalar
+                    # payload. A branch Phi need not duplicate that membership
+                    # in its instruction accounting.
+                    selected_payload = (
+                        actual is not None and arm is not None
+                        and arm.storage.value == "scalar"
+                        and arm.value_ids == (int(actual.id),)
+                        and str(actual.dtype) == str(arm.dtype) == str(formal.dtype)
+                        and tuple(actual.shape or ()) == tuple(arm.shape)
+                    )
                     if actual is None or (
-                        str(actual_alternative) != str(alternative)
+                        not selected_payload
+                        and str(actual_alternative) != str(alternative)
                         and str(actual_exact) != str(alternative)
                     ):
                         raise ValueError(
@@ -22674,7 +23305,7 @@ def _propagate_native_type_tag_demand(
                     )
                     if subject_formal_id is None or int(formal.id) in bound:
                         continue
-                    actual = bound.get(int(subject_formal_id))
+                    actual = union_subject(subject_formal_id)
                     if actual is None:
                         raise ValueError(
                             f"call {caller.name}->{callee.name} has native "
@@ -24636,6 +25267,12 @@ def _retire_concordant_sequence_aliases(
                 capacity_value_id=int(incumbent.capacity_value_id),
                 status_address_id=incumbent.status_address_id,
                 live_flags_value_id=incumbent.live_flags_value_id,
+                heap_owner_value_id=(
+                    incumbent.heap_owner_value_id
+                    if descriptor.heap_owner_value_id is not None
+                    and incumbent.heap_owner_value_id is not None
+                    else descriptor.heap_owner_value_id
+                ),
                 # The pool's member cells are the same frame bookkeeping:
                 # equal contracts with every role present on both sides
                 # are one pool.
@@ -24667,6 +25304,9 @@ def _retire_concordant_sequence_aliases(
                   if descriptor.status_address_id is not None else ()),
                 *((int(descriptor.live_flags_value_id),)
                   if descriptor.live_flags_value_id is not None else ()),
+                *((int(descriptor.heap_owner_value_id),)
+                  if descriptor.heap_owner_value_id is not None
+                  and descriptor.heap_owner_value_id != incumbent.heap_owner_value_id else ()),
                 *pool_members(descriptor.child_table_pool),
             }
             # Prove the stale cells are only removable bookkeeping before
@@ -25657,14 +26297,35 @@ def _settle_linked_dynamic_sequences(
     # same instance slot.  Project only recorded field declaration cells
     # through the exact receiver call bindings.  A class field declaration
     # alone never joins separate instance components.
-    from .concordance_declarations import CLASS_FIELD_DECLARATION
+    from .concordance_declarations import CLASS_FIELD_DECLARATION, SOURCE_CALL_POSITIONAL_FIELD_DEMAND
     from .identity_concordance import Ref, current_identity_book
+    from .source_returned_list_fields import list_field_constructor_operand
 
     field_views = {}
+    returned_list_births = set()
     book = current_identity_book()
     for graph_obj in graphs:
+        abi_records = (graph_obj.graph.get("program_abi") or {}).get("records") or {}
         for node_id, data in graph_obj.nodes(data=True):
             attributes = data.get("attributes") or {}
+            instance = (id(graph_obj), int(data.get("value_id", node_id)))
+            if instance in parent and attributes.get("class_ref"):
+                records = tuple(record for name, record in abi_records.items()
+                                if attributes["class_ref"] in {name, record.get("identity")})
+                if len(records) == 1:
+                    fields = records[0].get("fields") or {}
+                    for field in fields.values():
+                        for source in field.get("type_expectation_source_cells", ()):
+                            if not isinstance(source, Ref) or source.page != SOURCE_CALL_POSITIONAL_FIELD_DEMAND:
+                                continue
+                            declaration, _ = book.page(source.page).cell(source.row, source.column)
+                            operand = list_field_constructor_operand(
+                                graph_obj, int(node_id), declaration, tuple(fields), book=book,
+                            )
+                            if operand is not None:
+                                member = (id(graph_obj), int(graph_obj.nodes[operand[0]].get("value_id", operand[0])))
+                                field_views.setdefault((find(instance), declaration), []).append(member)
+                                returned_list_births.add(member)
             declaration = attributes.get("field_declaration_cell")
             if not isinstance(declaration, Ref):
                 continue
@@ -25785,7 +26446,7 @@ def _settle_linked_dynamic_sequences(
                     parent[left] = right
                     joined = True
     linked = set(parent)
-    seeds: set[tuple[int, int]] = set()
+    seeds: set[tuple[int, int]] = set(returned_list_births)
     for graph_obj in graphs:
         _bounds, unbounded = _static_sequence_capacity_survey(graph_obj)
         seeds.update((id(graph_obj), int(value_id)) for value_id in unbounded)
@@ -30906,7 +31567,14 @@ def _class_surface_ssa_program(
         contract = linked_value_abi_by_graph.get(
             id(planned_graph), {}
         ).get(int(subject_id)) or {}
-        if not contract.get("storage"):
+        alternatives = _physical_type_arms(planned_graph, int(subject_id), contract)
+        complete_union = (
+            len(alternatives) > 1
+            and {arm.identity for arm in alternatives} == set(contract.get("python_types") or ())
+        )
+        # A heterogeneous value has one physical layout per class. Its
+        # parameter contract has no single storage entry to validate.
+        if not contract.get("storage") and not complete_union:
             def descriptor_tree(candidate_graph, candidate_id, depth=0):
                 candidate_id = int(candidate_id)
                 if candidate_id not in candidate_graph:
@@ -31755,6 +32423,7 @@ def _class_surface_ssa_program(
         graph_obj = graph.G if graph is not None else None
         if graph_obj is None:
             continue
+        post_owned_keyed_child_layouts(graph)
         field_contract = _field_slot_ops(
             graph_obj,
             returned_mapping_ids=_returned_mapping_ids(
@@ -32617,13 +33286,19 @@ def _class_surface_ssa_program(
             getattr(shell, 'dispatch_subgraphs', ()), native_identity_reductions)
         from .control_source import post_control_rewrite as _post_control_rewrite
         _post_control_rewrite(graph, control)
+        keyed_child_layouts = owned_keyed_child_layouts(graph_obj)
+        keyed_child_birth_ids = {
+            int(row.row[-1]) for rows, _dtypes, _stride, _cell in keyed_child_layouts.values()
+            for row in rows
+        }
+        dict_literal_mutations = _dict_literal_mutations(graph_obj)
         control, lexical_sequence_shortfalls = _install_lexical_sequence_mutations(
             control,
             graph,
             getattr(shell, "dispatch_subgraphs", ()),
             extra_mutations=(*native_constructor_mutations, *(mutation
-                for mutation in _dict_literal_mutations(graph_obj)
-                if mutation.sequence_value_id not in native_constructor_ids)),
+                for mutation in dict_literal_mutations
+                if mutation.sequence_value_id not in native_constructor_ids | keyed_child_birth_ids)),
         )
         control, lexical_query_shortfalls = _install_lexical_sequence_queries(
             control,
@@ -32645,7 +33320,7 @@ def _class_surface_ssa_program(
             if index not in structurally_owned_regions
         )
         control = _attach_graph_control_expressions(
-            control, graph_obj, resident=resident_value_ids,
+            control, graph, resident=resident_value_ids,
         )
         from .control_source import post_control_rewrite as _post_control_rewrite; _post_control_rewrite(graph, control)
         control = _consume_resident_control_values(control, resident_value_ids)
@@ -33395,10 +34070,10 @@ def _class_surface_ssa_program(
         # column holds row handles, ``nested_sequence_ids``); each row is a
         # slice of its child-table pool and names no storage of its own.
         local_list_rows = list_row_displays(graph_obj)
-        local_row_ids = {
+        local_row_ids = keyed_child_birth_ids | {
             row for rows in local_list_rows.values() for row, _node in rows
         }
-        if local_list_rows:
+        if local_list_rows or keyed_child_layouts:
             sequence_declarations = tuple(
                 declaration for declaration in sequence_declarations
                 if int(declaration[0]) not in local_row_ids
@@ -33407,7 +34082,7 @@ def _class_surface_ssa_program(
                 )
             )
             nested_sequence_ids = tuple(sorted({
-                *map(int, nested_sequence_ids), *local_list_rows,
+                *map(int, nested_sequence_ids), *local_list_rows, *keyed_child_layouts,
             }))
         local_dict_rows = dict_row_displays(graph_obj)
         if local_dict_rows:
@@ -33800,6 +34475,8 @@ def _class_surface_ssa_program(
                 row for rows in dict_row_displays(graph_obj).values()
                 for row, _node in rows
             },
+            keyed_mutations=tuple(mutation for mutation in dict_literal_mutations
+                                  if mutation.sequence_value_id in keyed_child_birth_ids),
         ))
         if glyph_sequence_mutations or token_glyph_mutations or literal_mutations:
             control, joined_literal_shortfalls = (
@@ -33823,7 +34500,7 @@ def _class_surface_ssa_program(
             # can be moved as one complete call+mutation set into its nested
             # presence arm.
             control = _attach_graph_control_expressions(
-                control, graph_obj, resident=resident_value_ids,
+                control, graph, resident=resident_value_ids,
                 require_optional_glyph_work=True,
             )
             from .control_source import post_control_rewrite as _post_control_rewrite
@@ -34566,7 +35243,7 @@ def _class_surface_ssa_program(
                     "int64",
                 )
 
-        for outer_id in local_list_rows:
+        for outer_id in (*local_list_rows, *keyed_child_layouts):
             nested_descriptor_sequence_dtypes[int(outer_id)] = ("int64",)
         # A dict display of lists: key column(s), then the row-handle column.
         for outer_id in local_dict_rows:
@@ -34654,6 +35331,7 @@ def _class_surface_ssa_program(
         scalar_writes = []
         scalar_write_sources = set()
         scalar_write_effect_ids = set()
+        planned_field_write_dtypes = None
         constructor = graph_obj.graph.get("function_name") == "__init__"
         constructor_arm_writes = {
             cell for _node_id, data in graph_obj.nodes(data=True)
@@ -34875,7 +35553,7 @@ def _class_surface_ssa_program(
                         str(symbol), source_value_id,
                     ) is not None:
                         continue
-                    value = _graph_control_expression(graph_obj, roles["value"], resident=resident_value_ids)
+                    value = _graph_control_expression(graph, roles["value"], resident=resident_value_ids)
                     if value is not None:
                         scalar_write_sources.add(int(roles["value"]))
                         scalar_write_effect_ids.add(int(node_id))
@@ -34929,8 +35607,16 @@ def _class_surface_ssa_program(
             tensor = source_data.get("tensor") or {}
             if source_dtype is None and tensor.get("dtype") is not None:
                 source_dtype = str(tensor["dtype"])
-            if source_dtype is None and (data.get("attributes") or {}).get("source_borrowed_row_field_write"):
-                source_dtype = scalar_write_dtypes(ScalarWriteGraph(G=graph_obj)).get(source_value_id)
+            if source_dtype is None and (
+                (data.get("attributes") or {}).get("source_borrowed_row_field_write")
+                or (
+                    isinstance(source_data.get("expr_obj"), (ast.BinOp, ast.AugAssign, ast.UnaryOp))
+                    and not (source_data.get("attributes") or {}).get("aggregate_kind")
+                )
+            ):
+                if planned_field_write_dtypes is None:
+                    planned_field_write_dtypes = scalar_write_dtypes(ScalarWriteGraph(G=graph_obj))
+                source_dtype = planned_field_write_dtypes.get(source_value_id)
             if source_shape is None and tensor.get("shape") is not None:
                 source_shape = tuple(map(int, tensor["shape"]))
             field_state_cell = (data.get("attributes") or {}).get(
@@ -34971,7 +35657,7 @@ def _class_surface_ssa_program(
                         )
                 continue
             value = _graph_control_expression(
-                graph_obj, source_id, resident=resident_value_ids,
+                graph, source_id, resident=resident_value_ids,
             )
             if value is None:
                 continue
@@ -34984,7 +35670,11 @@ def _class_surface_ssa_program(
             # and frame linking, which owns the storage, claims it.
             from .loop_composer import local_object_a_call_receives
             object_id = roles.get("object")
-            passed_to_call = (
+            selected_receiver = (
+                object_id is not None
+                and _record_selection_inputs(graph_obj, object_id) is not None
+            )
+            needs_resident = selected_receiver or (
                 object_id is not None
                 and field_state_cell is not None
                 and (data.get("attributes") or {}).get("attribute_slot")
@@ -34992,11 +35682,11 @@ def _class_surface_ssa_program(
                 and local_object_a_call_receives(graph_obj, object_id)
             )
             scalar_writes.append(ScalarFieldWriteBlock(
-                int(node_id) if passed_to_call else None,
+                int(node_id) if needs_resident else None,
                 value, str(source_dtype), int(node_id),
                 field_state_cell=field_state_cell,
-                slot_placeholder=passed_to_call,
-                local_object=passed_to_call,
+                slot_placeholder=needs_resident,
+                local_object=needs_resident,
             ))
         if scalar_writes:
             control, scalar_write_shortfalls = _install_lexical_sequence_mutations(
@@ -35187,7 +35877,11 @@ def _class_surface_ssa_program(
             int(mutation.sequence_value_id)
             for mutation in _control_sequence_mutations(control.root)
         }
+        from .identity_concordance import Ref
+
         for result_id, key_ids, sequence_id in table_lookups:
+            default = table_lookup_defaults.get(result_id)
+            runtime_default = isinstance(default, Ref)
             control_consumed = _control_block_consumes_values(
                 control.root, lookup_dependent_value_ids(int(result_id))
             )
@@ -35199,12 +35893,14 @@ def _class_surface_ssa_program(
                 result_id not in direct_return_ids
                 and not control_consumed
                 and int(sequence_id) not in lookup_mutated_sequence_ids
-            ) or result_id in region_owned_nodes:
+                and not runtime_default
+            ) or result_id in region_owned_nodes and not runtime_default:
                 continue
             query = SequenceQueryBlock(
                 result_value_id=int(result_id), sequence_value_id=int(sequence_id),
                 operation="lookup", source_call_node_id=int(result_id),
                 key_value_ids=(key_ids if isinstance(key_ids, tuple) else (key_ids,)),
+                default_value_id=int(default.row[-1]) if runtime_default else None,
             )
             query_root, _inserted = _insert_lexically(
                 control.root, graph, getattr(shell, "dispatch_subgraphs", ()),
@@ -36666,6 +37362,8 @@ def _class_surface_ssa_program(
                         "node_id": int(node_id),
                         "construct": type(expression).__name__,
                         "source": ast.unparse(expression),
+                        **({"record_identity": (data.get("attributes") or {})["program_abi_record_identity"]}
+                           if (data.get("attributes") or {}).get("program_abi_record_identity") else {}),
                         **({"keyed_record_birth": keyed_record_births[int(node_id)]}
                            if int(node_id) in keyed_record_births else {}),
                         **({"keyed_call_field_view": keyed_field_views[int(node_id)]}
@@ -36981,6 +37679,8 @@ def _class_surface_ssa_program(
                         keyed_record_births=keyed_record_births,
                         planned_scalar_dtypes=planned_sequence_elements,
                     ),
+                    **{outer: (0, dtypes, (0,), True)
+                       for outer, (_rows, dtypes, _stride, _cell) in keyed_child_layouts.items()},
                     # The handle is column 0 of a list's one column; a row
                     # holds the class its member rows share.
                     **{
@@ -37777,7 +38477,7 @@ def _class_surface_ssa_program(
             module_ir.functions[symbol].metadata["static_mapping_capacity_bounds"] = (
                 dict(sequence_capacity_bounds)
             )
-            if local_list_rows or local_dict_rows:
+            if local_list_rows or local_dict_rows or keyed_child_layouts:
                 module_ir.functions[symbol].metadata[
                     "child_pool_static_extents"
                 ] = tuple(
@@ -43234,6 +43934,22 @@ def _class_surface_ssa_program(
                         ),
                         reason=GRAPH_ID_WITHOUT_CANONICAL_CELL,
                     )
+                    # Projected fields of a selected record require a leaf
+                    # in every incoming record descriptor. Each receipt is
+                    # a demand on the incoming path. The merge itself is
+                    # materialized as a Phi of those distinct slots.
+                    for read_id, field, selections in _record_field_read_through_selection(source_graph, held_id):
+                        selected_field = (held_schema.get("fields") or {}).get(field)
+                        if not selections or selected_field is None or selected_field.get("storage") != "scalar":
+                            continue
+                        note_record_field_access(
+                            key, record, ".".join((*held_path, field)), "read",
+                            (("source-node", str(source_symbol), int(read_id)),),
+                            causes=(
+                                _frame_graph_cell(source_graph, int(held_id)),
+                                *selections, _frame_graph_cell(source_graph, int(read_id)),
+                            ),
+                        )
                     deeper = {
                         int(data.get("value_id", node_id)): str(
                             (data.get("attributes") or {}).get("attribute")
@@ -43650,6 +44366,42 @@ def _class_surface_ssa_program(
         )
         if callee_symbol is None:
             continue
+        # A callee can return a record held by one of its input records.
+        # Consumer reads through that result demand the callee's exact held
+        # path, even if the callee never reads the leaves it is returning.
+        for callee_result, caller_result in planned_call.result_bindings:
+            handle_row = (access_scope, (str(callee_symbol), int(callee_result)))
+            handle = access_book.latest_ref(RECORD_PARAMETER_ROW_HANDLE, handle_row)
+            if handle is None or caller_result not in caller_graph:
+                continue
+            parameter_key, prefix, _identity = access_book.page(handle.page).cell(handle.row, handle.column)
+            parameter_record = declared_record_parameter(parameter_key)
+            layout = parameter_record
+            for part in prefix.split("."):
+                field = (layout.get("fields") or {}).get(part, {})
+                layout = abi_records.get(str(field.get("record")), {})
+            pending_reads = [(int(caller_result), prefix, layout, frozenset())]
+            call_cells = _frame_call_cells(caller_graph, planned_call.callsite_id)
+            visited_reads = set()
+            while pending_reads:
+                owner, owner_path, owner_layout, ancestors = pending_reads.pop()
+                if owner in ancestors or (owner, owner_path) in visited_reads:
+                    continue
+                visited_reads.add((owner, owner_path))
+                for use, name, selections in _record_field_read_through_selection(caller_graph, owner):
+                    field = (owner_layout.get("fields") or {}).get(name)
+                    if field is None:
+                        continue
+                    path = f"{owner_path}.{name}"
+                    note_record_field_access(
+                        parameter_key, parameter_record, path, "read",
+                        (("source-node", str(caller_symbol), int(use)),),
+                        causes=(handle, *call_cells, *selections, _frame_graph_cell(caller_graph, int(use))),
+                    )
+                    if field.get("storage") == "record":
+                        pending_reads.append((
+                            use, path, abi_records.get(str(field.get("record")), {}), ancestors | {owner},
+                        ))
         for caller_id, callee_id in planned_call.argument_bindings:
             caller_key, caller_identity = forwarding_caller_side(
                 str(caller_symbol), int(caller_id),
@@ -44324,7 +45076,7 @@ def _class_surface_ssa_program(
                         (str(symbol), str(parameter_name), slot_name),
                     ),
                     dtype=str(field["dtype"]), shape=(),
-                    physical={"storage": "scalar", "rank": 0},
+                    physical={"storage": "scalar", "rank": 0, "physical_dtype": str(field["dtype"])},
                 )
                 values[int(slot_id)] = slot_value
             schedule = field_activity()
@@ -44780,6 +45532,54 @@ def _class_surface_ssa_program(
                         declaration_cell=declaration,
                     )
 
+        def nested_record_presence(schema, schema_identity, parameter_name, name, path, *, required=False):
+            presence_id = next((
+                int(receipt["presence_value_id"])
+                for receipt in graph.graph.get("optional_record_presence_receipts", ())
+                if receipt["parameter"] == parameter_name and receipt["field"] == path
+            ), None)
+            field_cell = _record_field_declaration_cell(schema, str(name))
+            physical = {"physical_dtype": "bool", "storage": "scalar", "rank": 0}
+            presence = values.get(presence_id)
+            existing = presence is not None
+            if presence_id is None:
+                if not required or field_cell is None:
+                    return None
+                presence_id = _frame_mint(
+                    function, NESTED_RECORD_PART, (field_cell,), dtype="bool", shape=(),
+                    stage=RECORD_ABI_MATERIALIZATION, physical=physical,
+                )
+                presence = SSAValue(presence_id, dtype="bool", shape=())
+            else:
+                if presence is None:
+                    presence = _adopt_graph_formal(
+                        function, graph, presence_id, field_cell,
+                        dtype="bool", shape=(), physical=physical,
+                    )
+                else:
+                    _revise_ssa_value(
+                        function, presence_id, dtype="bool", shape=(),
+                        stage=RECORD_ABI_MATERIALIZATION,
+                        sources=_frame_cells(_frame_graph_cell(graph, presence_id), field_cell),
+                        physical=physical,
+                    )
+            if not existing:
+                function.args.append(presence)
+            values[presence_id] = presence
+            presence.accounting = _frame_accounting_from_posted({
+                **dict(presence.accounting or {}),
+                "program_abi_record": schema_identity,
+                "program_abi_parameter": str(parameter_name),
+                "program_abi_field": path,
+                "program_abi_optional_presence": True,
+                "program_abi_optional_present_when": True,
+            }, _frame_physical_fields(function, presence_id))
+            return SSARecordFieldDescriptor(
+                f"{name}.__present", SSARecordFieldStorage.SCALAR,
+                storage_identity=f"{schema_identity}.{name}.__present",
+                value_ids=(presence_id,), dtype="bool", writable=False,
+            )
+
         def materialize_nested_record(
             schema_name: str,
             owner_ids: set[int],
@@ -44960,6 +45760,12 @@ def _class_surface_ssa_program(
                         ),
                         writable=False,
                     ))
+                    if nested_field.get("optional") and row_handle_id is None:
+                        presence = nested_record_presence(
+                            schema, schema_identity, parameter_name, nested_name, nested_path, required=True,
+                        )
+                        if presence is not None:
+                            nested_fields.append(presence)
                     continue
                 if nested_storage == "keyed":
                     key_encoding = str(
@@ -45976,6 +46782,12 @@ def _class_surface_ssa_program(
                     ),
                     writable=mutable,
                 ))
+                if nested_field.get("optional") and row_handle_id is None:
+                    presence = nested_record_presence(schema, schema_identity, parameter_name, nested_name, nested_path)
+                    if presence is not None:
+                        for payload_id in physical_ids:
+                            values[payload_id].accounting["ssa_optional_presence_id"] = presence.value_ids[0]
+                        nested_fields.append(presence)
                 if pooled_column_value is not None:
                     # The pooled column is the rows' storage, owned by the
                     # keyed field: its identity is the column's
@@ -46357,6 +47169,34 @@ def _class_surface_ssa_program(
                         else ()
                     ),
                 )))
+                resident_sources = ()
+                if not candidate_ids and access_receipts and storage == "scalar":
+                    from .concordance_declarations import RECORD_FIELD_INCOMING_SLOT, RECORD_MEMBER
+
+                    incumbent = table.records.get(record_id)
+                    incumbent_field = next((
+                        member for member in (() if incumbent is None else incumbent.fields)
+                        if member.storage_identity == storage_identity
+                        and member.storage is SSARecordFieldStorage.SCALAR
+                        and field.get("dtype") in {None, member.dtype}
+                    ), None)
+                    if incumbent_field is not None:
+                        current = current_identity_book().latest_ref(
+                            RECORD_FIELD_INCOMING_SLOT, (str(symbol), str(parameter_name), str(field_name)),
+                        )
+                        recorded = None if current is None else current_identity_book().page(current.page).cell(
+                            current.row, current.column,
+                        )
+                        formals = {int(argument.id) for argument in function.args}
+                        slots = tuple(int(value_id) for value_id in incumbent_field.value_ids if int(value_id) in formals)
+                        if len(slots) == 1 and (recorded is None or int(recorded) == slots[0]):
+                            membership = _frame_table_cell(table, slots[0], RECORD_MEMBER)
+                            if membership is not None:
+                                # Record-frame materialization already gave this
+                                # receiver its incoming slot. A write-only field
+                                # has no GetAttr to lead the ABI pass back to it.
+                                candidate_ids = slots
+                                resident_sources = _frame_cells(membership, current)
                 if not candidate_ids:
                     if not access_receipts:
                         continue
@@ -47879,6 +48719,7 @@ def _class_surface_ssa_program(
                             sources=(
                                 _frame_graph_cell(graph, int(value_id)),
                                 GLOBAL_MONOTONIC_IDS.declaration,
+                                *resident_sources,
                             ),
                             physical={"storage": storage, "rank": rank},
                         )
@@ -48151,6 +48992,11 @@ def _class_surface_ssa_program(
                                 source_presence = (instruction.args[0].accounting or {}).get(
                                     "ssa_optional_presence_id"
                                 )
+                                if field.get("instance_attribute_presence") and (absent or source_presence is not None):
+                                    raise ConcordanceRefusal(
+                                        f"assignment to source attribute {field_name!r} may store None "
+                                        "in its non-nullable scalar payload"
+                                    )
                                 flag = values.get(source_presence) if not absent else None
                                 if flag is None:
                                     flag = SSAValue(GLOBAL_MONOTONIC_IDS.mint(dtype="bool"), dtype="bool")
@@ -48502,7 +49348,7 @@ def _class_surface_ssa_program(
             LITERAL_FIELD_DEFERRED, NUMERAL_RECORD_LITERAL,
             OPTIONAL_INACTIVE_PAYLOAD, OPTIONAL_PRESENCE, PROGRAM_ABI_DEFAULT,
             RECORD_LITERAL_MATERIALIZATION, RECORD_RETURN_LAYOUT_STAGE,
-            SSA_BLOCK_GEOMETRY, SSA_CONSTANT_MATERIALIZATION,
+            SEQUENCE_DESCRIPTOR, SSA_BLOCK_GEOMETRY, SSA_CONSTANT_MATERIALIZATION,
             SSA_VALUE, SSAValueFact, SSAValueOrigin,
         )
         from .identity_concordance import (
@@ -48787,7 +49633,16 @@ def _class_surface_ssa_program(
                 ):
                     value = values[int(physical_value_id)]
                     field_storage = str(field.get("storage") or "")
-                    if field_storage == "reference":
+                    sequence_table = all_sequence_tables.get(symbol) if field_storage == "table" else None
+                    sequence = (None if sequence_table is None or value_id is None
+                                else sequence_table.by_id(int(value_id)))
+                    heap_column = (sequence is not None and sequence.heap_owner_value_id is not None
+                                   and int(physical_value_id) in sequence.column_value_ids)
+                    if heap_column:
+                        # The declared row dtype describes the arena's
+                        # elements. This field holds its resident pointer cell.
+                        value.dtype = "ptr"
+                    elif field_storage == "reference":
                         # A ProgramABI reference field is the repository's
                         # fixed-width native handle.  Numerical discovery can
                         # provisionally classify a tuple-producing expression
@@ -48800,7 +49655,7 @@ def _class_surface_ssa_program(
                         value.dtype = str(dtype or "opaque_ref")
                     elif value.dtype in {None, "unknown"} and dtype is not None:
                         value.dtype = str(dtype)
-                    if declared_table_columns and str(
+                    if not heap_column and declared_table_columns and str(
                         declared_table_columns[0].get("dtype") or ""
                     ) not in {"", "unknown"}:
                         # A table field declares its dtype per column, never
@@ -48833,6 +49688,9 @@ def _class_surface_ssa_program(
                         sources=(
                             field_declaration_cell(record, field_name),
                             _frame_graph_cell(graph, int(physical_value_id)),
+                            *(() if not heap_column else (_frame_table_cell(
+                                sequence_table, sequence.sequence_id, SEQUENCE_DESCRIPTOR,
+                            ),)),
                         ),
                         physical={
                             "storage": str(field.get("storage") or "") or None,
@@ -49067,6 +49925,7 @@ def _class_surface_ssa_program(
                     )
                     if sequence is None:
                         continue
+                    from ..transmogrifier.ssa import sequence_member_roles
                     # Program: ``Metrics(..., unresolved_report=[])`` (an
                     # omitted ``default_factory=list`` field, or an authored
                     # empty display).  Wrong record: an empty display proves
@@ -49118,6 +49977,11 @@ def _class_surface_ssa_program(
                         SSARecordFieldStorage.SEQUENCE,
                         storage_identity=(
                             f"{record['identity']}.{field_name}"
+                        ),
+                        value_ids=(
+                            () if sequence.heap_owner_value_id is None
+                            else tuple(member for member, roles in sequence_member_roles(sequence).items()
+                                       if any(role != ("handle",) for _sequence, role in roles))
                         ),
                         sequence_id=int(sequence.sequence_id),
                         dtype="row",
@@ -49513,7 +50377,7 @@ def _class_surface_ssa_program(
         # ``ssa_value`` row under the function's control scope; the layout
         # pages derive from those cells and the records' descriptor cells.
         from .concordance_declarations import (
-            LOOP_RECORD_LAYOUT, RECORD_DESCRIPTORS_DIFFER, RECORD_FIELD_LAYOUT,
+            CONTROL_CONST, LOOP_RECORD_LAYOUT, RECORD_DESCRIPTORS_DIFFER, RECORD_FIELD_LAYOUT,
             RECORD_FIELD_PHI, RECORD_PHI_EXPANSION, RECORD_PHI_EXPANSION_STAGE,
             RECORD_RETURN_FIELD_CONVERSION, RECORD_RETURN_FIELD_SELECTION,
             RECORD_RETURN_LAYOUT_STAGE, RECORD_RETURN_VERSION,
@@ -49535,6 +50399,112 @@ def _class_surface_ssa_program(
         selection_scope = (
             None if selection_scope is None else tuple(selection_scope)
         )
+        presence_tests = {}
+        if source_graph is not None:
+            for test_block in function.blocks.values():
+                for test in test_block.instrs:
+                    if test.op not in {"Eq", "Ne"} or len(test.args) != 2:
+                        continue
+                    test_id = (test.attributes or {}).get("source_value_id")
+                    source_test = source_graph.nodes.get(test_id, {})
+                    syntax = source_test.get("expr_obj")
+                    if (not isinstance(syntax, ast.Compare) or len(syntax.ops) != 1
+                            or not isinstance(syntax.ops[0], (ast.Is, ast.IsNot))):
+                        continue
+                    source_operands = tuple(source_test.get("parents") or ())
+                    if len(source_operands) != 2:
+                        continue
+                    records = [value for value, _ in source_operands
+                               if (source_graph.nodes[value].get("type") or "").casefold() in {"phi", "ifexp"}]
+                    if len(records) != 1 or not any(arg.id == records[0] for arg in test.args):
+                        continue
+                    other, = (node for node, _ in source_operands if node != records[0])
+                    literal = source_graph.nodes[other].get("expr_obj")
+                    if isinstance(literal, ast.Constant) and literal.value is None:
+                        presence_tests.setdefault(records[0], []).append((test, test_id, isinstance(syntax.ops[0], ast.IsNot)))
+        presence_rewrites = {}
+
+        def bool_constant(value, sources):
+            result = SSAValue(mint_ssa_value(
+                function, CONTROL_CONST, sources, dtype="bool", shape=(),
+                stage=RECORD_PHI_EXPANSION_STAGE,
+            ), dtype="bool", shape=())
+            return Instr("Const", [], result, attributes={"value": bool(value)})
+
+        def select_record_presence(instruction, incoming, block):
+            """Merge the presence of field projections at the payload's CFG edges."""
+            result_id = int(instruction.res.id)
+            tests = presence_tests.get(result_id, ())
+            labels = tuple((instruction.attributes or {}).get("incoming_blocks", ()))
+            if not tests or len(labels) != len(incoming) or block.name in labels:
+                return None
+            arms = []
+            for argument, resident, label in zip(instruction.args, incoming, labels, strict=True):
+                field_read = _record_field_read(source_graph, int(argument.id), source_graph.nodes.get(int(argument.id), {}))
+                if field_read is None or label not in function.blocks:
+                    return None
+                _, owner, name = field_read
+                parent = table.records.get(owner)
+                if parent is None:
+                    return None
+                fields = {field.name: field for field in parent.fields}
+                member = fields.get(name)
+                child = None if member is None else table.records.get(member.record_id)
+                if child is None or child.identity != resident.identity or child.fields != resident.fields:
+                    return None
+                schema_name = _program_abi_record_for_type_identity(parent.identity, program_abi)
+                schema = abi_records.get(schema_name, {})
+                field = (schema.get("fields") or {}).get(name)
+                if not field or str(field.get("storage")) != "record":
+                    return None
+                declaration = _record_field_declaration_cell(schema, name)
+                if declaration is None:
+                    return None
+                causes = identity_cells(
+                    function, declaration, _frame_graph_cell(source_graph, int(argument.id)),
+                    record_descriptor_cell(table, int(parent.record_id)),
+                )
+                presence = fields.get(f"{name}.__present")
+                if field.get("optional"):
+                    if presence is None or len(presence.value_ids) != 1:
+                        return None
+                    flag = values.get(presence.value_ids[0])
+                    if flag is None or flag.dtype != "bool":
+                        return None
+                    causes = identity_cells(function, *causes, record_member_cell(table, flag.id))
+                else:
+                    flag = None
+                arms.append((label, flag, causes))
+            if not any(flag is not None for _, flag, _ in arms):
+                return None
+            causes = identity_cells(
+                function, ssa_value_identity_cell(function, result_id),
+                *(cell for _, _, sources in arms for cell in sources),
+            )
+            flags = []
+            for label, flag, sources in arms:
+                if flag is None:
+                    present = bool_constant(True, sources)
+                    function.blocks[label].instrs.insert(-1, present)
+                    flag = present.res
+                flags.append(flag)
+            selected = SSAValue(mint_ssa_value(
+                function, RECORD_FIELD_PHI, causes, dtype="bool", shape=(),
+                stage=RECORD_PHI_EXPANSION_STAGE,
+            ), dtype="bool", shape=())
+            book = current_identity_book()
+            row = (function_scope, result_id, "__present", 0)
+            _post_derived_or_raw(
+                book, RECORD_PHI_EXPANSION, row, ssa_value_identity_cell(function, selected.id),
+                causes, stage=RECORD_PHI_EXPANSION_STAGE, mode=Mode.CONCORD,
+            )
+            expansion = book.latest_ref(RECORD_PHI_EXPANSION, row)
+            for test, test_id, expects_present in tests:
+                presence_rewrites[id(test)] = (selected, expansion, test_id, expects_present)
+            return Instr("Phi", flags, selected, attributes={
+                "incoming_blocks": labels, "record_field_phi": True,
+                "record_phi": result_id, "record_field": "__present",
+            })
 
         def selection_row(phi_cell, field_name, position, predecessor):
             if selection_scope is None or not isinstance(phi_cell, Ref):
@@ -49801,6 +50771,9 @@ def _class_surface_ssa_program(
                     if members_pending or not common_fields:
                         rebuilt.append(instruction)
                         continue
+                    presence_phi = select_record_presence(instruction, incoming, block)
+                    if presence_phi is not None:
+                        rebuilt.append(presence_phi)
                     merged_fields = []
                     merged_layout = []
                     for candidates in common_fields:
@@ -50060,6 +51033,22 @@ def _class_surface_ssa_program(
                     )
                     changed = True
                 block.instrs = rebuilt
+        if presence_rewrites:
+            for test_block in function.blocks.values():
+                rebuilt = []
+                for instruction in test_block.instrs:
+                    rewrite = presence_rewrites.get(id(instruction))
+                    if rewrite is not None:
+                        selected, expansion, test_id, expects_present = rewrite
+                        constant = bool_constant(expects_present, identity_cells(
+                            function, expansion, _frame_graph_cell(source_graph, test_id),
+                        ))
+                        rebuilt.append(constant)
+                        instruction.op = "Eq"
+                        instruction.args = [selected, constant.res]
+                        instruction.attributes["record_presence_selection"] = expansion
+                    rebuilt.append(instruction)
+                test_block.instrs = rebuilt
         if layouts:
             function.metadata["record_return_layouts"] = tuple(layouts.items())
 
@@ -51128,25 +52117,19 @@ def _class_surface_ssa_program(
                         continue
                     owner_name = owner_name or (parts["length"].accounting or {}).get("program_abi_keyed_owner")
                     value_dtype = str(parts["values"].dtype or "unknown")
-                    keyed_helper_dtypes = (
+                    storage_count = int(instruction.attributes.get("sequence_storage_count", 4))
+                    storage_dtypes = (
                         ("int64", None), (value_dtype, None),
                         ("int64", None), ("int64", None),
-                        ("int", (1,)), ("int64", None),
+                        *((None, None),) * (storage_count - 4),
                     )
-                    if sequence_operation == "contains":
-                        if len(instruction.args) < 5:
-                            continue
-                        helper_dtypes = (
-                            *keyed_helper_dtypes[:4], keyed_helper_dtypes[5],
-                        )
-                    elif sequence_operation == "table_store":
-                        if len(instruction.args) != 7:
-                            continue
-                        helper_dtypes = (*keyed_helper_dtypes, (value_dtype, None))
-                    else:
-                        if len(instruction.args) < 6:
-                            continue
-                        helper_dtypes = keyed_helper_dtypes
+                    status_position = len(storage_dtypes)
+                    status_dtypes = () if sequence_operation == "contains" else (("int", (1,)),)
+                    helper_dtypes = (*storage_dtypes, *status_dtypes, ("int64", None))
+                    if sequence_operation == "table_store":
+                        helper_dtypes = (*helper_dtypes, (value_dtype, None))
+                    if len(instruction.args) < len(helper_dtypes):
+                        continue
                     replaced_storage_ids.update(
                         int(argument.id) for argument in instruction.args[:4]
                     )
@@ -51162,12 +52145,12 @@ def _class_surface_ssa_program(
                     instruction.args[1] = parts["values"]
                     instruction.args[2] = parts["length"]
                     instruction.args[3] = parts["length"]
-                    if sequence_operation != "contains" and len(instruction.args) > 4:
+                    if status_dtypes:
                         # The status cell is the lookup's own per-frame scratch
                         # (found/missing).  It stays frame-allocated, but it is
                         # this owner's cell: say so, or the formal carrying it
                         # has no identity claim at all.
-                        status = instruction.args[4]
+                        status = instruction.args[status_position]
                         # Spelled as every other keyed part of this field is
                         # (``<field>.<part>`` of the owner record): a formal
                         # that names only its parameter reads as the record
@@ -51208,6 +52191,8 @@ def _class_surface_ssa_program(
                         for position, (argument, (dtype, shape)) in enumerate(zip(
                             helper.args, helper_dtypes
                         )):
+                            if dtype is None:
+                                continue
                             prior_dtype = argument.dtype
                             revised_shape = (
                                 shape if shape is not None and not tuple(
@@ -51234,7 +52219,11 @@ def _class_surface_ssa_program(
                                 shape=revised_shape,
                                 stage=RECORD_ABI_MATERIALIZATION,
                                 sources=_frame_cells(argument_cell, part_abi),
-                                physical={"physical_dtype": dtype},
+                                physical=(
+                                    _frame_physical_fields(function, actual_id)
+                                    if part_abi is not None
+                                    else {"physical_dtype": dtype}
+                                ),
                             )
                             argument.dtype = dtype
                             argument.shape = revised_shape
@@ -51322,10 +52311,42 @@ def _class_surface_ssa_program(
             # those uses to the same parts as the helper for the indexed set.
             for block in function.blocks.values():
                 for instruction in block.instrs:
+                    original_args = instruction.args
                     instruction.args = [
                         values_by_id.get(keyed_storage_remap.get(int(argument.id)), argument)
-                        for argument in instruction.args
+                        for argument in original_args
                     ]
+                    if instruction.op != "Call" or not instruction.attributes.get(
+                        "ssa_sequence_operation"
+                    ):
+                        continue
+                    helper = all_functions.get(instruction.attributes.get("callee"))
+                    if helper is None or len(helper.args) != len(instruction.args):
+                        continue
+                    for old, actual, formal in zip(
+                        original_args, instruction.args, helper.args, strict=True,
+                    ):
+                        if int(old.id) == int(actual.id):
+                            continue
+                        physical = _frame_physical_fields(function, int(actual.id))
+                        if not isinstance(physical, Mapping) or physical.get("storage") != "span":
+                            continue
+                        # The descriptor was lowered over a provisional column.
+                        # When binding it to the record column, the generated
+                        # helper's formal borrows that same span and its ABI.
+                        actual_cell = _frame_value_cell(function, int(actual.id))
+                        abi_cell = current_identity_book().latest_ref(
+                            VALUE_TYPE_ABI, (_frame_book_scope(function), int(actual.id)),
+                        )
+                        _revise_ssa_value(
+                            helper, int(formal.id), dtype=actual.dtype, shape=actual.shape,
+                            stage=RECORD_ABI_MATERIALIZATION,
+                            sources=_frame_cells(actual_cell, abi_cell),
+                            physical=physical,
+                        )
+                        formal.accounting = _frame_accounting_from_posted(
+                            formal.accounting, _frame_physical_fields(helper, int(formal.id)),
+                        )
             advanced_aliases = {
                 alias: keyed_storage_remap[target]
                 for alias, target in _concordant_function_aliases(function).items()
@@ -54383,43 +55404,11 @@ def _class_surface_ssa_program(
                                 )
                             )
                             if sequence is not None:
-                                sequence_ids = (
-                                    *sequence.column_value_ids,
-                                    sequence.length_address_id,
-                                    sequence.capacity_value_id,
-                                    *((sequence.status_address_id,)
-                                      if sequence.status_address_id is not None
-                                      else ()),
-                                    *((sequence.live_flags_value_id,)
-                                      if sequence.live_flags_value_id is not None
-                                      else ()),
-                                )
-                                pool = sequence.child_table_pool
-                                if pool is not None:
-                                    sequence_ids = (
-                                        *sequence_ids,
-                                        *pool.column_value_ids,
-                                        pool.length_value_id,
-                                        pool.capacity_value_id,
-                                        pool.row_stride_value_id,
-                                        *((pool.shape_value_id,)
-                                          if pool.shape_value_id is not None else ()),
-                                        *((pool.rank_value_id,)
-                                          if pool.rank_value_id is not None else ()),
-                                        *((pool.shape_stride_value_id,)
-                                          if pool.shape_stride_value_id is not None else ()),
-                                        *((pool.status_value_id,)
-                                          if pool.status_value_id is not None
-                                          else ()),
-                                        *((pool.live_flags_value_id,)
-                                          if pool.live_flags_value_id is not None
-                                          else ()),
-                                    )
-                                for value_id in sequence_ids:
-                                    allocate_result_storage(int(value_id))
-                                mapped_sequence_id = allocate_result_storage(
-                                    int(sequence.sequence_id)
-                                )
+                                from .ir_sequence_tables import _sequence_descriptor_identity_ids
+
+                                for value_id in _sequence_descriptor_identity_ids(sequence):
+                                    allocate_result_storage(value_id)
+                                mapped_sequence_id = result_storage_bindings[int(sequence.sequence_id)]
                                 _frame_register_sequence(
                                     all_functions[caller_symbol],
                                     caller_result_sequences,
@@ -54433,8 +55422,8 @@ def _class_surface_ssa_program(
                         mapped_value_ids = tuple(
                             allocate_result_storage(
                                 int(value_id),
-                                distinct_slot=True,
-                                field=field,
+                                distinct_slot=mapped_sequence_id is None,
+                                field=field if mapped_sequence_id is None else None,
                             )
                             for value_id in field.value_ids
                         )
@@ -55160,6 +56149,10 @@ def _class_surface_ssa_program(
                     frame_bindings.append((
                         value_id, "default_literal", int(none_ordinal),
                     ))
+            elif _is_call_bound_union_payload_formal(value):
+                # The eventual native call reads the arm from the actual's
+                # union descriptor. It is not a caller-frame lease.
+                continue
             elif "record_instance" in dict(value.accounting or {}):
                 # Storage introduced while constructing an object remains
                 # part of that function's physical ABI even when it is not a
@@ -56123,6 +57116,28 @@ def _class_surface_ssa_program(
                     and len(item.value_ids) == 1
                     and item.storage is SSARecordFieldStorage.SCALAR
                 ), None)
+                selection = (
+                    None if written_object is None else _record_selection_inputs(graph, written_object)
+                )
+                if selection is not None:
+                    from .ssa_record_return_state import selected_record_field_reference
+
+                    selected = None if field is None else selected_record_field_reference(
+                        function, record_table, written_object, field, selection[1], call_returned_storage,
+                    )
+                    if selected is not None:
+                        address, reference = selected
+                        for block in function.blocks.values():
+                            for item in block.instrs:
+                                if (item.attributes or {}).get("local_object_write") != int(node_id):
+                                    continue
+                                item.args[1] = address
+                                del item.attributes["local_object_write"]
+                                item.attributes.pop("slot_placeholder", None)
+                                item.attributes["local_object_store"] = int(node_id)
+                                item.attributes["record_field_reference"] = reference
+                        changed = True
+                    continue
                 if field is None or not (
                     any(
                         int(argument.id) == int(field.value_ids[0])
@@ -56305,6 +57320,45 @@ def _class_surface_ssa_program(
                 resident_value = resident_values.get(resident_id)
                 read_key = (str(function.name), int(projection_id))
                 unloaded_field_reads.pop(read_key, None)
+                if (
+                    resident_value is not None
+                    and (resident_value.accounting or {}).get("record_field_reference")
+                    and not any(
+                        item.res is not None and int(item.res.id) == projection_id
+                        for block in function.blocks.values() for item in block.instrs
+                    )
+                ):
+                    from .control_activity import ActivitySchedule
+                    from .precompile_to_ssa import _inject_field_slot_access, while_test_read_ids
+
+                    def selection_activity():
+                        nonlocal read_activity
+                        if read_activity is None:
+                            read_activity = ActivitySchedule(graph)
+                        return read_activity
+
+                    versions = _field_read_versions(
+                        graph, {receiver_origin_id}, attribute, selection_activity,
+                    )
+                    if versions is not None and projection_id in versions.order:
+                        rebuilt, _ = _inject_field_slot_access(
+                            function, self_value_id=resident_id, non_self_param_ids=(),
+                            field_ops=(("read", projection_id, 0),),
+                            field_count=1, separate_field_storage=True,
+                            field_dtypes={0: str(field.dtype)},
+                            output_value_ids=tuple(function.metadata.get("source_output_value_ids", ())),
+                            resident_field_locations={0: (resident_value, 0, str(field.dtype))},
+                            read_source_order=versions.order, call_source_order=versions.calls,
+                            write_sites=versions.writes,
+                            loop_test_reads=while_test_read_ids(graph),
+                            lexical_read_scope=graph.graph.get("lexical_read_scope"),
+                        )
+                        function.args = rebuilt.args
+                        function.blocks = rebuilt.blocks
+                        function.metadata = rebuilt.metadata
+                        resident_values = function_values(function)
+                        changed = True
+                        continue
                 if (
                     declared_slot is not None
                     and (receiver_data.get("attributes") or {}).get("class_ref")
@@ -57973,7 +59027,7 @@ def _class_surface_ssa_program(
                             argument_id = int(argument.id)
                             if argument_id in bound_frame_ids:
                                 continue
-                            if _is_call_bound_type_tag_formal(argument):
+                            if _is_deferred_union_companion(argument):
                                 # The tag of a union formal is the subject
                                 # actual's own tag, bound by native call
                                 # linking; leasing it gave the root a tag
@@ -60492,11 +61546,20 @@ def _class_surface_ssa_program(
                             "sequence_source_transforms", ()
                         )
                     )
+                    # The union binding pass runs on exact native call
+                    # occurrences. This first frame records which formals
+                    # the existing operands actually bind. Tags and arm
+                    # payloads with no direct binding follow that occurrence.
+                    call_formals = tuple(
+                        formal for formal in callee.args
+                        if int(formal.id) in binding_by_callee
+                        or not _is_deferred_union_companion(formal)
+                    )
                     callee_argument_positions = {
                         int(argument.id): index
-                        for index, argument in enumerate(callee.args)
+                        for index, argument in enumerate(call_formals)
                     }
-                    for argument in callee.args:
+                    for argument in call_formals:
                         if int(argument.id) in pooled_argument_ids:
                             call_arguments.append(
                                 pooled_argument_ids[int(argument.id)]
@@ -60526,10 +61589,10 @@ def _class_surface_ssa_program(
                             if (
                                 tensor_position is not None
                                 and tensor_position < len(call_arguments)
-                                and (callee.args[tensor_position].accounting or {}).get(
+                                and (call_formals[tensor_position].accounting or {}).get(
                                     "program_abi_storage"
                                 ) == "span"
-                                and int((callee.args[tensor_position].accounting or {}).get(
+                                and int((call_formals[tensor_position].accounting or {}).get(
                                     "program_abi_rank", 0
                                 )) > 0
                             ):
@@ -60872,7 +61935,7 @@ def _class_surface_ssa_program(
                     # and publish the actual resident identity in this frame.
                     actual_by_formal = {
                         int(formal.id): actual
-                        for formal, actual in zip(callee.args, call_arguments)
+                        for formal, actual in zip(call_formals, call_arguments)
                     }
                     current_frame_bindings = []
                     for formal_id, kind, source in record.frame_bindings:
@@ -60930,7 +61993,7 @@ def _class_surface_ssa_program(
                             returns_scalar_field
                         ) else next((
                             index
-                            for index, argument in enumerate(callee.args)
+                            for index, argument in enumerate(call_formals)
                             # The live Ret value is the storage authority.
                             # list(item)'s older structural result binding
                             # still named input item after a native constructor
@@ -60959,7 +62022,7 @@ def _class_surface_ssa_program(
                             # record carries that exact pair beside the
                             # handle pair.
                             aliased_result_pair = (
-                                int(callee.args[
+                                int(call_formals[
                                     int(aliased_return_argument_index)
                                 ].id),
                                 int(caller_result_id),
@@ -60999,7 +62062,7 @@ def _class_surface_ssa_program(
                             ):
                                 length_argument_index = next((
                                     index
-                                    for index, argument in enumerate(callee.args)
+                                    for index, argument in enumerate(call_formals)
                                     if int(argument.id) == int(
                                         callee_result_sequence.length_address_id
                                     )
@@ -61364,7 +62427,7 @@ def _class_surface_ssa_program(
                             "plan_callsite_id": record.callsite_id,
                             "callee_reference": record.callee_reference,
                             "native_result_contract": native_result_contract,
-                            "callee_input_ids": tuple(int(formal.id) for formal in callee.args),
+                            "callee_input_ids": tuple(int(formal.id) for formal in call_formals),
                             # Program: ``result, constant = law(x)`` with
                             # ``law`` an LLVMPiece (the dt system's ``step_i``).
                             # Wrong record: the call was linked to the piece
@@ -61393,7 +62456,7 @@ def _class_surface_ssa_program(
                                 # callee SSA identity so that transaction can
                                 # rederive the position instead of leaving a
                                 # stale integer naming another slot.
-                                "ssa_output_formal_id": int(callee.args[
+                                "ssa_output_formal_id": int(call_formals[
                                     int(aliased_return_argument_index)
                                 ].id),
                                 "result_aliases_frame": True,
@@ -61470,7 +62533,40 @@ def _class_surface_ssa_program(
                             stage=FRAME_BINDING,
                         )
                         record = call_records[caller_symbol][published_at[0]]
-                    _refresh_frame_aliased_result(native_call, callee, record=record)
+                    frame_result = _refresh_frame_aliased_result(native_call, callee, record=record)
+                    if frame_result is not None:
+                        # The call can return one physical member while the
+                        # source returns its containing record. Bind the
+                        # member of that descriptor to the recorded frame
+                        # resident rather than its unused result lease.
+                        formal, _position, actual, call_cell = frame_result
+                        result_table = all_record_tables.get(str(caller_symbol))
+                        callee_result_table = all_record_tables.get(str(record.callee_symbol))
+                        if result_table is not None and callee_result_table is not None:
+                            from .ssa_record_return_state import assign_record_descriptor, record_descriptor_cell
+
+                            layouts = _concordant_record_return_layouts(callee)
+                            for returned_id, caller_id in record.result_bindings:
+                                if layouts.get(int(returned_id)) != (int(formal),):
+                                    continue
+                                descriptor = result_table.records.get(int(caller_id))
+                                if descriptor is None:
+                                    continue
+                                projected = int(native_call.attributes["semantic_result_id"])
+                                fields = tuple(
+                                    replace(field, value_ids=(int(actual.id),))
+                                    if field.value_ids == (projected,) else field
+                                    for field in descriptor.fields
+                                )
+                                if fields != tuple(descriptor.fields):
+                                    assign_record_descriptor(
+                                        result_table, int(caller_id), replace(descriptor, fields=fields),
+                                        _frame_cells(
+                                            call_cell, record_descriptor_cell(result_table, int(caller_id)),
+                                            record_descriptor_cell(callee_result_table, int(returned_id)),
+                                            _frame_value_cell(caller, int(actual.id)),
+                                        ), stage=FRAME_BINDING,
+                                    )
                     aggregate_unpack = []
                     if returns_aggregate and result is not None and not forwarded_frame_result:
                         selected_outputs = (
@@ -61570,7 +62666,7 @@ def _class_surface_ssa_program(
                             # was passed as is that argument.
                             passed_slot = next((
                                 actual for formal, actual in zip(
-                                    callee.args, native_call.args,
+                                    call_formals, native_call.args,
                                 )
                                 if int(formal.id) == int(callee_output.id)
                                 and int(actual.id) == caller_id
@@ -62425,7 +63521,7 @@ def _class_surface_ssa_program(
                                             ):
                                                 raise ValueError("return edge has incompatible sequence storage")
                                             actuals = dict(zip(
-                                                (formal.id for formal in callee.args),
+                                                (formal.id for formal in call_formals),
                                                 call_arguments, strict=True,
                                             ))
                                             instruction.args = [
@@ -64996,7 +66092,7 @@ def _class_surface_ssa_program(
             for function in all_functions.values()
         )
         _propagate_native_type_tag_demand(
-            all_functions, mint_compiler_value_id,
+            all_functions, mint_compiler_value_id, scheduled_actuals=scheduled_call_sources,
         )
         if native_tag_frame_size == sum(
             len(function.args) + sum(
@@ -65882,7 +66978,9 @@ def _class_surface_ssa_program(
                     field_ids = tuple(
                         int(value_id)
                         for field in descriptor.fields
-                        for value_id in field.value_ids
+                        for value_id in (
+                            field.value_ids if field.record_id is None else (*field.value_ids, field.record_id)
+                        )
                     )
                     if (
                         field_ids
@@ -65918,9 +67016,9 @@ def _class_surface_ssa_program(
                 )
                 if (
                     field is not None
-                    and field.value_ids
-                    and all(int(value_id) in available
-                            for value_id in field.value_ids)
+                    and (field.value_ids or field.record_id is not None)
+                    and all(int(value_id) in available for value_id in field.value_ids)
+                    and (field.record_id is None or field.record_id in available)
                 ):
                     available.add(int(node_id))
             # Fixed aggregates disappear as runtime objects once a record
@@ -72051,6 +73149,9 @@ def _lower_ast_source_to_ssa_impl(
     from .assignment_normalization import normalize_destructuring_assignments
 
     compile_substage("source normalisation: authored control and record schemas")
+    from ..transmogrifier.graph.graph_express2 import _source_module_identity, remember_authored_attribute_stores
+
+    remember_authored_attribute_stores(tree, module_name=_source_module_identity(tree, source_module))
     _normalize_first_row_returns(tree)
     chained_comparison_receipts = list(_normalize_chained_comparisons(tree))
     # Membership in an inline numeric literal becomes a disjunction before
@@ -72142,6 +73243,7 @@ def _lower_ast_source_to_ssa_impl(
             f"{len(single_exit_receipts)} selected function(s)"
         )
     inferred_projection_record_schemas: dict[str, Mapping[str, Any]] = {}
+    source_schema_loaded_modules = frozenset(sys.modules)
     inferred_record_views = _authored_dataclass_record_views(
         tree, projection_schemas=inferred_projection_record_schemas,
         source_module=source_module,
@@ -73396,33 +74498,60 @@ def _lower_ast_source_to_ssa_impl(
     from .thread_regions import ingest_thread_regions
     ingest_thread_regions(graph)
     _install_concorded_type_expectation_vocabularies(graph)
-    reduced_initializer_fields = _reduced_initializer_fields(graph)
-    if reduced_initializer_fields:
-        # The first schema pass intentionally cannot type unannotated list
-        # fields. Clock -> Page(book=clock) needs the exact reduced member
-        # receipt before nested record materialization, at this existing ABI
-        # reattachment boundary rather than at the downstream consumer.
-        for declaration_module, declaration_tree in (
-            (source_module, tree), *declared_source_modules,
-        ):
+    from .source_aggregate_projections import post_source_aggregate_projections
+    from .source_guarded_record_class import post_guarded_record_field_classes
+    from .source_mapping_membership import post_local_mapping_versions
+    post_local_mapping_versions(graph.function_table, current_identity_book())
+    post_source_aggregate_projections(graph.function_table, current_identity_book())
+    post_guarded_record_field_classes(graph.function_table, current_identity_book())
+    reduced_initializer_fields, reduced_receiver_writes = _reduced_receiver_field_layouts(graph)
+    late_source_modules = sys.modules.keys() - source_schema_loaded_modules
+    record_schema_sources = tuple(
+        (declaration_module, declaration_tree)
+        for declaration_module, declaration_tree in ((source_module, tree), *declared_source_modules)
+        if reduced_initializer_fields or reduced_receiver_writes or any(
+            isinstance(statement, ast.ImportFrom) and not statement.level
+            and statement.module in late_source_modules for statement in declaration_tree.body
+        )
+    )
+    if record_schema_sources:
+        # Reconcile layouts once source pursuit has proved import bindings
+        # and reduction has proved field writers. This is the existing ABI
+        # reattachment boundary for every downstream consumer.
+        for declaration_module, declaration_tree in record_schema_sources:
             reduced_schemas = {}
             reduced_views = _authored_dataclass_record_views(
                 declaration_tree, projection_schemas=reduced_schemas,
                 source_module=declaration_module, carried_declarations=True,
                 reduced_initializer_fields=reduced_initializer_fields,
+                reduced_receiver_writes=reduced_receiver_writes,
             )
             inferred_record_views.update(reduced_views)
+            complete = _authored_complete_record_schemas(declaration_tree)
+            for name, projection in reduced_schemas.items():
+                incumbent = inferred_record_schemas.get(name) or {}
+                schema_row = projection.get("source_record_view_schema")
+                # Normalization may remove the dataclass decorator after its
+                # constructor layout has already been read. A new projection
+                # of that same source class does not withdraw the layout.
+                if (schema_row is not None and incumbent.get("constructor_complete")
+                        and incumbent.get("source_record_view_schema") == schema_row):
+                    complete.setdefault(name, incumbent)
             inferred_record_schemas.update(_record_schemas_with_constructors(
-                reduced_schemas, _authored_complete_record_schemas(declaration_tree),
+                reduced_schemas, complete,
             ))
         program_abi_receipt["records"] = {
             **inferred_record_schemas,
             **({} if extraction_policy is None else
                dict(extraction_policy.program_abi.receipt().get("records") or {})),
         }
-        program_abi_receipt = _complete_program_abi_declared_fields(
-            program_abi_receipt, current_identity_book(),
-        )
+    program_abi_receipt = _complete_program_abi_declared_fields(
+        program_abi_receipt, current_identity_book(),
+    )
+    program_abi_receipt = _complete_returned_positional_fields(
+        program_abi_receipt, current_identity_book(), graph.function_table,
+    )
+    graph.G.graph["program_abi"] = program_abi_receipt
     for intrinsic_graph in (
         graph,
         *(getattr(entry, "graph", None) for entry in graph.function_table),

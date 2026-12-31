@@ -910,6 +910,71 @@ def record_member_cell(table, value_id):
     )
 
 
+def selected_record_field_reference(function, table, record_id, field, selection_cell,
+                                    has_returned_storage):
+    """Resolve a field Phi as a reference when every edge owns a scalar slot."""
+    from .concordance_declarations import (
+        RECORD_FIELD_REFERENCE, RECORD_PHI_EXPANSION, RECORD_PHI_EXPANSION_STAGE,
+    )
+    from .identity_concordance import Derived, Mode, current_identity_book
+    from ..transmogrifier.ssa import SSARecordFieldStorage
+
+    if field.offset not in {None, 0} or field.storage is not SSARecordFieldStorage.SCALAR:
+        return None
+    field_id, = field.value_ids
+    book = current_identity_book()
+    scope = function_scope_of(function)
+    row = (scope, int(record_id), field.name, 0)
+    expansion = book.current_ref(RECORD_PHI_EXPANSION, row)
+    if expansion is None:
+        return None
+    expanded = book.page(RECORD_PHI_EXPANSION).cell(expansion.row, expansion.column)
+    if expanded.row != (scope, int(field_id)):
+        return None
+    phi = next((
+        instruction for block in function.blocks.values() for instruction in block.instrs
+        if instruction.op == "Phi" and instruction.res is not None
+        and int(instruction.res.id) == int(field_id)
+    ), None)
+    if phi is None:
+        return None
+    receivers = tuple(phi.attributes.get("record_return_receivers", ()))
+    if not receivers or len(receivers) != len(phi.args):
+        return None
+    formals = {
+        int(arg.id) for arg in function.args if (arg.accounting or {}).get("program_abi_field") is not None
+    }
+    members = []
+    for owner, incoming in zip(receivers, phi.args, strict=True):
+        resident = table.records.get(int(owner))
+        member = None if resident is None else next(
+            (item for item in resident.fields if item.name == field.name), None,
+        )
+        if (
+            member is None or member.offset not in {None, 0}
+            or tuple(member.value_ids) != (incoming.id,)
+            or member.storage is not SSARecordFieldStorage.SCALAR
+            or incoming.dtype != phi.res.dtype
+        ):
+            return None
+        incoming_id = int(incoming.id)
+        reference = book.latest_ref(RECORD_FIELD_REFERENCE, (scope, incoming_id))
+        if incoming_id not in formals and reference is None and not has_returned_storage(function, incoming_id):
+            return None
+        member_cell = record_member_cell(table, incoming_id)
+        if member_cell is None:
+            return None
+        members.append(member_cell)
+    facts = identity_cells(function, selection_cell, expansion, *members)
+    reference = book.post(
+        RECORD_FIELD_REFERENCE, (scope, int(field_id)),
+        (expansion, tuple(members)),
+        stage=RECORD_PHI_EXPANSION_STAGE, provenance=Derived(facts), mode=Mode.CONCORD,
+    )
+    phi.res.accounting["record_field_reference"] = reference
+    return phi.res, reference
+
+
 def record_return_layouts(function, *, book=None):
     """Read record expansions from their owner, not the metadata snapshot."""
     from .concordance_declarations import RECORD_RETURN_LAYOUT

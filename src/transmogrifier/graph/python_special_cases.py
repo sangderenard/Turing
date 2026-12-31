@@ -700,6 +700,10 @@ def _named_integer_origin(value: Any, path: str) -> dict[str, Any] | None:
     }
 
 
+class _CyclicStaticData(Exception):
+    pass
+
+
 def canonicalize_python_static_data(
     value: Any,
     *,
@@ -707,18 +711,28 @@ def canonicalize_python_static_data(
 ) -> tuple[Any, tuple[dict[str, Any], ...]]:
     """Canonicalize named integers inside one static Python value tree."""
 
+    try:
+        return _canonicalize_static_tree(value, path, frozenset())
+    except _CyclicStaticData:
+        # A cyclic object is not a literal tree. Leave it as an opaque
+        # Python binding instead of publishing a partially copied object.
+        return value, ()
+
+
+def _canonicalize_static_tree(value: Any, path: str, ancestors: frozenset[int]):
     origin = _named_integer_origin(value, path)
     if origin is not None:
         return int(value), (origin,)
+    if id(value) in ancestors:
+        raise _CyclicStaticData
+    if isinstance(value, (tuple, list, set, frozenset, dict)):
+        ancestors = ancestors | {id(value)}
 
     if isinstance(value, tuple):
         values = []
         origins = []
         for index, item in enumerate(value):
-            canonical, nested = canonicalize_python_static_data(
-                item,
-                path=f"{path}[{index}]",
-            )
+            canonical, nested = _canonicalize_static_tree(item, f"{path}[{index}]", ancestors)
             values.append(canonical)
             origins.extend(nested)
         return (tuple(values), tuple(origins)) if origins else (value, ())
@@ -726,10 +740,7 @@ def canonicalize_python_static_data(
         values = []
         origins = []
         for index, item in enumerate(value):
-            canonical, nested = canonicalize_python_static_data(
-                item,
-                path=f"{path}[{index}]",
-            )
+            canonical, nested = _canonicalize_static_tree(item, f"{path}[{index}]", ancestors)
             values.append(canonical)
             origins.extend(nested)
         return (values, tuple(origins)) if origins else (value, ())
@@ -745,10 +756,7 @@ def canonicalize_python_static_data(
             ),
         )
         for index, item in enumerate(ordered_items):
-            canonical, nested = canonicalize_python_static_data(
-                item,
-                path=f"{path}[{index}]",
-            )
+            canonical, nested = _canonicalize_static_tree(item, f"{path}[{index}]", ancestors)
             values.append(canonical)
             origins.extend(nested)
         if not origins:
@@ -759,14 +767,8 @@ def canonicalize_python_static_data(
         values = {}
         origins = []
         for index, (key, item) in enumerate(value.items()):
-            canonical_key, key_origins = canonicalize_python_static_data(
-                key,
-                path=f"{path}.key[{index}]",
-            )
-            canonical_item, item_origins = canonicalize_python_static_data(
-                item,
-                path=f"{path}[{key!r}]",
-            )
+            canonical_key, key_origins = _canonicalize_static_tree(key, f"{path}.key[{index}]", ancestors)
+            canonical_item, item_origins = _canonicalize_static_tree(item, f"{path}[{key!r}]", ancestors)
             values[canonical_key] = canonical_item
             origins.extend(key_origins)
             origins.extend(item_origins)
@@ -788,18 +790,22 @@ def canonicalize_python_static_bindings(
     }
 
 
-def is_python_static_literal(value: Any) -> bool:
+def is_python_static_literal(value: Any, _ancestors=frozenset()) -> bool:
     """Whether ``value`` is exact literal data a ProcessGraph may persist."""
 
     if value is None or value is Ellipsis or isinstance(
         value, (bool, bytes, complex, float, int, str),
     ):
         return True
+    if id(value) in _ancestors:
+        return False
     if isinstance(value, (tuple, list, set, frozenset)):
-        return all(is_python_static_literal(item) for item in value)
+        ancestors = _ancestors | {id(value)}
+        return all(is_python_static_literal(item, ancestors) for item in value)
     if isinstance(value, dict):
+        ancestors = _ancestors | {id(value)}
         return all(
-            is_python_static_literal(key) and is_python_static_literal(item)
+            is_python_static_literal(key, ancestors) and is_python_static_literal(item, ancestors)
             for key, item in value.items()
         )
     return False

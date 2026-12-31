@@ -25,8 +25,10 @@ class UnadmittedSourceControlTopology(ValueError):
 
 
 def ingest_control_activity(graph, definition, scope):
+    from ..common.tensors.topological_reducer import node_identity_cell
     from ..transmogrifier.graph.graph_express2 import post_source_span
     book = current_identity_book()
+    visited = {}
 
     def source(node):
         cell = post_source_span(None, node)
@@ -36,6 +38,8 @@ def ingest_control_activity(graph, definition, scope):
 
     def point(node, phase, owners):
         occurrence = source(node)
+        if phase == 'enter':
+            visited[id(node)] = (node, occurrence)
         return book.post(SOURCE_ACTIVITY_NODE, (scope, occurrence, phase),
                          (type(node).__name__, tuple(owners)), stage=REDUCTION,
                          provenance=Derived((occurrence,)), mode=Mode.CONCORD)
@@ -262,9 +266,39 @@ def ingest_control_activity(graph, definition, scope):
     # Join existing node registrations through their exact source-span
     # provenance. Some registered operators already carry lowered payloads,
     # so expr_obj is not an authoritative ingestion reader even here.
-    from .concordance_declarations import INGESTION_VALUE
+    from .concordance_declarations import INGESTION_VALUE, READ_SCOPE_FORK
+    spans = book.page(SOURCE_SPAN)
+    revised = set()
+    for node_id, (node, current) in visited.items():
+        if node_id not in graph.G or graph.G.nodes[node_id].get('expr_obj') is not node:
+            continue
+        registration = node_identity_cell(graph, node_id, book=book)
+        copies = [registration]
+        while True:
+            parents = [parent for parent, stage in book.edges_into(registration)
+                       if stage == READ_SCOPE_FORK and parent.page == INGESTION_VALUE
+                       and parent.row[-1] == node_id]
+            if len(parents) != 1 or parents[0] in copies:
+                break
+            registration, = parents
+            copies.append(registration)
+        originals = tuple(cell for cell, _stage in book.edges_into(registration) if cell.page == SOURCE_SPAN)
+        if len(originals) != 1:
+            continue
+        original, = originals
+        # The exact AST object still owns the graph node after a source
+        # rewrite revises its contents. The copy chain and the two versions
+        # of the same occurrence justify binding the current activity.
+        if (current != original and current.row == original.row
+                and spans.cell(current.row, current.column).kind
+                == spans.cell(original.row, original.column).kind):
+            for identity in copies:
+                bind_activity(identity, scope, current, causes=(original, current, *copies))
+            revised.update(copies)
     for row in tuple(book.page(INGESTION_VALUE).rows()):
         identity = book.latest_ref(INGESTION_VALUE, row)
+        if identity in revised:
+            continue
         occurrences = tuple(cell for cell, _stage in book.edges_into(identity)
                             if cell.page == SOURCE_SPAN)
         if len(occurrences) == 1:
@@ -321,11 +355,12 @@ def ingest_graph_activity(graph, scope, *, stage):
     return scope
 
 
-def bind_activity(identity, scope, occurrence):
+def bind_activity(identity, scope, occurrence, *, causes=()):
     book = current_identity_book()
     enter = book.latest_ref(SOURCE_ACTIVITY_NODE, (scope, occurrence, 'enter'))
     leave = book.latest_ref(SOURCE_ACTIVITY_NODE, (scope, occurrence, 'exit'))
     if enter is None or leave is None:
         return None
     return book.post(SOURCE_ACTIVITY_BINDING, (scope, identity), (enter, leave),
-                     stage=REDUCTION, provenance=Derived((identity, enter, leave)), mode=Mode.CONCORD)
+                     stage=REDUCTION, provenance=Derived(tuple(dict.fromkeys((identity, enter, leave, *causes)))),
+                     mode=Mode.CONCORD)

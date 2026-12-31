@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import copy
 import logging
 import math
@@ -980,24 +981,21 @@ def lower_fused_program_to_ssa(
     return function, tuple(shortfalls)
 
 
-def _control_placed_table_delete_ids(root: Any) -> set[int]:
-    """Effect ids of keyed deletes the control tree carries as table-delete
-    mutations, at any depth (an arm, a loop body, a call)."""
+def _control_placed_table_effect_ids(root: Any, kinds: set[str]) -> set[int]:
+    """Effect ids already owned by the control tree, including nested arms."""
 
     placed: set[int] = set()
 
     def visit(block: Any) -> None:
         if block is None or isinstance(block, (str, int)):
             return
-        if isinstance(block, SequenceMutationBlock):
-            if block.mutation.argument_kind in {
-                "table_delete_key", "table_delete_keys",
-            }:
-                placed.add(int(block.mutation.effect_node_id))
-            return
+        mutations = ((block.mutation,) if isinstance(block, SequenceMutationBlock)
+                     else getattr(block, "sequence_mutations", ()))
+        placed.update(int(mutation.effect_node_id) for mutation in mutations
+                      if mutation.argument_kind in kinds)
         for child in getattr(block, "blocks", ()) or ():
             visit(child)
-        for name in ("body", "orelse", "callee", "default", "finalbody"):
+        for name in ("condition", "body", "orelse", "callee", "default", "finalbody"):
             visit(getattr(block, name, None))
         for _label, child in getattr(block, "cases", ()) or ():
             visit(child)
@@ -2554,7 +2552,7 @@ class _ControlSSABuilder(TiledObject):
         ] = (),
         table_lookups: tuple[tuple[int, int | tuple[int, ...], int], ...] = (),
         lexical_table_lookup_result_ids: tuple[int, ...] = (),
-        table_lookup_defaults: dict[int, int | float] | None = None,
+        table_lookup_defaults: dict[int, int | float | tuple | Ref] | None = None,
         table_lookup_required_ids: frozenset[int] = frozenset(),
         table_stores: tuple[
             tuple[int, int | tuple[int, ...], int, int], ...
@@ -2924,7 +2922,8 @@ class _ControlSSABuilder(TiledObject):
         self.sequence_column_type_abi: dict[
             tuple[int, int], ValueTypeABIFact
         ] = {}
-        self._declare_sequence_column_type_abis()
+        self.sequence_column_type_writers: dict[tuple[int, int], int] = {}
+        self._declare_sequence_column_type_abis(table_stores)
         self.native_value_type_tags: dict[int, SSAValue] = {}
         self.native_type_tag_phi_by_payload: dict[int, Instr] = {}
         # A loop header is emitted before the body which defines its backedge.
@@ -4006,10 +4005,27 @@ class _ControlSSABuilder(TiledObject):
                     and not tuple(getattr(key_meta, "shape", ()) or ())
                 ):
                     column_dtypes[0] = str(key_meta.dtype)
+            dtype_sources = []
+            for column, dtype in enumerate(column_dtypes):
+                if dtype not in {None, "unknown"}:
+                    continue
+                row = (int(sequence_id), column)
+                abi = self.sequence_column_type_abi.get(row)
+                if abi is None:
+                    continue
+                # A tagged scalar column uses the logical arena for one
+                # physical arm. If the arena is untyped, use the first scalar
+                # arm in the concorded order to declare its physical type.
+                representative = next((arm for arm in abi.physical_alternatives
+                                       if arm.storage == "scalar"), None)
+                if representative is not None:
+                    column_dtypes[column] = representative.dtype
+                    dtype_sources.append(self._book().latest_ref(
+                        SEQUENCE_COLUMN_TYPE_ABI, (self._scope(), *row),
+                    ))
             # A linked bytes result used in a concatenation already has its
             # physical element dtype on VALUE_TYPE_ABI. Its read-only input
             # descriptor has no local row writer to supply that dtype.
-            dtype_sources = ()
             if len(column_dtypes) == 1 and column_dtypes[0] in {None, "unknown"}:
                 abi = self.native_value_type_abi.get(int(sequence_id))
                 arms = abi.physical_alternatives if abi is not None else ()
@@ -4023,7 +4039,7 @@ class _ControlSSABuilder(TiledObject):
                     )
                     if abi_cell is not None:
                         column_dtypes[0] = arms[0].dtype
-                        dtype_sources = (abi_cell,)
+                        dtype_sources.append(abi_cell)
             self._sequence_descriptor(
                 int(sequence_id),
                 policy=committed.policy,
@@ -4042,7 +4058,7 @@ class _ControlSSABuilder(TiledObject):
                 ),
                 column_dtypes=tuple(column_dtypes),
                 column_shapes=tuple(column_shapes),
-                dtype_sources=dtype_sources,
+                dtype_sources=tuple(dtype_sources),
             )
         # Sequence arms were correlated when their semantic parameter was
         # declared, but their authoritative descriptor rows only exist after
@@ -4455,7 +4471,8 @@ class _ControlSSABuilder(TiledObject):
         }
         # A keyed delete placed as its own control effect (a table-delete
         # mutation anywhere in the control tree) is scheduled there, not here.
-        placed_delete_ids = _control_placed_table_delete_ids(program.root)
+        placed_delete_ids = _control_placed_table_effect_ids(program.root, {"table_delete_key", "table_delete_keys"})
+        placed_store_ids = _control_placed_table_effect_ids(program.root, {"mapping_items"})
         scheduled_table_operations.update(
             ("delete", tuple(deletion)) for deletion in table_deletions
             if int(deletion[0]) in placed_delete_ids
@@ -4497,7 +4514,8 @@ class _ControlSSABuilder(TiledObject):
                 owner_ids=owner_ids,
             )
         for effect_id, key_id, value_id, sequence_id in table_stores:
-            if ("store", (effect_id, key_id, value_id, sequence_id)) in scheduled_table_operations:
+            if (int(effect_id) in placed_store_ids
+                    or ("store", (effect_id, key_id, value_id, sequence_id)) in scheduled_table_operations):
                 continue
             self._emit_table_store(effect_id, key_id, value_id, sequence_id)
         for effect_id, key_id, sequence_id, storage_identity in table_deletions:
@@ -4776,10 +4794,31 @@ class _ControlSSABuilder(TiledObject):
         key_columns = tuple(map(int, descriptor.key_columns))
         if len(values) != len(key_columns):
             return values
+        from .concorded_literals import literal_from_identity
+        from .string_table import string_token
+
         converted = []
-        for value, column in zip(values, key_columns, strict=True):
+        for key_id, value, column in zip(key_ids, values, key_columns, strict=True):
             expected = str(descriptor.column_dtypes[column])
-            accounting = dict(value.accounting or {})
+            source = self._canonical_cell(int(key_id))
+            token_column = expected == "int64" or (
+                expected in {"", "None", "unknown"} and str(value.dtype) == "int64"
+            )
+            if int(key_id) in self.constant_value_ids and token_column and source is not None:
+                text, proofs = literal_from_identity(self._book(), source)
+                if type(text) is str:
+                    # A source string may also own a resident glyph arena.
+                    # The keyed scalar ABI consumes its token, so give that
+                    # word its own SSA identity before rank propagation.
+                    # The first store can supply the column's original dtype.
+                    token = self.fresh_value(
+                        dtype="int64", transform=CONTROL_CONST, operands=(source, *proofs),
+                        physical={"physical_dtype": "int64", "storage": "scalar", "rank": 0},
+                    )
+                    token.accounting.update(self._posted_physical_accounting(token))
+                    self.emit(Handler.Const, [], token, attributes={"value": string_token(text)})
+                    converted.append(token)
+                    continue
             if (
                 str(value.dtype) == "opaque_ref"
                 and expected in {"int", "int32", "int64"}
@@ -4843,6 +4882,7 @@ class _ControlSSABuilder(TiledObject):
         from .ir_sequence_tables import lower_table_lookup
 
         default_literal = self.table_lookup_defaults.get(int(result_id))
+        default_source = default_literal if isinstance(default_literal, Ref) else None
         empty_default = isinstance(default_literal, tuple) and not default_literal
         if empty_default:
             default_literal = None
@@ -4933,18 +4973,21 @@ class _ControlSSABuilder(TiledObject):
                        ]),
             )
         )
-        if not tensor_child and len(value_columns) == 1:
-            self._bind(
-                int(result_id), result, BindingKind.SEQUENCE_RESULT,
-                contract_cell, *query_values,
-            )
         default_operands: tuple[SSAValue, ...] = ()
-        if default_literal is not None:
-            value_columns = tuple(
-                column
-                for column in range(len(descriptor.column_value_ids))
-                if column not in descriptor.key_columns
-            )
+        if default_source is not None:
+            from ..transmogrifier.dtype_layout import resolve as dtype_layout
+
+            default_value = self.external_value(int(default_source.row[-1]))
+            incoming = dtype_layout(str(default_value.dtype))
+            result_layout = dtype_layout(str(result.dtype))
+            if (incoming is None or incoming != result_layout or default_value.shape
+                    or self._is_stand_in(int(default_source.row[-1]))):
+                raise ConcordanceRefusal(
+                    f"mapping lookup {result_id}: fallback {default_source.row[-1]} "
+                    f"has layout {default_value.dtype!r}, expected a resident {result.dtype!r} scalar"
+                )
+            default_operands = (default_value,)
+        elif default_literal is not None:
             default_dtype = (
                 descriptor.column_dtypes[value_columns[0]]
                 if len(value_columns) == 1 else "unknown"
@@ -4958,11 +5001,18 @@ class _ControlSSABuilder(TiledObject):
                 attributes={"value": default_literal},
             )
             default_operands = (default_value,)
+        if not tensor_child and len(value_columns) == 1:
+            causes = () if default_source is None else (default_source, *default_operands)
+            self._bind(
+                int(result_id), result, BindingKind.SEQUENCE_RESULT,
+                contract_cell, *query_values, *causes,
+            )
         call_attributes = {
             "callee": helper_name,
             "source_linked": True,
             "ssa_sequence_operation": "lookup",
             "sequence_id": int(sequence_id),
+            "sequence_storage_count": len(self.sequence_storage_values[int(sequence_id)]),
             "ssa_lookup_ownership": str(ownership),
             "ssa_lookup_owner_ids": tuple(map(int, owner_ids)),
         }
@@ -5501,6 +5551,7 @@ class _ControlSSABuilder(TiledObject):
         union_column = int(value_columns[0])
         tag_column, _target_id, fact = tag_columns[union_column]
         result_fact = self.native_value_type_abi.get(int(result_id))
+        selected_arm = selection = None
         if result_fact is not None:
             # The projection below builds the result from the column's
             # physical arms, so a result ABI that agrees on identities and
@@ -5527,6 +5578,20 @@ class _ControlSSABuilder(TiledObject):
             signature = _abi_signature(result_fact)
             column_signature = _abi_signature(fact)
             if signature != column_signature:
+                # A keyed read can have a narrower ABI than its column. The
+                # exact source selection owns that narrowing. A coincident
+                # result dtype or a dynamic key never narrows the table.
+                from .source_mapping_membership import mapping_value_origin
+
+                if (required and len(signature[2]) == 1
+                        and signature[2][0][1] == "scalar"
+                        and signature[2][0] in column_signature[2]):
+                    selection = mapping_value_origin(
+                        self._book(), self._canonical_cell(result_id), signature[2][0][0],
+                    )
+                    if selection is not None:
+                        selected_arm = signature[2][0][0]
+            if signature != column_signature and selection is None:
                 differing = sorted({
                     layout[0]
                     for layout in set(signature[2]) ^ set(column_signature[2])
@@ -5609,8 +5674,8 @@ class _ControlSSABuilder(TiledObject):
         )
         self.emit(
             Handler.Call,
-            [*physical_columns, self.sequence_status_values[int(sequence_id)],
-             *query_values],
+            [*physical_columns, *storage[len(descriptor.column_value_ids):],
+             self.sequence_status_values[int(sequence_id)], *query_values],
             result,
             attributes={
                 "callee": helper_name,
@@ -5622,7 +5687,8 @@ class _ControlSSABuilder(TiledObject):
                 "output_ids": tuple(int(value.id) for value in outputs),
                 "callee_output_ids": _lookup_helper_returned_ids(lowering),
                 "result_convention": "ssa.aggregate",
-                "native_value_union_lookup_for_value_id": int(result_id),
+                **({"native_value_union_lookup_for_value_id": int(result_id)}
+                   if selection is None else {"native_mapping_value_selection": selection}),
             },
         )
         for output_index, output in enumerate(outputs):
@@ -5648,6 +5714,18 @@ class _ControlSSABuilder(TiledObject):
                     "mapping_lookup_projection": True,
                 },
             )
+        payload_by_column = {
+            int(arm_column.id): (output,)
+            for (_arm, arm_column), output in zip(arms, outputs[:-1])
+        }
+        if selection is not None:
+            column = self.variant_type_payload_columns[(int(sequence_id), union_column, selected_arm)]
+            payload, = payload_by_column[int(column.id)]
+            self._bind(
+                int(result_id), payload, BindingKind.SEQUENCE_RESULT,
+                contract_cell, selection, *query_values,
+            )
+            return
         tag = outputs[-1]
         alternatives = tuple(
             fact.get("alternatives", ()) if isinstance(fact, Mapping)
@@ -5662,10 +5740,6 @@ class _ControlSSABuilder(TiledObject):
             "native_type_alternatives": alternatives,
             "native_type_tags": tags,
         })
-        payload_by_column = {
-            int(arm_column.id): (output,)
-            for (_arm, arm_column), output in zip(arms, outputs[:-1])
-        }
         physical = tuple(
             fact.get("physical_alternatives", ())
             if isinstance(fact, Mapping)
@@ -5879,14 +5953,7 @@ class _ControlSSABuilder(TiledObject):
             "source_effect_node_id": int(effect_id),
         }
         status_arena = self.sequence_status_values[int(sequence_id)]
-        zero = self.constant_value(0, status_arena)
-        address = self.fresh_value(
-            dtype="ptr", transform=ADDRESS, operands=(status_arena, zero),
-        )
-        self.emit(
-            Handler.GetElementPtr, [status_arena, zero], address,
-            attributes=attributes,
-        )
+        address = self._sequence_status_address(status_arena)
         status = self.fresh_value(
             dtype="int", transform=LOAD, operands=(address,),
         )
@@ -6134,7 +6201,7 @@ class _ControlSSABuilder(TiledObject):
             )
             self.child_table_selections[int(result_id)] = (pool, handle)
             if self._sequence_descriptor(
-                int(result_id), policy="duplicates", writable=True,
+                int(result_id), policy="unique" if pool.key_columns else "duplicates", writable=True,
                 location=f"{self.function_name}.sequence_row_load",
             ) is None:
                 return
@@ -7754,7 +7821,7 @@ class _ControlSSABuilder(TiledObject):
         self.emit(Handler.Load, [address], result, attributes=attributes)
         return result
 
-    def _declare_sequence_column_type_abis(self) -> None:
+    def _declare_sequence_column_type_abis(self, table_stores) -> None:
         """Concord heterogeneous mapping writers into column-wide ABIs.
 
         Each authored value already owns a ``VALUE_TYPE_ABI`` row.  A native
@@ -7764,7 +7831,7 @@ class _ControlSSABuilder(TiledObject):
         column dtype and gives readers/writers one stable tag vocabulary.
         """
 
-        writers: dict[tuple[int, int], list[int]] = {}
+        writers: dict[tuple[int, int], list[tuple[int, int]]] = {}
 
         def walk(block: Any) -> None:
             for child in _flatten_control_sequence(block):
@@ -7778,16 +7845,22 @@ class _ControlSSABuilder(TiledObject):
                         for value_id in values[1::2]:
                             writers.setdefault(
                                 (int(mutation.sequence_value_id), 1), []
-                            ).append(value_id)
+                            ).append((value_id, int(mutation.effect_node_id)))
                 for _arm, _index, children in _control_block_arms(child):
                     for grandchild in children:
                         walk(grandchild)
 
         walk(self.program.root)
-        for key, value_ids in writers.items():
+        # Indexed assignment is scheduled via table_stores. It shares the
+        # same value column as the stores of the original dictionary display.
+        for effect, key_ids, value_id, sequence_id in table_stores:
+            column = len(key_ids) if isinstance(key_ids, tuple) else 1
+            writers.setdefault((int(sequence_id), column), []).append((int(value_id), int(effect)))
+        for key, sites in writers.items():
             arms_by_identity: dict[str, ValueTypeABIAlternative] = {}
-            source_cells: list[Ref] = []
-            for value_id in dict.fromkeys(value_ids):
+            source_cells = list(self._cells(*(self._canonical_cell(effect) for _, effect in sites)))
+            value_ids = tuple(dict.fromkeys(value for value, _ in sites))
+            for value_id in value_ids:
                 fact = self.native_value_type_abi.get(int(value_id))
                 if fact is None:
                     continue
@@ -7863,6 +7936,7 @@ class _ControlSSABuilder(TiledObject):
                 mode=Mode.CONCORD,
             )
             self.sequence_column_type_abi[key] = fact
+            self.sequence_column_type_writers[key] = int(value_ids[0])
 
     def _native_type_tag_sequence_column(
         self, iterable_id: int, column_projection: int, target_id: int,
@@ -7945,10 +8019,13 @@ class _ControlSSABuilder(TiledObject):
                 operands=(int(iterable_id), int(target_id)),
                 physical=_column_physical,
             )
-            parameter_name = next((
-                str(name) for name, history in self.value_name_histories.items()
-                if int(iterable_id) in tuple(map(int, history))
-            ), None)
+            resident = self._concorded_resident(int(iterable_id))
+            parameters = tuple(
+                name for name in self.parameter_names
+                if (history := self.value_name_histories.get(name))
+                and self._concorded_resident(int(history[0])) == resident
+            )
+            parameter_name = parameters[0] if len(parameters) == 1 else None
             source.accounting.update({
                 "native_type_tag_sequence_for_value_id": int(iterable_id),
                 "native_type_tag_projection": int(column_projection),
@@ -7957,7 +8034,11 @@ class _ControlSSABuilder(TiledObject):
                 **({
                     "native_type_tag_sequence_parameter": parameter_name,
                     "program_abi_parameter": parameter_name,
-                } if parameter_name is not None else {}),
+                } if parameter_name is not None else {
+                    "compiler_frame_storage": str(self.function_name),
+                    "compiler_frame_sequence_id": int(iterable_id),
+                    "compiler_frame_member": ("type_tag", int(column_projection)),
+                }),
                 **self._posted_physical_accounting(source),
                 # Each row of the tag column is one scalar int64 tag; declared
                 # at birth like the handle and payload columns below, so the
@@ -7970,8 +8051,25 @@ class _ControlSSABuilder(TiledObject):
             self.variant_type_tag_columns[key] = source
             payload_columns = {}
             shared_column = None
+            resident_arm = None
+            logical_column = (
+                storage[int(column_projection)] if storage is not None
+                and 0 <= int(column_projection) < len(storage) else None
+            )
             if shared_payload:
-                shared_column = storage[int(column_projection)]
+                shared_column = logical_column
+            elif logical_column is not None and key in self.sequence_column_type_abi:
+                # A store may have fixed the logical column's physical dtype
+                # before it was expanded into a tagged union. Reuse it for
+                # the unique matching arm instead of leaving the descriptor's
+                # resident column without a definition.
+                matching = tuple(
+                    arm.identity for arm in material_arms
+                    if arm.storage == "scalar" and arm.dtype == logical_column.dtype
+                    and tuple(arm.shape or ()) == tuple(logical_column.shape or ())
+                )
+                if len(matching) == 1:
+                    resident_arm, = matching
             for arm in physical:
                 identity = str(arm.identity)
                 storage = str(arm.storage)
@@ -7988,6 +8086,10 @@ class _ControlSSABuilder(TiledObject):
                         (int(iterable_id), int(column_projection), identity)
                     ] = shared_column
                     payload_columns[identity] = int(shared_column.id)
+                    continue
+                if identity == resident_arm:
+                    self.variant_type_payload_columns[(int(iterable_id), int(column_projection), identity)] = logical_column
+                    payload_columns[identity] = int(logical_column.id)
                     continue
                 if storage in {"sequence", "record", "reference"}:
                     # A heterogeneous table stores a descriptor identity for
@@ -8389,18 +8491,7 @@ class _ControlSSABuilder(TiledObject):
                 continue
             alternatives = tuple(fact.alternatives)
             tags = tuple(fact.tags)
-            writer_id = next(
-                (
-                    int(value_id)
-                    for child in _flatten_control_sequence(self.program.root)
-                    if isinstance(child, SequenceMutationBlock)
-                    and int(child.mutation.sequence_value_id)
-                    == int(sequence_id)
-                    and child.mutation.argument_kind == "mapping_items"
-                    for value_id in child.mutation.argument_value_ids[1::2]
-                ),
-                int(sequence_id),
-            )
+            writer_id = self.sequence_column_type_writers[(int(sequence_id), int(column))]
             declared[int(column)] = (
                 (alternatives, tags), writer_id, fact,
             )
@@ -15936,6 +16027,16 @@ class _ControlSSABuilder(TiledObject):
         if int(query.sequence_value_id) in self.native_object_source_ids and query.operation == 'length':
             self._emit_native_object_operation('length', int(query.sequence_value_id), (), int(query.result_value_id))
             return
+        if query.operation == "row_select":
+            result_id, sequence_id = int(query.result_value_id), int(query.sequence_value_id)
+            descriptor = self.sequence_descriptors.get(sequence_id)
+            if descriptor is None or descriptor.child_table_pool is None or descriptor.key_columns:
+                raise ConcordanceRefusal(f"{location}: positional row selection lacks its child pool")
+            self._emit_sequence_row_load(
+                result_id, sequence_id, int(query.key_value_ids[0]), None,
+                descriptor.child_table_pool.handle_column, result_id,
+            )
+            return
         if query.operation == "lookup":
             self._emit_table_lookup(
                 int(query.result_value_id),
@@ -17295,6 +17396,11 @@ class _ControlSSABuilder(TiledObject):
                 },
             )
             return tag
+        source_tags = dict(
+            source_fact.get("tags", ())
+            if isinstance(source_fact, Mapping)
+            else getattr(source_fact, "tags", ())
+        ) or dict(source_accounting.get("native_type_tags", ()))
         source_tag = self.native_value_type_tags.get(int(value_id))
         if source_tag is None and source_accounting.get(
             "native_type_tag_value_id"
@@ -17329,10 +17435,10 @@ class _ControlSSABuilder(TiledObject):
                 and len(material_source) == 1
             ):
                 present_token = self.constant_value(
-                    int(target_tags[material_source[0]]), presence,
+                    int(source_tags[material_source[0]]), presence,
                 )
                 absent_token = self.constant_value(
-                    int(target_tags["builtins.NoneType"]), presence,
+                    int(source_tags["builtins.NoneType"]), presence,
                 )
                 source_tag = self.fresh_value(
                     dtype="int64", transform=CONTROL_EXPRESSION,
@@ -17349,11 +17455,6 @@ class _ControlSSABuilder(TiledObject):
                 self.native_value_type_tags[int(value_id)] = source_tag
         if source_tag is None:
             return None
-        source_tags = dict(
-            source_fact.get("tags", ())
-            if isinstance(source_fact, Mapping)
-            else getattr(source_fact, "tags", ())
-        ) or dict(source_accounting.get("native_type_tags", ()))
         if (
             source_alternatives == target_alternatives
             and source_tags == target_tags
@@ -17822,6 +17923,23 @@ class _ControlSSABuilder(TiledObject):
             mode=Mode.REVISE,
         )
 
+    @contextmanager
+    def _before_union_edge(self, block_name: str):
+        previous = self.current
+        edge = self.blocks[block_name]
+        self.current = edge
+        terminator = (
+            edge.instrs.pop() if edge.instrs and edge.instrs[-1].op in {
+                Handler.Br.value, Handler.CondBr.value, Handler.Ret.value,
+            } else None
+        )
+        try:
+            yield
+        finally:
+            if terminator is not None:
+                edge.instrs.append(terminator)
+            self.current = previous
+
     def merge_native_type_tags(
         self,
         result_source_id: int,
@@ -17849,19 +17967,15 @@ class _ControlSSABuilder(TiledObject):
             return None
         publication_id = int(result.id)
         incoming_tags_list = []
-        merge_block = self.current
         for value_id, block_name in zip(
             incoming_source_ids, incoming_blocks, strict=True,
         ):
-            # Exact arms and tag-table remaps emit constants/comparisons.
-            # A Phi consumes each of those on its predecessor edge, so the
-            # companion computation belongs in that predecessor, not in the
-            # merge block beside the Phi which reads it.
-            self.current = self.blocks[str(block_name)]
-            incoming_tags_list.append(
-                self.native_type_tag_for(int(value_id), fact)
-            )
-        self.current = merge_block
+            # The companion tag is consumed on its predecessor edge. Emit
+            # the conversion before that edge's terminator.
+            with self._before_union_edge(str(block_name)):
+                incoming_tags_list.append(
+                    self.native_type_tag_for(int(value_id), fact)
+                )
         incoming_tags = tuple(incoming_tags_list)
         if any(value is None for value in incoming_tags):
             raise ValueError(
@@ -17973,33 +18087,8 @@ class _ControlSSABuilder(TiledObject):
                         if isinstance(source_fact, Mapping)
                         else getattr(source_fact, "alternatives", ())
                     )
-                    prior = self.current
-                    self.current = self.blocks[str(block_name)]
-                    if identity not in source_alternatives:
-                        handle = self.fresh_value(
-                            dtype="int64", transform=CONTROL_CONST,
-                            operands=(self._canonical_cell(int(source_id)),),
-                        )
-                        self.emit(
-                            Handler.Const, [], handle,
-                            attributes={
-                                "value": 0,
-                                "native_value_union_inactive_arm": identity,
-                            },
-                        )
-                    else:
-                        retained_sequence = (
-                            self.native_value_union_sequence_ids.get(
-                                int(source_id), {}
-                            ).get(identity)
-                        )
-                        resident_id = self._concorded_resident(int(source_id))
-                        if (
-                            retained_sequence is None
-                            and resident_id in self.sequence_descriptors
-                        ):
-                            retained_sequence = resident_id
-                        if retained_sequence is not None:
+                    with self._before_union_edge(str(block_name)):
+                        if identity not in source_alternatives:
                             handle = self.fresh_value(
                                 dtype="int64", transform=CONTROL_CONST,
                                 operands=(self._canonical_cell(int(source_id)),),
@@ -18007,39 +18096,62 @@ class _ControlSSABuilder(TiledObject):
                             self.emit(
                                 Handler.Const, [], handle,
                                 attributes={
-                                    "value": int(retained_sequence),
-                                    "native_sequence_descriptor_handle_for": int(
-                                        source_id
-                                    ),
-                                    "native_value_union_alternative": identity,
+                                    "value": 0,
+                                    "native_value_union_inactive_arm": identity,
                                 },
                             )
                         else:
-                            source_handle = (
-                                self.external_values.get(int(source_id))
-                                or self.ssa_value_objects.get(int(source_id))
-                                or self.external_value(int(source_id))
+                            retained_sequence = (
+                                self.native_value_union_sequence_ids.get(
+                                    int(source_id), {}
+                                ).get(identity)
                             )
-                            if str(source_handle.dtype) == "int64" and not tuple(
-                                source_handle.shape or ()
+                            resident_id = self._concorded_resident(int(source_id))
+                            if (
+                                retained_sequence is None
+                                and resident_id in self.sequence_descriptors
                             ):
-                                handle = source_handle
-                            else:
+                                retained_sequence = resident_id
+                            if retained_sequence is not None:
                                 handle = self.fresh_value(
-                                    dtype="int64", transform=CONTROL_CAST,
-                                    operands=(source_handle,),
+                                    dtype="int64", transform=CONTROL_CONST,
+                                    operands=(self._canonical_cell(int(source_id)),),
                                 )
                                 self.emit(
-                                    Handler.Cast, [source_handle], handle,
+                                    Handler.Const, [], handle,
                                     attributes={
-                                        "binding": (
-                                            "native_sequence_descriptor_handle"
+                                        "value": int(retained_sequence),
+                                        "native_sequence_descriptor_handle_for": int(
+                                            source_id
                                         ),
-                                        "source_value_id": int(source_id),
                                         "native_value_union_alternative": identity,
                                     },
                                 )
-                    self.current = prior
+                            else:
+                                source_handle = (
+                                    self.external_values.get(int(source_id))
+                                    or self.ssa_value_objects.get(int(source_id))
+                                    or self.external_value(int(source_id))
+                                )
+                                if str(source_handle.dtype) == "int64" and not tuple(
+                                    source_handle.shape or ()
+                                ):
+                                    handle = source_handle
+                                else:
+                                    handle = self.fresh_value(
+                                        dtype="int64", transform=CONTROL_CAST,
+                                        operands=(source_handle,),
+                                    )
+                                    self.emit(
+                                        Handler.Cast, [source_handle], handle,
+                                        attributes={
+                                            "binding": (
+                                                "native_sequence_descriptor_handle"
+                                            ),
+                                            "source_value_id": int(source_id),
+                                            "native_value_union_alternative": identity,
+                                        },
+                                    )
                     incoming_handles.append(handle)
                 retained_result = pending_payloads.get(identity)
                 merged_handle = (
@@ -18096,22 +18208,20 @@ class _ControlSSABuilder(TiledObject):
                             source_value = self.external_value(int(source_id))
                         source_payloads = (source_value,)
                     else:
-                        prior = self.current
-                        self.current = self.blocks[str(block_name)]
-                        inactive = self.fresh_value(
-                            dtype=str(arm.dtype or "unknown"),
-                            shape=tuple(arm.shape or ()),
-                            transform=CONTROL_CONST,
-                            operands=(self._canonical_cell(int(source_id)),),
-                        )
-                        self.emit(
-                            Handler.Const, [], inactive,
-                            attributes={
-                                "value": 0,
-                                "native_value_union_inactive_arm": identity,
-                            },
-                        )
-                        self.current = prior
+                        with self._before_union_edge(str(block_name)):
+                            inactive = self.fresh_value(
+                                dtype=str(arm.dtype or "unknown"),
+                                shape=tuple(arm.shape or ()),
+                                transform=CONTROL_CONST,
+                                operands=(self._canonical_cell(int(source_id)),),
+                            )
+                            self.emit(
+                                Handler.Const, [], inactive,
+                                attributes={
+                                    "value": 0,
+                                    "native_value_union_inactive_arm": identity,
+                                },
+                            )
                         source_payloads = (inactive,)
                 if len(source_payloads) != 1:
                     raise ValueError(
@@ -18533,6 +18643,8 @@ class _ControlSSABuilder(TiledObject):
         if mutation.source_contract_cell is not None:
             from .concordance_declarations import (
                 SOURCE_GLYPH_SEQUENCE,
+                SOURCE_MAPPING_DISPLAY_ROWS,
+                SOURCE_OWNED_KEYED_CHILD_LAYOUT,
                 SOURCE_OPTIONAL_GLYPH_CARRY,
                 SOURCE_SEQUENCE_MUTATION,
                 SOURCE_SORT_CONTRACT,
@@ -18552,7 +18664,8 @@ class _ControlSSABuilder(TiledObject):
                 SOURCE_SORT_CONTRACT.name
             )
             if getattr(cell, "page", None) not in {
-                glyph_page, optional_page, sort_page, SOURCE_SEQUENCE_MUTATION,
+                glyph_page, optional_page, sort_page, SOURCE_SEQUENCE_MUTATION, SOURCE_MAPPING_DISPLAY_ROWS,
+                SOURCE_OWNED_KEYED_CHILD_LAYOUT,
             }:
                 raise ValueError(
                     f"{location}: sequence source cell is not a resident "
@@ -18564,8 +18677,27 @@ class _ControlSSABuilder(TiledObject):
                     operation == "update"
                     and mutation.argument_kind == "mapping_items"
                     and int(cell.row[1]) == int(mutation.effect_node_id)
-                    and fact == (int(mutation.sequence_value_id), "setitem", "unique",
-                                 tuple(map(int, mutation.argument_value_ids)), "mapping")
+                    and fact[1:] == ("setitem", "unique",
+                                     tuple(map(int, mutation.argument_value_ids)), "mapping")
+                    and self._concorded_resident(int(fact[0]))
+                    == self._concorded_resident(int(mutation.sequence_value_id))
+                )
+            elif cell.page == SOURCE_OWNED_KEYED_CHILD_LAYOUT:
+                rows, _dtypes, _stride = fact
+                position = -1 if mutation.display_member is None else int(mutation.display_member[1]) >> 16
+                admitted = (
+                    operation == "append" and mutation.argument_kind == "child_row"
+                    and not mutation.argument_value_ids and 0 <= position < len(rows)
+                    and int(cell.row[-1]) == int(mutation.sequence_value_id) == int(mutation.display_member[0])
+                    and int(rows[position].row[-1]) == int(mutation.effect_node_id)
+                )
+            elif cell.page == SOURCE_MAPPING_DISPLAY_ROWS:
+                admitted = (
+                    operation == "update" and mutation.argument_kind == "mapping_items"
+                    and int(cell.row[-1]) == int(mutation.effect_node_id) == int(mutation.sequence_value_id)
+                    and str(mutation.policy) == "unique"
+                    and tuple(int(member.row[-1]) for _, key, value in fact for member in (key, value))
+                    == tuple(mutation.argument_value_ids)
                 )
             elif isinstance(fact, SourceSortContract):
                 expected_arguments = tuple(map(int, fact.argument_value_ids))
@@ -20286,17 +20418,15 @@ class _ControlSSABuilder(TiledObject):
                         )
                         for position, identity, width in applicable
                     )
-            if (
-                not deferred_record_slots
-                and len(mutation.argument_value_ids) != expected_columns
-            ):
-                record_identity = self.sequence_record_identities.get(
-                    int(destination.sequence_id)
-                )
+            record_identity = self.sequence_record_identities.get(int(destination.sequence_id))
+            arguments = mutation.argument_value_ids
+            record_operand = len(arguments) == 1 and record_identity is not None and (
+                self.source_value_descriptions.get(int(arguments[0]), {}).get("record_identity") == record_identity
+            )
+            if not deferred_record_slots and (len(arguments) != expected_columns or record_operand):
                 if (
                     record_identity is not None
                     and len(mutation.argument_value_ids) == 1
-                    and expected_columns > 1
                 ):
                     row_value_id = int(mutation.argument_value_ids[0])
                     row_sources = tuple(
@@ -21432,7 +21562,7 @@ class _ControlSSABuilder(TiledObject):
         if pool is None:
             self.shortfalls.append(SSALoweringShortfall(
                 "ssa-table", "child_row", location,
-                f"list {int(destination.sequence_id)} has list rows but no "
+                f"list {int(destination.sequence_id)} has nested rows but no "
                 "child-table pool",
             ))
             return
@@ -21504,7 +21634,7 @@ class _ControlSSABuilder(TiledObject):
         # it; only the stores through it are guarded by ``room``.
         self.child_table_selections[row_id] = (pool, new_handle)
         if self._sequence_descriptor(
-            row_id, policy="duplicates", writable=True, location=location,
+            row_id, policy="unique" if pool.key_columns else "duplicates", writable=True, location=location,
         ) is None:
             return
         # A region that reads the row takes its first column's address.
@@ -24440,20 +24570,6 @@ class _ControlSSABuilder(TiledObject):
             restored_values[int(target_id)] = self.external_values.get(
                 int(target_id)
             )
-            aggregate = self.fresh_value(
-                dtype="ssa.aggregate", transform=CONTROL_CONST,
-                operands=(int(iterable_id), loop_cell),
-            )
-            self.emit(
-                Handler.Const,
-                [],
-                aggregate,
-                attributes={
-                    "value": tuple(values),
-                    "binding": "static_iterable",
-                    "source_value_id": int(iterable_id),
-                },
-            )
             # Program: ``for v in src`` with ``src`` specialized to the
             # caller's literal ``[2, 3]`` (scratch c_h7).  Wrong record: the
             # element had no region meta, so its row posted ``unknown`` while
@@ -24526,6 +24642,29 @@ class _ControlSSABuilder(TiledObject):
                 )
             else:
                 static_descriptor_cell = None
+            aggregate = self.fresh_value(
+                dtype=static_element_dtype or "ssa.aggregate",
+                shape=(len(values),) if static_element_dtype else (),
+                transform=CONTROL_CONST,
+                operands=(int(iterable_id), loop_cell, static_descriptor_cell),
+                physical=(
+                    {"physical_dtype": static_element_dtype, "storage": "span", "rank": 1}
+                    if static_element_dtype else None
+                ),
+            )
+            aggregate.accounting.update(self._posted_physical_accounting(
+                aggregate, ("physical_dtype", "program_abi_storage", "program_abi_rank"),
+            ))
+            self.emit(
+                Handler.Const,
+                [],
+                aggregate,
+                attributes={
+                    "value": tuple(values),
+                    "binding": "static_iterable",
+                    "source_value_id": int(iterable_id),
+                },
+            )
             self.indexed_load(
                 aggregate,
                 induction,
@@ -27390,6 +27529,33 @@ class _ControlSSABuilder(TiledObject):
                 # An alias of another sequence's table registers as that table.
                 continue
             register_sequence(sequence_table, descriptor)
+        from .concordance_declarations import (
+            SEQUENCE_COLUMN_STORAGE, SEQUENCE_DESCRIPTOR, SequenceColumnStorage,
+        )
+        for key, column in (
+            *self.variant_type_tag_columns.items(),
+            *self.variant_type_payload_columns.items(),
+        ):
+            sequence_id, projection, *_ = key
+            descriptor = self.sequence_descriptors.get(sequence_id)
+            if descriptor is None or int(column.id) in descriptor.column_value_ids:
+                continue
+            resident_id = int(descriptor.sequence_id)
+            descriptor_cell = self._book().latest_ref(
+                SEQUENCE_DESCRIPTOR, (sequence_table.owner, resident_id),
+            )
+            abi_cell = self._book().latest_ref(
+                SEQUENCE_COLUMN_TYPE_ABI, (self._scope(), sequence_id, projection),
+            )
+            self._book().post(
+                SEQUENCE_COLUMN_STORAGE, (self._scope(), resident_id, int(column.id)),
+                SequenceColumnStorage(descriptor_cell, tuple(column.shape or ())),
+                stage=self._stage(),
+                provenance=Derived(self._cells(
+                    descriptor_cell, self._value_cell(column), abi_cell,
+                )),
+                mode=Mode.CONCORD,
+            )
         from ..transmogrifier.ssa import SSARecordTable, SSARecordDescriptor
         borrowed_rows = getattr(self, "borrowed_record_rows", {})
         borrowed_records = SSARecordTable(owner=self.function_name) if borrowed_rows else None
@@ -27631,7 +27797,7 @@ def _post_ssa_block_geometry(book, scope, function):
     are refused, rather than given a diagnostic-only root or guessed edge.
     """
     from .concordance_declarations import (
-        CALL_BINDING_INPUT, LOOP_RESULT_USE_REBINDING,
+        ARGUMENT_BINDING, CALL_BINDING_INPUT, LINKED_CALLER_MEMBER, LOOP_RESULT_USE_REBINDING,
         PASSTHROUGH_OUTPUT_RETIREMENT, PURE_CALL_RETIREMENT,
         SCALAR_KERNEL_OPERAND,
         SSA_BLOCK_GEOMETRY, SSA_CONSTANT_HOIST, SSA_CONSTANT_MATERIALIZATION,
@@ -27712,6 +27878,28 @@ def _post_ssa_block_geometry(book, scope, function):
         for ref in (book.latest_ref(TENSOR_METADATA_RESULT_BINDING, row),)
         if ref is not None
     )
+
+    def linked_frame_cells(instruction):
+        callsite = instruction.attributes.get("plan_callsite_id")
+        callee = instruction.attributes.get("callee")
+        formals = tuple(instruction.attributes.get("callee_input_ids") or ())
+        if (instruction.op not in {"Call", "call"} or callsite is None
+                or not callee or len(formals) != len(instruction.args)):
+            return
+        for formal, actual in zip(formals, instruction.args, strict=True):
+            member = book.latest_ref(LINKED_CALLER_MEMBER, (
+                str(function.name), int(callsite), str(callee), int(formal),
+            ))
+            if member is not None and book.page(member.page).cell(member.row, member.column) == int(actual.id):
+                yield member
+            binding = book.latest_ref(ARGUMENT_BINDING, (
+                str(callee), str(function.name), int(formal), int(callsite),
+            ))
+            if binding is not None and book.page(binding.page).cell(binding.row, binding.column) in (
+                ("caller_storage", int(actual.id)), ("caller_value", int(actual.id)),
+            ):
+                yield binding
+
     for label, block in function.blocks.items():
         result_metadata_cells = []
         for result_row, result_ref, result_fact in result_cells:
@@ -27814,6 +28002,10 @@ def _post_ssa_block_geometry(book, scope, function):
                      for value in instruction.args)),
             *release_cells,
             *block_call_bindings,
+            # Frame linking can attach existing sequence members to a call.
+            # Their SSA values may already occur in this same block. The
+            # caller-qualified binding owns the new operand positions.
+            *(cell for instruction in block.instrs for cell in linked_frame_cells(instruction)),
             # Program: tests/test_graph_function_splicing.py finite sum.  A
             # scalar ``to_dtype`` lowered to its scalar ``Cast`` keeps its
             # value IDs and facts; the decision that changed the opcode is
@@ -28193,7 +28385,7 @@ def lower_control_program_to_ssa(
     ] = (),
     table_lookups: tuple[tuple[int, int | tuple[int, ...], int], ...] = (),
     lexical_table_lookup_result_ids: tuple[int, ...] = (),
-    table_lookup_defaults: dict[int, int | float] | None = None,
+    table_lookup_defaults: dict[int, int | float | tuple | Ref] | None = None,
     table_lookup_required_ids: frozenset[int] = frozenset(),
     table_stores: tuple[
         tuple[int, int | tuple[int, ...], int, int], ...
@@ -29236,6 +29428,14 @@ def _inject_field_slot_access(
         slot: int, *causes: Any,
     ) -> tuple[list[Instr], SSAValue, str]:
         arena_id, offset, slot_dtype = field_locations[int(slot)]
+        column = column_arrays[(slot_dtype, int(slot) if separate_field_storage else None)]
+        if offset == 0 and resident_field_locations is not None:
+            fact = _slot_book().page(SSA_VALUE).latest((_slot_scope, arena_id))
+            if (column.accounting or {}).get("record_field_reference") or (
+                isinstance(fact, SSAValueFact) and fact.storage == "scalar"
+                and fact.rank == 0 and fact.physical_dtype == slot_dtype
+            ):
+                return [], column, slot_dtype
         # The offset is an int64 index whatever the receiver's dtype: minting
         # it with the receiver dtype typed it ``bool`` on a bool-first
         # receiver, and Fortran refused ``logical + 1`` as an index.
@@ -29244,9 +29444,7 @@ def _inject_field_slot_access(
         return (
             [
                 Instr("Const", [], index, attributes={"value": int(offset)}),
-                Instr("GetElementPtr", [column_arrays[(
-                    slot_dtype, int(slot) if separate_field_storage else None
-                )], index], address),
+                Instr("GetElementPtr", [column, index], address),
             ],
             address,
             slot_dtype,
@@ -29336,6 +29534,7 @@ def _inject_field_slot_access(
     producer_position: dict[int, int] = {}
     produced_values: dict[int, SSAValue] = {}
     first_consumer_position: dict[int, int] = {}
+    read_consumer_blocks: dict[int, set[str]] = {}
     for position, (_name, instruction) in enumerate(flat):
         if instruction.res is not None:
             producer_position.setdefault(int(instruction.res.id), position)
@@ -29344,6 +29543,10 @@ def _inject_field_slot_access(
             if index == 1 and position in placeholder_positions:
                 continue  # the replaced placeholder's destination: not a use
             first_consumer_position.setdefault(int(argument.id), position)
+            if int(argument.id) in (read_source_order or {}):
+                labels = instruction.attributes.get("incoming_blocks", ())
+                consumer = labels[index] if instruction.op == "Phi" and index < len(labels) else _name
+                read_consumer_blocks.setdefault(int(argument.id), set()).add(consumer)
 
     entry_name = next(iter(control_function.blocks))
 
@@ -29425,6 +29628,7 @@ def _inject_field_slot_access(
         )
 
     materialized_references: set[int] = set()
+    dominators = None
     for schedule_index, (kind, value_id, slot) in enumerate(field_ops):
         if schedule_index in arm_owned:
             position, write_cell = arm_owned[schedule_index]
@@ -29515,9 +29719,10 @@ def _inject_field_slot_access(
                     [address],
                     loaded,
                     attributes={
-                        "opaque_reference_storage": True,
-                        "field_slot": int(slot),
-                    } if value_dtype == "opaque_ref" else {},
+                        **({"record_field_slot_load": True} if not prelude else {}),
+                        **({"opaque_reference_storage": True, "field_slot": int(slot)}
+                           if value_dtype == "opaque_ref" else {}),
+                    },
                 ),
             ]
             position = first_consumer_position.get(int(value_id))
@@ -29658,14 +29863,38 @@ def _inject_field_slot_access(
                     ):
                         continue
                     if call_block != flat[position][0]:
-                        raise ValueError(
-                            "record field read is followed by a call that "
-                            "may store into the same record before the "
-                            "read's first use in another block: read "
-                            f"%{int(value_id)} (slot {int(slot)}) in "
-                            f"{control_function.name}, call site "
-                            f"{int(callsite)} (field_reload_across_blocks)"
-                        )
+                        from .ssa_record_return_state import _block_dominators
+
+                        if dominators is None:
+                            dominators = _block_dominators(control_function)
+                        use_blocks = read_consumer_blocks.get(int(value_id), {flat[position][0]})
+                        common = set.intersection(*(dominators[name] for name in (*use_blocks, call_block)))
+                        home = max(common, key=lambda name: len(dominators[name]), default=None)
+                        if home == call_block:
+                            cut = call_position
+                        else:
+                            cut = next((i for i, (name, item) in enumerate(flat)
+                                        if name == home and item.op in {"Br", "CondBr"}), None)
+                        if cut is not None:
+                            for i, (name, item) in enumerate(flat):
+                                site = storing_site(item)
+                                if site is None or stores_later(site):
+                                    continue
+                                if (name == home and i >= cut
+                                        or name != home and home in dominators[name]):
+                                    cut = None
+                                    break
+                        base_position = producer_position.get(int(field_locations[int(slot)][0]))
+                        if cut is None or (base_position is not None and (
+                            flat[base_position][0] not in dominators[home]
+                            or flat[base_position][0] == home and base_position >= cut
+                        )):
+                            raise ValueError(
+                                f"{control_function.name}: field read %{int(value_id)} "
+                                f"has no dominating load site before store {int(callsite)} "
+                                "(field_reload_across_blocks)"
+                            )
+                        call_position = cut
                     control_function.metadata.setdefault(
                         "field_reload_placement_receipts", [],
                     ).append((
@@ -32612,7 +32841,7 @@ def lower_control_sections_to_ssa(
     ] = (),
     table_lookups: tuple[tuple[int, int | tuple[int, ...], int], ...] = (),
     table_lookup_loop_owners: Mapping[int, int] | None = None,
-    table_lookup_defaults: dict[int, int | float] | None = None,
+    table_lookup_defaults: dict[int, int | float | tuple | Ref] | None = None,
     table_lookup_required_ids: frozenset[int] = frozenset(),
     table_stores: tuple[
         tuple[int, int | tuple[int, ...], int, int], ...
@@ -32783,21 +33012,7 @@ def lower_control_sections_to_ssa(
             )
         return copy_region_instructions(expanded_plan_regions[key])
 
-    def lexical_mapping_writes(block):
-        mutations = list(getattr(block, "sequence_mutations", ()))
-        if isinstance(block, SequenceMutationBlock):
-            mutations.append(block.mutation)
-        for mutation in mutations:
-            if mutation.operator == "update" and mutation.argument_kind == "mapping_items":
-                yield int(mutation.effect_node_id)
-        for child in getattr(block, "blocks", ()):
-            yield from lexical_mapping_writes(child)
-        for name in ("condition", "body", "orelse", "callee"):
-            child = getattr(block, name, None)
-            if child is not None:
-                yield from lexical_mapping_writes(child)
-
-    lexical_mapping_write_ids = set(lexical_mapping_writes(control.root))
+    lexical_mapping_write_ids = _control_placed_table_effect_ids(control.root, {"mapping_items"})
     shortfalls: list[SSALoweringShortfall] = []
     table_sequence_ids = {
         int(sequence_id)
@@ -33436,6 +33651,9 @@ def lower_control_sections_to_ssa(
             collect_sequence_query_results(block.callee)
 
     collect_sequence_query_results(control.root)
+    for query in sequence_queries:
+        if query.operation == "row_select":
+            row_load_by_result.pop(int(query.result_value_id), None)
     # Seeded with the caller's graph-derived storage aliases (loop-carried
     # versions of in-place mutated arenas chasing to their base storage),
     # so a later loop's reads of "a after loop 1" resolve to a's own
@@ -35502,7 +35720,7 @@ def lower_control_sections_to_ssa(
             for position, (kind, arguments) in enumerate(operations):
                 if kind == "store":
                     store_placements[int(arguments[0])] = (operations, position)
-    control_placed_delete_ids = _control_placed_table_delete_ids(control.root)
+    control_placed_delete_ids = _control_placed_table_effect_ids(control.root, {"table_delete_key", "table_delete_keys"})
     for deletion in table_deletions:
         effect_id = int(deletion[0])
         if effect_id in control_placed_delete_ids:

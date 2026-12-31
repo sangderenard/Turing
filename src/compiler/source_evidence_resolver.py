@@ -292,7 +292,24 @@ def _bound_formal_span_layout(book, subject, fact, seen, function_block):
             return None
         caller_block = book.latest_ref(SSA_BLOCK, (row[6], row[2], row[3]))
         registration = None
-        if actual not in copied:
+        # The caller can complete a provisional slot's ABI after the helper
+        # was registered. Follow the actual's same-row revisions to the
+        # registration, then independently check the current physical layout.
+        actual_history = [actual]
+        visited_actuals = set()
+        while actual_history:
+            version = actual_history.pop()
+            if version in copied:
+                proof.append(version)
+                break
+            if version in visited_actuals:
+                continue
+            visited_actuals.add(version)
+            actual_history.extend(
+                parent for parent in _source_cells(book, version)
+                if parent.page == SSA_VALUE and parent.row == actual.row
+            )
+        else:
             # Reserve and append can both register the original descriptor
             # directly, while the live call still passes append's own formal.
             registration = _sequence_mutation_span_source(book, subject, function_block)

@@ -696,6 +696,18 @@ def _static_shape(value: Any) -> tuple[int, ...]:
     return tuple(map(int, shape))
 
 
+def static_child_pool_dimensions(function, table):
+    """The exact row count and stride of each fixed, authored child pool."""
+    if table is None:
+        return ()
+    dimensions = []
+    for outer_id, rows, stride in function.metadata.get("child_pool_static_extents", ()):
+        outer = table.sequences.get(int(outer_id))
+        if outer is not None and outer.child_table_pool is not None:
+            dimensions.append((outer, int(rows), int(stride)))
+    return tuple(dimensions)
+
+
 def module_storage_requirements(
     module: Any,
 ) -> Mapping[str, Mapping[int, SSAStorageRequirement]]:
@@ -709,14 +721,54 @@ def module_storage_requirements(
         str(name): {} for name in functions
     }
     dynamic_ids: dict[str, set[int]] = {str(name): set() for name in functions}
-    from .concordance_declarations import SSA_VALUE, SSAValueFact
+    from .concordance_declarations import (
+        SEQUENCE_COLUMN_STORAGE, SEQUENCE_DESCRIPTOR, SSA_VALUE, SSAValueFact,
+    )
     from .ssa_record_return_state import function_scope_of
+    from ..transmogrifier.ssa import SSASequenceCapacityPolicy
 
     storage_book = (getattr(module, "metadata", {}) or {}).get("identity_book")
     storage_scopes = {
         str(name): function_scope_of(function)
         for name, function in functions.items()
     } if storage_book is not None else {}
+    sequence_tables = getattr(module, "sequence_tables", {}) or {}
+    companion_columns: dict[tuple[Any, int], list] = {}
+    if storage_book is not None:
+        page = storage_book.page(SEQUENCE_COLUMN_STORAGE)
+        for row in page.rows():
+            fact = page.latest(row)
+            if fact is not None:
+                scope, sequence_id, value_id = row
+                companion_columns.setdefault((scope, int(sequence_id)), []).append(
+                    (int(value_id), fact),
+                )
+
+    def record_row_bounds(function_name, descriptor, row_counts):
+        """Apply one resident's proved maximum row counts to its columns."""
+        if not row_counts:
+            return False
+        row_shapes = descriptor.column_shapes or ((),) * len(descriptor.column_value_ids)
+        columns = list(zip(descriptor.column_value_ids, row_shapes, strict=True))
+        if descriptor.live_flags_value_id is not None:
+            columns.append((descriptor.live_flags_value_id, ()))
+        if storage_book is not None and descriptor.capacity_policy is SSASequenceCapacityPolicy.FIXED:
+            table = sequence_tables[function_name]
+            resident_row = (table.owner, int(descriptor.sequence_id))
+            for value_id, fact in companion_columns.get((
+                storage_scopes[function_name], int(descriptor.sequence_id),
+            ), ()):
+                cell = fact.descriptor_cell
+                if cell.page == SEQUENCE_DESCRIPTOR and cell.row == resident_row:
+                    columns.append((value_id, fact.row_shape))
+        changed = False
+        for value_id, row_shape in columns:
+            views = shapes[function_name].setdefault(int(value_id), set())
+            bounds = {(count, *row_shape) for count in row_counts}
+            if not bounds.issubset(views):
+                views.update(bounds)
+                changed = True
+        return changed
 
     def observe(function_name: str, value: Any) -> None:
         if value is None or not hasattr(value, "id"):
@@ -830,7 +882,7 @@ def module_storage_requirements(
                 shapes[str(owner)].setdefault(int(row[1]), set()).add(
                     tuple(map(int, bound.capacity_shape))
                 )
-    for function_name, table in (getattr(module, "sequence_tables", {}) or {}).items():
+    for function_name, table in sequence_tables.items():
         function = functions.get(function_name)
         if function is None:
             continue
@@ -847,37 +899,15 @@ def module_storage_requirements(
         )
         for sequence_id, count in static_bounds:
             descriptor = table.sequences.get(int(sequence_id))
-            if descriptor is None:
-                continue
-            row_shapes = descriptor.column_shapes or tuple(
-                () for _column in descriptor.column_value_ids
-            )
-            for column_id, row_shape in zip(
-                descriptor.column_value_ids, row_shapes, strict=True,
-            ):
-                shapes[function_name].setdefault(int(column_id), set()).add(
-                    (max(1, int(count)), *tuple(row_shape))
-                )
-            # Program: ``d = {1: n, 2: 3}; del d[1]; len(d)``.  Wrong
-            # record: the live-flag arena (one flag per row) had no bound,
-            # so it was allocated one element and the second row's flag was
-            # written past it.  Rule: live flags are bounded like a column.
-            if descriptor.live_flags_value_id is not None:
-                shapes[function_name].setdefault(
-                    int(descriptor.live_flags_value_id), set()
-                ).add((max(1, int(count)),))
+            if descriptor is not None:
+                record_row_bounds(function_name, descriptor, {max(1, int(count))})
         # Program: ``g = [[1, 2], [3, n]]; g[i][1]`` (corpus c732).  A list
         # of lists keeps one fixed-stride slice per row in its child-table
         # pool: ``rows`` slices of ``stride`` elements.  The pool's columns
         # and live flags hold ``rows * stride`` elements; its length and
         # status arenas one cell per row.
-        for outer_id, rows, stride in tuple(
-            function.metadata.get("child_pool_static_extents", ())
-        ):
-            descriptor = table.sequences.get(int(outer_id))
-            pool = None if descriptor is None else descriptor.child_table_pool
-            if pool is None:
-                continue
+        for descriptor, rows, stride in static_child_pool_dimensions(function, table):
+            pool = descriptor.child_table_pool
             for column_id in pool.column_value_ids:
                 shapes[function_name].setdefault(int(column_id), set()).add(
                     (int(rows) * int(stride),)
@@ -938,7 +968,7 @@ def module_storage_requirements(
         changed = False
         for caller_name, caller in functions.items():
             caller_name = str(caller_name)
-            sequence_table = (getattr(module, "sequence_tables", {}) or {}).get(caller_name)
+            sequence_table = sequence_tables.get(caller_name)
             for sequence_id, source_id in caller.metadata.get("sequence_capacity_sources", ()):
                 descriptor = None if sequence_table is None else sequence_table.sequences.get(int(sequence_id))
                 if descriptor is None:
@@ -950,27 +980,7 @@ def module_storage_requirements(
                     for shape in shapes[caller_name].get(int(source_id), ())
                     if shape
                 }
-                row_shapes = descriptor.column_shapes or tuple(
-                    () for _column in descriptor.column_value_ids
-                )
-                for column_id, row_shape in zip(
-                    descriptor.column_value_ids, row_shapes, strict=True,
-                ):
-                    bounds = {
-                        (outer, *tuple(row_shape)) for outer in outer_bounds
-                    }
-                    column_shapes = shapes[caller_name].setdefault(int(column_id), set())
-                    if not bounds.issubset(column_shapes):
-                        column_shapes.update(bounds)
-                        changed = True
-                if descriptor.live_flags_value_id is not None:
-                    bounds = {(outer,) for outer in outer_bounds}
-                    flag_shapes = shapes[caller_name].setdefault(
-                        int(descriptor.live_flags_value_id), set()
-                    )
-                    if not bounds.issubset(flag_shapes):
-                        flag_shapes.update(bounds)
-                        changed = True
+                changed |= record_row_bounds(caller_name, descriptor, outer_bounds)
             # Program: ``count_true([True, False, True])`` where the callee
             # loops ``for b in bs: if b: ...`` (c197; lane E).  Wrong
             # record: the callee's list formal keeps live flags, its column

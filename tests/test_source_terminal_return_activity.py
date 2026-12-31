@@ -115,6 +115,24 @@ def root(flag):
                     if edge[1] == return_exit]
 
 
+def test_effect_after_early_return_is_possible_but_not_guaranteed():
+    from src.compiler.control_activity import normal_exit_dominators
+
+    book, scope = _activity('''
+def root(flag, writer):
+    writer("always")
+    if flag:
+        return
+    writer("only on fallthrough")
+''')
+    guaranteed, receipt = normal_exit_dominators(scope, book=book)
+    calls = _nodes(book, scope, 'Call', 'exit')
+    assert receipt is not None
+    assert len(calls) == 2
+    assert calls[0] in guaranteed
+    assert calls[1] not in guaranteed
+
+
 def test_audit_rejects_spurious_return_successor():
     from src.compiler.concordance_declarations import REDUCTION
     book, scope = _activity('''

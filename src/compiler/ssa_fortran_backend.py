@@ -1435,6 +1435,13 @@ class _FunctionEmitter:
         # an unbindable helper dimension to the public caller. Preserve the
         # descriptor's exact scalar extent at this signature writer instead.
         self._local_sequence_extent_expressions: set[str] = set()
+        self._extent_scalar_ids: set[int] = set()
+        defined_ids = {int(argument.id) for argument in self.function.args} | {
+            int(instruction.res.id)
+            for block in self.function.blocks.values()
+            for instruction in block.instrs
+            if instruction.res is not None
+        }
         if sequence_table is not None:
             address_results = {
                 int(instruction.res.id)
@@ -1444,19 +1451,21 @@ class _FunctionEmitter:
                 and instruction.res is not None
                 and instruction.attributes.get("aggregate_index") is None
             }
-            formal_ids = {int(argument.id) for argument in self.function.args}
             capacity_by_column: dict[int, int] = {}
             for descriptor in sequence_table.sequences.values():
                 capacity_id = int(descriptor.capacity_value_id)
                 capacity = self._value_types.get(capacity_id)
                 if (
                     capacity is None or tuple(capacity.shape or ())
-                    or capacity_id not in formal_ids
+                    or capacity_id not in defined_ids
                 ):
                     continue
-                for column, row_shape in zip(
+                columns = tuple(zip(
                     descriptor.column_value_ids, descriptor.column_shapes,
-                ):
+                ))
+                if descriptor.live_flags_value_id is not None:
+                    columns = (*columns, (descriptor.live_flags_value_id, ()))
+                for column, row_shape in columns:
                     column_id = int(column)
                     if (
                         column_id not in address_results or tuple(row_shape)
@@ -1469,6 +1478,7 @@ class _FunctionEmitter:
                             f"sequence view {column_id} has conflicting capacity identities"
                         )
                     extent = f"int({_name(capacity)}, c_int)"
+                    self._extent_scalar_ids.add(capacity_id)
                     self._local_sequence_extent_expressions.add(extent)
                     self.dynamic_array_leading_extents[column_id] = (extent,)
                     if column_id in self.dynamic_array_extents:
@@ -1479,14 +1489,8 @@ class _FunctionEmitter:
         # extent the program computes itself (the declared Sum's index axis).
         # An owned carrier's extent is its Alloca's count, so a kernel's
         # array dummy is sized by the arena it receives.
-        defined_ids = {int(argument.id) for argument in self.function.args} | {
-            int(instruction.res.id)
-            for block in self.function.blocks.values()
-            for instruction in block.instrs
-            if instruction.res is not None
-        }
-
         def counted_extent(count_id: int) -> str:
+            self._extent_scalar_ids.add(int(count_id))
             extent = (
                 f"int({_name(SSAValue(int(count_id), 'int32', ()))}, c_int)"
             )
@@ -1515,6 +1519,15 @@ class _FunctionEmitter:
                     counted_extent(int(count_id)),
                 )
         self._propagate_phi_dynamic_ranks()
+        self._field_reference_phis = {
+            int(instruction.res.id): tuple(int(value.id) for value in instruction.args)
+            for block in self.function.blocks.values() for instruction in block.instrs
+            if instruction.op == "Phi" and instruction.res is not None
+            and (instruction.res.accounting or {}).get("record_field_reference")
+        }
+        self._field_reference_targets = {
+            value_id for incoming in self._field_reference_phis.values() for value_id in incoming
+        }
         self.runtime_sized_ids = {
             int(value_id) for value_id, rank in dict(
                 dynamic_array_ranks or {}
@@ -1960,7 +1973,7 @@ class _FunctionEmitter:
             or int(result.id) in self.array_base_ids
         ):
             return False
-        if result.id in self._bound_ids:
+        if result.id in self._bound_ids or result.id in self._extent_scalar_ids:
             return False
         if instr.op in ("Phi", "phi"):
             return False
@@ -3993,6 +4006,9 @@ class _FunctionEmitter:
                 *self._heap_refresh(address),
             ]
         if producer is None:
+            if int(address.id) in self._field_reference_phis:
+                expression = self._coerce_value_to_target(address, source, self._operand(source))
+                return [f"    {self._operand(address)} = {expression}"]
             if int(address.id) not in self.array_base_ids:
                 # Authored ctrl.n += 1 in a retained while body lowers to
                 # Store(value, the scalar record formal). That formal is the
@@ -5155,6 +5171,8 @@ class _FunctionEmitter:
             )
 
         if op in ("Load", "load") and len(instr.args) == 1:
+            if instr.attributes.get("record_field_slot_load"):
+                return self._operand(instr.args[0])
             producer = self._address_producers.get(instr.args[0].id)
             if producer is not None:
                 collection, positions = producer
@@ -5887,6 +5905,13 @@ class _FunctionEmitter:
                     "a parallel copy needs a temporary this emitter does not declare"
                 )
             result, incoming = pending.pop(ready)
+            if int(result.id) in self._field_reference_phis:
+                address = _name(incoming)
+                if (int(incoming.id) in self.array_base_ids
+                        and int(incoming.id) not in self._field_reference_phis):
+                    address += "(1)"
+                body.append(f"{pad}{_name(result)} => {address}")
+                continue
             expression = self._coerce_value_to_target(
                 result, incoming, _name(incoming)
             )
@@ -6201,6 +6226,10 @@ class _FunctionEmitter:
         for argument_occurrence in self.function.args:
             argument = self._typed(argument_occurrence)
             kind = _DTYPE_KIND.get(argument.dtype or self.dtype, "real(c_double)")
+            if int(argument.id) in self._field_reference_targets:
+                extent = "(1)" if int(argument.id) in self.array_base_ids else ""
+                declarations.append(f"    {kind}, target, intent(inout) :: {_name(argument)}{extent}")
+                continue
             if (
                 int(argument.id) in self._heap_elements
                 or int(argument.id) in self._heap_owner_ids
@@ -6292,6 +6321,10 @@ class _FunctionEmitter:
                 )
                 continue
             kind = _DTYPE_KIND.get(value.dtype or self.dtype, "real(c_double)")
+            if int(value.id) in self._field_reference_targets:
+                extent = "(1)" if int(value.id) in self.array_base_ids else ""
+                declarations.append(f"    {kind}, target, intent(out) :: {_name(value)}{extent}")
+                continue
             dynamic_extents = self.dynamic_array_leading_extents.get(
                 int(value.id), ()
             )
@@ -6325,6 +6358,13 @@ class _FunctionEmitter:
                 declarations.append(f"    type(c_ptr) :: {_name(value)}")
                 continue
             kind = _DTYPE_KIND.get(value.dtype or self.dtype, "real(c_double)")
+            if int(value.id) in self._field_reference_phis:
+                declarations.append(f"    {kind}, pointer :: {_name(value)}")
+                continue
+            if int(value.id) in self._field_reference_targets:
+                extent = "(1)" if int(value.id) in self.array_base_ids else ""
+                declarations.append(f"    {kind}, target :: {_name(value)}{extent}")
+                continue
             dynamic_extents = self.dynamic_array_leading_extents.get(
                 int(value.id), ()
             )
@@ -8173,6 +8213,13 @@ def emit_module(
                 )
             )
         }
+        | {
+            int(value.id)
+            for block in function.blocks.values() for instruction in block.instrs
+            if instruction.op == "Phi" and instruction.res is not None
+            and (instruction.res.accounting or {}).get("record_field_reference")
+            for value in instruction.args
+        }
         for function_name, function in functions.items()
     }
     _phase("dtype propagation done, starting mutation propagation")
@@ -8241,7 +8288,7 @@ def emit_module(
         )
         for function_name, function in functions.items()
     }
-    from .ssa_storage_requirements import module_storage_requirements
+    from .ssa_storage_requirements import module_storage_requirements, static_child_pool_dimensions
 
     storage_requirements = module_storage_requirements(module)
     function_value_shapes = {
@@ -8777,6 +8824,7 @@ def emit_module(
             *(() if own is None else own.sequences.values()), *every_linked,
         )
         parameter_names = {parameter.name for parameter in described.parameters}
+        workspace_names = {parameter.name for parameter in described.parameters if parameter.role == "workspace"}
         extent_parameters = tuple(
             parameter.name
             for parameter in described.parameters
@@ -8787,6 +8835,10 @@ def emit_module(
             for extent in extent_parameters
         }
         function = functions.get(function_name)
+        child_pool_dimensions = {
+            int(sequence.sequence_id): (rows, stride)
+            for sequence, rows, stride in static_child_pool_dimensions(function, own)
+        }
         authored_parameter_roots = {
             str(item if isinstance(item, str) else item[0])
             for item in (
@@ -8843,6 +8895,20 @@ def emit_module(
                 )) == int(descriptor.sequence_id)
                 and candidate.metadata.get("status_values")
             ), {})
+            dimensions = child_pool_dimensions.get(int(descriptor.sequence_id)) if own is not None and (
+                own.sequences.get(int(descriptor.sequence_id)) is descriptor
+            ) else None
+            static_pool = {}
+            if dimensions is not None:
+                pool = descriptor.child_table_pool
+                rows, stride = dimensions
+                static_pool = {
+                    f"t{int(value_id)}": value
+                    for value_id, value in ((descriptor.capacity_value_id, rows),
+                                            (pool.capacity_value_id, rows * stride),
+                                            (pool.row_stride_value_id, stride))
+                    if f"t{int(value_id)}" in workspace_names
+                }
             bindings.append({
                 "sequence_id": int(descriptor.sequence_id),
                 "column_parameters": [
@@ -8879,6 +8945,7 @@ def emit_module(
                 # the caller-selected capacity.
                 "extent_parameters": dict(extent_runtime_policies),
                 "status_values": status_values,
+                **({"fixed_child_workspace": static_pool} if static_pool else {}),
             })
         if bindings:
             sequence_runtime_bindings[function_name] = bindings
@@ -9596,6 +9663,10 @@ class FortranCoreNative:
             for parameter in parameters
         }
         for binding in (metadata.get("sequence_runtime_bindings") or {}).get(self._entry_record.name, ()):
+            for parameter, value in binding.get("fixed_child_workspace", {}).items():
+                value_id = int(parameter.lstrip("t"))
+                if value_id not in feeds:
+                    buffers[value_id][0] = value
             if any(
                 pointer_parameters.get(str(column))
                 for column in binding["column_parameters"]

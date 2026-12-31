@@ -486,6 +486,14 @@ SOURCE_SPAN = declare_page("source_span", (
     RowField("module", K.SCOPE), RowField("qualname", K.NAME),
     RowField("path", K.LABEL),
 ), SpanFact, rows_level=IdentityLogLevel.FULL)
+# The authored target survives moves of its enclosing statement during AST normalization.
+SOURCE_AUTHORED_ATTRIBUTE_STORE = declare_page("source_authored_attribute_store", (
+    RowField("module", K.SCOPE), RowField("qualname", K.NAME),
+    RowField("definition", K.LABEL), RowField("path", K.LABEL),
+), str)
+SOURCE_MODULE_FUTURE_FEATURE = declare_page("source_module_future_feature", (
+    RowField("module", K.SCOPE), RowField("feature", K.NAME),
+), Ref)
 CONTRACT_DEMAND_PAGE = declare_page("contract_demand", (
     RowField("kind", K.LABEL), RowField("identity", K.NAME),
 ), DemandFact)
@@ -523,6 +531,12 @@ SOURCE_CLOSURE_CAPTURE = declare_page("source_closure_capture", (
     RowField("read_scope", K.SCOPE), RowField("name", K.NAME),
     RowField("version", K.INDEX),
 ), tuple)  # (environment cell, exact parent binding cell, exact input binding cell)
+#: A returned callable and its capture are sibling projections of one factory
+#: activation. The actual is the original captured storage from that call.
+SOURCE_RETURNED_CLOSURE_CAPTURE = declare_page("source_returned_closure_capture", (
+    RowField("numeric_scope", K.SCOPE), RowField("call", K.VALUE_ID),
+    RowField("activation", K.PAGE_REF), RowField("name", K.NAME),
+), tuple)  # (actual projection, closure input binding, factory call)
 SOURCE_EXTRACTION_IDENTITY = declare_page("source_extraction_identity", (
     RowField("source", K.PAGE_REF),
 ), str)  # exact external callable identity established by source extraction
@@ -580,6 +594,9 @@ SOURCE_ACTIVITY_EDGE = declare_page("source_activity_edge", (
 SOURCE_TERMINAL_RETURN = declare_page("source_terminal_return", (
     RowField("source_scope", K.SCOPE), RowField("return_occurrence", K.PAGE_REF),
 ), tuple)  # (Return enter, Return exit, exact owners); no normal successor
+SOURCE_NORMAL_EXIT_DOMINATORS = declare_page("source_normal_exit_dominators", (
+    RowField("source_scope", K.SCOPE),
+), tuple)  # activity points traversed on every normal return or fallthrough
 SOURCE_ACTIVITY_CHILD = declare_page("source_activity_child", (
     RowField("source_scope", K.SCOPE), RowField("owner", K.PAGE_REF), RowField("ordinal", K.INDEX),
 ), tuple)  # exact evaluation entry/completion of an authored display member
@@ -636,6 +653,9 @@ SSA_PROCESS_CALL = declare_page("ssa_process_call", (
 SOURCE_FORMAL_ORDER = declare_page("source_formal_order", (
     RowField("source_scope", K.SCOPE),
 ), tuple)  # ordered authored parameter names; grammar captured at ingestion
+SOURCE_KEYWORD_FORMALS = declare_page("source_keyword_formals", (
+    RowField("source_scope", K.SCOPE),
+), tuple)  # authored fixed parameters that accept named binding
 SOURCE_PARAMETER_MEMORY_CONTRACT = declare_page("source_parameter_memory_contract", (
     RowField("source_scope", K.SCOPE), RowField("parameter", K.NAME),
 ), tuple)  # (selected ParameterContract,); proof edges add formal order/binding
@@ -843,6 +863,11 @@ SOURCE_MUTEX_BINDING = declare_page("source_mutex_binding", (
 CLASS_DECLARATION = declare_page("class_declaration", (
     RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
 ), ClassFact)
+# A complete source class with literal slots and ordinary attribute lookup.
+# A partial physical record layout cannot establish that an attribute is absent.
+SOURCE_CLOSED_ATTRIBUTE_NAMES = declare_page("source_closed_attribute_names", (
+    RowField("module", K.SCOPE), RowField("class_identity", K.NAME),
+), tuple)
 CLASS_SUBTYPE = declare_page("class_subtype", (
     RowField("derived_identity", K.NAME),
     RowField("base_identity", K.NAME),
@@ -911,6 +936,15 @@ CLASS_METHOD_DECLARATION = declare_page("class_method_declaration", (
 SOURCE_PROPERTY_READ = declare_page("source_property_read", (
     RowField("read_span", K.PAGE_REF),
 ), Ref)  # exact getter declaration
+#: An admitted getter whose entire executable body reads one declared field
+#: of its own receiver. The result is that projection of the caller's object.
+SOURCE_PROPERTY_FIELD_PROJECTION = declare_page("source_property_field_projection", (
+    RowField("property_read", K.PAGE_REF),
+), Ref)
+#: The exact conditional record whose selected presence a Boolean test reads.
+SELECTED_RECORD_PRESENCE = declare_page("selected_record_presence", (
+    RowField("test", K.PAGE_REF),
+), Ref)
 SOURCE_CALLABLE_ROW_DISPATCH = declare_page("source_callable_row_dispatch", (
     RowField("projection_span", K.PAGE_REF), RowField("tag", K.INDEX),
 ), tuple)  # (mapping binding, key, tuple position, callable declaration)
@@ -1020,6 +1054,11 @@ SOURCE_LOCAL_IDENTITY = declare_page("source_local_identity_concordance", (
 SOURCE_METHOD_IDENTITY = declare_page("source_method_identity_concordance", (
     RowField("source_identity", K.SCOPE), RowField("attribute", K.NAME),
 ), ast.AST)
+#: A method's successful returns read this exact receiver field. This is
+#: source pursuit evidence, separate from presence or a native return layout.
+SOURCE_METHOD_RETURN_FIELD_IDENTITY = declare_page("source_method_return_field_identity", (
+    RowField("module", K.SCOPE), RowField("method", K.NAME),
+), Ref)
 SOURCE_RECORD_CLASS = declare_page("source_record_class_concordance", (
     RowField("qualified_class_identity", K.SCOPE),
 ), ast.AST)
@@ -1651,6 +1690,20 @@ SOURCE_GLYPH_SEQUENCE = declare_page("source_glyph_sequence", (
 SOURCE_AGGREGATE_LAYOUT = declare_page("source_aggregate_layout", (
     RowField("source_scope", K.SCOPE), RowField("value", K.VALUE_ID),
 ), SourceAggregateLayout)
+#: Ordered key literals and the source key/value cells at a dict display's birth.
+SOURCE_MAPPING_DISPLAY_ROWS = declare_page("source_mapping_display_rows", (
+    RowField("scope", K.SCOPE), RowField("value_id", K.VALUE_ID),
+), tuple)
+#: A positional display owns each of these private dictionary births.
+#: The ordered row cells, column dtypes and stride authorize a child pool.
+SOURCE_OWNED_KEYED_CHILD_LAYOUT = declare_page("source_owned_keyed_child_layout", (
+    RowField("scope", K.SCOPE), RowField("list", K.VALUE_ID),
+), tuple)
+#: A source read of an aggregate result follows the member's existing
+#: identity. This is evidence about the value, not a new storage allocation.
+SOURCE_AGGREGATE_VALUE_ORIGIN = declare_page("source_aggregate_value_origin", (
+    RowField("read_scope", K.SCOPE), RowField("value", K.VALUE_ID),
+), Ref)
 SOURCE_CLOSED_AGGREGATE_LENGTHS = declare_page("source_closed_aggregate_lengths", (
     RowField("source_scope", K.SCOPE), RowField("value", K.VALUE_ID),
 ), SourceClosedAggregateLengths)  # derived arm-length domain; no runtime layout claim
@@ -2966,6 +3019,12 @@ RECORD_PHI_EXPANSION = declare_page("record_phi_expansion", (
     RowField("function_scope", K.SCOPE), RowField("record_phi", K.VALUE_ID),
     RowField("field", K.NAME), RowField("slot", K.INDEX),
 ), Ref)
+
+#: The inputs to a scalar reference Phi are the selected records' physical
+#: field members, in the same predecessor order as RECORD_PHI_EXPANSION.
+RECORD_FIELD_REFERENCE = declare_page("record_field_reference", (
+    RowField("function_scope", K.SCOPE), RowField("value", K.VALUE_ID),
+), tuple)
 
 # -- pages: re-declared with the shapes written today -------------------------
 #: (value ids, sequence id, record id, offset, storage kind); CONCORD.
@@ -4606,6 +4665,19 @@ SEQUENCE_COLUMN_TYPE_ABI = declare_page("sequence_column_type_abi", (
 
 
 @dataclass(frozen=True)
+class SequenceColumnStorage:
+    """A separate physical column with one element of this shape per row."""
+
+    descriptor_cell: Ref
+    row_shape: tuple[int, ...]
+
+
+SEQUENCE_COLUMN_STORAGE = declare_page("sequence_column_storage", (
+    RowField("scope", K.SCOPE), RowField("sequence_id", K.VALUE_ID),
+    RowField("value_id", K.VALUE_ID),
+), SequenceColumnStorage)              # DERIVED(descriptor, physical SSA column); CONCORD
+
+@dataclass(frozen=True)
 class UnionAlternativeStateFact:
     """Concorded semantic-union arms and their exact shape states.
 
@@ -5406,6 +5478,19 @@ SOURCE_CALL_KEYED_FIELD_VIEW = declare_page(
         RowField("caller_scope", K.SCOPE), RowField("read", K.VALUE_ID),
     ), tuple,
 )
+#: An exact source call needs a positional field's resident return frame.
+#: The demand does not certify any physical result or allocate storage.
+SOURCE_CALL_POSITIONAL_FIELD_DEMAND = declare_page(
+    "source_call_positional_field_demand", (
+        RowField("caller_scope", K.SCOPE), RowField("call", K.VALUE_ID),
+        RowField("field", K.NAME),
+    ), tuple,
+)
+SOURCE_POSITIONAL_FIELD_CONTENT_EFFECTS = declare_page(
+    "source_positional_field_content_effects", (
+        RowField("read_scope", K.SCOPE), RowField("read", K.VALUE_ID),
+    ), Ref,
+)  # The field declaration survives the recorded calls; the contents can change.
 #: One reached call's successful completion of a straight-line field effect.
 #: The callee's exact FunctionDef exit state is joined to the caller's Call
 #: exit through reachability and the same actual/formal object-alias receipt.

@@ -38,6 +38,58 @@ def binding(graph, node, *, book=None, scope=None):
     )
 
 
+def normal_exit_dominators(scope, *, book=None):
+    """Read the source points guaranteed to precede any normal function exit."""
+    import networkx as nx
+    from .concordance_declarations import (
+        REDUCTION, SOURCE_NORMAL_EXIT_DOMINATORS, SOURCE_TERMINAL_RETURN,
+    )
+
+    book = current_identity_book() if book is None else book
+    row = (scope,)
+    prior = book.latest_ref(SOURCE_NORMAL_EXIT_DOMINATORS, row)
+    if prior is not None:
+        return book.page(SOURCE_NORMAL_EXIT_DOMINATORS).cell(prior.row, prior.column), prior
+
+    nodes = book.page(SOURCE_ACTIVITY_NODE)
+    edges = book.page(SOURCE_ACTIVITY_EDGE)
+    graph = nx.DiGraph()
+    graph.add_nodes_from(book.latest_ref(SOURCE_ACTIVITY_NODE, key) for key in nodes.scope_rows(scope))
+    sources = tuple(book.latest_ref(SOURCE_ACTIVITY_EDGE, key) for key in edges.scope_rows(scope))
+    graph.add_edges_from((edge.row[1], edge.row[2]) for edge in sources)
+    entries = [
+        point for point, count in graph.in_degree() if count == 0 and point.row[-1] == "enter"
+        and nodes.cell(point.row, point.column)[0] in {"FunctionDef", "AsyncFunctionDef", "Lambda"}
+    ]
+    if len(entries) != 1 or any(edge.row[3] == "unadmitted" for edge in sources):
+        return (), None
+    entry, = entries
+    epilogue = book.latest_ref(SOURCE_ACTIVITY_NODE, (*entry.row[:2], "exit"))
+    terminal = book.page(SOURCE_TERMINAL_RETURN)
+    returns = tuple(book.latest_ref(SOURCE_TERMINAL_RETURN, key) for key in terminal.scope_rows(scope))
+    immediate = nx.immediate_dominators(graph, entry)
+    exits = {
+        epilogue, *(terminal.cell(item.row, item.column)[1] for item in returns),
+    } & immediate.keys()
+    if not exits:
+        return (), None
+
+    def ancestors(point):
+        result = {point}
+        while point != entry:
+            point = immediate[point]
+            result.add(point)
+        return result
+
+    guaranteed = tuple(sorted(set.intersection(*(ancestors(point) for point in exits)), key=repr))
+    receipt = book.post(
+        SOURCE_NORMAL_EXIT_DOMINATORS, row, guaranteed, stage=REDUCTION,
+        provenance=Derived(tuple(filter(None, (entry, epilogue, *returns, *sources)))),
+        mode=Mode.CONCORD,
+    )
+    return guaranteed, receipt
+
+
 def _binding_from_identity(identity, scope, book, *, node):
     """Follow the incumbent canonical-to-ingestion activity binding."""
     pending, seen, found = [identity], set(), set()

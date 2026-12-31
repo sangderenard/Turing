@@ -627,7 +627,7 @@ class _DeclaredAttributeCollector(ast.NodeVisitor):
 
 
 class _GetattrFolder(ast.NodeTransformer):
-    """Fold ``getattr(obj, "name"[, default])`` into the attribute access
+    """Fold ``getattr(obj, "name")`` into the attribute access
     ``obj.name`` when ``"name"`` is a constant identifier the source declares.
 
     A constant-name ``getattr`` is not a dynamic lookup -- it names a specific
@@ -635,9 +635,8 @@ class _GetattrFolder(ast.NodeTransformer):
     call it carries the name as a string constant a numeric backend cannot
     express, and never resolves to the attribute's structure (``x.shape`` -> its
     dimension extents). Folding routes it through the ordinary ``GetAttr`` path.
-    The ``default`` argument is dropped: for an attribute the class declares it
-    is provably present, so the default is dead in typed AOT (a genuinely
-    missing attribute is a type error that should surface, not be defaulted).
+    The three-argument form also depends on presence at this receiver version
+    and evaluates its default eagerly. Keep it for record-aware lowering.
     """
 
     def __init__(self, declared: set[str]) -> None:
@@ -648,7 +647,8 @@ class _GetattrFolder(ast.NodeTransformer):
         if (
             isinstance(node.func, ast.Name)
             and node.func.id == "getattr"
-            and len(node.args) in (2, 3)
+            and len(node.args) == 2
+            and not node.keywords
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, str)
             and node.args[1].value.isidentifier()

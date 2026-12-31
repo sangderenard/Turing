@@ -1,12 +1,13 @@
 """Name an unproved constructor receiver/effect bridge at its exact Call."""
 
 import ast
+from functools import cache
 
 from .concordance_declarations import (
-    CANONICAL_RELABEL, CLASS_DECLARATION, CLASS_METHOD_DECLARATION,
+    CANONICAL_RELABEL, CLASS_DECLARATION, CLASS_FIELD_DECLARATION, CLASS_METHOD_DECLARATION,
     FUNCTION_ADDRESS, PROCESS_GRAPH_OPERANDS, REDUCTION, SOURCE_ACTIVITY_CALL,
     SOURCE_CALL_OBJECT_ALIAS, SOURCE_CONSTRUCTOR_FIELD_EFFECT_DEMAND,
-    SOURCE_FUNCTION_EXIT_FIELD_STATE,
+    SOURCE_FUNCTION_EXIT_FIELD_STATE, SOURCE_NUMERIC_SPECIALIZATION_PAGE,
     SOURCE_VALUE_CLASS,
 )
 from .control_activity import binding
@@ -33,12 +34,117 @@ def source_constructor_declaration(book, class_cell):
         if cell in seen:
             continue
         seen.add(cell)
-        for source, stage in book.edges_into(cell):
+        incoming = tuple(book.edges_into(cell))
+        inherited_scopes = {
+            source.row[0] for source, _stage in incoming
+            if source.page == SOURCE_NUMERIC_SPECIALIZATION_PAGE
+            and book.page(source.page).cell(source.row, source.column)[0] == cell.row[0]
+        }
+        for source, stage in incoming:
             if source.page == CLASS_DECLARATION:
                 declarations.add(source)
-            elif stage == CANONICAL_RELABEL and source.page == SOURCE_VALUE_CLASS:
+            elif source.page == SOURCE_VALUE_CLASS and (
+                stage == CANONICAL_RELABEL or (
+                    source.row[0] in inherited_scopes
+                    and book.page(source.page).cell(source.row, source.column) == fact
+                )
+            ):
                 pending.append(source)
     return next(iter(declarations)) if len(declarations) == 1 else None
+
+
+def deferred_scalar_attribute_layouts(definition, class_row, dataclass_decorators,
+                                      existing_fields, receiver_writes, *, book):
+    """Prove backing storage for ordinary dataclass attributes written later."""
+    from ..transmogrifier.graph.graph_express2 import authored_attribute_store, post_source_span
+    from ..transmogrifier.graph.python_special_cases import method_receiver_formal
+
+    if (class_row is None or definition.bases or definition.keywords
+            or getattr(definition, "_turing_declaration_fragment", False)
+            or len(definition.decorator_list) != 1):
+        return {}
+    decorator, = definition.decorator_list
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if not isinstance(target, ast.Name) or target.id not in dataclass_decorators:
+        return {}
+    if isinstance(decorator, ast.Call) and (decorator.args or any(
+        option.arg not in {"init", "repr", "eq", "order", "unsafe_hash", "match_args", "kw_only"}
+        or not isinstance(option.value, ast.Constant) or type(option.value.value) is not bool
+        for option in decorator.keywords
+    )):
+        return {}
+    methods = [member for member in definition.body if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    overrides = {
+        "__new__", "__getattr__", "__getattribute__", "__setattr__", "__delattr__",
+        "__slots__", "__dict__",
+    }
+    if {method.name for method in methods} & overrides:
+        return {}
+    declarations = book.page(CLASS_FIELD_DECLARATION)
+    eligible_writes = {
+        (decl, span): (layout, evidence)
+        for (decl, span), (layout, evidence) in receiver_writes.items()
+        if decl.row[:2] == class_row and decl.row[2] not in existing_fields
+        and layout.get("storage") == "scalar" and layout.get("python_type") in {
+            "builtins.bool", "builtins.int", "builtins.float",
+        }
+    }
+    if not eligible_writes:
+        return {}
+    candidates = {decl.row[2] for decl, _ in eligible_writes}
+    for member in definition.body:
+        if isinstance(member, ast.Assign):
+            targets = member.targets
+        elif isinstance(member, ast.AnnAssign):
+            targets = (member.target,)
+        elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            candidates.discard(member.name)
+            continue
+        elif isinstance(member, (ast.Pass, ast.Expr)):
+            if isinstance(member, ast.Expr) and not isinstance(member.value, ast.Constant):
+                return {}
+            continue
+        else:
+            return {}
+        for item in targets:
+            if not isinstance(item, ast.Name) or item.id in overrides:
+                return {}
+            candidates.discard(item.id)
+
+    writes = {name: [] for name in candidates}
+    unknown = set()
+    for method in methods:
+        receiver = method_receiver_formal(method)
+        if receiver is None:
+            continue
+        for member in ast.walk(method):
+            if not (isinstance(member, ast.Attribute) and isinstance(member.value, ast.Name) and member.value.id == receiver
+                    and member.attr in candidates):
+                continue
+            if not isinstance(member.ctx, ast.Store):
+                unknown.add(member.attr)
+                continue
+            field = book.latest_ref(CLASS_FIELD_DECLARATION, (*class_row, member.attr))
+            span = authored_attribute_store(book, member, method) or post_source_span(method, member)
+            proof = eligible_writes.get((field, span))
+            if field is None or declarations.cell(field.row, field.column).storage != "instance" or proof is None:
+                unknown.add(member.attr)
+                continue
+            writes[member.attr].append(proof)
+
+    class_proof = (post_source_span(definition, decorator), book.latest_ref(CLASS_DECLARATION, class_row))
+    if any(cell is None for cell in class_proof):
+        return {}
+    result = {}
+    for name, evidence in writes.items():
+        if name in unknown or not evidence or any(layout != evidence[0][0] for layout, _ in evidence):
+            continue
+        # Construction reserves the native slots while the attribute is
+        # absent. A source assignment publishes its scalar and sets presence.
+        result[name] = ({**evidence[0][0], "optional": True, "default": None,
+                         "mutable": True, "instance_attribute_presence": True},
+                        tuple(dict.fromkeys((*class_proof, *(cell for _, cells in evidence for cell in cells)))))
+    return result
 
 
 def candidate_constructor_field_demands(function_table, *, book):
@@ -320,3 +426,106 @@ def post_constructor_field_demands(function_table, *, book=None):
         book.post(SOURCE_CONSTRUCTOR_FIELD_EFFECT_DEMAND, row, fact,
                   stage=REDUCTION, provenance=Derived(causes),
                   mode=Mode.CONCORD)
+
+
+def authored_constructor_helper_layouts(initializer, methods, class_row, field_layout, *, book):
+    """Summarize definite field layout effects of exact same-receiver calls.
+
+    This is used during source schema ingestion, when the caller may take an
+    existing record and the initializer has no runtime FunctionTable entry.
+    A helper's writes use the same declaration/layout rule as the initializer
+    and retain the exact method and call spans through each enclosing call.
+    """
+    from ..transmogrifier.graph.graph_express2 import authored_attribute_store, post_source_span
+    from ..transmogrifier.graph.python_special_cases import method_receiver_formal
+
+    if (initializer is None or not class_row
+            or methods.keys() & {"__getattr__", "__getattribute__", "__setattr__"}):
+        return {}
+    methods = {
+        name: method for name, method in methods.items()
+        if isinstance(method, ast.FunctionDef) and not method.decorator_list
+        and method_receiver_formal(method) is not None
+        and book.latest_ref(CLASS_FIELD_DECLARATION, (*class_row, name)) is None
+    }
+
+    def receiver_attribute(value, receiver):
+        return (isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name)
+                and value.value.id == receiver)
+
+    @cache
+    def field_effects(method, visited):
+        if method in visited:
+            return {}
+        receiver = method_receiver_formal(method)
+        if any(isinstance(node, ast.Name) and node.id == receiver
+               and isinstance(node.ctx, (ast.Store, ast.Del)) for node in ast.walk(method)):
+            return {}
+
+        def called(value):
+            if (not isinstance(value, ast.Call)
+                    or not receiver_attribute(value.func, receiver)):
+                return {}
+            callee = methods.get(value.func.attr)
+            if callee is None or callee in visited or callee is method:
+                return {}
+            declaration = book.latest_ref(CLASS_METHOD_DECLARATION, (*class_row, callee.name))
+            call = post_source_span(method, value)
+            if declaration is None or call is None:
+                return {}
+            return {
+                field: (layout, tuple(dict.fromkeys((*cells, declaration, call)))) if layout is not None else (None, ())
+                for field, (layout, cells) in field_effects(callee, visited | {method}).items()
+            }
+
+        def block(statements, incoming):
+            fields = dict(incoming)
+            for statement in statements:
+                if isinstance(statement, ast.If):
+                    left, right = block(statement.body, fields), block(statement.orelse, fields)
+                    condition = post_source_span(method, statement)
+                    fields = {
+                        name: (a[0], tuple(dict.fromkeys((*a[1], *b[1], condition))))
+                        if a is not None and b is not None and a[0] is not None and a[0] == b[0]
+                        else (None, ())
+                        for name in sorted(left.keys() | right.keys())
+                        for a, b in ((left.get(name), right.get(name)),)
+                    }
+                elif isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Expr)):
+                    fields.update(called(statement.value))
+                    targets = (statement.targets if isinstance(statement, ast.Assign)
+                               else (statement.target,) if isinstance(statement, ast.AnnAssign) else ())
+                    for target in targets:
+                        if not receiver_attribute(target, receiver) or statement.value is None:
+                            continue
+                        source = authored_attribute_store(book, target, method) or post_source_span(method, target)
+                        declaration = book.latest_ref(
+                            CLASS_FIELD_DECLARATION, (*class_row, target.attr),
+                        )
+                        layout, cells = field_layout(statement.value, method, declaration, source)
+                        fields[target.attr] = ((layout, (*cells, source))
+                                               if layout is not None and source is not None else (None, ()))
+                else:
+                    # An effect in an unsupported block cannot be used to
+                    # prove a field's shape. Keep unrelated fields available.
+                    for value in ast.walk(statement):
+                        if receiver_attribute(value, receiver) and isinstance(value.ctx, (ast.Store, ast.Del)):
+                            fields[value.attr] = (None, ())
+                        elif isinstance(value, ast.Call):
+                            for field in called(value):
+                                fields[field] = (None, ())
+            return fields
+
+        # A return before the end may skip a write. Leave that method to
+        # the reducer's ordinary exit/control evidence instead.
+        body = method.body[:-1] if method.body and isinstance(method.body[-1], ast.Return) else method.body
+        if any(isinstance(value, ast.Return) for statement in body for value in ast.walk(statement)):
+            return {}
+        return block(body, {})
+
+    fields = field_effects(initializer, frozenset())
+    return {
+        name: (layout, tuple(cell for cell in cells if cell is not None))
+        for name, (layout, cells) in fields.items()
+        if layout is not None and any(cell is not None and cell.page == CLASS_METHOD_DECLARATION for cell in cells)
+    }

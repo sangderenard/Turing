@@ -95,6 +95,19 @@ def test_ambiguous_optional_presence_keeps_unresolved_incumbent():
     assert 'optional_presence_control_receipts' not in graph.graph
 
 
+def test_retained_presence_test_does_not_use_one_arm_of_a_merged_record():
+    graph = _optional_field_graph()
+    expression = ast.parse('limit is not None', mode='eval').body
+    graph.graph['identity_table']['limit'] = (2, 5)
+    graph.add_node(5, type='Phi', value_id=5)
+    graph.add_node(6, type='Constant', value_id=6, constant=None)
+    graph.add_node(7, type='not_equal', value_id=7, expr_obj=expression,
+                   parents=[(5, 'lhs'), (6, 'rhs')])
+
+    assert _optional_presence_control_expression(graph, expression, 7) is None
+    assert 'optional_presence_control_receipts' not in graph.graph
+
+
 def test_erased_optional_none_test_recovers_receiver_from_identity_history():
     graph = _optional_field_graph()
     graph.nodes[1]['attributes'].pop('binding_name')

@@ -178,9 +178,10 @@ def literal_from_identity(book, identity, _seen=()):
                     edges.row[0], edges.row[-1], 'operand', 0)) is not None:
                 continue
             value, causes = literal_from_identity(book, operands[0], (*_seen, identity))
-            if type(value) is int:
+            if type(value) in {int, float}:
                 derived.append((-value, (current, origin, kind, edges, *causes)))
-        if not derived or any(value != derived[0][0] for value, _ in derived[1:]):
+        if not derived or any(type(value) is not type(derived[0][0]) or repr(value) != repr(derived[0][0])
+                              for value, _ in derived[1:]):
             return MISSING, ()
         return derived[0][0], tuple(dict.fromkeys(
             cause for _value, causes in derived for cause in causes
@@ -267,6 +268,10 @@ def literal(graph, node, seen=()):
     values, causes = [], [node_cell, source, kind_cell, edge_cell]
     for parent in operands:
         value, cells = literal(graph, parent, (*seen, node))
+        if handler == Handler.Neg and type(value) is float:
+            # Preserve the exact signed numeric literal without assigning it
+            # the integer-only synchronization representation below.
+            return -value, (*causes, *cells)
         if type(value) not in {int, bool} and not isinstance(value, int):
             return MISSING, ()
         values.append(int(value)); causes.extend(cells)

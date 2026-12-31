@@ -6131,6 +6131,70 @@ def _post_bytes_element_read_class(
     return True
 
 
+def _guarded_field_selection_class(graph, test, body, alternative, *, book):
+    """Prove the class of a guarded field read at the conditional join."""
+    from ...compiler.concorded_literals import literal, origin_cell
+    from ...compiler.fortran_c_shell import _authored_annotation_field_receipt
+    from ...compiler.process_graph_facts import local_operands
+    from ...compiler.source_evidence_resolver import ClassEvidence, require_class
+
+    target = graph.G
+    comparison = target.nodes[test].get("expr_obj")
+    if (not isinstance(comparison, ast.Compare) or len(comparison.ops) != 1
+            or not isinstance(comparison.ops[0], (ast.Is, ast.IsNot))):
+        return None
+    links, guard = local_operands(graph, test)
+    if len(links) != 2 or {role for _, role in links} != {"lhs", "rhs"}:
+        return None
+    tested = tuple((operand, *literal(graph, operand)) for operand, _ in links)
+    absent = [cells for _, value, cells in tested if value is None]
+    subjects = [operand for operand, value, _ in tested if value is not None]
+    if len(absent) != 1 or len(subjects) != 1:
+        return None
+    subject, = subjects
+    selected, fallback = (body, alternative) if isinstance(comparison.ops[0], ast.IsNot) else (alternative, body)
+    if any(target.nodes[node].get("type") != "GetAttr" for node in (subject, selected)):
+        return None
+    subject_attrs = target.nodes[subject].get("attributes") or {}
+    selected_attrs = target.nodes[selected].get("attributes") or {}
+    declaration = subject_attrs.get("field_declaration_cell")
+    if declaration is None or selected_attrs.get("field_declaration_cell") != declaration:
+        return None
+    subject_cell = node_identity_cell(graph, subject, book=book)
+    selected_cell = node_identity_cell(graph, selected, book=book)
+    state_cell = selected_attrs.get("observed_field_state_cell")
+    state_proof = ()
+    if selected_cell != subject_cell:
+        if state_cell is None or state_cell.page != _REDUCER_FIELD_STATE:
+            return None
+        state = book.page(state_cell.page).cell(state_cell.row, state_cell.column)
+        if not isinstance(state, _FieldState):
+            return None
+        try:
+            if origin_cell(book, state.value) != origin_cell(book, subject_cell):
+                return None
+        except ValueError:
+            return None
+        state_proof = (state_cell,)
+    annotation = book.page(_CLASS_FIELD_DECLARATION).cell(declaration.row, declaration.column).annotation
+    try:
+        receipt = _authored_annotation_field_receipt(ast.parse(annotation, mode="eval").body)
+    except SyntaxError:
+        return None
+    if receipt is None or receipt.get("storage") != "scalar" or not receipt.get("optional"):
+        return None
+    identity = {"float64": "builtins.float", "int64": "builtins.int",
+                "bool": "builtins.bool"}.get(receipt.get("dtype"))
+    other = require_class(_source_numeric_scope(graph), fallback, book=book)
+    if (identity is None or not isinstance(other, ClassEvidence)
+            or other.class_identity != identity or other.precision_limbs != 1):
+        return None
+    return identity, tuple(dict.fromkeys((
+        guard, declaration, subject_cell, selected_cell, *state_proof, *absent[0],
+        other.subject_cell, *other.proof_cells,
+    )))
+
+
 def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
     """Publish the class of every builtin scalar operator result.
 
@@ -6390,7 +6454,19 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
             ):
                 changed = True
             continue
-        if conditional_phi:
+        selected_operand_call = None
+        if isinstance(expression, ast.Call) and len(expression.args) >= 2 and not expression.keywords:
+            # These calls return one of the actual objects. A homogeneous
+            # call has a known class without knowing which argument wins.
+            # The identity page distinguishes builtins from shadowed names.
+            call_cell = book.latest_ref(_SOURCE_PYTHON_IDENTITY, (scope, int(node_id)))
+            if call_cell is not None:
+                call_fact = book.page(_SOURCE_PYTHON_IDENTITY).cell(call_cell.row, call_cell.column)
+                if call_fact[0] in {"builtins.min", "builtins.max"}:
+                    selected_operand_call = call_cell
+        if selected_operand_call is not None:
+            roles = tuple(f"arg:{index}" for index in range(len(expression.args)))
+        elif conditional_phi:
             roles = ("body", "orelse")
         elif isinstance(expression, (ast.BinOp, ast.AugAssign, ast.Compare)):
             roles = ("lhs", "rhs")
@@ -6403,6 +6479,8 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
             continue
         parents = {str(role): int(parent) for parent, role in data.get("parents") or ()}
         expected_roles = {*roles, "test"} if conditional_phi else set(roles)
+        if selected_operand_call is not None:
+            expected_roles.add("callee")
         if set(parents) != expected_roles:
             continue
         operand_ids = tuple(
@@ -6415,6 +6493,17 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
             for operand_id in operand_ids
         )
         if any(cell is None for cell in operand_cells):
+            if conditional_phi:
+                guarded = _guarded_field_selection_class(
+                    graph, parents["test"], parents["body"], parents["orelse"], book=book,
+                )
+                if guarded is not None:
+                    result_class, proofs = guarded
+                    _concord_source_value_class(
+                        scope, value_id, result_class, source="guarded field selection",
+                        provenance=_Derived((node_identity_cell(graph, int(node_id)), *proofs)),
+                    )
+                    changed = True
             continue
         operand_classes = tuple(
             _canonical_source_class_identity(
@@ -6423,7 +6512,7 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
             for cell in operand_cells
         )
         result_limbs = 1
-        if conditional_phi:
+        if conditional_phi or selected_operand_call is not None:
             # The optional fingerprint's present and computed arms both
             # prove int, but their control-owned merge previously lost that
             # class. A merge inherits a scalar class only when EVERY exact
@@ -6452,11 +6541,12 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
             precision_limbs=result_limbs,
             source=(
                 "conditional scalar arm classes" if conditional_phi
+                else "selected argument classes" if selected_operand_call is not None
                 else "AbstractTensor operator result" if dunder_cell is not None
                 else "builtin scalar operator result"
             ),
             provenance=_Derived(tuple(dict.fromkeys(
-                cell for cell in (node_cell, *operand_cells, dunder_cell, *(
+                cell for cell in (node_cell, *operand_cells, selected_operand_call, dunder_cell, *(
                     (node_identity_cell(graph, parents["test"]),) if conditional_phi else ()
                 ))
                 if cell is not None
@@ -8801,6 +8891,73 @@ def _normalize_lexical_values(
                     return False
         return not loop_body_storing_receivers
 
+    def list_field_content_only_effects(receiver, attr, holders):
+        """Prove the reached calls can grow the field's list without rebinding it."""
+        from ...compiler.process_graph_facts import local_operands
+
+        declaration = field_schema_cell(receiver, attr)
+        if declaration is None:
+            return None
+        effects = {effect for holder in holders for effect in storing_call_effects.get(holder, ())}
+        holder_names = {name for name, value in environment.items()
+                        if isinstance(value, int) and value in holders}
+        if (not effects or any(holder_names & names or set(holders) & values
+                               for names, values, _ in loop_body_storing_receivers)
+                or any((name, attr) in writes for writes in loop_body_field_writes for name in holder_names)):
+            return None
+        proof = [declaration]
+        for effect in sorted(effects):
+            data = graph.G.nodes.get(effect) or {}
+            attributes = data.get("attributes") or {}
+            address = attributes.get("callee_ref")
+            if address is None:
+                return None
+            entry = function_table.entry(int(address))
+            definition = (resolved_definitions or {}).get(entry.metadata.get("source_node"))
+            target = function_address_cell(int(address))
+            if not isinstance(definition, ast.FunctionDef) or definition.decorator_list or target is None:
+                return None
+            if definition.args.vararg or definition.args.kwarg:
+                return None
+            operands, cell = local_operands(graph, effect)
+            passed = tuple(role for value, role in operands if value in holders)
+            if len(passed) != 1:
+                return None
+            role, = passed
+            positional = (*definition.args.posonlyargs, *definition.args.args)
+            if role.startswith("arg:") and role[4:].isdigit() and int(role[4:]) < len(positional):
+                formal = positional[int(role[4:])]
+            elif role.startswith("kw:"):
+                formal = next((argument for argument in (*definition.args.args, *definition.args.kwonlyargs)
+                               if argument.arg == role[3:]), None)
+            else:
+                return None
+            if formal is None:
+                return None
+            parents = {id(child): member for member in ast.walk(definition) for child in ast.iter_child_nodes(member)}
+            len_unshadowed = (static_bindings or {}).get("len") is len and not any(
+                isinstance(member, ast.Name) and member.id == "len" and isinstance(member.ctx, ast.Store)
+                or isinstance(member, ast.arg) and member.arg == "len" for member in ast.walk(definition)
+            )
+            proof.extend((target, cell, _post_source_span(formal)))
+            for member in ast.walk(definition):
+                if not isinstance(member, ast.Name) or member.id != formal.arg:
+                    continue
+                field = parents.get(id(member))
+                if not isinstance(field, ast.Attribute) or field.attr != attr or not isinstance(field.ctx, ast.Load):
+                    return None
+                consumer = parents.get(id(field))
+                if isinstance(consumer, ast.Attribute) and consumer.attr == "append":
+                    call = parents.get(id(consumer))
+                    if not isinstance(call, ast.Call) or call.func is not consumer:
+                        return None
+                elif not (len_unshadowed and isinstance(consumer, ast.Call)
+                          and isinstance(consumer.func, ast.Name) and consumer.func.id == "len"
+                          and consumer.args == [field] and not consumer.keywords):
+                    return None
+                proof.append(_post_source_span(field))
+        return tuple(dict.fromkeys(cell for cell in proof if cell is not None))
+
     def record_class_is_frozen(class_identity: str) -> bool:
         """Whether the record class declares frozen fields.
 
@@ -9551,6 +9708,29 @@ def _normalize_lexical_values(
                 f"at line {getattr(occurrence, 'lineno', '?')} "
                 "(returned_collection_read: keyed_return_storage)"
             )
+        if (origin == receiver and not isinstance(annotation, ast.BinOp)
+                and annotation_aggregate_kind(annotation) == "list"):
+            from ...compiler.concordance_declarations import SOURCE_CALL_POSITIONAL_FIELD_DEMAND
+
+            attributes = data.get("attributes") or {}
+            address = attributes.get("callee_ref", attributes.get("method_ref"))
+            binding = field_state_book.latest_ref(_CALLABLE_IDENTITY, (value_class_scope, int(origin)))
+            if binding is not None:
+                address = field_state_book.page(binding.page).cell(binding.row, binding.column)
+            if address is not None:
+                entry = function_table.entry(int(address))
+                definition = (resolved_definitions or {}).get(entry.metadata.get("source_node"))
+                target = function_address_cell(int(address))
+                span = _post_source_span(occurrence)
+                if isinstance(definition, ast.FunctionDef) and target is not None and span is not None:
+                    subject = node_identity_cell(graph, origin)
+                    field_state_book.post(
+                        SOURCE_CALL_POSITIONAL_FIELD_DEMAND,
+                        (value_class_scope, int(origin), occurrence.attr),
+                        (declaration, target), stage=_REDUCTION, mode=_Mode.CONCORD,
+                        provenance=_Derived(tuple(filter(None, (subject, declaration, target, binding, span)))),
+                    )
+                    return None
         raise ValueError(
             "a list or dict held by an object a call returned is read, and "
             f"its rows do not cross the return, in {statement.name}: "
@@ -10058,9 +10238,14 @@ def _normalize_lexical_values(
     )
     from ...compiler.source_control_ingestion import ingest_control_activity
     ingest_control_activity(graph, statement, value_class_scope)
-    from ...compiler.concordance_declarations import SOURCE_FORMAL_ORDER
+    from ...compiler.concordance_declarations import SOURCE_FORMAL_ORDER, SOURCE_KEYWORD_FORMALS
     current_identity_book().post(
         SOURCE_FORMAL_ORDER, (value_class_scope,), function_parameter_names(statement),
+        stage=_REDUCTION, provenance=_Derived((_post_source_span(statement),)), mode=_Mode.CONCORD,
+    )
+    current_identity_book().post(
+        SOURCE_KEYWORD_FORMALS, (value_class_scope,),
+        tuple(argument.arg for argument in (*statement.args.args, *statement.args.kwonlyargs)),
         stage=_REDUCTION, provenance=_Derived((_post_source_span(statement),)), mode=_Mode.CONCORD,
     )
     from ...compiler.concordance_declarations import SOURCE_LITERAL_VALUE
@@ -11593,6 +11778,38 @@ def _normalize_lexical_values(
             ),
             cell,
         )
+
+    def mutable_sequence_receiver_kind(value_id: int, active=frozenset()):
+        """Read a builtin collection's class through stores and branch joins."""
+        from ...compiler.concordance_declarations import PROCESS_GRAPH_OPERANDS, SOURCE_SEQUENCE_MUTATION
+        from ...compiler.process_graph_facts import local_operands
+
+        if value_id in active:
+            return "", ()
+        active = active | {value_id}
+        book = current_identity_book()
+        mutation = book.latest_ref(SOURCE_SEQUENCE_MUTATION, (value_class_scope, value_id))
+        if mutation is not None:
+            base, operation, _, _, _ = book.page(mutation.page).cell(mutation.row, mutation.column)
+            if operation in {"setitem", "delitem"}:
+                kind, cells = mutable_sequence_receiver_kind(int(base), active)
+                return kind, (*cells, mutation) if kind else ()
+        layout, layout_cell = source_aggregate_layout(value_id)
+        if isinstance(layout, _SourceAggregateLayout) and layout.aggregate_kind in {"dict", "list", "set"}:
+            return layout.aggregate_kind, (layout_cell,)
+        if graph.G.nodes[value_id].get("type") not in {"Phi", "IfExp"}:
+            return "", ()
+        if book.latest_ref(PROCESS_GRAPH_OPERANDS, (_operand_position_scope(graph), value_id)) is None:
+            return "", ()
+        operands, operand_cell = local_operands(graph, value_id)
+        arms = {role: parent for parent, role in operands}
+        if len(operands) != 3 or set(arms) != {"test", "body", "orelse"}:
+            return "", ()
+        left, left_cells = mutable_sequence_receiver_kind(arms["body"], active)
+        right, right_cells = mutable_sequence_receiver_kind(arms["orelse"], active)
+        if left and left == right:
+            return left, (node_identity_cell(graph, value_id), operand_cell, *left_cells, *right_cells)
+        return "", ()
 
     def post_conditional_aggregate_layout(
         merged_id: int, test_id: int, body_id: int, else_id: int,
@@ -14521,17 +14738,21 @@ def _normalize_lexical_values(
                     and expression.id not in parameter_names
                     and function_reference is not None
                 ):
-                    _remove_node(graph, node_id)
                     static_target = None
                     if expression.id == "_tensor" and inspect.isfunction(static_value):
                         source_identity = static_value.__module__, static_value.__qualname__
                         lexical_target = function_table.reference_by_source_identity(source_identity)
                         if lexical_target == function_reference:
                             static_target = static_value
-                    return first_class_function_node(
+                    producer = first_class_function_node(
                         expression.id, function_reference,
                         occurrence=expression, target=static_target,
                     )
+                    # A function value may occupy an authored tuple member.
+                    # Move its uses onto the exact address before retiring
+                    # the lexical occurrence, preserving the member ordinal.
+                    _redirect_value(graph, node_id, producer)
+                    return producer
                 if (
                     producer_id is None
                     and expression.id not in parameter_names
@@ -14853,7 +15074,22 @@ def _normalize_lexical_values(
                     _resolve_instance_attribute_slot(object_class, expression.attr)
                     if call_stored_field else None
                 )
-                if call_stored_field and call_reload_slot is None:
+                content_effects = None
+                if call_stored_field and call_reload_slot is None and (
+                    (class_field_aggregate_kinds or {}).get((object_class, expression.attr)) == "list"
+                ):
+                    from ...compiler.concordance_declarations import SOURCE_POSITIONAL_FIELD_CONTENT_EFFECTS
+
+                    content_effects = list_field_content_only_effects(int(receiver), expression.attr, receiver_holders)
+                    if content_effects is not None:
+                        subject = node_identity_cell(graph, int(attribute_id))
+                        field_state_book.post(
+                            SOURCE_POSITIONAL_FIELD_CONTENT_EFFECTS,
+                            (value_class_scope, int(attribute_id)), content_effects[0],
+                            stage=_REDUCTION, mode=_Mode.CONCORD,
+                            provenance=_Derived((subject, *content_effects)),
+                        )
+                if call_stored_field and call_reload_slot is None and content_effects is None:
                     # ``acc.add(b); return acc.total`` (or a free function
                     # storing into ``acc``) answered the construction's value:
                     # the call's store into the record is not reloaded here.
@@ -15667,6 +15903,13 @@ def _normalize_lexical_values(
                 # Not ``class_ref``: that marks a construction, and the
                 # deployment side reads its presence as one.
                 field_class = semantic_field_class
+                annotation_sources = ()
+                if field_class is None and declared_field_class is None and refined_field_cell is not None:
+                    from ...transmogrifier.graph.graph_express2 import field_read_annotation_class
+
+                    field_class, annotation_sources = field_read_annotation_class(
+                        field_state_book, refined_field_cell,
+                    )
                 if field_class is not None:
                     graph.G.nodes[attribute_id].setdefault(
                         "attributes", {}
@@ -15674,6 +15917,7 @@ def _normalize_lexical_values(
                     class_sources = field_state_sources(
                         receiver, expression.attr,
                         node_identity_cell(graph, int(attribute_id)),
+                        *annotation_sources,
                     )
                     _concord_source_value_class(
                         value_class_scope,
@@ -16181,6 +16425,9 @@ def _normalize_lexical_values(
                     aggregate_kind = str(
                         receiver_attributes.get("aggregate_kind") or ""
                     ).casefold()
+                    receiver_proof = ()
+                    if not aggregate_kind:
+                        aggregate_kind, receiver_proof = mutable_sequence_receiver_kind(int(receiver_value))
                     operation_name = str(expression.func.attr)
                     writable = bool(receiver_attributes.get(
                         "sequence_writable", True,
@@ -16247,6 +16494,7 @@ def _normalize_lexical_values(
                             mutation_sources = [
                                 node_identity_cell(graph, int(node_id)),
                                 node_identity_cell(graph, int(receiver_value)),
+                                *receiver_proof,
                             ]
                             mutation_sources.extend(
                                 node_identity_cell(graph, int(argument_id))
@@ -16814,6 +17062,24 @@ def _normalize_lexical_values(
                     if alias is not None:
                         _redirect_value(graph, int(node_id), alias)
                         return alias
+                    # This is the lexical call's exact target, even when this
+                    # body is retained only to prove a source layout. A direct
+                    # call can omit its callee operand and still depend on the
+                    # particular binding that supplied a closure's activation.
+                    callee_binding = (
+                        current_name_binding_cell(expression.func.id, callee)
+                        if isinstance(callee, int) else None
+                    )
+                    post_callable_identity(
+                        int(node_id), int(callee_reference),
+                        source_cells=() if callee_binding is None else (callee_binding,),
+                    )
+                elif (isinstance(expression.func, ast.Attribute)
+                      and call_attributes.get("callee_ref") is not None
+                      and not any(role == "operand" for _, role in resolved_inputs)):
+                    # A module-qualified function has the same exact address
+                    # as a direct name call, with no instance receiver to bind.
+                    post_callable_identity(int(node_id), int(callee_reference))
                 # The lexical call's argument slots now have their exact source
                 # bindings. A known positional variadic formal collects those
                 # ordered values into one immutable tuple for the callee.
@@ -20725,6 +20991,12 @@ def _normalize_lexical_values(
             aggregate_kind = str(
                 base_attributes.get("aggregate_kind") or ""
             ).casefold()
+            from ...compiler.concordance_declarations import SOURCE_SEQUENCE_MUTATION
+
+            book = current_identity_book()
+            receiver_proof = ()
+            if not aggregate_kind:
+                aggregate_kind, receiver_proof = mutable_sequence_receiver_kind(int(base))
             base_class_cell = current_identity_book().latest_ref(
                 _SOURCE_VALUE_CLASS, (value_class_scope, int(base)),
             )
@@ -20755,9 +21027,6 @@ def _normalize_lexical_values(
                 else None
             )
             if sequence_policy is not None:
-                from ...compiler.concordance_declarations import (
-                    SOURCE_SEQUENCE_MUTATION,
-                )
                 mutation_values = tuple(map(int, (*indices, value)))
                 mutation_fact = (
                     int(base), "setitem", str(sequence_policy),
@@ -20779,6 +21048,7 @@ def _normalize_lexical_values(
                     mutation_sources = [
                         node_identity_cell(graph, int(node_id)),
                         node_identity_cell(graph, int(base)),
+                        *receiver_proof,
                     ]
                     mutation_sources.extend(
                         node_identity_cell(graph, int(value_id))
@@ -20802,8 +21072,7 @@ def _normalize_lexical_values(
             # column type: it cannot distinguish a string token from an
             # ordinary integer, and therefore cannot carry the source class
             # through ``mapping.items()`` destructuring.
-            base_attributes = graph.G.nodes[int(base)].get("attributes") or {}
-            if base_attributes.get("aggregate_kind") == "dict":
+            if aggregate_kind == "dict":
                 mapping_entry_members = []
                 for role, ordinal, member_id in (
                     *(("index", index, int(member_id))
@@ -21020,6 +21289,9 @@ def _normalize_lexical_values(
             aggregate_kind = str(
                 container.get("aggregate_kind") or ""
             ).casefold()
+            receiver_proof = ()
+            if not aggregate_kind:
+                aggregate_kind, receiver_proof = mutable_sequence_receiver_kind(int(base))
             sequence_policy = (
                 "unique" if aggregate_kind in {"set", "dict"}
                 else "duplicates" if aggregate_kind in {
@@ -21050,6 +21322,7 @@ def _normalize_lexical_values(
                     sources = [
                         node_identity_cell(graph, int(node_id)),
                         node_identity_cell(graph, int(base)),
+                        *receiver_proof,
                     ]
                     sources.extend(
                         node_identity_cell(graph, value_id)
@@ -23490,6 +23763,16 @@ def _normalize_lexical_values(
                 if entry_cell == exit_cell:
                     continue
                 exit_state = field_state_at(exit_cell)
+                if isinstance(exit_state, _FieldState) and exit_state.kind is _FieldStateKind.OBSERVED:
+                    # Reading a field inside a loop, including to mutate a
+                    # collection it holds, does not assign the field. Keep
+                    # the entry binding. Collection effects retain their own
+                    # sequenced operations in the loop body.
+                    if entry_cell is None:
+                        field_state_cursor.pop(field_key)
+                    else:
+                        field_state_cursor[field_key] = entry_cell
+                    continue
                 entry = carried_field_entries.get(field_key)
                 exit_value = (
                     _cell_node_id(exit_state.value)
@@ -24268,36 +24551,22 @@ def _normalize_lexical_values(
                 # source effect fact.  Its Python return value is not the
                 # mutated state, and no synthetic state transition belongs in
                 # the critical value graph before loop realization is known.
+                from ...compiler.process_graph_facts import local_operands
+
                 state_effects = []
                 for call in state_effect_calls:
                     receiver_expression = call.func.value
                     name = ast.unparse(receiver_expression)
-                    # A parameter first referenced inside this loop is resolved
-                    # while reducing the body, after ``before_loop`` was
-                    # snapped.  Keep that real input as an opaque effect unless
-                    # its storage provenance proves a sequence policy; never
-                    # let the mutation disappear merely because its first use
-                    # is nested here.
                     call_id = id(call)
-                    call_parents = tuple(
-                        graph.G.nodes[call_id].get("parents") or ()
-                    ) if call_id in graph.G else ()
-                    operand = next((
-                        int(parent)
-                        for parent, role in call_parents
-                        if str(role) == "operand"
-                    ), None)
-                    initial = (
-                        before_loop.get(name, environment.get(name))
-                        if isinstance(receiver_expression, ast.Name)
-                        else operand
-                    )
-                    if (
-                        initial is None
-                        or initial not in graph.G
-                        or call_id not in graph.G
-                        or name in loop_carried_bindings
-                    ):
+                    if call_id not in graph.G or name in loop_carried_bindings:
+                        continue
+                    call_parents, operand_cell = local_operands(graph, call_id)
+                    # The receiver read can occur after a branch-local
+                    # assignment. The same spelling at loop entry or at
+                    # loop exit can denote a completely different object.
+                    initial = next((value for value, role in call_parents
+                                    if role == "operand"), None)
+                    if initial is None or initial not in graph.G:
                         continue
                     call_attributes = (
                         graph.G.nodes[call_id].get("attributes") or {}
@@ -24317,8 +24586,6 @@ def _normalize_lexical_values(
                     argument_ids = _sequence_mutation_argument_ids(
                         str(call.func.attr), call_parents,
                     )
-                    if isinstance(receiver_expression, ast.Name):
-                        environment[name] = initial
                     argument_expression = (
                         call.args[0] if len(call.args) == 1 else None
                     )
@@ -24326,6 +24593,9 @@ def _normalize_lexical_values(
                         graph.G.nodes[initial].get("attributes") or {}
                     )
                     aggregate_kind = state_attributes.get("aggregate_kind")
+                    receiver_proof = ()
+                    if not aggregate_kind:
+                        aggregate_kind, receiver_proof = mutable_sequence_receiver_kind(int(initial))
 
                     sequence_policy = (
                         "unique"
@@ -24398,6 +24668,8 @@ def _normalize_lexical_values(
                             mutation_sources = [
                                 node_identity_cell(graph, int(call_id)),
                                 node_identity_cell(graph, int(initial)),
+                                operand_cell,
+                                *receiver_proof,
                             ]
                             mutation_sources.extend(
                                 node_identity_cell(graph, int(argument_id))
@@ -24409,7 +24681,7 @@ def _normalize_lexical_values(
                                 mutation_row, mutation_fact,
                                 stage=_REDUCTION,
                                 provenance=_Derived(tuple(dict.fromkeys(
-                                    mutation_sources
+                                    source for source in mutation_sources if source is not None
                                 ))),
                                 mode=_Mode.CONCORD,
                             )
@@ -30851,8 +31123,7 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
             # Direct and lexically selected method calls read the authored
             # declaration before the spelling cache becomes a result fact.
             if (
-                returned_class is not None
-                and callee_entry is not None
+                callee_entry is not None
                 and (isinstance(expression.func, ast.Name) or method_bound)
             ):
                 from ...compiler.intrinsic_result_layouts import mapped_declared_return_class
@@ -30864,7 +31135,11 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                     returned_class = mapped_class
                     return_sources = sources
                     return_declaration_cell = sources[0]
-                    annotation_source = "authored function return annotation"
+                    annotation_source = (
+                        "authored function return annotation"
+                        if return_declaration_cell.page == _FUNCTION_RETURN_ANNOTATION
+                        else "returned source receiver field"
+                    )
             if returned_class is None:
                 from ...compiler.intrinsic_result_layouts import intrinsic_return_class
                 returned_class, return_sources = intrinsic_return_class(

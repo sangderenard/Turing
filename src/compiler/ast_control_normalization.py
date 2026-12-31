@@ -1824,8 +1824,11 @@ def _normalize_dataclass_constructor(
     b``): neither is a literal the write could revise, and the write was
     dropped (12 of 16 wrong).
 
+    A supported ``__post_init__`` is called by the generated initializer
+    after all the declared argument fields have been written.
+
     Left as declared, to be refused by name where it cannot be carried: a
-    class with bases, ``__post_init__``, decorator arguments, a field that is
+    class with bases, decorator arguments, a field that is
     not ``int``, ``float`` or ``bool``, or a default that is not a literal
     (a ``field(...)`` default is not).  The field types are the ones measured
     against Python: a ``float32`` slot is refused by the call adapter
@@ -1952,18 +1955,34 @@ def _normalize_dataclass_constructor(
                     return False
         return stored
 
+    dataclass_imports = tuple(statement for statement in tree.body
+                              if isinstance(statement, ast.ImportFrom)
+                              and statement.module == "dataclasses" and not statement.level)
+    local_decorators = {alias.asname or alias.name for statement in dataclass_imports
+                        for alias in statement.names if alias.name == "dataclass"}
+    local_decorators.difference_update(_rebound_names(ast.Module(
+        body=[statement for statement in tree.body if statement not in dataclass_imports], type_ignores=[],
+    )))
+
     for cls in [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]:
         if cls.bases or cls.keywords or len(cls.decorator_list) != 1 or (
             isinstance(cls.decorator_list[0], ast.Call)
             or last_name(cls.decorator_list[0]) != "dataclass"
         ):
             continue
-        if any(
-            isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and member.name in {"__init__", "__new__", "__post_init__"}
-            for member in cls.body
-        ):
+        methods = {member.name: member for member in cls.body
+                   if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        if methods.keys() & {"__init__", "__new__"}:
             continue
+        post_init = methods.get("__post_init__")
+        if post_init is not None:
+            decorator = cls.decorator_list[0]
+            options = post_init.args
+            if (not isinstance(decorator, ast.Name) or decorator.id not in local_decorators
+                    or not isinstance(post_init, ast.FunctionDef) or post_init.decorator_list
+                    or len((*options.posonlyargs, *options.args)) != 1
+                    or options.vararg is not None or options.kwarg is not None or options.kwonlyargs):
+                continue
         fields = [
             member for member in cls.body
             if isinstance(member, ast.AnnAssign)
@@ -1981,11 +2000,9 @@ def _normalize_dataclass_constructor(
                 node = node.operand
             return isinstance(node, ast.Constant)
 
-        if not all(
-            member.value is None or literal(member.value) for member in fields
-        ) or not stored_through_parameter(
-            cls, {member.target.id for member in fields},
-        ):
+        if not all(member.value is None or literal(member.value) for member in fields):
+            continue
+        if post_init is None and not stored_through_parameter(cls, {member.target.id for member in fields}):
             continue
 
         def located(node: ast.AST, source: ast.AST) -> Any:
@@ -2016,6 +2033,11 @@ def _normalize_dataclass_constructor(
             ), member)
             for member in fields
         ]
+        if post_init is not None:
+            initializer.body.append(located(ast.Expr(value=ast.Call(
+                func=ast.Attribute(value=ast.Name(id="self", ctx=ast.Load()), attr=post_init.name, ctx=ast.Load()),
+                args=[], keywords=[],
+            )), post_init))
         cls.body.insert(cls.body.index(fields[-1]) + 1, initializer)
         receipts.append({
             "line": int(getattr(cls, "lineno", -1)),

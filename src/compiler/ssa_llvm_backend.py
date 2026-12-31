@@ -3326,6 +3326,7 @@ def _emit_repository_call_module(
             ))
             if _declared_span_rank(value) > 0 or _value_llvm_type(value) == "ptr"
             or (value.accounting or {}).get("sequence_arena")
+            or (value.accounting or {}).get("record_field_reference")
             # Untyped IndexedStore loops also prove an arena identity. Taking
             # a scalar snapshot of rotate's a-phi allocated one double, then
             # nested row indexing wrote past it. The control builder already
@@ -4593,6 +4594,12 @@ def _emit_repository_call_module(
                 address_argument = instruction.args[0]
                 address_accounting = dict(address_argument.accounting or {})
                 addressed = span_addresses.get(int(address_argument.id))
+                if addressed is None and (
+                    address_accounting.get("record_field_reference")
+                    or instruction.attributes.get("record_field_slot_load")
+                ):
+                    addressed = pointer(address_argument)
+                    span_address_types[int(address_argument.id)] = _value_llvm_type(address_argument)
                 if (
                     addressed is None
                     and address_accounting.get("compiler_frame_sequence_id")
@@ -4778,7 +4785,9 @@ def _emit_repository_call_module(
                 # both numerically wrong and ABI-corrupting.  Reconcile at
                 # the store boundary exactly as scalar result cells do.
                 destination_type = span_address_types.get(
-                    int(address.id), _value_llvm_type(source),
+                    int(address.id), _value_llvm_type(
+                        address if (address.accounting or {}).get("record_field_reference") else source,
+                    ),
                 )
                 source_dtype = _integer_storage_dtype(
                     _value_llvm_type(source), _unsigned_value(source),
@@ -7283,6 +7292,7 @@ def _emit_repository_call_module(
         public_sequence_capacity_sources,
         public_sequence_input_ports,
         public_owned_sequence_returns,
+        static_child_pool_dimensions,
     )
 
     sequence_capacity_relations = public_sequence_capacity_sources(module, function_name)
@@ -7607,13 +7617,8 @@ def _emit_repository_call_module(
     # (capacity exhausted) where C ran.  Rule: publish the same two cells
     # from the same record before the entry call.
     if root_sequences is not None:
-        for outer_id, rows, stride in tuple(
-            root.metadata.get("child_pool_static_extents", ())
-        ):
-            outer = root_sequences.sequences.get(int(outer_id))
-            pool = None if outer is None else outer.child_table_pool
-            if pool is None:
-                continue
+        for outer, rows, stride in static_child_pool_dimensions(root, root_sequences):
+            pool = outer.child_table_pool
             for member_id, member_value in (
                 (pool.capacity_value_id, int(rows) * int(stride)),
                 (pool.row_stride_value_id, int(stride)),

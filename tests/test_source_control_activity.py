@@ -196,6 +196,48 @@ def test_process_operations_are_control_ir_at_the_post_ingestion_cut():
     assert book.page(CONTROL_BLOCK).cell(barriers[0].parent.row, barriers[0].parent.column).kind == ControlBlockKind.SOURCE_REGION
 
 
+def test_revised_source_span_keeps_the_exact_enclosing_control(monkeypatch, tmp_path):
+    import ast
+
+    from src.compiler import source_control_ingestion
+    from src.compiler.ssa_llvm_backend import compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution
+
+    source = '''\
+def root(x: int) -> int:
+    value = x + 20
+    if x > 0:
+        if x < 4:
+            value = x + 5
+    return value
+'''
+    ingest = source_control_ingestion.ingest_control_activity
+
+    def revise_span(graph, definition, scope):
+        if getattr(definition, 'name', None) == 'root':
+            parent = next(statement for statement in definition.body if isinstance(statement, ast.If))
+            assert graph.G.nodes[id(parent)]['expr_obj'] is parent
+            # Exercise the same boundary as a source rewrite without
+            # changing the branch or any of its runtime values.
+            parent.end_col_offset += 1
+        return ingest(graph, definition, scope)
+
+    monkeypatch.setattr(source_control_ingestion, 'ingest_control_activity', revise_span)
+    module, outputs, (symbol,) = lower_ast_source_to_ssa(
+        source, 'root', extraction_contract=CONTRACT, progress=lambda _: None, progress_bars=False,
+    )
+    artifact = emit_ssa_function_to_llvm(module, symbol)
+    assert artifact.complete, artifact.shortfalls
+    compiled = compile_artifact(artifact, directory=tmp_path)
+    parameter = dict(module.functions[symbol].metadata['parameter_names'])['x']
+    (result,) = outputs[symbol]
+    values = np.zeros(1, dtype=np.int64)
+    execution = prepare_artifact_execution(compiled, {parameter: values})
+    for argument, expected in ((-2, 18), (2, 7), (5, 25)):
+        execution.buffers[parameter][0] = argument
+        execution.run()
+        assert execution.buffers[result.id].item() == expected
+
+
 @pytest.mark.parametrize('preference', ['asap', 'alap'])
 def test_worker_while_inside_try_uses_ingested_exception_nodes_and_runs_c(tmp_path, preference):
     from src.compiler.concordance_declarations import (

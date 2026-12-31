@@ -3391,7 +3391,7 @@ def _returned_list_slot_leaves(G: Any) -> list[list[tuple[int, tuple[int, ...] |
         tuple(values) for values in (
             G.graph.get("return_slot_values") or {}
         ).values()
-        if values and not all(int(value) not in G for value in values)
+        if values and not all(value is not None and int(value) not in G for value in values)
     ]
     width = {len(values) for values in sites}
     if len(sites) < 2 or len(width) != 1:
@@ -3400,6 +3400,9 @@ def _returned_list_slot_leaves(G: Any) -> list[list[tuple[int, tuple[int, ...] |
     for slot in range(next(iter(width))):
         leaves = []
         for values in sites:
+            if values[slot] is None:
+                leaves = None
+                break
             leaf_id = int(_indexed_store_source(G, int(values[slot])))
             if leaf_id not in G:
                 leaves = None
@@ -3522,7 +3525,7 @@ def _callee_return_member_dtype(
     for values in site_values:
         values = tuple(values)
         # A pruned site (its branch folded away) returns nothing.
-        if values and all(int(value) not in callee_graph for value in values):
+        if values and all(value is not None and int(value) not in callee_graph for value in values):
             continue
         # A returned tuple display is already one slot per member
         # (``return STATUS_OK, atoms`` is the site ``(status, atoms)``); a
@@ -3530,15 +3533,15 @@ def _callee_return_member_dtype(
         if len(values) > 1:
             leaves = values
         else:
-            if len(values) != 1 or int(values[0]) not in callee_graph:
+            if len(values) != 1 or values[0] is None or int(values[0]) not in callee_graph:
                 return None
             node = callee_graph.nodes[int(values[0])]
             if not isinstance(node.get("expr_obj"), ast.Tuple):
                 return None
-            leaves = tuple(map(int, (node.get("attributes") or {}).get(
+            leaves = tuple((node.get("attributes") or {}).get(
                 "aggregate_leaf_value_ids", ()
-            )))
-        if not 0 <= int(member) < len(leaves):
+            ))
+        if not 0 <= int(member) < len(leaves) or leaves[int(member)] is None:
             return None
         # ``if status == 0: while ...: out[i] = ...; return status, out``
         # returns the merge of the loop's version and the birth: one
@@ -3776,7 +3779,7 @@ def _planned_scalar_dtypes_from_graph(
     from .concordance_declarations import SOURCE_INT_RANGE
     from .identity_concordance import current_identity_book as _range_book
     from .source_evidence_resolver import (
-        IntegerDomainEvidence, require_integer_domain,
+        ClassEvidence, IntegerDomainEvidence, require_class, require_integer_domain,
     )
     from ..transmogrifier.dtype_layout import (
         common_integer_dtype as _common_integer_dtype,
@@ -3789,6 +3792,7 @@ def _planned_scalar_dtypes_from_graph(
     from ..common.tensors.topological_reducer import (
         _int_range_scopes as _range_scopes,
         _int_range_cell as _range_cell,
+        _source_numeric_scope,
     )
 
     range_scopes = _range_scopes(G)
@@ -3855,10 +3859,17 @@ def _planned_scalar_dtypes_from_graph(
         int(node): "int64" for node, data in G.nodes(data=True)
         if borrowed_row_return_cell(data) is not None
     }
+    source_scope = _source_numeric_scope(G)
     for node_id, data in G.nodes(data=True):
         read = (data.get("attributes") or {}).get("source_borrowed_row_field_read")
         if read is not None:
             scalar[int(node_id)] = borrowed_row_read_dtype(_range_book(), read)
+        elif operation(data) == "getattr":
+            evidence = require_class(source_scope, int(node_id), book=_range_book())
+            if isinstance(evidence, ClassEvidence) and evidence.class_identity.startswith("builtins."):
+                dtype = classes.get(evidence.class_identity.removeprefix("builtins."))
+                if dtype is not None:
+                    scalar[int(node_id)] = dtype
     element: dict[int, str] = dict(assumed_elements or {})
     # A list of lists holds one element class per row: ``row_element`` is
     # the class every row of a collection-of-collections shares.
@@ -10881,7 +10892,10 @@ def _build_hierarchical_glsl_artifact(shell: Any):
                 static_endpoint_value((endpoint[0], argument), visiting)
                 for argument in positional
             )
-            if builtin_name == "getattr" and len(fixed_arguments) >= 2:
+            if (
+                builtin_name == "getattr" and len(fixed_arguments) in {2, 3}
+                and (data.get("attributes") or {}).get("extraction_identity") == "builtins.getattr"
+            ):
                 attribute_name = fixed_arguments[1]
                 if not isinstance(attribute_name, str):
                     return unresolved_static
@@ -10904,19 +10918,16 @@ def _build_hierarchical_glsl_artifact(shell: Any):
                             if device is not None:
                                 return device
                     owner_value = fixed_arguments[0]
-                    if owner_value is not unresolved_static and isinstance(
-                        owner_value,
-                        (tuple, list, dict, range, str, bytes),
-                    ):
+                    if type(owner_value) in {tuple, list, dict, range, str, bytes}:
                         try:
                             return getattr(owner_value, attribute_name)
                         except AttributeError:
-                            pass
-                if (
-                    len(fixed_arguments) >= 3
-                    and fixed_arguments[2] is not unresolved_static
-                ):
-                    return fixed_arguments[2]
+                            if len(fixed_arguments) == 3:
+                                return fixed_arguments[2]
+                # An unbound receiver value does not prove that its field is
+                # absent. Only a descriptor fact or an actual lookup can
+                # settle this endpoint before native field storage is linked.
+                return unresolved_static
             if builtin_name == "isinstance" and positional:
                 candidate = fixed_arguments[0]
                 type_expression = (
@@ -14411,6 +14422,7 @@ def _retained_control_value_id(
 def _optional_presence_control_expression(
     graph_obj: Any,
     expression: ast.AST | None,
+    predicate_id: int | None = None,
 ) -> ControlExpression | None:
     """Recover an erased ``optional_record_field is [not] None`` test.
 
@@ -14434,7 +14446,19 @@ def _optional_presence_control_expression(
     ):
         return None
     histories = graph_obj.graph.get("identity_table") or {}
-    if isinstance(expression.left, ast.Name):
+    retained = graph_obj.nodes.get(predicate_id, {})
+    retained_expression = retained.get("expr_obj")
+    if (isinstance(retained_expression, ast.Compare)
+            and _ast_source_signature(retained_expression) == _ast_source_signature(expression)):
+        # An exact operand outranks the lexical history. Earlier bindings
+        # can be optional fields even when the current value is a selection.
+        payload_ids = tuple(
+            int(value_id) for value_id, role in retained.get("parents", ())
+            if role == "lhs" and value_id in graph_obj
+        )
+        if len(payload_ids) != 1:
+            return None
+    elif isinstance(expression.left, ast.Name):
         payload_ids = tuple(dict.fromkeys(
             int(value_id)
             for value_id in histories.get(expression.left.id, ())
@@ -14582,6 +14606,26 @@ def _optional_presence_control_expression(
         receipts.append(receipt)
         graph_obj.graph["optional_presence_control_receipts"] = tuple(receipts)
     return predicate
+
+
+def _is_selected_record_presence(graph, predicate_id):
+    """Use the test proved for a selected record before consulting name history."""
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import SELECTED_RECORD_PRESENCE
+    from .concorded_literals import origin_cell
+    from .identity_concordance import Ref, current_identity_book
+
+    if predicate_id is None or predicate_id not in graph.G:
+        return False
+    attributes = graph.G.nodes[predicate_id].get("attributes") or {}
+    receipt = attributes.get("selected_record_presence")
+    book = current_identity_book()
+    if (not isinstance(receipt, Ref) or receipt.page != SELECTED_RECORD_PRESENCE
+            or book.latest_ref(receipt.page, receipt.row) != receipt):
+        return False
+    return origin_cell(book, receipt.row[0]) == origin_cell(
+        book, node_identity_cell(graph, predicate_id),
+    )
 
 
 def _branch_compartments(graph: Any) -> dict[int, frozenset[tuple[int, str]]]:
@@ -14886,8 +14930,9 @@ def _ordinary_conditional_control_programs(
         # payload/presence relationship whenever it is available; lowering
         # the surviving comparison itself would compare the filler payload
         # and manufacture a constant truth value.
-        predicate_expression = _optional_presence_control_expression(
-            graph.G, expression.test,
+        predicate_expression = (
+            None if _is_selected_record_presence(graph, predicate_id)
+            else _optional_presence_control_expression(graph.G, expression.test, predicate_id)
         )
         if predicate_expression is not None:
             predicate_value_id = int(predicate_expression.value_id)
@@ -26063,7 +26108,7 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
         return None
 
     for loop_id, loop_data in G.nodes(data=True):
-        if not isinstance(loop_data.get("expr_obj"), ast.For):
+        if not isinstance(loop_data.get("expr_obj"), (ast.For, ast.comprehension)):
             continue
         target_bindings = tuple(dict(
             (loop_data.get("attributes") or {}).get("loop_target_bindings")
@@ -26169,6 +26214,22 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
                     continue
                 source_descriptor = _tensor_descriptor(graph, int(source_id))
                 if not isinstance(source_descriptor, Mapping):
+                    attributes = G.nodes[int(source_id)].get("attributes") or {}
+                    annotation = attributes.get("sequence_element_annotation_cell")
+                    dtype = {
+                        "builtins.float": "float64", "builtins.int": "int64", "builtins.bool": "bool",
+                    }.get(attributes.get("sequence_element_class_ref"))
+                    if annotation is None or dtype is None:
+                        continue
+                    scalar = {"shape": (), "dtype": dtype, "rank": 0}
+                    record_shape_transformation(
+                        scope, ("iterable_element", int(source_id)), scope, int(target_id),
+                        stage="projected_iterable_type", operation="projected_iterable_element",
+                        source_state=scalar, target_state=scalar, role="element",
+                        source_cells=(annotation, operands(graph, int(loop_id))[1],
+                                      operands(graph, iterable_nodes[0])[1]),
+                    )
+                    posted += 1
                     continue
                 source_rank = int(source_descriptor.get(
                     "rank", len(tuple(source_descriptor.get("shape") or ())),
@@ -32159,6 +32220,13 @@ def _tensor_descriptor_rule(
                             "rank": len(settled),
                         }
         expression = data.get("expr_obj")
+        if (isinstance(expression, ast.Compare) and len(expression.ops) == 1
+                and isinstance(expression.ops[0], (ast.Is, ast.IsNot))
+                and any(isinstance(arm, ast.Constant) and arm.value is None
+                        for arm in (expression.left, *expression.comparators))):
+            # Presence is a test of the value's identity, even if the
+            # present arm is a tensor. It never broadcasts its payload.
+            return {"shape": (), "dtype": "bool", "rank": 0}
         variadic_builtin_selector = bool(
             operation in {"min", "max"}
             and isinstance(expression, ast.Call)
@@ -35240,14 +35308,12 @@ def _fold_callsite_structural_values(
             return None
         return str(fact[0])
 
-    def declared_record_field(
-        owner_fact: Any, attribute: str,
-    ) -> Any:
+    def declared_record_schema(owner_fact: Any) -> Mapping[str, Any] | None:
         if not (
             isinstance(owner_fact, _ProgramABIValueFact)
             and owner_fact.storage == "record"
         ):
-            return unresolved
+            return None
         candidate_records = [
             *(graph.G.graph.get("parameter_record_abi") or {}).values(),
             *dict(
@@ -35259,9 +35325,25 @@ def _fold_callsite_structural_values(
             for record in candidate_records
             if str(record.get("identity") or "") == owner_fact.python_type
         }.values())
-        if len(matching_records) != 1:
-            return unresolved
-        field = dict(matching_records[0].get("fields") or {}).get(attribute)
+        return matching_records[0] if len(matching_records) == 1 else None
+
+    def record_attribute_namespace(record, owner_fact):
+        from .concordance_declarations import CLASS_DECLARATION, SOURCE_CLOSED_ATTRIBUTE_NAMES
+
+        class_row = record.get("source_record_view_schema")
+        if class_row is None:
+            matches = tuple(
+                row for row in fold_book.page(CLASS_DECLARATION).rows()
+                if owner_fact.python_type in {str(row[1]), f"{row[0]}.{row[1]}"}
+            )
+            if len(matches) != 1:
+                return None, None
+            class_row, = matches
+        return tuple(class_row), fold_book.latest_ref(SOURCE_CLOSED_ATTRIBUTE_NAMES, tuple(class_row))
+
+    def declared_record_field(owner_fact: Any, attribute: str) -> Any:
+        record = declared_record_schema(owner_fact)
+        field = None if record is None else (record.get("fields") or {}).get(attribute)
         if field is None:
             return unresolved
         if field.get("constant"):
@@ -36173,6 +36255,12 @@ def _fold_callsite_structural_values(
             selected = parents.get("body" if bool(predicate) else "orelse")
             if selected is None:
                 return unresolved
+            if isinstance(expression, ast.IfExp):
+                # Selecting a constant arm still retires the other arm's
+                # effects. Replacing this node with a new constant bypasses
+                # the conditional specialization and can schedule a rejected
+                # required mapping lookup, raising on a successful get miss.
+                return _StructuralValueAlias(selected)
             fixed = known.get(selected, unresolved)
             # Program: ``pick(a, 1)`` whose ``if n > 2: t = a else: t =
             # [7, n, 2]`` folds on the constant argument (corpus c820, c821).
@@ -36326,6 +36414,11 @@ def _fold_callsite_structural_values(
                         folded -= 1 << bits
             return folded
         if isinstance(expression, ast.Compare) and len(expression.ops) == 1:
+            if isinstance(expression.ops[0], (ast.In, ast.NotIn)):
+                membership, proof = field_read_book_literal(int(node_id))
+                if type(membership) is bool:
+                    concordant_literal_sources[int(node_id)] = proof
+                    return membership
             if (
                 isinstance(expression.ops[0], (ast.Is, ast.IsNot))
                 and isinstance(expression.left, ast.Call)
@@ -36553,6 +36646,26 @@ def _fold_callsite_structural_values(
             if isinstance(identity_fact, _ProgramABIValueFact):
                 return identity_fact
         result_class = (data.get("attributes") or {}).get("result_class_ref")
+        if result_class is None:
+            from .concordance_declarations import SOURCE_RECORD_VIEW_SCHEMA, SOURCE_VALUE_CLASS
+            from .source_constructor_field_demand import source_constructor_declaration
+
+            class_cell = fold_book.latest_ref(SOURCE_VALUE_CLASS, (source_value_class_scope, int(node_id)))
+            declaration = source_constructor_declaration(fold_book, class_cell)
+            if declaration is not None:
+                source_schema = fold_book.latest_ref(SOURCE_RECORD_VIEW_SCHEMA, declaration.row)
+                records = dict((graph.G.graph.get("program_abi") or {}).get("records") or {})
+                layouts = tuple(record for record in records.values()
+                                if record.get("constructor_complete")
+                                and tuple(record.get("source_record_view_schema") or ()) == declaration.row)
+                if source_schema is not None and len(layouts) == 1:
+                    layout, = layouts
+                    view, _ = _source_value_record_view_with_cell(graph, int(node_id))
+                    if view is None:
+                        _post_source_value_record_view(
+                            graph, int(node_id), layout, sources=(class_cell, declaration, source_schema),
+                        )
+                    return _ProgramABIValueFact(str(layout["identity"]), "record", None)
         if result_class is not None:
             # Program: ``len(tagged)`` in the generator-leak test.  Wrong
             # record: ``CompilerSSAExtent`` (declared identity builtins.int),
@@ -36654,6 +36767,9 @@ def _fold_callsite_structural_values(
             attribute = values[1]
             if not attribute.startswith("_"):
                 owner_id = int(arguments[0])
+                record = declared_record_schema(known.get(owner_id, unresolved))
+                if record is not None and (record.get("fields") or {}).get(attribute, {}).get("instance_attribute_presence"):
+                    return unresolved
                 descriptor = fold_descriptor(owner_id)
                 if descriptor is not None and attribute in {
                     "item", "shape", "dtype", "ndim", "ndims", "numel",
@@ -36682,43 +36798,51 @@ def _fold_callsite_structural_values(
                 )
                 if field_fact is not unresolved:
                     return field_fact
-        if name == "getattr" and len(arguments) >= 2:
+        if (name == "getattr" and len(arguments) in {2, 3}
+                and (data.get("attributes") or {}).get("extraction_identity") == "builtins.getattr"):
             attribute = values[1]
             if not isinstance(attribute, str):
+                if (
+                    isinstance(values[0], _ProgramABIValueFact)
+                    and values[0].storage == "record"
+                ):
+                    return select_declared_record_attribute(
+                        graph, int(node_id), arguments[0], arguments[1], values[0],
+                        arguments[2] if len(arguments) == 3 else None,
+                    )
                 return unresolved
-            if isinstance(attribute, str) and not attribute.startswith("_"):
+            # The record projection can discard an unused literal fallback.
+            # A computed fallback must still be evaluated before the lookup.
+            if len(arguments) == 3 and str(graph.G.nodes[arguments[2]].get("type")) not in {
+                "Constant", "Const", "const",
+            }:
+                return unresolved
+            if not attribute.startswith("_"):
                 fixed = descriptor_attribute(arguments[0], attribute)
                 if fixed is not unresolved:
                     return fixed
-                # `getattr(record, "field", default)` is the same read as
-                # `record.field` (and `record.get("field")` just above): a
-                # field the program ABI declares on the receiver is present,
-                # so the default never applies. Returning the default
-                # unconditionally folded `getattr(targets,
-                # "energy_exchange_fraction", None)` to None -- and every
-                # `x is not None` guard on it to a constant False -- even
-                # when the receiver's record declared the field (verified
-                # with tools/audit_structural_boolop_shapes.py
-                # --declare-optional-targets); it was only correct while the
-                # field happened to be undeclared.
-                field_fact = declared_record_field(
-                    known.get(arguments[0], unresolved), attribute,
-                )
-                if field_fact is not unresolved:
-                    # A finite loop can supply a literal name after source
-                    # ingestion. Lower its proved field with the same native
-                    # record projection as a syntactically literal getattr.
-                    if (
-                        isinstance(field_fact, _ProgramABIValueFact)
-                        and (data.get("attributes") or {}).get("extraction_identity")
-                        == "builtins.getattr"
-                        and (len(arguments) == 2 or str(graph.G.nodes[arguments[2]].get("type"))
-                             in {"Constant", "Const", "const"})
-                    ):
-                        project_record_attribute(int(node_id), arguments[0], attribute)
-                    return field_fact
-            if len(values) >= 3 and values[2] is not unresolved:
-                return values[2]
+            record = declared_record_schema(values[0])
+            if record is not None and (record.get("fields") or {}).get(attribute, {}).get("instance_attribute_presence"):
+                # A projected storage slot does not make the Python
+                # attribute exist. The presence query owns this lookup.
+                return unresolved
+            field_fact = declared_record_field(values[0], attribute)
+            if field_fact is not unresolved:
+                if isinstance(field_fact, _ProgramABIValueFact):
+                    project_record_attribute(int(node_id), arguments[0], attribute)
+                return field_fact
+
+            if record is not None and len(arguments) == 3 and not attribute.startswith("__"):
+                _, namespace = record_attribute_namespace(record, values[0])
+                if namespace is not None and attribute not in fold_book.page(namespace.page).cell(
+                    namespace.row, namespace.column,
+                ):
+                    concordant_literal_sources[int(node_id)] = (namespace,)
+                    return values[2]
+            # An unresolved read may be present on the actual receiver. In
+            # particular, missing a field from a projected ABI proves nothing
+            # about an instance field written in a later method.
+            return unresolved
         if name == "isinstance" and values:
             if (
                 values[0] is not unresolved
@@ -36991,6 +37115,212 @@ def _fold_callsite_structural_values(
                 return slice(*values)
         except (TypeError, ValueError, OverflowError):
             return unresolved
+        return unresolved
+
+    def select_declared_record_attribute(graph, node, receiver, selector, owner_fact, default):
+        """Lower a closed iterable of field names as exact record projections."""
+        from .concordance_declarations import (
+            CLASS_FIELD_DECLARATION, SOURCE_ACTIVITY_BINDING, SOURCE_LITERAL_VALUE,
+        )
+        from .concorded_literals import literal
+        from .control_activity import binding as activity_binding
+        from .fortran_c_shell import _exact_structural_value_origin
+        from .identity_concordance import Derived, Mode
+        from .loop_composer import exact_zip_projected_iterable_bindings
+        from .process_graph_facts import local_operands
+        from .string_table import string_token
+        from ..common.tensors.topological_reducer import (
+            node_identity_cell, post_derived_node_identity,
+        )
+
+        nonlocal abi_published, topology_changed
+        data = graph.G.nodes[node]
+        expression = data.get("expr_obj")
+        record = declared_record_schema(owner_fact)
+        if record is None:
+            return unresolved
+        record_fields = record.get("fields") or {}
+        class_row, namespace = record_attribute_namespace(record, owner_fact)
+        if class_row is None:
+            return unresolved
+        if default is not None:
+            # The fallback is an eagerly evaluated Python argument. A bound
+            # literal can be used by the missing arm without moving effects.
+            default_value, default_proof = literal(graph, default)
+            if not default_proof:
+                return unresolved
+        else:
+            default_proof = ()
+        source = None
+        for loop_id, loop in graph.G.nodes.items():
+            bindings = (loop.get("attributes") or {}).get("loop_target_bindings") or {}
+            if selector not in bindings.values():
+                continue
+            incoming, loop_operands = local_operands(graph, loop_id)
+            iterables = tuple(parent for parent, role in incoming if role in {"iter", "iterable"})
+            if len(iterables) != 1:
+                return unresolved
+            iterable, = iterables
+            loop_expression = loop.get("expr_obj")
+            if not isinstance(loop_expression, (ast.For, ast.comprehension)):
+                return unresolved
+            domain_bindings = exact_zip_projected_iterable_bindings(
+                graph, loop_id, iterable, bindings.items(), "",
+            )
+            sources = tuple(parent for parent, target, _index, part in domain_bindings
+                            if target == selector and part is None)
+            if len(sources) != 1:
+                return unresolved
+            source, = sources
+            # A wholly static zip already binds each selected name to a
+            # literal during evaporation. Only the retained runtime zip
+            # needs a token compare for the constant column.
+            if all(type(literal(graph, parent)[0]) is tuple
+                   for parent, _target, _index, _part in domain_bindings):
+                return unresolved
+            break
+        if source is None:
+            return unresolved
+        keys, key_proof = literal(graph, source)
+        if type(keys) is not tuple or not keys or not all(type(key) is str for key in keys):
+            return unresolved
+        tokens = {key: string_token(key) for key in dict.fromkeys(keys)}
+        if len(set(tokens.values())) != len(tokens):
+            return unresolved
+        fields = {}
+        presence_by_name = {}
+        owner = _exact_structural_value_origin(graph.G, receiver)
+        binding_name = (graph.G.nodes.get(owner, {}).get("attributes") or {}).get("binding_name")
+        missing_proof = ()
+        closed_names = None if namespace is None else fold_book.page(namespace.page).cell(
+            namespace.row, namespace.column,
+        )
+        for key in tokens:
+            # The selected arm is identified by the receiver record's schema.
+            # Never take another class's field merely because the name matches.
+            field = fold_book.latest_ref(CLASS_FIELD_DECLARATION, (*class_row, key))
+            if field is not None and isinstance(declared_record_field(owner_fact, key), _ProgramABIValueFact):
+                if record_fields[key].get("instance_attribute_presence"):
+                    available = tuple(int(receipt["presence_value_id"])
+                                      for receipt in graph.G.graph.get("optional_record_presence_receipts", ())
+                                      if receipt["parameter"] == binding_name and receipt["field"] == key)
+                    if default is None or len(available) != 1 or available[0] not in graph.G:
+                        return unresolved
+                    presence_by_name[key] = available[0]
+                fields[key] = field
+            elif (field is None and default is not None and closed_names is not None
+                  and key not in record_fields and key not in closed_names and not key.startswith("__")):
+                missing_proof = (namespace,)
+            else:
+                # A field may be present in Python and missing only from a
+                # projected ABI. The fallback must not silently replace it.
+                return unresolved
+        if not fields:
+            concordant_literal_sources[node] = (loop_operands, *key_proof, *default_proof, *missing_proof)
+            return default_value
+
+        topology_changed = True
+        abi_published = False
+        scope = graph.G.graph["lexical_read_scope"]
+        _, receiver_view = _source_value_record_view_with_cell(graph, int(receiver))
+        causes = tuple(dict.fromkeys((
+            node_identity_cell(graph, node), node_identity_cell(graph, receiver),
+            node_identity_cell(graph, selector), loop_operands, *key_proof, *fields.values(),
+            *(node_identity_cell(graph, value) for value in presence_by_name.values()),
+            *((receiver_view,) if receiver_view is not None else ()),
+            *default_proof, *missing_proof,
+        )))
+
+        # A member of this exact string tuple uses the resident string-table
+        # token width. Keep its Python class distinct from the physical slot.
+        from .identity_concordance import record_shape_transformation, shape_scope_of
+
+        shape_scope = shape_scope_of(graph)
+        token_shape = {"shape": (), "dtype": "int64", "rank": 0}
+        record_shape_transformation(
+            shape_scope, source, shape_scope, selector,
+            stage="projected_iterable_type", operation="projected_iterable_member",
+            source_state=token_shape, target_state=token_shape,
+            role="string_table_token", source_cells=causes,
+        )
+        points, owner_binding = activity_binding(graph, node, book=fold_book)
+
+        def add(kind, operation, syntax, operands=(), attributes=None, evidence=causes):
+            identifier = next_process_value_id(graph)
+            ast.copy_location(syntax, expression)
+            graph.G.add_node(
+                identifier, type=kind, op=operation, value_id=identifier,
+                expr_obj=syntax, parents=[], children=[], attributes=attributes or {},
+                source_span=data.get("source_span"),
+            )
+            identity = post_derived_node_identity(
+                graph, identifier, evidence, stage=PLANNER_STRUCTURAL_FOLD,
+                canonical_parents=tuple(operands),
+            )
+            if points is not None:
+                fold_book.post(
+                    SOURCE_ACTIVITY_BINDING, (owner_binding.row[0], identity), points,
+                    stage=PLANNER_STRUCTURAL_FOLD,
+                    provenance=Derived((owner_binding, identity, *points)), mode=Mode.CONCORD,
+                )
+            _set_operands(graph, identifier, operands, cause=_CALLSITE_PROJECT_RECORD_FIELD)
+            return identifier, syntax
+
+        arms = []
+        for key, cell in fields.items():
+            field_evidence = (node_identity_cell(graph, receiver), cell)
+            arm = add("GetAttr", "getattr", ast.Attribute(
+                value=copy.deepcopy(expression.args[0]), attr=key, ctx=ast.Load(),
+            ), ((receiver, "value"),), {"attribute": key, "field_declaration_cell": cell,
+                                        **({"instance_present_payload": True} if key in presence_by_name else {})},
+                evidence=field_evidence)
+            if key in presence_by_name:
+                presence = presence_by_name[key]
+                test = ast.Name(id="_turing_instance_attribute_present", ctx=ast.Load())
+                condition = ast.IfExp(test=test, body=arm[1], orelse=copy.deepcopy(expression.args[2]))
+                arm = add("IfExp", "IfExp", condition, ((presence, "test"), (arm[0], "body"), (default, "orelse")))
+            arms.append(arm)
+        if missing_proof:
+            selected, selected_ast = default, copy.deepcopy(expression.args[2])
+            comparisons = len(arms)
+        else:
+            selected, selected_ast = arms[-1]
+            comparisons = len(arms) - 1
+        if comparisons == 0:
+            if presence_by_name:
+                operands, _ = local_operands(graph, selected)
+                data.update(type="IfExp", op="IfExp", expr_obj=selected_ast,
+                            authored_expr_obj=expression, attributes={})
+                _set_operands(graph, node, operands, cause=_CALLSITE_PROJECT_RECORD_FIELD)
+                return unresolved
+            project_record_attribute(node, receiver, next(iter(fields)))
+            data["attributes"]["field_declaration_cell"] = next(iter(fields.values()))
+            return unresolved
+        for ordinal in range(comparisons - 1, -1, -1):
+            key = tuple(fields)[ordinal]
+            token = tokens[key]
+            key_id, key_ast = add("Constant", "const", ast.Constant(value=token),
+                                  attributes={"value": token})
+            graph.G.nodes[key_id]["tensor"] = token_shape
+            key_cell = node_identity_cell(graph, key_id)
+            fold_book.post(
+                SOURCE_LITERAL_VALUE, (scope, key_id), token, stage=PLANNER_STRUCTURAL_FOLD,
+                provenance=Derived((key_cell, *key_proof)), mode=Mode.CONCORD,
+            )
+            comparison, comparison_ast = add("equal", "equal", ast.Compare(
+                left=copy.deepcopy(expression.args[1]), ops=[ast.Eq()], comparators=[key_ast],
+            ), ((selector, "lhs"), (key_id, "rhs")))
+            field, field_ast = arms[ordinal]
+            conditional = ast.copy_location(
+                ast.IfExp(test=comparison_ast, body=field_ast, orelse=selected_ast), expression,
+            )
+            parents = ((comparison, "test"), (field, "body"), (selected, "orelse"))
+            if ordinal:
+                selected, selected_ast = add("IfExp", "IfExp", conditional, parents)
+            else:
+                data.update(type="IfExp", op="IfExp", expr_obj=conditional,
+                            authored_expr_obj=expression, attributes={})
+                _set_operands(graph, node, parents, cause=_CALLSITE_PROJECT_RECORD_FIELD)
         return unresolved
 
     def project_record_attribute(node_id: int, receiver_id: int, attribute: str) -> None:

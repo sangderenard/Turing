@@ -678,7 +678,7 @@ class ScalarFieldWriteBlock(TiledObject):
 
 @dataclass(frozen=True)
 class SequenceQueryBlock(TiledObject):
-    """Read one scalar fact from a resident sequence at lexical position."""
+    """Read a value or select a resident sequence row at lexical position."""
 
     result_value_id: int
     sequence_value_id: int
@@ -692,7 +692,7 @@ class SequenceQueryBlock(TiledObject):
     # value; resident columns publish under these members instead.
     result_member_ids: tuple[int, ...] = ()
     producer_loop_node_id: int | None = None
-    # Exact authored key identities for a resident keyed-table read.  These
+    # Exact authored key or index identities for a resident row read. These
     # are defined at this lexical position (often by a loop projection), so a
     # backend must not hoist the lookup to function entry.
     key_value_ids: tuple[int, ...] = ()
@@ -714,7 +714,7 @@ class SequenceQueryBlock(TiledObject):
     def __post_init__(self) -> None:
         if self.operation not in {
             "length", "truth", "first_or_default", "lookup", "membership",
-            "maximum", "any", "first", "sum", "count", "index",
+            "maximum", "any", "first", "sum", "count", "index", "row_select",
         }:
             raise ValueError("unknown resident sequence query")
         if self.operation == "first_or_default" and self.default_value_id is None:
@@ -723,6 +723,8 @@ class SequenceQueryBlock(TiledObject):
             raise ValueError(
                 f"{self.operation} requires at least one exact key identity"
             )
+        if self.operation == "row_select" and len(self.key_value_ids) != 1:
+            raise ValueError("row_select requires one exact positional index")
         if self.operation == "maximum" and not self.reduction_prefix_value_ids:
             raise ValueError("maximum requires an incumbent before the starred sequence")
 
@@ -2260,13 +2262,13 @@ def render_control_block(
                 f"value_{int(block.result_value_id)} = "
                 f"turing_sequence_length(value_{int(block.sequence_value_id)});",
             )
-        if block.operation == "lookup":
+        if block.operation in {"lookup", "row_select"}:
             keys = ", ".join(
                 f"value_{int(value_id)}" for value_id in block.key_value_ids
             )
             return (
                 f"value_{int(block.result_value_id)} = "
-                f"turing_sequence_lookup(value_{int(block.sequence_value_id)}, "
+                f"turing_sequence_{block.operation}(value_{int(block.sequence_value_id)}, "
                 f"{keys});",
             )
         if block.operation == "sum":

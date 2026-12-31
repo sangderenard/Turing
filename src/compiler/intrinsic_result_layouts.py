@@ -7,7 +7,7 @@ import ast
 from .concordance_declarations import (
     CLASS_DECLARATION, FUNCTION_RETURN_ANNOTATION, INGESTION_VALUE,
     SOURCE_CALLABLE_SIGNATURE, SOURCE_INTRINSIC_ADMISSION,
-    SOURCE_NAMED_TUPLE_LAYOUT,
+    SOURCE_METHOD_RETURN_FIELD_IDENTITY, SOURCE_NAMED_TUPLE_LAYOUT,
 )
 from .concorded_literals import origin_cell
 from .identity_concordance import Ref, current_identity_book
@@ -70,7 +70,7 @@ def declared_return_class(book, function_identity):
 
 
 def mapped_declared_return_class(book, entry, class_identities):
-    """Read a selected callee's exact return declaration using its Map IR identity."""
+    """Read a selected callee's source return evidence in its Map IR identity."""
 
     identity = entry.metadata.get("source_identity")
     if entry.graph is not None:
@@ -79,8 +79,21 @@ def mapped_declared_return_class(book, entry, class_identities):
         return None, ()
     _, sources = declared_return_class(book, tuple(identity))
     if not sources:
-        return None, ()
-    declaration = sources[1]
+        result = book.latest_ref(SOURCE_METHOD_RETURN_FIELD_IDENTITY, tuple(identity))
+        if result is None:
+            return None, ()
+        field = book.page(result.page).cell(result.row, result.column)
+        if book.latest_ref(field.page, field.row) != field:
+            return None, ()
+        owner = book.page(field.page).cell(field.row, field.column)
+        if not isinstance(owner, type):
+            return None, ()
+        declaration = book.latest_ref(CLASS_DECLARATION, (owner.__module__, owner.__qualname__))
+        if declaration is None:
+            return None, ()
+        sources = (result, field, declaration)
+    else:
+        declaration = sources[1]
     if book.latest_ref(declaration.page, declaration.row) != declaration:
         return None, ()
     class_identity = class_identities.get(declaration.row)

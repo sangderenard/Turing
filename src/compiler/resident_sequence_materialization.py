@@ -7,7 +7,17 @@ import dataclasses
 import os
 import sys
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping
+
+
+def _dict_unpack_rows(graph_obj, node_id):
+    from .identity_concordance import current_identity_book
+    from .source_mapping_membership import source_mapping_display_rows
+
+    return source_mapping_display_rows(
+        SimpleNamespace(G=graph_obj), int(node_id), current_identity_book(),
+    )
 
 
 def _source_contract_rows(graph_obj: Any, page: Any) -> tuple[tuple, ...]:
@@ -1880,28 +1890,37 @@ def _source_mapping_mutations(graph_obj: Any):
         roles = {str(role): int(parent) for parent, role in data.get("parents") or ()}
         if not {"base", "index", "value"} <= roles.keys():
             continue
-        base = aliases.get(roles["base"], roles["base"])
+        immediate_base = int(graph_obj.nodes[roles["base"]].get("value_id", roles["base"]))
+        base, seen = immediate_base, set()
+        while base in aliases and base not in seen:
+            seen.add(base)
+            base = int(aliases[base])
+        if base in seen or base not in graph_obj:
+            continue
         effect = int(data.get("value_id", node_id))
         args = (roles["index"], roles["value"])
         storage = int(graph_obj.nodes[base].get("value_id", base))
         proven_store = None
         if base not in (materializers.keys() | keyed_inputs):
-            attributes = graph_obj.nodes[base].get("attributes") or {}
-            if not (
+            base_data = graph_obj.nodes[base]
+            attributes = base_data.get("attributes") or {}
+            literal_mapping = isinstance(base_data.get("expr_obj"), ast.Dict)
+            declared_mapping = (
                 attributes.get("field_declaration_cell")
                 and attributes.get("aggregate_kind") == "dict"
                 and (attributes.get("mapping_value_record") or (
                     attributes.get("mapping_key_dtype") not in {None, "unknown"}
                     and attributes.get("mapping_value_dtype") not in {None, "unknown"}
                 ))
-            ):
+            )
+            if not literal_mapping and not declared_mapping:
                 continue
             # Classify the authored mutation before the physical ABI is
             # attached. Late recognition leaves the write in a region
             # that expects it to produce a numerical result.
             row = (source_scope, effect)
             if source_scope is None or source_stores.latest(row) != (
-                storage, "setitem", "unique", args, "mapping",
+                immediate_base, "setitem", "unique", args, "mapping",
             ):
                 continue
             proven_store = book.latest_ref(SOURCE_SEQUENCE_MUTATION, row)
@@ -2317,10 +2336,17 @@ def _static_mapping_capacity_bounds(
                 except (ValueError, TypeError):
                     unknown.add(int(node_id))
         if isinstance(expression, ast.Dict):
-            try:
-                keys[int(node_id)] = {ast.literal_eval(key) for key in expression.keys}
-            except (ValueError, TypeError):
-                unknown.add(int(node_id))
+            if None in expression.keys:
+                unpacked = _dict_unpack_rows(graph_obj, node_id)
+                if unpacked is None:
+                    unknown.add(int(node_id))
+                else:
+                    keys[int(node_id)] = {key for key, _, _ in unpacked[0]}
+            else:
+                try:
+                    keys[int(node_id)] = {ast.literal_eval(key) for key in expression.keys}
+                except (ValueError, TypeError):
+                    unknown.add(int(node_id))
         # Program: ``ss = {4, 6}; n in ss`` (scratch c_n3).  Wrong record: a
         # set display had neither a bound nor the dynamic contract, so its
         # arena was refused ("no proven capacity").  Rule: a set display is
@@ -5000,7 +5026,9 @@ def positional_tensor_return_member_class_sources(
     return tuple(dict.fromkeys(proof))
 
 
-def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tuple[Any, ...]:
+def _list_literal_mutations(
+    graph_obj: Any, sequence_ids: Iterable[int], *, keyed_mutations: tuple[Any, ...] = (),
+) -> tuple[Any, ...]:
     """Publish ordinary list rows at their exact authored construction site.
 
     ``lines=[10.0]; lines.append(20.0)`` retained List->Constant edges but
@@ -5018,6 +5046,7 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
     from .string_table import string_token
 
     accepted = set(map(int, sequence_ids))
+    keyed_layouts = owned_keyed_child_layouts(graph_obj)
     # The rows of a list of lists are born at the outer display and own no
     # declaration of their own (``list_row_displays``).
     for outer_id, rows in list_row_displays(graph_obj).items():
@@ -5412,13 +5441,12 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
             parent, row = exact[0]
             value_id = int(row.get("value_id", parent))
             row_attributes = row.get("attributes") or {}
-            # Program: ``g = [[1, 2], [3, n]]; g[i][1]`` (corpus c732).  A
-            # list row is a child sequence of its own, born by its own
-            # display; the outer list stores the row's handle in the
-            # child-table pool and copies the row's members into it
-            # (``child_sequence`` append).  Set, dict and tuple rows have
-            # no pool row layout and stay refused by name.
-            if row_attributes.get("aggregate_kind") == "list" and not is_set:
+            # The outer display stores each private child handle. Its own
+            # display fills that slice using positional or keyed writes.
+            keyed = keyed_layouts.get(sequence_id)
+            keyed_row = (keyed is not None and ordinal < len(keyed[0])
+                         and int(keyed[0][ordinal].row[-1]) == parent)
+            if not is_set and (row_attributes.get("aggregate_kind") == "list" or keyed_row):
                 rows.append(ControlSequenceMutation(
                     sequence_value_id=sequence_id, operator="append",
                     argument_value_ids=(value_id,), effect_node_id=parent,
@@ -5432,8 +5460,7 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
                 raise ValueError(
                     f"{'Set' if is_set else 'List'} {sequence_id} member "
                     f"{ordinal} is a {row_attributes['aggregate_kind']} "
-                    "display; only list rows have a resident birth "
-                    "(nested collections are not lowered)"
+                    "display without a resident child-row layout"
                 )
             leaves = tuple(map(int, row_attributes.get(
                 "aggregate_leaf_value_ids", ())))
@@ -5466,7 +5493,144 @@ def _list_literal_mutations(graph_obj: Any, sequence_ids: Iterable[int]) -> tupl
             policy="unique" if is_set else "duplicates",
         ))
         mutations.extend(rows)
-    return _list_rows_born_by_outer_display(graph_obj, tuple(mutations))
+    return _list_rows_born_by_outer_display(graph_obj, (*mutations, *keyed_mutations), keyed_layouts)
+
+
+def post_owned_keyed_child_layouts(graph: Any) -> None:
+    """Close a positional display's private, homogeneous dictionary births."""
+
+    from ..common.tensors.topological_reducer import _source_numeric_scope, node_identity_cell
+    from .concordance_declarations import (
+        REDUCTION, SEMANTIC_OUTPUT, SOURCE_AGGREGATE_LAYOUT, SOURCE_OWNED_KEYED_CHILD_LAYOUT,
+    )
+    from .concorded_literals import literal
+    from .identity_concordance import Derived, Mode, current_identity_book
+    from .process_graph_facts import local_operands
+    from .source_evidence_resolver import ClassEvidence, require_class
+    from .source_mapping_membership import source_captured_values, source_mapping_display_rows
+
+    graph_obj = graph.G
+    scope = graph_obj.graph.get("lexical_read_scope")
+    if scope is None:
+        return
+    book = current_identity_book()
+    numeric_scope = _source_numeric_scope(graph)
+    dtype_of = {"builtins.bool": "bool", "builtins.int": "int64", "builtins.float": "float64"}
+
+    def indexed_uses(value, nonlocal_values):
+        if value in nonlocal_values:
+            return None
+        cells = []
+        for use in graph_obj.successors(value):
+            expression = graph_obj.nodes[use].get("expr_obj")
+            if not isinstance(expression, ast.Subscript) or isinstance(expression.slice, ast.Slice):
+                return None
+            operands, cell = local_operands(graph, use)
+            if len(operands) != 2 or (value, "base") not in operands:
+                return None
+            indices = tuple(index for index, role in operands if role == "index")
+            if len(indices) != 1:
+                return None
+            cells.append((use, indices[0], cell))
+        return cells
+
+    def integer_index(index):
+        evidence = require_class(numeric_scope, index, book=book)
+        if isinstance(evidence, ClassEvidence) and evidence.class_identity in {"builtins.int", "builtins.bool"}:
+            return (evidence.subject_cell, *evidence.proof_cells)
+        return None
+
+    captures = None
+    for outer, data in graph_obj.nodes(data=True):
+        expression = data.get("expr_obj")
+        if not isinstance(expression, ast.List) or not expression.elts or not all(
+            isinstance(row, ast.Dict) and row.keys and None not in row.keys for row in expression.elts
+        ):
+            continue
+        members, display = local_operands(graph, outer)
+        rows = tuple(node for node, role in members if role == "elts")
+        if (len(rows) != len(expression.elts) or len(set(rows)) != len(rows)
+                or any(set(graph_obj.successors(row)) != {outer} for row in rows)):
+            continue
+        if captures is None:
+            captures = source_captured_values(graph, book)
+            page = book.page(SEMANTIC_OUTPUT)
+            nonlocal_values = captures[0] | {page.latest(row)[1] for row in page.scope_rows(scope)}
+        if nonlocal_values.intersection(rows):
+            continue
+        outer_reads = indexed_uses(outer, nonlocal_values)
+        if not outer_reads:
+            continue
+        list_index_evidence = tuple(integer_index(index) for _, index, _ in outer_reads)
+        if any(evidence is None for evidence in list_index_evidence):
+            continue
+        inner_reads = [indexed_uses(selected, nonlocal_values) for selected, _, _ in outer_reads]
+        if any(uses is None for uses in inner_reads):
+            continue
+        aggregate = book.latest_ref(SOURCE_AGGREGATE_LAYOUT, node_identity_cell(graph, outer).row)
+        if aggregate is None:
+            continue
+        fact = book.page(aggregate.page).cell(aggregate.row, aggregate.column)
+        if fact.aggregate_kind != "list" or fact.conditional_cell is not None or tuple(
+            int(member.value_id) for member in fact.members
+        ) != rows:
+            continue
+        proofs = [aggregate, display, *captures[1], *(cell for _, _, cell in outer_reads)]
+        proofs.extend(cell for evidence in list_index_evidence for cell in evidence)
+        proofs.extend(cell for uses in inner_reads for _, _, cell in uses)
+        row_cells, key_kinds, column_types, row_sizes = [], set(), set(), []
+        for row in rows:
+            birth = source_mapping_display_rows(graph, row, book)
+            if birth is None:
+                break
+            items, receipt = birth
+            row_syntax = graph_obj.nodes[row].get("expr_obj")
+            if not isinstance(row_syntax, ast.Dict) or len(items) != len(row_syntax.keys):
+                break
+            row_cells.append(node_identity_cell(graph, row))
+            row_sizes.append(len(items))
+            proofs.append(receipt)
+            for key, _key_cell, payload in items:
+                key_kinds.add(type(key))
+                evidence = require_class(numeric_scope, payload.row[-1], book=book)
+                if not isinstance(evidence, ClassEvidence):
+                    column_types.add(None)
+                    continue
+                column_types.add(dtype_of.get(evidence.class_identity))
+                proofs.extend((evidence.subject_cell, *evidence.proof_cells))
+        if (len(row_cells) != len(rows) or key_kinds not in ({int}, {str})
+                or len(column_types) != 1 or None in column_types):
+            continue
+        if key_kinds == {int}:
+            key_evidence = [integer_index(index) for uses in inner_reads for _, index, _ in uses]
+        else:
+            literals = [literal(graph, index) for uses in inner_reads for _, index, _ in uses]
+            key_evidence = [cells if type(value) is str else None for value, cells in literals]
+        if any(evidence is None for evidence in key_evidence):
+            continue
+        proofs.extend(cell for evidence in key_evidence for cell in evidence)
+        value, = column_types
+        book.post(
+            SOURCE_OWNED_KEYED_CHILD_LAYOUT, (scope, int(outer)),
+            (tuple(row_cells), ("int64", value), max(row_sizes)),
+            stage=REDUCTION, mode=Mode.CONCORD,
+            provenance=Derived(tuple(dict.fromkeys((*row_cells, *proofs)))),
+        )
+
+
+def owned_keyed_child_layouts(graph_obj: Any) -> dict[int, tuple]:
+    from .concordance_declarations import SOURCE_OWNED_KEYED_CHILD_LAYOUT
+    from .identity_concordance import current_identity_book
+
+    scope = graph_obj.graph.get("lexical_read_scope")
+    if scope is None:
+        return {}
+    book = current_identity_book()
+    page = book.page(SOURCE_OWNED_KEYED_CHILD_LAYOUT)
+    return {
+        int(row[1]): (*page.latest(row), book.latest_ref(SOURCE_OWNED_KEYED_CHILD_LAYOUT, row))
+        for row in page.scope_rows(scope)
+    }
 
 
 def list_row_displays(graph_obj: Any) -> dict[int, tuple[tuple[int, int], ...]]:
@@ -5547,7 +5711,7 @@ def dict_row_displays(graph_obj: Any) -> dict[int, tuple[tuple[int, int], ...]]:
 
 
 def list_row_pool_extents(graph_obj: Any) -> dict[int, tuple[int, int]]:
-    """``(rows, stride)`` of each list of lists' child-table pool.
+    """``(rows, stride)`` of each authored child-table pool.
 
     The pool holds one fixed-stride slice per row: ``rows`` is the outer
     display's member count and ``stride`` the longest row display.  A row
@@ -5586,11 +5750,28 @@ def list_row_pool_extents(graph_obj: Any) -> dict[int, tuple[int, int]]:
                 )
             stride = max(stride, count)
         extents[int(outer)] = (len(rows), max(1, stride))
+    extents.update({outer: (len(rows), stride)
+                    for outer, (rows, _dtypes, stride, _cell) in owned_keyed_child_layouts(graph_obj).items()})
     return extents
 
 
+def keyed_child_row_reads(graph_obj: Any) -> dict[int, int]:
+    """Exact positional reads that select existing keyed pool rows."""
+
+    outers = owned_keyed_child_layouts(graph_obj)
+    if not outers:
+        return {}
+    return {
+        int(data.get("value_id", node)): int(parent)
+        for node, data in graph_obj.nodes(data=True)
+        if isinstance(data.get("expr_obj"), ast.Subscript)
+        for parent, role in (data.get("parents") or ())
+        if role == "base" and parent in outers
+    }
+
+
 def list_row_reads(graph_obj: Any) -> tuple[int, ...]:
-    """Value ids of ``g[i]`` for each list of lists ``g``: a row read.
+    """Value ids of authored indexed reads that select child rows.
 
     A row read is a positional load of a row handle from the outer list's
     one column and selects the row's pool slice; the element reads that
@@ -5614,7 +5795,7 @@ def list_row_reads(graph_obj: Any) -> tuple[int, ...]:
             outers.add(int(version))
         if root in mapping_outers:
             mapping_outers.add(int(version))
-    reads = []
+    reads = list(keyed_child_row_reads(graph_obj))
     for node_id, data in graph_obj.nodes(data=True):
         if str(data.get("op") or data.get("type") or "").casefold() != "indexed":
             continue
@@ -5652,9 +5833,9 @@ def list_row_reads(graph_obj: Any) -> tuple[int, ...]:
 
 
 def _list_rows_born_by_outer_display(
-    graph_obj: Any, mutations: tuple[Any, ...],
+    graph_obj: Any, mutations: tuple[Any, ...], keyed_layouts: dict[int, tuple],
 ) -> tuple[Any, ...]:
-    """Move each list row's birth to the list display that owns it.
+    """Move each private child row's birth to its owning list display.
 
     Program: ``g = [[1, 2], [3, n]]; g[i][1]`` (corpus c732).  Wrong record:
     the inner display's own ``clear`` and the outer's row append both belong
@@ -5722,8 +5903,7 @@ def _list_rows_born_by_outer_display(
     if mixed:
         raise ValueError(
             f"list {int(mixed[0].sequence_value_id)} mixes list rows with "
-            "other members; a list of lists is lowered only when every row "
-            "is a list"
+            "other members; every row must use the same child layout"
         )
     # Each row's member appends keep their producers as owners but execute
     # at the outer display, right after that row's allocation: the display
@@ -5736,7 +5916,7 @@ def _list_rows_born_by_outer_display(
             row_appends.setdefault(sequence_id, []).append(replace(
                 item, display_member=(
                     node_of_outer[outer],
-                    (position << 16) | (1 + int(item.display_member[1])),
+                    (position << 16) | (1 + len(row_appends.get(sequence_id, ()))),
                 ),
             ))
     rewritten = []
@@ -5757,6 +5937,7 @@ def _list_rows_born_by_outer_display(
                     display_member=(
                         node_of_outer[outer], position << 16,
                     ),
+                    source_contract_cell=None if outer not in keyed_layouts else keyed_layouts[outer][-1],
                 ))
                 rewritten.extend(row_appends.get(inner, ()))
     return tuple(rewritten)
@@ -6157,6 +6338,19 @@ def _dict_literal_mutations(graph_obj: Any) -> tuple[Any, ...]:
             sequence_value_id=sequence_id, operator="clear",
             argument_value_ids=(), effect_node_id=int(node_id), policy="unique",
         ))
+        if None in expression.keys:
+            unpacked = _dict_unpack_rows(graph_obj, node_id)
+            if unpacked is not None:
+                rows, source = unpacked
+                if rows:
+                    mutations.append(ControlSequenceMutation(
+                        sequence_value_id=sequence_id, operator="update",
+                        argument_value_ids=tuple(int(member.row[-1]) for _, key, value in rows
+                                                 for member in (key, value)),
+                        effect_node_id=int(node_id), policy="unique",
+                        argument_kind="mapping_items", source_contract_cell=source,
+                    ))
+                continue
         if attributes.get("mapping_value_aggregate_kind") == "list":
             mutations.extend(_dict_rows_born_by_display(
                 graph_obj, int(node_id), data, expression, key_parents,
