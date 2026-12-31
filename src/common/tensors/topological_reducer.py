@@ -5920,6 +5920,76 @@ def _builtin_scalar_operator_class(expression: Any, operand_classes: tuple) -> s
     return None
 
 
+def _project_iterated_display_class(
+    graph: Any, loop_id: int, expression: ast.For, scope: Any,
+) -> bool:
+    """Derive a single loop binding's class from an unchanged display.
+
+    YoungMan's cache loop passed a key to a method and indexed a dict with
+    it. All eleven list members had string class rows but the loop Input
+    had none, even before specialization. Only the complete display can
+    prove its element class, and its initializer stops being such a proof
+    when the collection can change.
+    """
+    from ...compiler.glsl_deployment_strategy import _mutated_sequence_node_ids
+    from ...compiler.process_graph_facts import operands
+
+    if not isinstance(expression.target, ast.Name):
+        return False
+    G = getattr(graph, "G", graph)
+    bindings = (G.nodes[loop_id].get("attributes") or {}).get("loop_target_bindings") or {}
+    target = bindings.get(expression.target.id)
+    if target is None or target not in G:
+        return False
+    book = current_identity_book()
+    page = book.page(_SOURCE_VALUE_CLASS)
+    target_value = int(G.nodes[target].get("value_id", target))
+    if page.latest((scope, target_value)) is not None:
+        return False
+    links, loop_operands = operands(graph, loop_id)
+    iterables = [cell for cell, role in links if role == "iterable"]
+    if len(iterables) != 1:
+        return False
+    display, = iterables
+    layout_cell = book.latest_ref(_SOURCE_AGGREGATE_LAYOUT, display.row)
+    if layout_cell is None:
+        return False
+    layout = book.page(_SOURCE_AGGREGATE_LAYOUT).cell(layout_cell.row, layout_cell.column)
+    if (not isinstance(layout, _SourceAggregateLayout)
+            or layout.aggregate_kind not in {"list", "tuple"} or not layout.members
+            or layout.conditional_cell is not None):
+        return False
+    source = int(display.row[-1])
+    if source not in G or node_identity_cell(graph, source) != display:
+        return False
+    members, member_operands = operands(graph, source)
+    if (any(role != "elts" for _, role in members)
+            or tuple(cell for cell, _ in members) != tuple(m.value_cell for m in layout.members)
+            or (layout.aggregate_kind == "list" and source in _mutated_sequence_node_ids(G))):
+        return False
+    classes = tuple(
+        book.latest_ref(_SOURCE_VALUE_CLASS, (scope, member.value_id))
+        for member in layout.members
+    )
+    if None in classes:
+        return False
+    facts = tuple(page.cell(cell.row, cell.column) for cell in classes)
+    if (any(not isinstance(fact, tuple) or len(fact) < 2 for fact in facts)
+            or len({fact[:2] for fact in facts}) != 1 or facts[0][0] == "unknown"):
+        return False
+    identity, limbs = facts[0][:2]
+    _concord_source_value_class(
+        scope, target_value, identity, precision_limbs=limbs,
+        source="iterated display member projection",
+        provenance=_Derived(tuple(dict.fromkeys((
+            node_identity_cell(graph, target), node_identity_cell(graph, loop_id),
+            loop_operands, display, layout_cell, member_operands, *classes,
+        )))),
+    )
+    G.nodes[target].setdefault("attributes", {})["result_class_ref"] = identity
+    return True
+
+
 def _project_iterated_mapping_key_classes(
     graph: Any, loop_id: int, expression: ast.For, scope: str,
 ) -> bool:
@@ -6194,7 +6264,9 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
                 changed = True
             continue
         if isinstance(expression, ast.For):
-            if _project_iterated_mapping_key_classes(
+            if _project_iterated_display_class(
+                graph, int(node_id), expression, scope,
+            ) or _project_iterated_mapping_key_classes(
                 graph, int(node_id), expression, scope,
             ):
                 changed = True

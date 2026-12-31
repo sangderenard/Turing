@@ -6,7 +6,7 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 against main `728d4831`.
+Updated 2026-12-31 on `codex/youngman-map-loop` from `1754add9` (includes `4674ceaa`).
 
 ## Rules of the loop
 
@@ -50,7 +50,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | Entry | State |
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran** (attempt g64-e2, 2026-12-30): SSA accepted, LLVM emitted, built and run; all five outputs equal the authored values (offsets (4,3), edge_pairs (6,2), edge lengths 2.828427…) |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | **Stop 8, open**: `CompilationSubdivisionRequired`: region value 2 (input `map_name` in `_load_geometry_maps`) has no settled dtype: a loop over a literal list of strings.  Codex hit the same stop. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Stop 8 reproduced on `1754add9` and cleared in the cache-loop repro. Its next stop is the dictionary store (9). Full retry pending. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
@@ -70,7 +70,19 @@ not a Python callout.
 | 5 | native union call needs per-alternative frame binding (`norm(x, dim=1)`, `ord: Union[int, str] = 2`) | a folded union subject's payload formals were not retired with its tag | landed |
 | 6 | `dynamic-growth-unavailable: private sequence 69 has no proven capacity` | the display's fixed arena took rows only from a consumer's shape | landed; g64-e2 ran |
 | 7 | `MissingResourceControlTopology` on the map cache `with open(...)` | methods of an imported class were bound to module globals only; `open` resolved to None | 4fb93bfd, `tests/test_class_method_builtin_bindings.py` |
-| 8 | **open**: `map_name` in `_load_geometry_maps` has no settled dtype | not traced on this branch yet | — |
+| 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `Project unchanged display member classes onto their loop binding` (this commit), `tests/test_iterated_display_class.py` |
+| 9 | **open in cache slice**: `IndexedStore` at `maps[map_name] = loaded_map` has no dtype | The slice's region 0 captures (4, 2, 18), records only (2, 4) and refuses output 23. Cause still open. | — |
+
+The compiler's existing scalar class propagation in `topological_reducer`
+now uses the loop's operand cell, the exact display layout and all member
+class cells. They must agree on class and precision width. A list that
+can change or escape does not qualify. Existing specialization and ABI
+readers take the resulting class without a new dtype rule.
+
+The full float64 refusal is in `F:/scratch/codex-youngman-map-loop/ctor-base`.
+From this checkout run `py -3.11 -u F:/scratch/codex-youngman-map-loop/probe.py slice`
+for the authored cache methods through the first loop, returning the map count.
+The slice went from stop 8 to 9 in 52 s. Neither run reached LLVM.
 
 ## Trainer-card reverse stops
 
