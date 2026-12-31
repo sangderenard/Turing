@@ -11770,6 +11770,17 @@ def lower_tensor_calls_to_repository_ssa(
                         else None
                     )
                 )
+                if (
+                    operation_value is None
+                    and instruction.op == "slice"
+                    and instruction.attributes.get("basic_index_axes")
+                    is not None
+                ):
+                    # A graph-native tensor view carries its normalized
+                    # index contract (the planner's basic_index_axes) and
+                    # no tensor-operation attribute; the contract itself
+                    # admits it to the shaped lowering below.
+                    operation_value = "slice"
                 # ProcessGraph spells Python arithmetic as ordinary SSA
                 # opcodes rather than attaching tensor metadata. Once shape
                 # propagation proves the operands are tensors, route those
@@ -12808,6 +12819,10 @@ def lower_tensor_calls_to_repository_ssa(
                         ),
                     ))
                     continue
+                if operation == "slice" and basic_axes is not None:
+                    # The other spelling of the same contract (see above):
+                    # a non-scalar view lowers through ``basic_index``.
+                    operation = "basic_index"
                 if (
                     len(args) == 2
                     and operation in {"min", "max"}
