@@ -18,9 +18,13 @@ async function request(url, options) {
   if (body === null) throw new Error(`HTTP ${response.status}: the server did not answer with JSON`);
   return body;
 }
+let loadGeneration = 0;
 async function load() {
+  // Refresh and post-save reloads can overlap. Only the latest may rebuild the list.
+  const generation = ++loadGeneration;
   try {
     const [who, result] = await Promise.all([request("/api/whoami"), request("/api/tickets")]);
+    if (generation !== loadGeneration) return;
     canEdit = !!who.edit; list.replaceChildren();
     for (const ticket of result.tickets) {
       const row = el("button", `${ticket.status.toUpperCase()} · ${ticket.id}\n${(ticket.note || "(no note)").slice(0, 85)}`, "row");
@@ -34,7 +38,7 @@ async function load() {
     if (!result.tickets.length) list.append(el("p", "No tickets yet."));
     message.textContent = `${result.tickets.length} tickets`;
     if (selected) await show(selected);
-  } catch (error) { message.textContent = error.message; }
+  } catch (error) { if (generation === loadGeneration) message.textContent = error.message; }
 }
 async function show(id) {
   const generation = ++showGeneration;
