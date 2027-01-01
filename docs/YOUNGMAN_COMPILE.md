@@ -164,6 +164,36 @@ The trainer card's BACKWARD slot is the graph backward of its forward
 | R10 | structural slice `Const` reached LLVM with no address use | the structural fold took the forward tensor `slice` ops (saved outputs) for `slice(None)` | this branch: the structural slice constructor needs only bound operands |
 | R11 | `slice`: operation has no LLVM emission | the graph `slice` op carried no `basic_index` contract | this branch: the planner records it from the op's own `slices`; the shaped lowering admits it as `basic_index` |
 
+## Constructor mask class before `nonzero` (2026-12-31)
+
+The full attempt on `fc63cc235` stopped at `Mul` 9 in `nonzero`.
+The failed book `ym_entry.20261231T202537.failed.log.xz` also shows
+an earlier missing class in `_build_triangle_map`. The call at 168 maps
+actual 165 to formal `self` 3. The shape record already says bool,
+rank 1, runtime length. The class chain was incomplete.
+
+- In specialization `1abcef6abef238f9`, tensor constructors 40 and 42
+  and `arange` 162 have AbstractTensor result classes.
+- The left shift 163 consumes 42 and 162. Its class is missing. AND 164
+  consumes 40 and 163, then comparison 165 consumes 164 and integer 44.
+  Neither downstream result had a class.
+- The compiler's binary operator table omitted the five installed
+  bitwise methods. It now declares the two shifts and AND, OR and XOR.
+  The existing operator resolver requires the installed method and
+  both operand classes and cites their cells on the result.
+
+Run `py -3.11 -m pytest -q tests/test_tensor_bitwise_source_class.py`.
+On `17873bfa8` the tensor test failed at the right shift with
+`missing_source_value_class`. The negative case passed. With the change
+both passed in 30.35 s. The tests check the source proofs for the
+mask expression, the other three operators, an integer shift and
+a reflected shift whose tensor method is absent.
+
+Find the fix with `git log -1 --diff-filter=A -- tests/test_tensor_bitwise_source_class.py`.
+These tests stop at the compilation-unit plan. They emit no artifact and
+run no Python callout. The constructor still needs a separate proof for
+the shape iteration variable feeding `Mul` 9. No full retry on this branch.
+
 ## Found on the way, not yet investigated
 
 - X1: undimensioned `sum()` then `reshape(1, 1)`: physical transport
