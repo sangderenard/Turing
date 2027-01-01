@@ -16,6 +16,7 @@ import ast
 import builtins
 import concurrent.futures
 import copy
+import functools
 import gc
 import hashlib
 import operator
@@ -17015,6 +17016,42 @@ def _failure_site_frontiers(graph: Any) -> dict[int, list[Any]]:
                     and site_end < start < guard_end):
                 frontiers.setdefault(int(node_id), []).append(site)
     return frontiers
+
+
+def _loop_result_order_edges(
+    graph: Any, loop_plans: Iterable[Any],
+) -> frozenset[tuple[int, int]]:
+    """Order a retained loop's whole body before the values it leaves.
+
+    Program: ``side = a[0] ** 0.5 / 3.0``, a loop whose body stores
+    ``side * jx`` and totals ``vx``, then ``b[0] = side * vx``.  Wrong
+    record: the store carries nothing into ``vx``, so no path ran from
+    ``side`` to the loop's result; the reducer fused ``side`` with
+    ``side * vx`` and that one region had to run before the loop (its body
+    reads ``side``) and after it (it reads ``vx``).  Rule: a loop publishes
+    its results only when its last iteration is done, so every body member
+    precedes every ``LoopResult`` of that loop.
+    """
+
+    results: dict[int, list[int]] = {}
+    for node_id, data in graph.G.nodes(data=True):
+        if str(data.get("type")) != "LoopResult":
+            continue
+        loop_id = (data.get("attributes") or {}).get("loop_id")
+        if loop_id is not None:
+            results.setdefault(int(loop_id), []).append(int(node_id))
+    edges = set()
+    for plan in loop_plans:
+        for result in results.get(int(plan.loop.node_id), ()):
+            after = nx.descendants(graph.G, result)
+            edges.update(
+                (int(member), result)
+                for member in plan.loop.body_nodes
+                if int(member) in graph.G
+                and int(member) != result
+                and int(member) not in after
+            )
+    return frozenset(edges)
 
 
 def _host_callback_order_edges(graph: Any) -> frozenset[tuple[int, int]]:
@@ -34969,6 +35006,33 @@ def _remove_dead_metadata_nodes(
                 heapq.heappush(pending, node_order[parent])
 
 
+def _thread_captured_sequence_ids(graph_obj: Any) -> frozenset[int]:
+    """Collections an authored worker captures.
+
+    An authored worker retains its exact captured storage, like a callee
+    escape. Even a read-only worker needs that storage in its context;
+    scalarizing the initializer would give it a different object. This
+    adds no ordering between workers or synchronization operation.
+    """
+
+    from .identity_concordance import current_identity_book, _canonical_identity_base
+    from .concordance_declarations import SOURCE_THREAD_CAPTURE_USE, SOURCE_AGGREGATE_LAYOUT
+    from ..common.tensors.topological_reducer import node_identity_cell
+    captured: set[int] = set()
+    book = current_identity_book()
+    residents = {_canonical_identity_base(book, node_identity_cell(graph_obj, int(node))): int(node)
+                 for node in graph_obj}
+    for row in book.page(SOURCE_THREAD_CAPTURE_USE).rows():
+        actual, _formal, writes = book.page(SOURCE_THREAD_CAPTURE_USE).latest(row)
+        node = residents.get(_canonical_identity_base(book, actual))
+        if node is None:
+            continue
+        layout = book.page(SOURCE_AGGREGATE_LAYOUT).latest((actual.row[0], actual.row[1]))
+        if writes or layout is not None and layout.aggregate_kind in {"list", "set", "dict", "tuple"}:
+            captured.add(node)
+    return frozenset(captured)
+
+
 def _mutated_sequence_node_ids(
     graph_obj: Any, *, include_call_escapes: bool = True,
     include_merge_aliases: bool = True,
@@ -34991,25 +35055,8 @@ def _mutated_sequence_node_ids(
             graph_obj.graph.get("source_sequence_mutation_records") or {}
         ).values()
     }
-    # An authored worker retains its exact captured storage, like a callee
-    # escape. Even a read-only worker needs that storage in its context;
-    # scalarizing the initializer would give it a different object. This
-    # adds no ordering between workers or synchronization operation.
     if include_call_escapes:
-        from .identity_concordance import current_identity_book, _canonical_identity_base
-        from .concordance_declarations import SOURCE_THREAD_CAPTURE_USE, SOURCE_AGGREGATE_LAYOUT
-        from ..common.tensors.topological_reducer import node_identity_cell
-        book = current_identity_book()
-        residents = {_canonical_identity_base(book, node_identity_cell(graph_obj, int(node))): int(node)
-                     for node in graph_obj}
-        for row in book.page(SOURCE_THREAD_CAPTURE_USE).rows():
-            actual, _formal, writes = book.page(SOURCE_THREAD_CAPTURE_USE).latest(row)
-            node = residents.get(_canonical_identity_base(book, actual))
-            if node is None:
-                continue
-            layout = book.page(SOURCE_AGGREGATE_LAYOUT).latest((actual.row[0], actual.row[1]))
-            if writes or layout is not None and layout.aggregate_kind in {"list", "set", "dict", "tuple"}:
-                mutated_sequence_ids.add(node)
+        mutated_sequence_ids.update(_thread_captured_sequence_ids(graph_obj))
     # Program: ``xs = []; fill(xs, n); return len(xs)``.  Wrong record: the
     # empty literal was folded as ``xs``'s contents because only direct
     # mutation records and indexed stores counted; ``fill`` appends to its
@@ -35405,6 +35452,11 @@ def _fold_callsite_structural_values(
     unresolved = _UNRESOLVED_STRUCTURAL_VALUE
     known: dict[int, Any] = {}
     length_fold_sources: dict[int, tuple] = {}
+    # The ingested activity order and the loop arms a statement can leave
+    # (``replayed_list_contents``); folding changes neither.
+    activity_order: list[Any] = []
+    # Lists a read was answered for from their replayed changes.
+    replayed_list_ids: set[int] = set()
     # Exact non-operand concordance cells consumed while evaluating a literal.
     # Optional record presence is read from the receiver value's record row,
     # not from a graph edge, so its cell is carried to ``proven_literal`` here.
@@ -35583,6 +35635,334 @@ def _fold_callsite_structural_values(
             if position is not None:
                 indexed.append((position, int(parent)))
         return tuple(parent for _position, parent in sorted(indexed))
+
+    def replayed_list_contents(list_id: int, reader_id: int) -> Any:
+        """A changed list's contents where ``reader_id`` reads it.
+
+        Program: the VJP of ``y.reshape((n, k, w)).sum(dim=2)``, whose
+        ``backward_registry.expand_reduction`` restores the reduced axis
+        with ``restored_shape = list(G.shape)``, ``for reduced_axis in
+        axes: restored_shape.insert(reduced_axis, 1)`` and ``G.reshape(
+        tuple(restored_shape))``, at ``G.shape = (n, k)``, ``axes = (2,)``.
+        Wrong record: a changed list's initializer is not its contents, so
+        the fold held nothing for ``restored_shape`` and ``tuple`` of it
+        stayed a runtime call, though its initializer, every change and
+        their order were all literal; the reshape lost its target shape
+        ("runtime view target has no exact shape, rank and element-count
+        proof"; ``UnsettledRegionType`` for ``expand_to``'s ``G``).  Rule:
+        a local list whose every use is a recorded change or a read holds,
+        at a read, its literal initializer with the changes that precede
+        that read applied in order.  Order and ownership are the ingested
+        control activity's.  A change that the read does not prove to have
+        run (another arm, an unknown trip count), a use that could change
+        or retain the list, or a value that is not literal proves nothing.
+        """
+
+        from .concordance_declarations import (
+            SOURCE_ACTIVITY_EDGE, SOURCE_ACTIVITY_NODE, SOURCE_ACTIVITY_SCOPE,
+        )
+        from .control_activity import activity_scope, binding
+        from .resident_sequence_materialization import (
+            _NONESCAPING_COLLECTION_CALLS, _collection_call_identity,
+        )
+
+        read_scope = graph.G.graph.get("lexical_read_scope")
+        if (
+            read_scope is None
+            or fold_book.latest_ref(SOURCE_ACTIVITY_SCOPE, (read_scope,)) is None
+            or list_id in loop_carried_initial_ids
+            or list_id in loop_carried_updated_ids
+            or list_id in _thread_captured_sequence_ids(graph.G)
+        ):
+            return unresolved
+        list_data = graph.G.nodes[list_id]
+        list_attributes = list_data.get("attributes") or {}
+        if (
+            list_attributes.get("aggregate_kind") != "list"
+            or list_attributes.get("producer_kind")
+            not in {"aggregate", "aggregate_materialization"}
+        ):
+            return unresolved
+        list_value = int(list_data.get("value_id", list_id))
+        records = {
+            int(effect_id): record
+            for effect_id, record in (
+                graph.G.graph.get("source_sequence_mutation_records") or {}
+            ).items()
+            if int(record["sequence_value_id"]) == list_value
+        }
+        if not all(
+            effect_id in graph.G
+            and str(record.get("operator")) in {
+                "append", "insert", "extend", "pop", "remove", "clear",
+            }
+            for effect_id, record in records.items()
+        ):
+            return unresolved
+        for user_id in graph.G.successors(list_id):
+            user = graph.G.nodes[int(user_id)]
+            roles = {
+                str(role) for parent, role in user.get("parents") or ()
+                if int(parent) == list_id
+            }
+            if not (
+                (int(user_id) in records and roles <= {"operand", "base"})
+                or _collection_call_identity(user) in _NONESCAPING_COLLECTION_CALLS
+                or (str(user.get("type")) == "Indexed" and roles == {"base"})
+            ):
+                return unresolved
+
+        activity = fold_book.page(SOURCE_ACTIVITY_NODE)
+        cells: list[Any] = []
+
+        def placed(node_id: int) -> Any:
+            """``(enter, exit, owner arms)`` of one operation."""
+            points, cell = binding(graph, int(node_id), book=fold_book)
+            if points is None:
+                return None
+            cells.append(cell)
+            owners = activity.cell(points[0].row, points[0].column)[1]
+            return points[0], points[1], frozenset(owners)
+
+        if not activity_order:
+            order = nx.DiGraph()
+            scope = activity_scope(graph, book=fold_book)
+            for _scope, before, after, relation in fold_book.page(
+                SOURCE_ACTIVITY_EDGE
+            ).scope_rows(scope):
+                if relation not in {"repeat", "unadmitted"}:
+                    order.add_edge(before, after)
+            leaves_loop = frozenset(
+                owner
+                for row in activity.scope_rows(scope)
+                for kind, owners in (activity.latest(row),)
+                if kind in {"Break", "Continue", "Return", "Raise"}
+                for owner in owners
+            )
+            activity_order.extend((order, leaves_loop))
+        order, leaves_loop = activity_order
+
+        def precedes(earlier: Any, later: Any) -> bool:
+            return (
+                earlier[1] in order and later[0] in order
+                and nx.has_path(order, earlier[1], later[0])
+            )
+
+        birth, reader = placed(list_id), placed(reader_id)
+        if birth is None or reader is None:
+            return unresolved
+        # The read may sit in a further arm than the list's birth, never in
+        # a further loop: there the changes of one trip reach the next.
+        if not birth[2] <= reader[2] or any(
+            activity.latest((*birth[0].row[:1], occurrence, "enter"))[0]
+            not in {"If", "IfExp", "BoolOp"}
+            for occurrence, _arm in reader[2] - birth[2]
+        ):
+            return unresolved
+        loops = {
+            points[0].row[1]: int(node_id)
+            for node_id, data in graph.G.nodes(data=True)
+            if str(data.get("type")) == "For"
+            for points, _cell in (binding(graph, int(node_id), book=fold_book),)
+            if points is not None
+        }
+        # One step per change, or per loop of changes: (place, effects, loop).
+        steps: dict[int, tuple[Any, list[tuple[Any, int]], int | None]] = {}
+        for effect_id in records:
+            place = placed(effect_id)
+            if place is None:
+                return unresolved
+            if place[2] <= reader[2]:
+                steps[effect_id] = (place, [(place, effect_id)], None)
+                continue
+            extra = place[2] - reader[2]
+            owner, arm = next(iter(extra))
+            loop_id = loops.get(owner)
+            if len(extra) != 1 or arm != "body" or loop_id is None:
+                return unresolved
+            loop_place = placed(loop_id)
+            if (
+                loop_place is None
+                or place[2] != loop_place[2] | {(owner, "body")}
+                or (owner, "body") in leaves_loop
+            ):
+                return unresolved
+            steps.setdefault(loop_id, (loop_place, [], loop_id))[1].append(
+                (place, effect_id)
+            )
+        before = []
+        for step in steps.values():
+            if precedes(step[0], reader):
+                before.append(step)
+            elif not precedes(reader, step[0]):
+                return unresolved
+
+        def in_order(items: list[Any]) -> list[Any] | None:
+            ordered = sorted(items, key=functools.cmp_to_key(
+                lambda left, right: (
+                    -1 if precedes(left[0], right[0])
+                    else 1 if precedes(right[0], left[0]) else 0
+                )
+            ))
+            return ordered if all(
+                precedes(left[0], right[0])
+                for left, right in zip(ordered, ordered[1:])
+            ) else None
+
+        ordered_steps = in_order(before)
+        contents = evaluate(list_id, list_data)
+        if ordered_steps is None or type(contents) is not list:
+            return unresolved
+        contents = list(contents)
+        sources = [*_fold_literal_source_cells(graph, list_id)]
+        node_by_value = {
+            int(data.get("value_id", node_id)): int(node_id)
+            for node_id, data in graph.G.nodes(data=True)
+        }
+        for _place, effects, loop_id in ordered_steps:
+            effects = in_order(effects)
+            if effects is None:
+                return unresolved
+            target, trips = None, (None,)
+            if loop_id is not None:
+                loop = graph.G.nodes[loop_id]
+                targets = tuple((
+                    (loop.get("attributes") or {}).get("loop_target_bindings")
+                    or {}
+                ).values())
+                iterable = next((
+                    int(parent) for parent, role in loop.get("parents") or ()
+                    if str(role) in {"iterable", "iter"}
+                ), None)
+                trips = known.get(iterable, unresolved)
+                if (
+                    len(targets) != 1
+                    or not isinstance(
+                        getattr(loop.get("expr_obj"), "target", None), ast.Name,
+                    )
+                    or not isinstance(trips, (list, tuple, range))
+                ):
+                    return unresolved
+                target = int(targets[0])
+                sources.extend(_fold_literal_source_cells(graph, loop_id))
+            for _place, effect_id in effects:
+                sources.extend(_fold_literal_source_cells(graph, effect_id))
+            for trip in trips:
+                for _place, effect_id in effects:
+                    record = records[effect_id]
+                    arguments = [
+                        trip if target is not None and int(argument) == target
+                        else known.get(
+                            node_by_value.get(int(argument)), unresolved,
+                        )
+                        for argument in record["argument_value_ids"]
+                    ]
+                    if any(argument is unresolved for argument in arguments):
+                        return unresolved
+                    try:
+                        getattr(contents, str(record["operator"]))(*arguments)
+                    except (TypeError, ValueError, IndexError):
+                        return unresolved
+        if any(
+            isinstance(item, _ProgramABIValueFact)
+            or _contains_program_abi_fact(item)
+            for item in contents
+        ):
+            return unresolved
+        concordant_literal_sources[int(reader_id)] = tuple(
+            dict.fromkeys((*sources, *cells))
+        )
+        replayed_list_ids.add(int(list_id))
+        return contents
+
+    def retire_unread_replayed_lists(protected: set[int]) -> None:
+        """Remove the changes of a replayed list that nothing reads any more.
+
+        Program: ``expand_reduction``'s ``restored_shape`` (see
+        ``replayed_list_contents``).  Wrong record: once ``tuple(
+        restored_shape)`` was the literal ``(n, k, 1)``, the list had no
+        reader, but its ``insert`` stayed a live effect and was emitted over
+        an arena nothing else describes.  Rule: a change to a local list is
+        observed only through a read of that list; with none left, the
+        changes leave with their records, and so does a loop that did
+        nothing but make them.
+        """
+
+        from .control_activity import memberships
+
+        records = graph.G.graph.get("source_sequence_mutation_records") or {}
+        retired: set[int] = set()
+        for list_id in sorted(replayed_list_ids):
+            if list_id not in graph.G or list_id in protected:
+                continue
+            users = {int(user) for user in graph.G.successors(list_id)}
+            if all(
+                user in records and user not in protected
+                and all(
+                    str(graph.G.nodes[int(reader)].get("type")) == "For"
+                    for reader in graph.G.successors(user)
+                )
+                for user in users
+            ):
+                retired |= users
+        if not retired:
+            return
+        residents: dict[int, set[int]] = {}
+        for node_id, guards in memberships(graph, book=fold_book).items():
+            for owner, _arm in guards:
+                residents.setdefault(int(owner), set()).add(int(node_id))
+        for loop_id, loop in tuple(graph.G.nodes(data=True)):
+            attributes = loop.get("attributes") or {}
+            if str(loop.get("type")) != "For":
+                continue
+            body = {
+                int(parent) for parent, role in loop.get("parents") or ()
+                if str(role) == "body"
+            }
+            effects = tuple(attributes.get("loop_state_effects") or ())
+            kept = tuple(
+                effect for effect in effects
+                if int(effect.get("effect_node_id", -1)) not in retired
+            )
+            if len(kept) != len(effects):
+                loop["attributes"] = attributes = {
+                    **attributes, "loop_state_effects": kept,
+                }
+            targets = {
+                int(value) for value in (
+                    attributes.get("loop_target_bindings") or {}
+                ).values()
+            }
+            if (
+                body & retired
+                and not kept
+                and int(loop_id) not in protected
+                and not targets & protected
+                and not graph.G.out_degree(loop_id)
+                and not attributes.get("loop_carried_bindings")
+                and not attributes.get("loop_break_bindings")
+                and all(
+                    member in retired
+                    or str(graph.G.nodes[member].get("type")) in {
+                        "Constant", "Const", "const", "StaticReference",
+                    }
+                    for member in body | residents.get(int(loop_id), set())
+                )
+                and all(
+                    int(reader) in retired
+                    for target in targets if target in graph.G
+                    for reader in graph.G.successors(target)
+                )
+            ):
+                remove_node(int(loop_id))
+                for target in targets:
+                    remove_node(target)
+        for effect_id in sorted(retired, reverse=True):
+            remove_node(effect_id)
+        graph.G.graph["source_sequence_mutation_records"] = {
+            int(effect_id): record for effect_id, record in records.items()
+            if int(effect_id) not in retired
+        }
 
     def exact_return_formal_actual(
         node_id: int, data: Mapping[str, Any],
@@ -37300,6 +37680,15 @@ def _fold_callsite_structural_values(
         )
         arguments = positional(data)
         values = tuple(known.get(argument, unresolved) for argument in arguments)
+        if (
+            name in {"tuple", "list", "len"}
+            and len(arguments) == 1
+            and values[0] is unresolved
+            and int(arguments[0]) in mutated_sequence_ids
+            and int(arguments[0]) in graph.G
+            and (data.get("attributes") or {}).get("callee_ref") is None
+        ):
+            values = (replayed_list_contents(int(arguments[0]), int(node_id)),)
         # Program: backward_registry.index_adjoint's ``any(item is None for
         # item in index)`` over ``index = (slice(0, 4, 1), slice(None))``.
         # Wrong record: loop evaporation published the generator's ordered
@@ -37527,6 +37916,19 @@ def _fold_callsite_structural_values(
                 )
                 if field_fact is not unresolved:
                     return field_fact
+            # Program: backward_registry.expand_reduction's ``list(getattr(G,
+            # "shape", ()))`` in a copy whose ``G`` has no descriptor yet.
+            # Wrong record: the rule above answered "not known yet", and the
+            # default was taken as though ``G`` had no ``shape``; the axes
+            # restored onto ``()`` gave a rank-3 gradient the shape (1,).
+            # Rule: the default of a shape read stands for a receiver known
+            # to have no shape; one nothing is known about proves neither.
+            if (
+                attribute in {"shape", "ndim", "ndims"}
+                and values[0] is unresolved
+                and fold_descriptor(arguments[0]) is None
+            ):
+                return unresolved
             if len(values) >= 3 and values[2] is not unresolved:
                 return values[2]
         if name == "isinstance" and values:
@@ -40663,6 +41065,7 @@ def _fold_callsite_structural_values(
         if value_id is not None and int(value_id) in graph.G
     }
     _bind_starred_tensor_slices(graph, protected_values, remove_node)
+    retire_unread_replayed_lists(protected_values)
     _remove_dead_metadata_nodes(graph, protected_values, remove_node)
 
     # Program: ``def root(n, w): k = 0; while k < n: w = k + 10; k += 1;
@@ -48608,6 +49011,7 @@ def strategize_shell_deployment(
             extra_dependency_edges=(
                 *closure_edges, *_sequence_effect_read_edges(graph),
                 *_host_callback_order_edges(graph),
+                *_loop_result_order_edges(graph, loop_plans),
             ),
             fusible_node_ids=_shader_fusible_node_ids(
                 graph, executable_nodes,
