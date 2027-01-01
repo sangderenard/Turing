@@ -52,6 +52,15 @@ def test_uniform_prng_constructor_at_join(tmp_path, monkeypatch):
     artifact = emit_ssa_function_to_llvm(module, entry)
     assert artifact.complete, artifact.shortfalls
     assert not artifact.external_slots
+    import os
+
+    assert artifact.entropy_plan["identity"] == contract.decide(os.urandom).subject.identity
+    assert artifact.entropy_plan["runtime_owner"] == "shell"
+    assert not artifact.external_reference_thunks
+    assert all(
+        occurrence["identity"] != artifact.entropy_plan["identity"]
+        for occurrence in module.metadata["shell_io"]["external_reference_occurrences"]
+    )
     native = compile_artifact(artifact, directory=tmp_path / "llvm")
 
     def prepare(draw):

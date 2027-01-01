@@ -194,7 +194,7 @@ class ControlSequenceMutation(TiledObject):
     # Accepted object representation on the shared book, not a second schema.
     object_contract_cell: Any = None
     # Exact source recipe cell for compiler-authored resident sequence
-    # composition (currently dynamic glyph sequences).  This is distinct
+    # composition, including glyphs and integer octets. This is distinct
     # from ``object_contract_cell``: no object is admitted, and lowering may
     # only consume the sequence operations named by this source cell.
     source_contract_cell: Any = None
@@ -207,6 +207,9 @@ class ControlSequenceMutation(TiledObject):
     step_cell: Any = None
     # Exact authored constructor/argument proof for an owned sequence copy.
     snapshot_cell: Any = None
+    # The live length can be smaller after clipping either bound to the
+    # source. This is only a storage upper bound for a unit-stride slice.
+    slice_row_limit: int | None = None
     # Native ``list.sort`` options retained from the authored call.  Mapping
     # ``__getitem__`` keys use ``argument_value_ids`` plus
     # ``argument_kind == "sort_key_mapping_getitem"``; a direct row
@@ -550,6 +553,9 @@ class ExternalReferenceCallBlock(TiledObject):
     # identity (for example ``builtins.OSError``).  Status is a compiler-owned
     # result distinct from the authored call's payload.
     failure_statuses: tuple[tuple[int, str], ...] = ()
+    # Positional scalar supplying this resident sequence's requested extent.
+    result_length_argument: int | None = None
+    result_length: int | None = None
 
 
 @dataclass(frozen=True)
@@ -713,13 +719,17 @@ class SequenceQueryBlock(TiledObject):
     # including equal values and NaNs retaining the incumbent.
     reduction_prefix_value_ids: tuple[int, ...] = ()
     reduction_suffix_value_ids: tuple[int, ...] = ()
+    # The same source recipe owns the query through scheduling and SSA.
+    source_contract_cell: Any = None
 
     def __post_init__(self) -> None:
         if self.operation not in {
             "length", "truth", "first_or_default", "lookup", "membership",
-            "maximum", "any", "first", "sum", "count", "index",
+            "maximum", "any", "first", "sum", "count", "index", "int_from_bytes",
         }:
             raise ValueError("unknown resident sequence query")
+        if self.operation == "int_from_bytes" and self.source_contract_cell is None:
+            raise ValueError("integer octet query lacks a source contract")
         if self.operation == "first_or_default" and self.default_value_id is None:
             raise ValueError("first_or_default requires an explicit default")
         if self.operation in {"lookup", "membership", "count", "index"} and not self.key_value_ids:
@@ -1668,7 +1678,16 @@ def post_control_program(
             in mutation_facts for value in (target, *arguments, effect, receipt)
             if isinstance(value, Ref)
         )
-        sources = tuple(dict.fromkeys((owner, *fact_cells(fields), *mutation_sources, *cause)))
+        integer_octet_sources = tuple(
+            mutation.source_contract_cell for mutation in mutations
+            if mutation.operator == "int_to_bytes"
+            and isinstance(mutation.source_contract_cell, Ref)
+        )
+        if isinstance(block, SequenceQueryBlock) and block.source_contract_cell is not None:
+            integer_octet_sources += (block.source_contract_cell,)
+        sources = tuple(dict.fromkeys((
+            owner, *fact_cells(fields), *mutation_sources, *integer_octet_sources, *cause,
+        )))
         latest = book.latest_ref(CONTROL_BLOCK, row)
         if latest is None:
             return book.post(

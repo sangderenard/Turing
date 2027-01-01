@@ -8,65 +8,23 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "turing_openssl.h"
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <bcrypt.h>
-#ifndef TURING_LIBCRYPTO_LIBRARY
-#define TURING_LIBCRYPTO_LIBRARY "libcrypto-3.dll"
-#endif
-typedef HMODULE prng_library;
-#define PRNG_SYMBOL(lib, name) GetProcAddress(lib, name)
-static prng_library prng_open(void) {
-    return LoadLibraryExA(TURING_LIBCRYPTO_LIBRARY, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-}
-static void prng_close(prng_library lib) { FreeLibrary(lib); }
-
-static int prng_os_bytes(unsigned char *out) {
-    HMODULE lib = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!lib) return -1;
-    typedef NTSTATUS (WINAPI *generate_fn)(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG);
-    generate_fn generate = (generate_fn)GetProcAddress(lib, "BCryptGenRandom");
-    int ok = generate && generate(NULL, out, 48, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
-    FreeLibrary(lib);
-    return ok ? 0 : -1;
-}
-#else
-#include <dlfcn.h>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <sys/random.h>
-#endif
-#ifndef TURING_LIBCRYPTO_LIBRARY
-#ifdef __APPLE__
-#define TURING_LIBCRYPTO_LIBRARY "libcrypto.3.dylib"
-#else
-#define TURING_LIBCRYPTO_LIBRARY "libcrypto.so.3"
-#endif
-#endif
-typedef void *prng_library;
-#define PRNG_SYMBOL(lib, name) dlsym(lib, name)
-static prng_library prng_open(void) {
-    return dlopen(TURING_LIBCRYPTO_LIBRARY, RTLD_NOW | RTLD_LOCAL);
-}
-static void prng_close(prng_library lib) { dlclose(lib); }
-static int prng_os_bytes(unsigned char *out) { return getentropy(out, 48); }
-#endif
+/* Supplied by the authorized native-process shell's system broker. */
+extern int turing_shell_urandom(unsigned char *out, size_t count);
 
 /* OpenSSL 3's opaque public ABI. No Python headers or runtime symbols. */
-typedef struct ossl_lib_ctx_st OSSL_LIB_CTX;
 typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;
 typedef struct evp_cipher_st EVP_CIPHER;
 typedef struct engine_st ENGINE;
 
-static int prng_draw(prng_library lib, uint64_t *out,
+static int prng_draw(turing_crypto_library lib, uint64_t *out,
                      const unsigned char *base, size_t size) {
 #define LOAD(result, name, args) \
-    result (*name) args = (result (*) args)PRNG_SYMBOL(lib, #name); \
+    result (*name) args = (result (*) args)TURING_CRYPTO_SYMBOL(lib, #name); \
     if (!name) return -1
-    LOAD(int, EVP_Q_digest, (OSSL_LIB_CTX *, const char *, const char *,
-                            const void *, size_t, unsigned char *, size_t *));
+    turing_digest_fn EVP_Q_digest = (turing_digest_fn)TURING_CRYPTO_SYMBOL(lib, "EVP_Q_digest");
+    if (!EVP_Q_digest) return -1;
     LOAD(const EVP_CIPHER *, EVP_chacha20, (void));
     LOAD(EVP_CIPHER_CTX *, EVP_CIPHER_CTX_new, (void));
     LOAD(void, EVP_CIPHER_CTX_free, (EVP_CIPHER_CTX *));
@@ -100,7 +58,7 @@ static int prng_draw(prng_library lib, uint64_t *out,
             if (EVP_Q_digest(NULL, "SHA256", NULL, message, length,
                              material + 32 * (i - 1), NULL) != 1) goto done;
         }
-    } else if (prng_os_bytes(material) != 0) {
+    } else if (turing_shell_urandom(material, 48) != 0) {
         goto done;
     }
     memcpy(input, "key", 3);
@@ -139,10 +97,10 @@ done:
 int turing_prng_fresh64(uint64_t *out, const unsigned char *module_seed,
                         size_t module_seed_size) {
     if (!out || (!module_seed && module_seed_size)) return -1;
-    prng_library lib = prng_open();
+    turing_crypto_library lib = turing_crypto_open();
     if (!lib) return -1;
     int status = prng_draw(lib, out, module_seed, module_seed_size);
-    prng_close(lib);
+    turing_crypto_close(lib);
     return status;
 }
 
