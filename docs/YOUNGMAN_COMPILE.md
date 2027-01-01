@@ -52,8 +52,8 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 
 | Entry | State |
 |---|---|
-| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `fc63cc235` in `geo-fc63cc23` (133.0 s), also `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through the first refusal at stop 14. On `8748596e3`, `ctor-8748596e` reached stop 15 in 579.4 s. No accepted SSA or native result. |
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `2dfa64a70` in `geo-2dfa64a7` (151.6 s), `fc63cc235` (133.0 s) and `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 15. On `2dfa64a70`, `ctor-2dfa64a7` reached stop 16 in 556.4 s. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet extracts 144/144 graphs and converts the `Autograd.grad` context. Only `_disk_timing_entropy` still lacks resource edges at admission. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
@@ -83,7 +83,8 @@ Neither operation ran in these attempts.
 | 12 | X11 in the full constructor. Indexed value 23 was consumed as a host scalar. | `ec1f233fd` derives the basic slice's class from the tensor, the selector and the indexing operator. Confirmed on `fc63cc235`. | `tests/test_tensor_slice_source_class.py`, `$s/edge_lookup.py` |
 | 13 | `UnsettledRegionType`, Mul 9 in `nonzero`. | Initial count 8 is an int. The other operand is loop input 1 with no class. Both extent loops read Phi 45 of the shape tuple and the fallback (1,). | `01cf18578`, `tests/test_tensor_shape_iteration_class.py`. Confirmed on `7dbb9e51e`. |
 | 14 | `UnsettledRegionType`, Mul 13 in `norm`. | Both operands are x 3. The linked specialization had no physical descriptor for the centroid and plane normal. | `44f78be57` masks, `caff989af` live returns. Plane normal shape remains open. |
-| 15 | **open**. `CompilationSubdivisionRequired` for input 11 (`v1`) in `_build_triangle_map`. | The tensor row reader accepted flat targets only. Loop 289 unpacks the second result of enumerate 235. | `ctor-8748596e`, `tests/test_enumerated_tensor_row.py` |
+| 15 | `CompilationSubdivisionRequired` for input 11 (`v1`) in `_build_triangle_map`. | The tensor row reader accepted flat targets only. Loop 289 unpacks the second result of enumerate 235. | `2dfa64a70`, `tests/test_enumerated_tensor_row.py`. Verified in the integrated constructor. |
+| 16 | **open**. `UnsettledRegionType`, ListComp 313 in `_build_triangle_map`. | The sorted edge comprehension projects whole tuples without a physical row descriptor. | `ctor-2dfa64a7` |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -425,8 +426,7 @@ The next refusal is the input to `int(v1)` at call 281. Its argument 11
 and 282's argument 13 are the actual loop targets. The later comprehension
 uses different versions. The indexed source is int64[6,2] parameter 5.
 The existing tensor row publisher checked flat targets and never saw the
-two columns under enumerate's second target. The fix “Follow enumerated
-tensor rows through the exact argument and target bindings” checks the
+two columns under enumerate's second target. The fix `2dfa64a70` checks the
 exact SOURCE_PYTHON_IDENTITY and both operand cells. It preserves the
 counter independently. The ordinary rank and width checks and each
 column's binding and occurrence proof remain mandatory.
@@ -434,7 +434,43 @@ column's binding and occurrence proof remain mandatory.
 `tests/test_enumerated_tensor_row.py` failed on `8748596e3` with no
 selected row (47.34 s). The repaired publisher proved both columns and
 their shape, argument and occurrence sources (27.40 s). This is a
-publication test. Next check the specialized constructor.
+publication test. The full retry proved 11 and 13 as int64 scalars.
+
+### Stop 16, sorted whole rows (open)
+
+On `2dfa64a70`, the constructor failed after 556.4 s. See
+`ym_entry.20261231T215931.failed.log.xz`, `_build_triangle_map` fork 2.
+The full norm at 330 now has scalar float64. The last recorded state of
+cross 332 remains invalidated by 331. This is still open separately.
+
+The first stop is `sorted_edges = [edge for _, edge in projected_edges]`.
+The append at 346 stores tuple 345 (angle 344 and edge 2) on list 117,
+then sort 194 reorders it. Generator 312 reads 117. ListComp 313
+selects tuple 3. Both Indexed reads 315 and 318 have the tuple class,
+then tuple 319 takes both as whole rows for append 320. The class proof
+from stop 11 is present. The ledger has no physical shape state for 313.
+An int64 scalar is not a whole row. The fixed-width reader in
+`_build_shell_hierarchy_plan` admits only literal column reads of its
+row handles. Here both readers pass a complete row into another tuple.
+Preserve the column identities and sort order across this transition.
+
+Reproduce with `py -3.11 -u $s/sorted_row.py <fresh-tag>` from Turing.
+The same source as the earlier class repro, `$s/pair_source.py`, now
+continues through regional ABI checks. On `2dfa64a70` it reached
+`UnsettledRegionType` in 35.9 s (`sorted-2dfa64a7`, ListComp 53 at
+line 19, `ordered = [pair for _, pair in ranked]`). See `phases.log`,
+`traceback.txt` and `sorted_pair_rows.20261231T221330.failed.log.xz`.
+It ended before the first 60 s stack sample. No SSA or artifact.
+The owner decision is how whole immutable tuple rows cross the sort and
+the next aggregate construction. The current literal-column-only rule
+cannot transport either whole edge. No new representation was selected.
+
+The same compiler revision ran `geometry float64` in `geo-2dfa64a7`.
+`py -3.11 -u $s/check_geometry.py $s/geo-2dfa64a7` re-emitted LLVM from
+the saved SSA, ran it and compared the tetrahedron offsets, scalar count,
+six endpoint pairs, six lengths and tile size against NumPy. All five
+matched exactly including shapes and dtypes. No external references.
+This does not exercise the cache codecs, constructor, or sphere mesh.
 
 ## Other lanes
 
@@ -872,6 +908,5 @@ Both passed after the fix (64.30 s together) with zero audit findings.
 Native LLVM gave 16 and 5 for the dynamic inputs 4 and -4, and 5.0
 for the full norm of [3.0, 4.0, 0.0]. No Python callouts.
 
-Next, rerun the full constructor to check the other `norm` copy fed
-by centroid 258 and cross 332. These focused runs do not establish
-its dtype or show that the constructor emitted a working artifact.
+The integrated follow-ups are recorded at stops 15 and 16. The full
+constructor has not emitted a working artifact.
