@@ -128,6 +128,14 @@ def _operator(
 
 PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
     _operator(
+        "src.common.tensors.abstraction.AbstractTensor.cross",
+        "src.common.tensors.linalg.cross",
+        operator="cross", inputs=("$arg0", "$arg1"),
+        attributes={"tensor_geometry": "trailing_vector_cross",
+                    "component_axis_from_left": True},
+        description="three-vector cross retaining the first tensor's component axis",
+    ),
+    _operator(
         "numpy.cross", operator="cross", inputs=("$arg0", "$arg1"),
         attributes={"tensor_geometry": "trailing_vector_cross"},
         description="trailing vector cross product in AbstractTensor operations",

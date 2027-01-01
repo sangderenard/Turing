@@ -26027,11 +26027,13 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
 
     from .concordance_declarations import CALLSITE_RETURN_MEMBER, SEQUENCE_ROW_LAYOUT
     from .identity_concordance import (
+        PROJECTED_ITERABLE_TYPE_STAGE,
         SHAPE_STATE_PAGE, committed_sequence_row_layout, concordant_shape_transformation_state,
         current_identity_book, invalidate_sequence_row_layout,
         record_shape_transformation, shape_scope_of,
     )
     from .loop_composer import exact_zip_projected_iterable_bindings, exact_enumerate_row_binding
+    from .dependency_cone import iter_dependency_cone, parent_record_dependents
     from .resident_sequence_materialization import (
         appended_pair_comprehension_targets, appended_pair_member_reads, commit_appended_pair_layout,
         committed_appended_pair_sequences, tensor_row_iteration_targets,
@@ -26049,6 +26051,8 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     layout_page = book.page(SEQUENCE_ROW_LAYOUT)
     shape_page = book.page(SHAPE_STATE_PAGE)
     posted = 0
+    changed_targets = []
+    descriptor_dependents = None
     # A resident rank-two tensor already declares each row's scalar storage.
     # Preserve that exact width through authored ``for a,b,c in faces`` and
     # comprehension targets; no provisional Python-int/float widening.
@@ -26073,13 +26077,30 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
         for ordinal,(target,sources) in enumerate(members):
             causes=(source_state,*sources)
             if concordant_shape_transformation_state(scope,target)!=((),dtype,0,"static",None):
+                if descriptor_dependents is None:
+                    descriptor_dependents = parent_record_dependents(
+                        G, excluded_roles={"callee", "func", "definition"},
+                    )
                 _invalidate_tensor_descriptor_dependents(
-                    graph,(target,),"tensor_row_iteration_target",source_cells=causes)
+                    graph, (target,), "tensor_row_iteration_target",
+                    _dependents=descriptor_dependents, source_cells=causes,
+                )
+                changed_targets.append(target)
             record_shape_transformation(
-                scope,source_value,scope,target,stage="projected_iterable_type",
+                scope,source_value,scope,target,stage=PROJECTED_ITERABLE_TYPE_STAGE.name,
                 operation="tensor_row_member",source_state=descriptor,target_state=state,
                 role=f"column:{ordinal}",source_cells=causes)
             posted+=1
+    # In enumerate(rows), appending (int(u), int(v)) needs both cast
+    # proofs. Installing the column identities withdrew those readers.
+    # Reuse the withdrawal relation after all columns are installed, before
+    # consumers survey the append inventory for the resident row layout.
+    if changed_targets:
+        for dependent in iter_dependency_cone(
+            changed_targets, lambda source: descriptor_dependents.get(source, ()),
+            include_roots=False, order=G,
+        ):
+            _tensor_descriptor(graph, int(dependent))
     for node, data in G.nodes(data=True):
         if not isinstance(data.get("expr_obj"), ast.ListComp):
             continue
@@ -26110,7 +26131,7 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
                 changed.append(target)
             record_shape_transformation(
                 scope, ("yield_row", source, ordinal), scope, target,
-                stage="projected_iterable_type", operation="projected_iterable_member",
+                stage=PROJECTED_ITERABLE_TYPE_STAGE.name, operation="projected_iterable_member",
                 source_state=state, target_state=state, role=f"column:{ordinal}", source_cells=sources,
             )
             posted += 1
@@ -30037,6 +30058,26 @@ def _tensor_descriptor(
         concorded_descriptor = descriptor_from_shape_transformation_state(
             concorded_state
         )
+        if (
+            concorded_descriptor is not None
+            and data.get("type") == "Input"
+            and (data.get("attributes") or {}).get("binding_kind") == "loop"
+        ):
+            # Re-querying a comprehension for zip used the loop input's
+            # provisional local tensor ("int") to overwrite its projected
+            # int64 column. A primitive class supplies no competing width.
+            # Consult only the edge that resolved the current state cell.
+            from .identity_concordance import (
+                PROJECTED_ITERABLE_TYPE_STAGE, SHAPE_EDGE_PAGE, SHAPE_STATE_PAGE,
+            )
+
+            book = current_identity_book()
+            state_cell = book.latest_ref(SHAPE_STATE_PAGE, row)
+            if state_cell is not None and any(
+                edge.page == SHAPE_EDGE_PAGE and stage == PROJECTED_ITERABLE_TYPE_STAGE
+                for edge, stage in book.edges_into(state_cell)
+            ):
+                return concorded_descriptor
         settled = proven_shape_of(row[0], row[1])
         descriptor_operation = str(
             (data.get("attributes") or {}).get("tensor_operation")
@@ -30849,8 +30890,14 @@ def _tensor_descriptor_rule(
                 dynamic = [side.get("metadata_state") == "dynamic" for side in sides]
                 equation = None if is_cross else graph.G.nodes[roles["arg:0"]].get("constant")
                 if not any(dynamic):
-                    result_shape = (static_trailing_cross_shape(*shapes) if is_cross
-                                    else static_trailing_einsum_shape(equation, *shapes))
+                    if is_cross:
+                        result_shape = static_trailing_cross_shape(
+                            *shapes, component_axis_from_left=attributes.get(
+                                "component_axis_from_left", False,
+                            ),
+                        )
+                    else:
+                        result_shape = static_trailing_einsum_shape(equation, *shapes)
                     if result_shape is not None:
                         return {"shape": result_shape, "dtype": "float64",
                                 "rank": len(result_shape)}
@@ -30863,7 +30910,14 @@ def _tensor_descriptor_rule(
                         tails = [tuple(side.get("sequence_row_shape") or ())
                                  if runtime else shape
                                  for side, runtime, shape in zip(sides, dynamic, shapes, strict=True)]
-                        if any(tail and tail[-1] == 3 for tail in tails):
+                        if attributes.get("component_axis_from_left"):
+                            # The authored operation auto-selects a different
+                            # axis when a trailing dimension is not three.
+                            if ranks[0] >= ranks[1] and all(
+                                tail and tail[-1] == 3 for tail in tails
+                            ):
+                                rank = max(ranks)
+                        elif any(tail and tail[-1] == 3 for tail in tails):
                             rank = max(ranks)
                     if rank is not None:
                         return {"shape": (), "dtype": "float64", "rank": rank,
@@ -33055,6 +33109,11 @@ def _tensor_descriptor_rule(
                         continue
                     node = graph.G.nodes[operand]
                     attributes = node.get("attributes") or {}
+                    if _settled_scalar_call_result(graph, operand, side):
+                        # A selected scalar return can broadcast even when
+                        # its source class is a tensor. An empty placeholder
+                        # has no live return transformation and cannot.
+                        continue
                     if (
                         attributes.get("program_abi_storage") == "scalar"
                         and int(attributes.get("program_abi_rank", 0)) == 0
@@ -42700,7 +42759,10 @@ def _concorded_single_call_result_descriptor(
     if int(node_id) not in graph.G:
         return None, None
     data = graph.G.nodes[int(node_id)]
-    if str(data.get("op") or data.get("type") or "").casefold() != "call":
+    # A canonical operator can still be an authored call with a callee
+    # edge. Its opcode alone does not decide whether that edge exists.
+    if (str(data.get("op") or data.get("type") or "").casefold() != "call"
+            and not isinstance(data.get("expr_obj"), ast.Call)):
         return None, None
     attributes = data.get("attributes") or {}
     reference = attributes.get("callee_ref", attributes.get("method_ref"))
@@ -42723,6 +42785,26 @@ def _concorded_single_call_result_descriptor(
         return None, None
     descriptor = _descriptor_from_callsite_receipt(decision[0])
     return descriptor, book.latest_ref(CALLSITE_RETURN_SPECIALIZATION_PAGE, row)
+
+
+def _settled_scalar_call_result(graph, operand, descriptor):
+    """Require the current shape edge and this call's single return to agree."""
+    from .identity_concordance import (
+        SHAPE_STATE_PAGE, current_identity_book, shape_transformation_state,
+    )
+
+    if not descriptor_states_a_shape(descriptor) or descriptor.get("rank") != 0:
+        return False
+    decision, cell = _concorded_single_call_result_descriptor(graph, operand)
+    expected = shape_transformation_state(descriptor)
+    if cell is None or shape_transformation_state(decision) != expected:
+        return False
+    caller, callee, value = cell.row
+    state = current_identity_book().page(SHAPE_STATE_PAGE).latest((caller, value))
+    return state == ("resolved", expected, (
+        caller, value, callee, ("return",),
+        "callsite_return_specialization", "call_result", "return",
+    ))
 
 
 def _publish_source_record_constructor_views(graph: Any) -> int:
@@ -43798,6 +43880,34 @@ def _callsite_literal_shell_type(
             return
         extents = tuple(descriptor.get("shape") or ())
         if not extents:
+            # A retained comprehension rewired to its LoopResult withdraws
+            # the first norm in cross(v / norm(v), w). Its selected return
+            # now proves a scalar again. A scalar has no extents to publish
+            # on PROVEN_SHAPE, but it does have a shape transformation.
+            from .identity_concordance import (
+                SHAPE_STATE_PAGE, current_identity_book, record_shape_transformation,
+                shape_scope_of, shape_transformation_state,
+            )
+
+            target = int(data.get("value_id", node_id))
+            scope = shape_scope_of(caller)
+            book = current_identity_book()
+            state = book.page(SHAPE_STATE_PAGE).latest((scope, target))
+            if not isinstance(state, tuple) or state[:1] != ("invalidated",):
+                return
+            decision, cell = _concorded_single_call_result_descriptor(caller, node_id)
+            if (cell is None or cell.row[1] != shape_scope_of(original)
+                    or shape_transformation_state(decision) != shape_transformation_state(descriptor)):
+                return
+            sources = _callsite_return_shape_sources(
+                caller, original, specialized_graph, int(node_id), int(candidate), descriptor,
+            )
+            record_shape_transformation(
+                shape_scope_of(original), ("return",), scope, target,
+                stage="callsite_return_specialization", operation="call_result",
+                role="return", source_state=descriptor, target_state=descriptor,
+                source_cells=(cell, *sources),
+            )
             return
         from .identity_concordance import record_proven_shape, shape_scope_of
 

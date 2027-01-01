@@ -6,8 +6,9 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-compiler-continuation`, from the
-native regex review `ba3114d2` at `c36ef3e5` (main base `ebc6629a7`).
+Continued 2027-01-01 on `codex/youngman-sorted-rows` from main `dc3497281`
+(review `44aa2250`, `codex/youngman-compiler-continuation`).
+The native regex review `ba3114d2` was at `c36ef3e5` (main base `ebc6629a7`).
 Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
 Review `66b9d502` landed as `edbc1f371`.
 
@@ -52,8 +53,8 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 
 | Entry | State |
 |---|---|
-| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `2dfa64a70` in `geo-2dfa64a7` (151.6 s), `fc63cc235` (133.0 s) and `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 15. On `2dfa64a70`, `ctor-2dfa64a7` reached stop 16 in 556.4 s. No accepted SSA or native result. |
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `bc2628813` in `geo-bc262881` (235.6 s), `2dfa64a70` in `geo-2dfa64a7` (151.6 s), `fc63cc235` (133.0 s) and `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | On `d6dca0eea` the plane basis keeps both vector and scalar results. `ctor-d6dca0ee` reached stop 18 in 938.4 s. Whole-row transport also remains open at stop 16. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet extracts 144/144 graphs and converts the `Autograd.grad` context. Only `_disk_timing_entropy` still lacks resource edges at admission. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
@@ -461,9 +462,8 @@ continues through regional ABI checks. On `2dfa64a70` it reached
 line 19, `ordered = [pair for _, pair in ranked]`). See `phases.log`,
 `traceback.txt` and `sorted_pair_rows.20261231T221330.failed.log.xz`.
 It ended before the first 60 s stack sample. No SSA or artifact.
-The owner decision is how whole immutable tuple rows cross the sort and
-the next aggregate construction. The current literal-column-only rule
-cannot transport either whole edge. No new representation was selected.
+At this point the apparent question was how to transport a whole edge.
+Inspection of the operand history then exposed an earlier loss, below.
 
 The same compiler revision ran `geometry float64` in `geo-2dfa64a7`.
 `py -3.11 -u $s/check_geometry.py $s/geo-2dfa64a7` re-emitted LLVM from
@@ -471,6 +471,250 @@ the saved SSA, ran it and compared the tetrahedron offsets, scalar count,
 six endpoint pairs, six lengths and tile size against NumPy. All five
 matched exactly including shapes and dtypes. No external references.
 This does not exercise the cache codecs, constructor, or sphere mesh.
+
+#### Stop 16a, a loop over a list after writes (fixed in `874d40809`)
+
+The source always built a list of (angle, edge) pairs, sorted it and
+selected whole edges. See `e1e6adb02`. The temporary key conversion
+in `96c88cc53` disappeared in `32f3f4d9d` with the backend comparison
+repair. The November 13 column experiment in
+`docs/hazards/20261113T235413Z_claude-tuple-row-handles.md` led to the
+region frontier fix `ad7acc395`. It did not install a tuple conversion.
+The existing native sorter moves all dense scalar columns of each row
+together. A fixed ordinal read must still use the current row index.
+
+In the failed constructor's `process_graph_operands` history, fork 2
+of `_build_triangle_map` first has (element 3, generator 312) on 313
+and (element 113, generator 322) on 323. Revision 2 of **both** rows
+is empty. The generator inputs are list 117 (append 346 and sort 194)
+and list 103 (append 287). The small case loses the same two pairs
+of operands on 53 and 63. The tuple classes survived this loss.
+
+The static domain proof in `LoopComposer.describe` retried the bound
+expression behind a name, a rule introduced for genuinely empty
+iteration in `62ef40356`. Both names led to their original `[]`.
+Zero trips allowed the loop materializer to retire the element and
+generator before the regional ABI looked for them. The planner now
+checks the iterable's canonical identity against the structural fold's
+mutation and escape inventory before accepting a static domain. A write
+can change length, values or order. An untouched empty list still folds.
+
+Run `py -3.11 -m pytest -q tests/test_mutated_iterable_trip_count.py`.
+On the tree of `dc3497281` (identical tree in `f09ebd681`) both failed
+in 100.63 s. The pair generator had trip count 0. With one append the
+LLVM artifact silently returned 0 for 1 despite a clean audit. Both
+passed in 84.38 s with the repair. The plan check covers a populated
+pair list, ranked rows, a nonempty display reordered by sort, and an
+untouched empty list. Native LLVM on the digit loop gave 0, 1 and 1234
+for counts 0, 1 and 4 with zero gated findings and no external calls.
+The plan check ends at discovery.
+
+On `874d40809`, `sorted-874d4080` reached the fixed-column guard in
+43.7 s. In `sorted_pair_rows.20270101T004352.failed.log.xz` fork 1,
+53 and 63 kept their element and generator operands. The next stop in
+`project_appended_pair_member_reads` is explicit. Zip target 9 of list
+11 reaches tuple 22 alongside key 7 and is appended to list 15 at 23.
+There are no literal column reads of 9. The existing guard rejects this
+whole value. No SSA or artifact. No stack sample before the 60 s timer.
+
+The static tuple control passed. The following two earlier tests failed
+identically on this branch and that same clean base, before discovery.
+The missing proofs are traced below.
+
+- `tests/test_loop_composer.py::test_authored_zip_pair_layout_requires_every_live_use[pair]`
+  has no committed pair layout.
+- `tests/test_youngman_comprehension_pair_selectors.py::test_row_pair_comprehension_selected_indices_keep_vertex_width[comp-then-zip]`
+  reads `int` where the selected endpoint must be `int64`.
+
+#### Stop 16b, resident column proofs before zip (fixed in `bc2628813`)
+
+The `pair` test's archived book shows the enumerated tensor installing
+two int64 column proofs on 5 and 6. This invalidated their cast readers
+23 and 24. The pair layout survey ran with both readers withdrawn.
+The same loss occurs on 281 and 282 in the constructor before the
+survey for list 103. Later queries could restore the casts too late.
+The publisher now replays the existing operand dependency cone after
+all changed columns have been installed, before surveying readers.
+
+In `comp-then-zip`, the projections on 4 and 5 went from `int` to
+`int64` and back to `int`. A query for the zip input reached the two
+indices again. Because a primitive class was present the reader bypassed
+the current projection. The local tensor already carried the provisional
+`int`, so the rule returned that cached width without even entering its
+loop fallback. Reordering the fallback failed the same test and was
+reverted. The descriptor reader now consults the derivation of the
+current resolved state. An edge from the declared projected iterable
+stage supplies the width. The ordinary range rule is unchanged.
+
+Re-run the two exact test IDs above and `tests/test_enumerated_tensor_row.py`.
+The extended enumerated case reads the cast states before any descriptor
+query can repair them. It failed with cast 10 withdrawn on the base
+(36.78 s). All three passed together after the repair (110.94 s).
+These are source planning observations only. The whole-row use in the
+sorted repro remains the next explicit guard.
+
+### Stop 17, the norm of a cross product
+
+The full `constructor float64` attempt on `bc2628813`, `ctor-bc262881`,
+prepared 51 shells and settled 760 ABI contracts over 238 call edges.
+At 837.9 s the terminal hierarchy refused `norm` value 13 (`x*x`).
+The phases, sampled stacks and traceback are in the attempt folder.
+No SSA or artifact. Neither cache codec ran.
+
+In `ym_entry.20270101T011044.failed.log.xz`, `_build_triangle_map` fork
+2 kept both operands of 313 and 323. List 103 now has two int64 columns.
+Its selectors 12 and 14 have int64 and 323 has float64 rows of width 3.
+Loop materialization published 353 as the resident midpoint sequence.
+The stack and the two indexed reads now use 353. Both subtractions
+327 and 329 finish as float64[3].
+
+The norm spelling matches an earlier failure, but the specialized full
+reduction in scope 5 still has float64[3] at 13 and scalar float64 at
+17. The extra scope 6 has no tensor specialization for x. The call at
+333 receives cross 332. Its inputs are 331 (327 divided by the first
+norm 330) and 329. The last states of 330, 331 and 332 are withdrawn
+by `loop-continuation-rewired`. Cross 332 never had a resolved state
+in this copy, even before withdrawal.
+
+#### Stop 17a, static cross identity (fixed in `8bc4f0108`)
+
+Run `py -3.11 -m pytest -q tests/test_source_cross_norm.py`. Its
+source computes the norm of the cross of two float64[3] inputs. On
+`bc2628813` it reached the same multiply 13. In the reduced root both
+arguments of value 2 have the right shape, but the result has none.
+The operator candidate was cross. The resolved callable was the
+scaling closure `src.common.tensors.power_scale._static_seam.<locals>.seam`.
+No declaration linked the installed static method to its vector geometry.
+All closures of this factory shared an empty-receiver static symbol.
+Ingesting the signatures of cat and cross in one book reproduced an
+actual disagreement on the second signature.
+
+The public static slot now distinguishes these bindings in
+`static_symbol_definition`. The reducer checks the installed descriptor,
+the factory code and the captured name, rule and original function.
+The public slot and the captured function must declare the same operator
+program. Its `source_python_identity_concordance` record derives from
+the call and the exact `source_callable_signature` chain. Cross uses the
+existing three-vector plan, including the repository component pairs.
+AbstractTensor places components on the left operand's selected axis.
+The trailing plan requires that axis to remain last after broadcasting.
+This does not implement other axes or arbitrary explicit dimensions.
+
+The first fixed LLVM run (96.58 s) returned 12, 0 and 5 for the three
+hand-computed cases with zero gated findings and no external references.
+The two small identity and axis checks failed on the `dc3497281` tree
+in 5.81 s. All three pass in 95.62 s. The first test of the provenance
+expected a direct signature edge even on a relabeled row. The corrected
+test follows each exact projection to the authored identity, then its
+signature. The two static cat tests, the runtime cross/contraction
+batch control and the live full-norm test also passed. The next
+integrated check is constructor, including 330
+and 331 after loop rewiring. Whole-row transport remains open.
+
+The geometry retry on `bc2628813` ran LLVM in 235.6 s.
+`py -3.11 $s/check_geometry.py $s/geo-bc262881` re-emitted the
+saved module and checked all five results against NumPy. Values,
+shapes and dtypes matched exactly and the external reference set
+was empty.
+
+#### Stop 17b, scalar call result after loop rewiring (fixed in `d6dca0eea`)
+
+At `8bc4f0108` the full constructor in `ctor-8bc4f010` again stopped
+in the terminal hierarchy with an untyped norm multiply 13 (1372.7 s).
+It prepared 51 shells and settled 760 contracts over 238 call edges.
+No accepted SSA or artifact. Neither cache codec ran.
+
+In `ym_entry.20270101T021036.failed.log.xz`, call 333 first sees a
+different descriptor from 266 and 330. In rounds 2 and 3 all three
+read `84c45d58af5d`. The return decision for 333 revises unknown to
+scalar float64. The state of 332 now reaches float64[3] and 333 reaches
+scalar float64. Replacing the projections of the comprehension and then
+rewiring to loop result 353 withdraws the downstream states. The two
+subtractions 327 and 329 settle again. The first norm 330, division 331,
+cross 332 and second norm 333 remain withdrawn. The extra norm scope 6
+has an unknown rank-one input.
+
+The two-vector control with normalization before cross still runs LLVM
+and returns 4, 0 and 5 (121.06 s). The smaller source with the active
+pair list and midpoint comprehension reproduces the loss. Immediately
+after planning the second norm, both inputs to the plane calculation
+are vectors but 39 (first norm), 40 (division), 41 (cross) and 42
+(second norm) lack states. The observation ends in planning.
+
+Fix `d6dca0eea` on `8bc4f0108`. In
+`tests/test_reprojected_call_result.py` the first norm's specialized
+return 17 is a known float64 scalar. The publisher accepted the scalar
+then skipped it because the extent tuple was empty. Restoring a withdrawn
+scalar now requires the exact selected return and a matching single-result
+decision. A numerical opcode may still carry the source Call and its
+callee edge. Reading only the generic Call opcode missed it.
+
+Restoring that state alone still failed. At the second call the division
+queried a proven vector and a proven scalar, then classified the scalar
+as an unsettled tensor placeholder. The elementwise check now accepts
+the current return transformation when its source and target are the
+same callee and caller value as the matching return decision. No new
+reduction spelling or assumption about the width of an empty shape.
+
+The base refused at the input to call 42 in 115.48 s. With both repairs
+the repro passed in 89.96 s. With `TURING_DEBUG_CALLSITE_ARGUMENTS=norm`
+and `TURING_DEBUG_CALL_RESULT_SHAPE=1`, 39 and 42 both receive
+float64[3] and return scalar float64. The extended test rejects an
+unrelated vector and a mismatched scalar dtype. It passed with
+`test_cross_supplies_the_full_norm_input` and
+`test_full_norm_preserves_the_nested_return` in 185.95 s. Only those
+two controls execute LLVM. The next check is the full
+constructor. The whole sorted pair remains unverified in this path.
+
+### Stop 18, the random branch of force_direction (open)
+
+In `ctor-d6dca0ee` (938.4 s), `_build_triangle_map` fork 2 has
+scalar float64 on 330 and 333 and float64[3] on 331, 332 and 334
+after the loop rewrite. The terminal hierarchy gets past norm.
+See `ym_entry.20270101T025116.failed.log.xz`, the three attempt
+logs and `$s/phi18.log`. No accepted SSA, native artifact, cache codec
+execution or interpreter run.
+
+The next refusal is `_refuse_unsettled_host_scalars` on the Phi at
+272, consumed by multiply 273. Its other operand 233 is an int64 count.
+The test 264 and both data operands of 272 have exact identities.
+The normalized centroid 267 is float64[3]. The random call 97 has the
+size operand 96 but no result shape. The torque call 102 has the same
+problem. The two random calls have distinct source admissions.
+
+Reproduce from Turing with
+`py -3.11 -u F:/scratch/codex-youngman-map-loop/random_choice_plain.py`.
+The uninstrumented repro stopped on Phi 8 in 36.63 s. The source uses
+a float64[3] ProgramABI span for x and the normal extraction sheet and
+repository SSA reference.
+
+```python
+from src.common.tensors import AbstractTensor
+from src.common.tensors.abstraction_methods.random import RANDOM_KIND
+
+def root(x: AbstractTensor, use_random: bool, n: int):
+    if use_random:
+        direction = AbstractTensor.random_tensor((3,), device="cpu", kind=RANDOM_KIND.PRNG)
+    else:
+        direction = x
+    return direction * n
+```
+
+In the observed run (`$s/random_choice.py`, `$s/random-d6.log`),
+call 6 retains its static PRNG kind, its signature and the admission
+of `src.common.tensors.abstraction_methods.creation.random_tensor` as
+`random_source`. The descriptor is absent on 6, then on Phi 8 and
+multiply 9. The scalar diagnostic on 8 is downstream of that loss.
+Read the size and distribution of the admitted tensor request. Other
+requests sharing the canonical operator include scalar and like forms.
+Do not assign an assumed dtype to the Phi.
+
+The authored default PRNG draw requests a fresh seed at each invocation
+(`abstraction_methods/random.py:831`), expands it with SplitMix64 and
+uses Xoroshiro128**. The repository SSA feature
+`xoroshiro128ss_fill_double` takes **two initialized words**. The
+precompile mapping alone does not supply the seed or establish execution
+through this source entry. No seed or state policy was substituted.
 
 ## Other lanes
 

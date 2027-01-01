@@ -55,6 +55,17 @@ def test_enumerated_tensor_columns_keep_width_and_source(monkeypatch):
             )
             cell = book.latest_ref(SHAPE_EDGE_PAGE, edge)
             assert {source_shape, *proof} <= {parent for parent, _ in book.edges_into(cell)}
+            # The append survey reads the cast's state directly. Asking the
+            # planner for its descriptor here would hide a stale withdrawal.
+            cast, = (
+                node for node, item in graph.G.nodes(data=True)
+                if isinstance(item.get("expr_obj"), ast.Call)
+                and any(parent.row[-1] == target and role == "arg:0"
+                        for parent, role in operands(graph, node)[0])
+            )
+            assert concordant_shape_transformation_state(scope, cast) == (
+                (), "int64", 0, "static", None,
+            )
         raise Observed
 
     monkeypatch.setattr(planner, "_publish_exact_zip_loop_target_descriptors", observe)

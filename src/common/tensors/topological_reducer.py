@@ -2590,6 +2590,59 @@ class _StaticPythonReference:
     occurrence: Any = _dataclass_field(default=None, compare=False, hash=False)
 
 
+def _installed_static_tensor_binding(target: Any):
+    """Return the installed public slot and its direct implementation.
+
+    The scaling factory gives every closure the same module, qualname and
+    code. Its installed descriptor and captured binding distinguish them.
+    A decorator advertising __wrapped__ alone does not supply this proof.
+    """
+    if not inspect.isfunction(target) or not getattr(target, "_power_scale_seam", False):
+        return None
+    from .abstraction import AbstractTensor
+    from . import power_scale
+
+    name = target.__name__
+    if name not in power_scale.STATIC_SEAMS:
+        return None
+    descriptor = inspect.getattr_static(AbstractTensor, name, None)
+    if (type(descriptor) is not staticmethod or descriptor.__func__ is not target
+            or not any(target.__code__ is code
+                       for code in power_scale._static_seam.__code__.co_consts)):
+        return None
+    try:
+        captured = inspect.getclosurevars(target).nonlocals
+    except ValueError:
+        return None
+    original = getattr(target, "__wrapped__", None)
+    if (not inspect.isfunction(original) or captured.get("original") is not original
+            or captured.get("name") != name
+            or captured.get("rule") != power_scale.SCALE_RULES.get(name)):
+        return None
+    return f"{AbstractTensor.__module__}.{AbstractTensor.__qualname__}.{name}", original
+
+
+def _static_call_program(target, identity):
+    """Resolve the public slot only when its implementation declares the same program."""
+    program = resolve_python_identity(identity)
+    if program is not None:
+        return identity, program, None
+    binding = _installed_static_tensor_binding(target)
+    if binding is None:
+        return identity, None, None
+    slot, original = binding
+    program = resolve_python_identity(slot)
+    implementation = f"{original.__module__}.{original.__qualname__}"
+    if program is None or resolve_python_identity(implementation) is not program:
+        return identity, None, None
+    from ...transmogrifier.graph.graph_express2 import ingest_callable_signature_by_reference
+
+    signature = ingest_callable_signature_by_reference(target)
+    if signature is None:
+        return identity, None, None
+    return slot, program, signature
+
+
 def _static_symbol_definition_cell(target: Any) -> Any:
     """The ``static_symbol_definition`` cell of a compiler-only reference
     that is not a function-table entry, or ``None`` when the object declares
@@ -2598,7 +2651,8 @@ def _static_symbol_definition_cell(target: Any) -> Any:
     The row is the object's own declared identity: ``(__module__,
     __qualname__, receiver)``, the receiver being the bound object's
     declared identity for a bound method (two receivers of one function are
-    two symbols).  DERIVED from the book's row for the same definition when
+    two symbols) or the public slot of an installed static tensor closure.
+    DERIVED from the book's row for the same definition when
     one exists (``backward_rule_definition`` for a helper compiled beside the
     rules, ``class_declaration`` for a class ingested from source); else the
     NOVEL(INGEST_SOURCE) root of an external declaration ingested by
@@ -2660,6 +2714,10 @@ def _static_symbol_definition_cell(target: Any) -> Any:
         # An unbound method of a builtin class: its receiver is that class.
         bound_identity = declared(descriptor_class)
         receiver = "" if bound_identity is None else ".".join(bound_identity)
+    elif (binding := _installed_static_tensor_binding(target)) is not None:
+        # The same factory code bound in two different static slots must
+        # not share a SOURCE_CALLABLE_SIGNATURE row (e.g. cat and cross).
+        receiver = binding[0]
     identity = declared(function)
     if identity is None:
         return None
@@ -16194,7 +16252,9 @@ def _normalize_lexical_values(
                         getattr(identity_target, "__name__", ""),
                     )),
                 )))
-                identity_program = resolve_python_identity(identity)
+                identity, identity_program, signature = _static_call_program(
+                    identity_target, identity,
+                )
                 if identity_program is not None:
                     call_attributes = graph.G.nodes[node_id].setdefault(
                         "attributes", {}
@@ -16245,7 +16305,10 @@ def _normalize_lexical_values(
                         identity_book.post(
                             _SOURCE_PYTHON_IDENTITY, identity_row, descriptor,
                             stage=_REDUCTION,
-                            provenance=_Derived((identity_cell,)),
+                            provenance=_Derived(
+                                (identity_cell, signature) if signature is not None
+                                else (identity_cell,)
+                            ),
                             mode=_Mode.CONCORD,
                         )
                     identity_cell = current_identity_book().latest_ref(

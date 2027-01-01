@@ -6016,6 +6016,22 @@ class LoopComposer:
                 count = len(iterable)
                 iterable_constant = tuple(iterable)
 
+        if (
+            count is not None
+            and iterator_kind != "arithmetic_sequence"
+            and iterable_node is not None
+        ):
+            # Program: rows = []; rows.append(pair); out = [x for x in rows].
+            # The bound display proved zero trips and evaporation retired
+            # both operands of the comprehension. A static domain needs the
+            # contents at iteration, including order. Use the same collection
+            # identities as structural folding for every source of a bound.
+            from .glsl_deployment_strategy import _mutated_sequence_node_ids
+
+            if int(iterable_node) in _mutated_sequence_node_ids(graph.G):
+                count = None
+                iterable_constant = None
+
         yield_nodes = tuple(
             sorted(
                 expression_nodes[id(member)]
