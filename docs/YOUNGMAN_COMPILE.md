@@ -1052,7 +1052,7 @@ Zero audit findings or external slots. The next integrated check is
 
 #### Authored seed A8, directly consumed SHA-256 handle
 
-Fix commit `Concord direct SHA-256 receivers and lower their binary results to OpenSSL`
+Fix commit `17aeab9eb`, `Concord direct SHA-256 receivers and lower their binary results to OpenSSL`
 after `d7338c52d`. The reduced digest in `$s/digest-red.log` had no
 settled dtype for its first returned byte. The descriptor alone does
 not identify the constructor. The extraction policy now qualifies
@@ -1076,6 +1076,33 @@ Per draw the median of batch means was 70.5988 us, mean 76.9240 us
 and p95 89.3668 us. Zero concordance findings and no Python callouts.
 This is the native takeover. See the separate retry `$s/prng-a9`
 for the authored seed producer.
+
+#### Authored seed A9, relative bounds for the key word slice
+
+The prior retry `$s/prng-a9` passed _qr settlement and reached
+whole-object SSA. In all eight w32 specializations, the incoming slice
+to int.from_bytes lacked the required column contract. See phases.log,
+stacks.log, traceback.txt and metrics.json. Lowering stopped in 622.752 s.
+The benchmark had no native execution result.
+
+The reduced test `test_word_interval_in_copied_list` uses the same
+`data[4*i:4*i+4]` with a runtime index. On `58036675d` the decoder
+uses its full eight-byte guard as a width and sends uint64 to the
+int64 list append. The guard does not prove the slice length.
+
+Fix commit `Prove relative byte slice bounds through concorded expressions`. Settle the decoder recipe after the
+numeric formal classes. Prove the two occurrences of 4*i using the
+existing pure expression comparison with exact operator, parameter
+and operand cells. Use the proven four-byte limit for both the slice
+and the decoded range [0, 4294967295]. Keep the actual clipped
+length at runtime. The next integrated checks are the seed producer
+and the full draw with source pursuit enabled for random_tensor.
+
+Run `py -3.11 -m pytest -q tests/test_word_interval.py
+tests/test_integer_octets.py`. All four passed in 162.38 s.
+LLVM ran the runtime-indexed list case for full, high-bit, clipped
+and empty slices, with the hand-computed sums, zero findings and
+no Python callouts.
 
 ### Stop 19, the nested centroid row index (open)
 

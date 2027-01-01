@@ -1903,11 +1903,27 @@ def _source_sequence_slices(graph_obj: Any):
         if ("lower" in static_bounds and type(high) is int and high >= 0
                 and (low is None or type(low) is int and low >= 0)):
             row_limit = max(0, high - (low or 0))
+        width_cell = None
+        if row_limit is None and attrs.get("aggregate_kind") == "bytes":
+            # The decoder already proved the interval of this exact slice.
+            # Its eight-byte guard alone says nothing about the slice arena.
+            from .source_integer_octets import integer_octet_call
+
+            for reader in graph_obj.successors(node_id):
+                conversion = integer_octet_call(graph_obj, int(reader))
+                if conversion is None:
+                    continue
+                recipe, proof = conversion
+                if (recipe.operation == "int_from_bytes"
+                        and recipe.operand_id == value_id(node_id)
+                        and recipe.slice_row_limit is not None):
+                    row_limit, width_cell = recipe.slice_row_limit, proof
+                    break
         mutations.append(ControlSequenceMutation(
             value_id(node_id), "slice", tuple(arguments),
             int(node_id), policy="duplicates",
             argument_kind="slice:" + ":".join(spellings),
-            slice_row_limit=row_limit,
+            slice_row_limit=row_limit, source_contract_cell=width_cell,
         ))
     return tuple(mutations)
 

@@ -18794,6 +18794,16 @@ class _ControlSSABuilder(TiledObject):
                     and mutation.policy == "duplicates"
                 )
                 integer_octets = fact
+            elif operation == "slice" and isinstance(fact, IntegerOctetCall):
+                admitted = (
+                    cell.page == octet_page
+                    and self._book().latest_ref(SOURCE_INTEGER_OCTETS, cell.row) == cell
+                    and fact.operation == "int_from_bytes"
+                    and fact.operand_id == mutation.sequence_value_id
+                    and fact.slice_row_limit is not None
+                    and fact.slice_row_limit == mutation.slice_row_limit
+                    and mutation.policy == "duplicates"
+                )
             elif isinstance(fact, SourceSortContract):
                 expected_arguments = tuple(map(int, fact.argument_value_ids))
                 expected_kind = str(fact.argument_kind)
@@ -21504,7 +21514,9 @@ class _ControlSSABuilder(TiledObject):
             dtype="int", transform=REGION_CALL_RESULT,
             operands=(*call_arguments, *borrowed_span_sources, *self._sequence_mutation_call_sources(mutation),
                       *self._sequence_helper_call_sources(lowering.entry),
-                      *((mutation.source_contract_cell,) if operation == "int_to_bytes" else ()),
+                      *((mutation.source_contract_cell,)
+                        if operation in {"int_to_bytes", "slice"}
+                        and mutation.source_contract_cell is not None else ()),
                       *((mutation.snapshot_cell,)
                         if mutation.snapshot_cell is not None else ())),
         )

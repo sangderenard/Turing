@@ -4248,6 +4248,14 @@ def _planned_scalar_dtypes_from_graph(
             if process_dtype is not None and process_dtype != "none":
                 settle(scalar, node_id, process_dtype)
             expression = data.get("expr_obj")
+            if attributes.get("integer_octet_call"):
+                from .source_integer_octets import integer_octet_call
+
+                conversion = integer_octet_call(graph, node_id)
+                if conversion is not None and conversion[0].operation == "int_from_bytes":
+                    # A four-byte word's int64 is also evidence. The range
+                    # widening below only corrects an already seeded width.
+                    settle(scalar, node_id, conversion[0].integer_dtype)
             proven_width = range_dtype(node_id)
             if (
                 proven_width not in {None, "int64"}
@@ -40725,35 +40733,7 @@ def _fold_callsite_structural_values(
             if str(role) == "test" and int(parent) in graph.G
         ), None)
 
-    def same_value(left: int, right: int, depth: int = 0) -> bool:
-        if int(left) == int(right):
-            return True
-        if depth > 6 or left not in graph.G or right not in graph.G:
-            return False
-        left_data, right_data = graph.G.nodes[left], graph.G.nodes[right]
-        left_kind = str(left_data.get("op") or left_data.get("type") or "")
-        right_kind = str(right_data.get("op") or right_data.get("type") or "")
-        if left_kind != right_kind or left_kind.casefold() in {
-            "input", "call", "phi", "loopresult", "getattr", "getitem",
-        }:
-            # Only pure value expressions over identical operands compare
-            # equal; a read, a call or a merge is its own value.
-            return False
-        if left_kind.casefold() in {"constant", "const"}:
-            left_value = left_data.get("constant", (left_data.get("attributes") or {}).get("value"))
-            right_value = right_data.get("constant", (right_data.get("attributes") or {}).get("value"))
-            return type(left_value) is type(right_value) and left_value == right_value
-        left_parents = tuple((str(role), int(parent)) for parent, role in left_data.get("parents") or ())
-        right_parents = tuple((str(role), int(parent)) for parent, role in right_data.get("parents") or ())
-        if not left_parents or len(left_parents) != len(right_parents):
-            return False
-        if (left_data.get("attributes") or {}).get("operator") != (right_data.get("attributes") or {}).get("operator"):
-            return False
-        return all(
-            left_role == right_role and same_value(left_id, right_id, depth + 1)
-            for (left_role, left_id), (right_role, right_id)
-            in zip(left_parents, right_parents)
-        )
+    from .process_graph_facts import same_pure_value
 
     def guards_imply(reader_guards, producer_guards) -> bool:
         for owner, arm in producer_guards:
@@ -40764,7 +40744,7 @@ def _fold_callsite_structural_values(
                     or (
                         producer_test is not None
                         and control_test(int(reader_owner)) is not None
-                        and same_value(producer_test, control_test(int(reader_owner)))
+                        and same_pure_value(graph, producer_test, control_test(int(reader_owner)))
                     )
                 )
                 for reader_owner, reader_arm in reader_guards
