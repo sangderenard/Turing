@@ -458,12 +458,38 @@ rules:
     action: reject
     parameters: {reason: interpreter_implementation}
 
-  # ``re``'s own compiler is real, ordinary Python source with a genuine
-  # multi-key cache table (``_cache[type(pattern), pattern, flags]``) --
-  # compile it natively instead of bailing out to a host call into the
-  # existing interpreter. ``_sre``/``sys``/``unicodedata`` are C-implemented
-  # (no ``.py`` source) and are intentionally excluded: they fall through to
-  # the native_extension/builtin defaults instead.
+  # Resolve the actual import before entering a Python definition. Keep the
+  # authored arguments and call identity, including through import aliases.
+  - id: native-regex-compile
+    match: {module: re, qualname: compile, occurrence: definition}
+    action: use_native
+    parameters: &pcre2
+      loader: existing_module
+      symbol_resolution: in_place
+      callbacks: reject
+      execution: shell_io.external_references
+      shell_capability: host_references
+      shell_abi: turing-shell-io-abi.external_references
+      external_domain: host_system
+      native_abi: turing-pcre2-v1
+      runtime_owner: shell
+      shell_profiles: [c, fortran]
+      result_dtype: opaque_ref
+      argument_sequences: [{position: 0, encoding: utf8}]
+  - id: native-regex-match
+    match: {module: re, qualname: [search, match, fullmatch], occurrence: definition}
+    action: use_native
+    parameters:
+      <<: *pcre2
+      argument_sequences: [{position: 0, encoding: utf8}, {position: 1, encoding: utf8}]
+  - id: native-regex-escape
+    match: {module: re, qualname: escape, occurrence: definition}
+    action: use_native
+    parameters:
+      <<: *pcre2
+      result_dtype: utf8_sequence
+
+  # Keep source pursuit for functions without a declared native operation.
   - id: stdlib-re-module-is-real-program
     match:
       module: [re, re._compiler, re._parser, re._constants, re._casefix]

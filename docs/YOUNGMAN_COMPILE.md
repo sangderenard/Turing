@@ -6,7 +6,7 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-regex-receipts`, from main `b3b8faf0a`.
+Updated 2026-12-31 on `codex/youngman-native-regex`, from main `ebc6629a7`.
 Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
 Review `66b9d502` landed as `edbc1f371`.
 
@@ -53,7 +53,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `f26b076a` in `geo-f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
 | `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Cleared stops 8, 9 and 10. On `dfbbbbea`, `ctor-dfbbbbea` reached stop 11 in 700.8 s. No accepted SSA or native result. |
-| Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet reaches Python's regex parser. With three diagnostic CPython boundaries it reaches two unresolved resource scopes. Neither attempt produced a mesh. |
+| Constructor plus `evaluate` on the unit sphere | **Open.** With the native regex declarations the standard sheet extracts 144/144 graphs and reaches the two unresolved resource scopes in `Autograd.grad` and `_disk_timing_entropy`. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
@@ -228,7 +228,7 @@ The trainer card's BACKWARD slot is the graph backward of its forward
   an edited authored method and rebinds it on its class (beside the
   compiler's activation path).  It is kept on `claude/youngman-codex-carry`.
 
-## How the sphere entry reaches regex (open)
+## How the sphere entry reaches regex (original investigation)
 
 YoungMan contains no regex call. The sphere entry leaves both
 `compute_vertex_normals` and `gradient_normals` false. The source walk
@@ -333,6 +333,78 @@ uses `with` on that name, then uses `with` on a direct
 `tempfile.NamedTemporaryFile(delete=True)` call. Both gap reasons and
 both resource demand shapes match the full program in the
 `re-scopes` identity log. The probe stops during lowering.
+
+## Native regex and the next sphere stop (2026-12-31)
+
+The owner selected vendored PCRE2 and a native import boundary. The
+definition receipts for `re.compile`, `re.search`, `re.match`,
+`re.fullmatch` and `re.escape` now select `turing-pcre2-v1` in the C/Fortran
+shell. Other definitions retain their own extraction decisions. Earlier
+CPython experiments above are historical. The new rule makes no Python
+regex callout. See [the exact upstream source](../src/compiler/vendor/PCRE2.md).
+The Nodus `re` row in `c9daa27d` uses this same source. Its caller provides
+record count and width in one writable tensor. The direct MSVC test with
+AddressSanitizer passed without a graph or house.
+
+The standalone regression is `py -3.11 -m pytest -q tests/test_native_regex.py`.
+On base `ebc6629a7` the extraction test finds `ingest_python` and the
+execution test fails on `parse: state.flags` (`merged_object_write`, 43.79 s).
+The composite escape/search regression on that base stops at the same
+write in 49.39 s.
+The native branch passes both tests in 39.58 s. The executable checks
+`\bfoo\b(?!\.shape)` on a match after an excluded occurrence, a miss,
+a Unicode word boundary and a subject containing NUL. Expected branch
+results by hand are 17, 6, 6, 17. No Python callout or Python DLL.
+Source literal glyph tokens are identities. The external call retains
+the exact `source_glyph_sequence` cell and checks the literal against its
+glyphs before projecting UTF-8 bytes. A resident string parameter already
+has a UTF-8 column and its live count is the first cell of its length
+address. Only the declared nullable match handle uses zero for absence.
+
+Fix commit on `codex/youngman-native-regex` is the one introducing
+`tests/test_native_regex.py` (`git log -1 --diff-filter=A -- tests/test_native_regex.py`).
+The initial `re.escape` repro lacked a status cell. Once a writable
+sequence existed, comparing its whole status arena to 1 caused a
+span/scalar refusal. The next probe showed the descriptor still at
+sequence 2 after the result was versioned to 2305843010213693987.
+Carry the source result sequence id on the call and load the int32
+status from its address. The shell initializes capacity from the bound
+columns. An external result returned directly needs output storage only.
+The native binary returned the four cells 97, 92, 46, 98 for
+`re.escape("a.b")`. Feeding the result to search distinguished
+`xa.by` from `xaXby`. A standalone `re.compile(p)` for input `ab`
+also ran and returned a nonzero, launch-local opaque handle. That
+does not establish that a call on the pattern object works.
+
+All three native regex tests and
+`tests/test_fortran_c_shell.py::test_c_shell_harness_feeds_a_str_entry_formal_as_its_utf8_sequence`
+passed together in 108.45 s. The binary checks used the C shell and
+gfortran, with no CPython regex call. PCRE2 syntax, Unicode properties,
+and option semantics can differ from Python. This is a subset of the
+module, with no LLVM regex execution receipt.
+
+Full sphere, `$s/native-evaluate-first` under
+`F:/scratch/codex-youngman-map-loop`. Run
+`py -3.11 -u $s/re_test.py <fresh-tag> default evaluate` from Turing.
+The source is the previous sphere entry. With the new extraction rules
+the log records compile, search and escape as declared boundaries, then
+144/144 lexical graphs. No descent into the Python regex parser.
+At 545.8 s `MissingResourceControlTopology` refused both scopes before
+SSA completion. No sphere binary, callout execution or reverse pass.
+
+The failed identity log `regex_probe.20261231T191148.failed.log.xz`
+joins each `native_exception_control_gap` to its
+`source_resource_admission_demand` via the same `ingestion_value`.
+The two causes reproduced by `scope_probe.py` above are still open.
+
+* `2477901749488` in `Autograd.grad` lacks the canonical call of the
+  selected context manager behind `with backward_context`.
+* `2477880887904` in `_disk_timing_entropy` lacks the callable identity
+  for `tempfile.NamedTemporaryFile(delete=True)`.
+
+Recover the factories from their concorded bindings and preserve entry,
+exit and cleanup. The full attempt ran with the new declarations before
+the emission work, so it verifies source pursuit only.
 
 ## Test receipts
 

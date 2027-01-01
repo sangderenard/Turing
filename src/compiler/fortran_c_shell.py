@@ -11412,6 +11412,7 @@ def emit_native_c_shell_source(
     )
     supported_native_external_abis = {
         "turing-file-broker-v1", "turing-system-v1", "turing-liblzma-v1",
+        "turing-pcre2-v1",
     }
     unsupported_external_abis = sorted({
         str(thunk.get("native_abi") or "")
@@ -11510,6 +11511,25 @@ def emit_native_c_shell_source(
 
     allocation_lines = []
     input_read_lines = []
+    # The standalone shell owns the same resident column allocations as
+    # the Fortran library runner. Set a workspace capacity from its bound
+    # columns. A heap pointer starts null with capacity zero.
+    capacities = {}
+    for binding in (module.api.metadata.get("sequence_runtime_bindings") or {}).get(
+        entry.name, ()
+    ):
+        capacity = binding["capacity_parameter"]
+        if capacity not in slot_by_parameter or values[slot_by_parameter[capacity]].role != "workspace":
+            continue
+        columns = tuple(values[slot_by_parameter[name]] for name in binding["column_parameters"])
+        if not columns or any(column.dtype == "ptr" for column in columns):
+            continue
+        rows = min(
+            _element_count(column, extents) // (int(np.prod(shape)) if shape else 1)
+            for column, shape in zip(columns, binding["column_shapes"], strict=True)
+        )
+        if capacities.setdefault(capacity, rows) != rows:
+            raise FortranEmissionError(f"inconsistent resident capacity for {capacity}")
     for index, parameter in enumerate(values):
         c_type = str(parameter.c_type)
         file_port = next((port for port in file_ports if port["data"].name == parameter.name), None)
@@ -11518,6 +11538,10 @@ def emit_native_c_shell_source(
             f"    slots[{index}] = calloc({count}, sizeof({c_type}));",
             f"    if (!slots[{index}]) return 3;",
         ))
+        if parameter.name in capacities:
+            allocation_lines.append(
+                f"    *(({c_type} *)slots[{index}]) = {capacities[parameter.name]};"
+            )
         if parameter.role in {"input", "inout"} and parameter.name not in system_parameters:
             if len(
                 tuple(getattr(parameter, "extents", ()) or parameter.shape or ())
@@ -11963,6 +11987,9 @@ static int turing_read_file(
         "    void **slots = (void **)context;",
         "    *device_ns = 0;",
         f"    {entry.symbol}({', '.join(call_arguments)});",
+        *(("    turing_re_release();",) if any(
+            thunk["native_abi"] == "turing-pcre2-v1" for thunk in native_thunks
+        ) else ()),
         # A failure the program raised and nobody caught ends the launch; the
         # zeroed outputs it left are not a result to print.
         *((
@@ -12362,6 +12389,7 @@ def compile_fortran_module_c_shell(
     )
     supported_native_external_abis = {
         "turing-file-broker-v1", "turing-system-v1", "turing-liblzma-v1",
+        "turing-pcre2-v1",
     }
     unsupported_external_abis = sorted({
         str(thunk.get("native_abi") or "")
@@ -12403,6 +12431,12 @@ def compile_fortran_module_c_shell(
                 "toolchain's declared liblzma import/static library"
             )
         external_native_library_paths = (liblzma.resolve(),)
+    regex_flags: tuple[str, ...] = ()
+    if any(thunk["native_abi"] == "turing-pcre2-v1" for thunk in native_thunks):
+        from .native_regex import build_pcre2
+
+        archive, regex_flags = build_pcre2(output, gcc)
+        external_native_library_paths += (archive,)
     if cpython_thunks:
         from .cpython_runtime import discover_cpython_runtime
 
@@ -12732,7 +12766,7 @@ def compile_fortran_module_c_shell(
             "-o", str(fortran_object),
         ])
     commands.append([
-        gcc, *c_flags, "-std=c11", "-c", str(c_path), "-o", str(c_object),
+        gcc, *c_flags, *regex_flags, "-std=c11", "-c", str(c_path), "-o", str(c_object),
     ])
     validation_runtime_object = output / f"{name}.validation.o"
     if getattr(module, "exception_packet_runtime", False):
@@ -35529,6 +35563,28 @@ def _class_surface_ssa_program(
             graph,
             getattr(shell, "dispatch_subgraphs", ()),
         )
+        # An installed text result is born at its authored call, just like
+        # a sequence concat. Carry that exact graph identity into the
+        # existing writable sequence declaration, including its status cell.
+        external_text_ids = set()
+        for callsite in external_reference_callsites:
+            data = graph_obj.nodes[callsite]
+            boundary = _native_boundary_contract(data)
+            parameters = boundary.get("parameters") or {}
+            if parameters.get("result_dtype") != "utf8_sequence":
+                continue
+            value_id = int(data.get("value_id", callsite))
+            external_text_ids.add(value_id)
+            if value_id not in declared_sequence_ids:
+                sequence_declarations = (*sequence_declarations, (
+                    value_id, "duplicates", 1, True,
+                ))
+                declared_sequence_ids.add(value_id)
+            if value_id not in initialized_sequence_ids:
+                sequence_initializations = (*sequence_initializations, (
+                    value_id, "duplicates", 1,
+                ))
+                initialized_sequence_ids.add(value_id)
         _node_probe = os.environ.get("TURING_DEBUG_GRAPH_NODES")
         if _node_probe and _node_probe.split(":", 1)[0] in str(
             graph_obj.graph.get("function_name")
@@ -36981,6 +37037,7 @@ def _class_surface_ssa_program(
                 sequence_capacity_sources=sequence_capacity_sources,
                 dynamic_sequence_ids=dynamic_sequence_ids,
                 sequence_column_dtypes={
+                    **{value_id: ("int64",) for value_id in external_text_ids},
                     # Program: f"a@{n}" (the token list returned by
                     # ``decimal_integer_glyph_tokens``).  Wrong record: the
                     # caller's view of a returned list was declared with no
