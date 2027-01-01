@@ -753,7 +753,7 @@ on `llvm.copysign.f64` in the C lane, the same at 4fbc455a.
 
 ### Constructor follow-up — full norm return in _build_triangle_map
 
-Fix on `codex/youngman-live-returns`, based on `7dbb9e51e`.
+Fix `caff989af` on `codex/youngman-live-returns`, based on `7dbb9e51e`.
 The constructor stopped at `norm` value 13 (`x*x`) with no settled
 shape. In the separate float64[3] specialization of the same method,
 the call on 327 supplies the denominator of 331, the left input of
