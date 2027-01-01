@@ -247,6 +247,13 @@ def describe_fortran_function(
             )
         )
     output_ids = {value.id for value in outputs}
+    # An external result writes its own resident column. Its occurrence
+    # as a frame argument provides storage, never initial source contents.
+    external_results = {
+        int(instruction.attributes["external_result_sequence_id"])
+        for block in function.blocks.values() for instruction in block.instrs
+        if "external_result_sequence_id" in (instruction.attributes or {})
+    }
     for occurrence in function.args:
         value = declared(occurrence)
         c_type, ctypes_name = _c_type_for(_recorded_dtype(value))
@@ -292,6 +299,7 @@ def describe_fortran_function(
                 # in the shell contract so its initial contents are loaded;
                 # feedback/output aliases refer to the same resident slot.
                 role=(
+                    "output" if int(value.id) in output_ids & external_results else
                     "workspace"
                     if workspace
                     else "inout" if int(value.id) in output_ids else "input"

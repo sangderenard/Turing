@@ -735,7 +735,7 @@ def emit_private_cpython_adapter(
                 "int64_t *result_data",
                 "int64_t *result_length",
                 "int64_t *result_capacity",
-                "int64_t *result_status",
+                "int32_t *result_status",
             ))
         else:
             result_c = (

@@ -446,7 +446,7 @@ def emit_native_external_reference_adapter(
     records = tuple(dict(thunk) for thunk in thunks)
     supported = {
         "turing-file-broker-v1", "turing-system-v1",
-        "turing-liblzma-v1",
+        "turing-liblzma-v1", "turing-pcre2-v1",
     }
     unknown = sorted({
         str(record.get("native_abi") or "")
@@ -520,7 +520,7 @@ static char *turing_native_utf8(
 
 static int turing_native_decode_utf8(
     const char *text, int64_t *result_data, int64_t *result_length,
-    const int64_t *result_capacity, int64_t *result_status
+    const int64_t *result_capacity, int32_t *result_status
 ) {
     const unsigned char *cursor = (const unsigned char *)text;
     int64_t length = 0;
@@ -577,6 +577,10 @@ static int turing_xz_emit(turing_xz_writer *writer, lzma_action action) {
 }
 #endif
 ''']
+    if any(record["native_abi"] == "turing-pcre2-v1" for record in records):
+        from .native_faults import SOURCE_RAISE
+
+        lines.extend((f"#define TURING_RE_RAISE {SOURCE_RAISE}u", '#include "runtime.h"'))
     for record in records:
         symbol = str(record["symbol"])
         identity = str(record["identity"])
@@ -598,12 +602,16 @@ static int turing_xz_emit(turing_xz_writer *writer, lzma_action action) {
         if result_dtype == "utf8_sequence":
             arguments.extend((
                 "int64_t *result_data", "int64_t *result_length",
-                "const int64_t *result_capacity", "int64_t *result_status",
+                "const int64_t *result_capacity", "int32_t *result_status",
             ))
         else:
             arguments.append("int64_t *result")
         lines.append(f"void {symbol}({', '.join(arguments)}) {{")
-        if identity == "turing.native.files.remove" and sequences == {0: "unicode-codepoints"}:
+        if record["native_abi"] == "turing-pcre2-v1":
+            from .native_regex import emit_call
+
+            lines.append(emit_call(record, sequences, dtypes, result_dtype))
+        elif identity == "turing.native.files.remove" and sequences == {0: "unicode-codepoints"}:
             lines.extend((
                 "    char *path = turing_native_utf8(a0_data, a0_length);",
                 "    *result = path != NULL && remove(path) == 0;",

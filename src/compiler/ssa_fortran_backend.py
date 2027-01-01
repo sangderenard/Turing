@@ -3474,6 +3474,36 @@ class _FunctionEmitter:
                     refreshed.append(line)
         return [f"    call {native_callee}({', '.join(arguments)})", *refreshed]
 
+    def _external_cell(self, value_id: int) -> str:
+        # A resident length/status address is a one-element formal. A
+        # computed length or capacity may instead already be a scalar.
+        formal = next((v for v in self.function.args if v.id == value_id), None)
+        index = "(1)" if formal is not None and _is_array(self._typed(formal)) else ""
+        return f"t{value_id}{index}"
+
+    def _external_sequence_operands(self, argument, sequence, descriptor):
+        if sequence["encoding"] == "utf8" and "source_glyph_cell" in sequence:
+            from .string_table import string_token
+
+            producer = self._producers.get(int(argument.id))
+            text = (producer.attributes.get("text") if producer is not None
+                    and producer.op == "string_token" else None)
+            if (not isinstance(text, str)
+                    or string_token(text) != producer.attributes.get("token")
+                    or tuple(map(string_token, text)) != sequence.get("literal_glyphs")):
+                raise FortranEmissionError(
+                    "external UTF-8 text has no exact literal projection at "
+                    f"{sequence['source_glyph_cell']}"
+                )
+            # The source table stores glyph identities. Only the native
+            # argument is bytes. A zero-length string still needs an address.
+            data = text.encode("utf8")
+            cells = ", ".join(f"{byte}_c_int64_t" for byte in data or b"\0")
+            return f"[{cells}]", f"{len(data)}_c_int64_t"
+        data_id = int(descriptor.column_value_ids[0])
+        self.array_base_ids.add(data_id)
+        return f"t{data_id}", self._external_cell(int(descriptor.length_address_id))
+
     def _external_reference_call(self, instr: Instr) -> list[str] | None:
         """Emit one typed call to the C shell's external-reference thunk."""
 
@@ -3504,7 +3534,7 @@ class _FunctionEmitter:
         if instr.attributes.get("external_result_sequence") == "utf8":
             descriptor = (
                 None if self.sequence_table is None
-                else self.sequence_table.by_id(int(instr.res.id))
+                else self.sequence_table.by_id(int(instr.attributes["external_result_sequence_id"]))
             )
             if (
                 descriptor is None
@@ -3535,17 +3565,14 @@ class _FunctionEmitter:
                         "UTF-8 external result call has an unrepresented "
                         f"sequence argument at position {position}"
                     )
-                data_id = int(argument_descriptor.column_value_ids[0])
-                self.array_base_ids.add(data_id)
-                operands.extend((
-                    f"t{data_id}",
-                    f"t{int(argument_descriptor.length_address_id)}",
+                operands.extend(self._external_sequence_operands(
+                    argument, sequence, argument_descriptor,
                 ))
             operands.extend((
                 f"t{int(descriptor.column_value_ids[0])}",
-                f"t{int(descriptor.length_address_id)}",
-                f"t{int(descriptor.capacity_value_id)}",
-                f"t{int(descriptor.status_address_id)}",
+                self._external_cell(int(descriptor.length_address_id)),
+                self._external_cell(int(descriptor.capacity_value_id)),
+                self._external_cell(int(descriptor.status_address_id)),
             ))
             return [f"    call {symbol}({', '.join(operands)})"]
         self._locals[int(instr.res.id)] = self._typed(instr.res)
@@ -3570,12 +3597,7 @@ class _FunctionEmitter:
                     f"resident column: sequence={descriptor.sequence_id} "
                     f"dtypes={tuple(descriptor.column_dtypes)!r}"
                 )
-            data_id = int(descriptor.column_value_ids[0])
-            self.array_base_ids.add(data_id)
-            operands.extend((
-                f"t{data_id}",
-                f"t{int(descriptor.length_address_id)}",
-            ))
+            operands.extend(self._external_sequence_operands(argument, sequence, descriptor))
         return [
             f"    call {symbol}({', '.join((*operands, _name(instr.res)))})"
         ]
@@ -3680,6 +3702,25 @@ class _FunctionEmitter:
             )
         return lines
 
+    def _native_null_comparisons(self, value: SSAValue) -> bool:
+        """Only a nullable match handle has the native null representation."""
+        from .native_regex import MATCH_MODES
+
+        uses = self._use_sites.get(value.id, ())
+        if not uses or any(output.id == value.id for output in self.outputs):
+            return False
+        for name, index in uses:
+            test = self.function.blocks[name].instrs[index]
+            if test.op not in {"Eq", "Ne"} or len(test.args) != 2:
+                return False
+            peer = test.args[int(test.args[0].id == value.id)]
+            call = self._producers.get(peer.id)
+            if (call is None or not call.attributes.get("external_reference")
+                    or call.attributes.get("native_abi") != "turing-pcre2-v1"
+                    or call.attributes.get("external_identity") not in MATCH_MODES):
+                return False
+        return True
+
     def _external_reference_interfaces(self) -> list[str]:
         from .shell_external_references import external_reference_thunk_symbol
 
@@ -3711,7 +3752,7 @@ class _FunctionEmitter:
                 if instr.attributes.get("external_result_sequence") == "utf8":
                     descriptor = (
                         None if self.sequence_table is None
-                        else self.sequence_table.by_id(int(instr.res.id))
+                        else self.sequence_table.by_id(int(instr.attributes["external_result_sequence_id"]))
                     )
                     if (
                         descriptor is None
@@ -3764,7 +3805,7 @@ class _FunctionEmitter:
                         "        integer(c_int64_t) :: result_data(*)",
                         "        integer(c_int64_t) :: result_length",
                         "        integer(c_int64_t) :: result_capacity",
-                        "        integer(c_int64_t) :: result_status",
+                        "        integer(c_int32_t) :: result_status",
                         f"      end subroutine {symbol}",
                         "    end interface",
                     ))
@@ -5597,6 +5638,10 @@ class _FunctionEmitter:
                 body.append(f"    error stop {error_code}")
                 continue
             self._emit_runtime_extent_checks(instr, body)
+            if (instr.op == "NoneValue" and instr.res is not None
+                    and self._native_null_comparisons(instr.res)):
+                self._inlined[instr.res.id] = "0_c_int64_t"
+                continue
             if (
                 instr.op == "NoneValue"
                 and instr.res is not None
@@ -8957,7 +9002,7 @@ def emit_module(
     exception_packet_runtime = any(
         subroutine.exception_receipts for subroutine in subroutines
     ) or any(
-        thunk["native_abi"] == "cpython-c-api"
+        thunk["native_abi"] in {"cpython-c-api", "turing-pcre2-v1"}
         for thunk in external_reference_thunks
     )
     api = CompiledProgramAPI(
@@ -9341,6 +9386,15 @@ def compile_module(
                     "toolchain's declared liblzma import/static library"
                 )
             native_external_libraries = (str(liblzma),)
+        if any(thunk["native_abi"] == "turing-pcre2-v1" for thunk in native_thunks):
+            from .native_regex import build_pcre2
+
+            gcc = shutil.which("gcc", path=str(Path(compiler).parent))
+            if gcc is None:
+                raise FortranEmissionError("PCRE2 requires the selected toolchain's gcc")
+            archive, regex_flags = build_pcre2(workdir, gcc)
+            compile_flags = (*compile_flags, *regex_flags)
+            native_external_libraries += (str(archive),)
     if shim_sources and os.name == "nt":
         # GCC's LTO plugin publishes the shim's weak PE symbol as a different
         # symbol type from the archive reference.  Compile this small static

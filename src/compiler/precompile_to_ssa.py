@@ -14208,6 +14208,25 @@ class _ControlSSABuilder(TiledObject):
                 self.current = self.new_block("unreachable_return_control")
             return
         if isinstance(block, ExternalReferenceCallBlock):
+            from .concordance_declarations import SOURCE_GLYPH_SEQUENCE, SourceGlyphSequence
+
+            def sequence_receipt(position, sequence_id, encoding):
+                receipt = dict(position=int(position), sequence_id=int(sequence_id),
+                               encoding=str(encoding))
+                if encoding == "utf8" and self.lexical_read_scope is not None:
+                    book = self._book()
+                    cell = book.latest_ref(
+                        SOURCE_GLYPH_SEQUENCE, (self.lexical_read_scope, int(sequence_id)),
+                    )
+                    if cell is not None:
+                        fact = book.page(SOURCE_GLYPH_SEQUENCE).cell(cell.row, cell.column)
+                        if not isinstance(fact, SourceGlyphSequence):
+                            raise ValueError(f"invalid source text identity at {cell}")
+                        receipt["source_glyph_cell"] = cell
+                        if len(fact.components) == 1 and fact.components[0].kind == "literal":
+                            receipt["literal_glyphs"] = tuple(fact.components[0].glyph_tokens)
+                return receipt
+
             arguments = [
                 self.external_value(value_id)
                 for value_id in block.argument_value_ids
@@ -14238,11 +14257,7 @@ class _ControlSSABuilder(TiledObject):
                         in block.keyword_argument_value_ids
                     ),
                     "external_argument_sequences": tuple(
-                        {
-                            "position": int(position),
-                            "sequence_id": int(sequence_id),
-                            "encoding": str(encoding),
-                        }
+                        sequence_receipt(position, sequence_id, encoding)
                         for position, sequence_id, encoding
                         in block.argument_sequence_ids
                     ),
@@ -14252,6 +14267,10 @@ class _ControlSSABuilder(TiledObject):
                     "extraction_identity": str(block.identity),
                     **({
                         "external_result_sequence": "utf8",
+                        # The call's SSA result may be versioned away from
+                        # its already resident column. Keep the sequence
+                        # identity from the call's declaration.
+                        "external_result_sequence_id": int(block.result_value_id),
                     } if str(block.result_dtype) == "utf8_sequence" else {}),
                 },
             )
@@ -14261,14 +14280,24 @@ class _ControlSSABuilder(TiledObject):
                 *arguments,
             )
             if str(block.result_dtype) == "utf8_sequence":
-                status = self.sequence_status_values.get(
+                status_arena = self.sequence_status_values.get(
                     int(block.result_value_id)
                 )
-                if status is None:
+                if status_arena is None:
                     raise ValueError(
                         "UTF-8 external result has no exact resident sequence "
                         f"status cell: value={block.result_value_id}"
                     )
+                # Compare the value the adapter wrote. Comparing the arena
+                # itself would be an elementwise span operation.
+                address = self._sequence_status_address(status_arena)
+                status = self.fresh_value(
+                    dtype="int", transform=LOAD, operands=(address,),
+                )
+                self.emit(Handler.Load, [address], status, attributes={
+                    "binding": "ssa_sequence_status",
+                    "sequence_id": int(block.result_value_id),
+                })
                 succeeded = self.fresh_value(
                     dtype="bool", transform=CONTROL_PREDICATE,
                     operands=(status,),

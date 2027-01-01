@@ -1513,8 +1513,11 @@ def _package_photo_desk(data, add, quoted):
             for control in unit["controls"]:
                 positions = control["positions"]
                 add("photo_setting", quoted(unit["board"]), quoted(control["field"]), quoted(control["name"]),
-                    control["start"], int(control["whole"]), len(positions),
+                    control["start"], *control["range"], int(control["whole"]), len(positions),
                     *(json.dumps(json.dumps(value)) for value in positions))
+            for knob in unit["knobs"]:          # turned as the diagnostic bench's knobs are
+                add("map_bench_scalar", quoted(unit["board"]), quoted(knob["identity"]), quoted(knob["field"]),
+                    knob["step"], knob["kind"])
         for camera in units["cameras"]:
             add("photo_setting_camera", quoted(camera))
     for screen in data.get("panel_screens", ()):
