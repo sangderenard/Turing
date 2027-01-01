@@ -8714,7 +8714,9 @@ def _authored_complete_record_schemas(
     authored state, so one unsupported declared field refuses the whole schema.
     """
 
+    from .source_bound_callable import bound_receiver_fields
     schemas: dict[str, Mapping[str, Any]] = {}
+    classes = {item.name: item for item in tree.body if isinstance(item, ast.ClassDef)}
     declared_record_identities = {
         statement.name: statement.name
         for statement in tree.body
@@ -8738,7 +8740,8 @@ def _authored_complete_record_schemas(
                 decorator.func if isinstance(decorator, ast.Call) else decorator,
             )
         }
-        if "dataclass" not in decorators:
+        captures = dict(bound_receiver_fields(statement, classes))
+        if "dataclass" not in decorators and not captures:
             continue
         declared = [
             field for field in statement.body
@@ -8750,8 +8753,11 @@ def _authored_complete_record_schemas(
         fields: dict[str, Mapping[str, Any]] = {}
         complete = True
         for field in declared:
+            receiver = captures.get(field.target.id)
+            storage = (field.annotation if receiver is None
+                       else ast.Name(id=receiver, ctx=ast.Load()))
             receipt = _authored_annotation_field_receipt(
-                field.annotation,
+                storage,
                 authored_record_identities=declared_record_identities,
                 authored_scalar_identities=authored_scalar_identities,
             )
@@ -8759,9 +8765,7 @@ def _authored_complete_record_schemas(
                 complete = False
                 break
             receipt = dict(receipt)
-            declared_types = _authored_annotation_python_types(
-                field.annotation
-            )
+            declared_types = _authored_annotation_python_types(storage)
             if len(declared_types) == 1:
                 receipt.setdefault("python_type", declared_types[0])
             elif declared_types:
@@ -10096,14 +10100,26 @@ def _authored_dataclass_record_views(
         if annotation is None:
             return None, ()
         return receipt, tuple(cell for cell in (annotation, import_cell) if cell is not None)
+    from .source_bound_callable import bound_receiver_fields
+    from .concordance_declarations import SOURCE_BOUND_FIELD_METHOD
+    receiver_proofs = {}
     for class_name, definition in classes.items():
         fields = {}
         methods = {}
+        receivers = dict(bound_receiver_fields(definition, classes))
+        if receivers:
+            receiver_proofs[class_name] = tuple(
+                current_identity_book().latest_ref(
+                    SOURCE_BOUND_FIELD_METHOD, (".".join(definition._python_source_identity), field),
+                ) for field in receivers
+            )
         for statement in definition.body:
             if isinstance(statement, ast.AnnAssign) and isinstance(
                 statement.target, ast.Name
             ):
-                receipt = field_receipt(statement.annotation)
+                receiver = receivers.get(statement.target.id)
+                receipt = field_receipt(statement.annotation if receiver is None
+                                        else ast.Name(id=receiver, ctx=ast.Load()))
                 if receipt is not None:
                     fields[statement.target.id] = receipt
             elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -10445,6 +10461,7 @@ def _authored_dataclass_record_views(
                 stage=REDUCTION if carried_declarations or reduced_cells else INGESTION,
                 provenance=Derived(tuple(dict.fromkeys((
                     class_cell, *field_cells,
+                    *receiver_proofs.get(class_name, ()),
                     *(cell for cells in helper_proofs.values() for cell in cells),
                     *reduced_cells,
                     *(cell for cell in nested_class_cells if cell is not None),

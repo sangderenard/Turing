@@ -778,7 +778,7 @@ failure and one pass on the base to two passes in 50.83 s. The selected
 case ran natively (11 gives 18) without a Python callout. A second caller
 that needs the temporary file still gets the original refusal.
 
-#### Authored seed A2, stored bound method (open)
+#### Authored seed A2, stored bound method
 
 `py -3.11 -u tools/youngman_prng_attempt.py authored OUT` now reaches
 17 functions instead of 39. In `$s/prng-a2` only the OS source is
@@ -787,6 +787,33 @@ as a non-whitelisted host callback. The constructor actual is the
 authored bound method `ch.keystream`. The receiver and source method
 must travel together. No whitelist or Python callback was added. No
 authored seed execution time exists for this attempt.
+
+Fix commit `Concord captured source methods with their stored receivers`
+on `codex/youngman-authored-seed`, following A1 (`c4d096632`).
+Method discovery only retained direct calls. The record's Callable
+declaration survived but the defining method and receiver did not.
+The pursuit worklist now follows an exact captured method and keeps
+the declaration separate from its storage. The method and receiver,
+constructor actuals, assignments and field reads are linked in the
+identity book. This applies to a single required positional Callable
+field with a single proved receiver class and implementation across
+the constructions. Unproven callbacks retain their admission checks.
+
+`py -3.11 -m pytest -q tests/test_bound_callable_state.py` failed on
+`c4d096632` with the stored callback refusal. It passed in 27.63 s on
+the fix. LLVM ran two calls on the same state, giving 18 and 4 for
+starting values 4 and -3 with no external slots or audit findings.
+
+#### Authored seed A3, literal bytes in concatenation (open)
+
+The integrated pursuit retry in `$s/prng-a3` got through all 42
+structural shells including random_bytes, keystream and _block.
+It stopped at 338.413 s in lowering, before emission. In make_csprng
+the fold records 11 as `b"key"` and 12 as `b"nonce"`. Host scalar
+planning refuses 11 with missing_source_value_class. The literal
+writer records the value but omits its bytes class. The bytes Add
+rule needs class evidence for both operands. No authored draw
+runtime has been measured.
 
 ### Stop 19, the nested centroid row index (open)
 

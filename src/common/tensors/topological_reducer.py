@@ -27404,7 +27404,10 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
         distinct = tuple(dict.fromkeys(identities))
         return distinct[0] if len(distinct) == 1 else None
 
+    from ...compiler.source_bound_callable import bound_receiver_fields
     for owner_name, class_definition in class_definitions.items():
+        for field, receiver in bound_receiver_fields(class_definition, class_definitions):
+            note_field_class(owner_name, field, receiver)
         for member in class_definition.body:
             declared_class = (
                 declared_field_class(member.annotation)
@@ -29131,7 +29134,10 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                 in class_field_classes.items()
                 if owner == class_name
             },
-            "field_callables": class_field_callables(definition),
+            "field_callables": {
+                field: annotation for field, annotation in class_field_callables(definition).items()
+                if field not in dict(bound_receiver_fields(definition, class_definitions))
+            },
             # ``@dataclass(frozen=True)``: no assignment rebinds a field
             # after construction (the declaration, not a host instance).
             "frozen_record": any(

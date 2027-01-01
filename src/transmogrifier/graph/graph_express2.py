@@ -1107,7 +1107,7 @@ def _attach_external_methods(retained_class, definition):
     return definition
 
 
-def _filter_discovered_definition(definition, module):
+def _filter_discovered_definition(definition, module, *, captures=()):
     """Discard unreferenced class surface before recursive discovery."""
 
     if not isinstance(definition, ast.ClassDef):
@@ -1128,6 +1128,7 @@ def _filter_discovered_definition(definition, module):
     # ``bitor``; later numerical lowering then had no right to project this
     # structural set operation into scalar arithmetic.
     retained_methods = set(requested_attributes)
+    retained_methods.update(captures)
     retained_methods.add("__new__")
     retained_methods.add("__init__")
     pending = list(retained_methods)
@@ -5204,7 +5205,16 @@ def _expand_unresolved_ast_parents(
                 ),
             )
 
-    while pending_calls:
+    from ...compiler.source_bound_callable import captured_methods, project_bound_fields
+    while True:
+        if not pending_calls:
+            for method, capture in project_bound_fields(
+                    module, all_calls, call_owners, node_bindings, target_definitions,
+                    discover=True):
+                if id(method) not in activated_definitions:
+                    requeue_definition(method, demand=call_demand(capture))
+            if not pending_calls:
+                break
         if max_work_items and work_items >= max_work_items:
             raise RuntimeError(
                 "extraction contract python max_work_items exceeded: "
@@ -5545,7 +5555,11 @@ def _expand_unresolved_ast_parents(
                 source_definition._process_graph_boundary_callable = (
                     source_target
                 )
-        source_definition = _filter_discovered_definition(source_definition, module)
+        source_definition = _filter_discovered_definition(
+            source_definition, module,
+            captures=captured_methods(source_target, all_calls, node_bindings)
+            if isinstance(source_definition, ast.ClassDef) else (),
+        )
         # The source normalizers read declaration markers by what the
         # defining module binds their names to (``_read_compiled_region_
         # markers``); a discovered definition carries no imports of its own,
@@ -5879,6 +5893,7 @@ def _expand_unresolved_ast_parents(
 
     for definition, choices in enum_choices.items():
         finish_matches(definition, choices)
+    project_bound_fields(module, all_calls, call_owners, node_bindings, target_definitions)
 
     parent_links = []
     unresolved_calls = []
