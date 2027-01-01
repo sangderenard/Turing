@@ -52,7 +52,8 @@ async function load() {
     if (renderedForm) updateForm(renderedForm);
     list.replaceChildren();
     for (const ticket of result.tickets) {
-      const row = el("button", `${ticket.status.toUpperCase()} · ${ticket.id}\n${(ticket.note || "(no note)").slice(0, 85)}`, "row");
+      const row = el("button", "", "row");
+      row.append(el("span", ticket.status.toUpperCase(), "ticket-status"), ` · ${ticket.id}\n${(ticket.note || "(no note)").slice(0, 85)}`);
       row.append(el("small", new Date(ticket.created * 1000).toLocaleString() + ` · ${ticket.peer}`));
       row.type = "button"; row.dataset.id = ticket.id;
       row.onclick = () => show(ticket.id); list.append(row);
@@ -65,6 +66,9 @@ async function load() {
     if (selected) await show(selected);
   } catch (error) { if (generation === loadGeneration) message.textContent = error.message; }
 }
+function ticketMeta(ticket) {
+  return `${ticket.status} · ${new Date(ticket.created * 1000).toLocaleString()} · ${ticket.peer} · log sequence ${ticket.log_seq}`;
+}
 async function show(id) {
   const generation = ++showGeneration;
   detailMessage.textContent = `Loading ticket ${id}…`;
@@ -73,7 +77,7 @@ async function show(id) {
     // A later request was made while this one was in flight (A then B, A then B then A, or a Refresh):
     // drop this answer, so a late response cannot replace the detail or move the mark back.
     if (generation !== showGeneration) return;
-    const heading = el("h2", `Ticket ${ticket.id}`), meta = el("p", `${ticket.status} · ${new Date(ticket.created * 1000).toLocaleString()} · ${ticket.peer} · log sequence ${ticket.log_seq}`);
+    const heading = el("h2", `Ticket ${ticket.id}`), meta = el("p", ticketMeta(ticket));
     const logLink = el("a", "Open server log near this report"); logLink.href = `log.html?since=${Math.max(0, ticket.log_seq - 100)}`; logLink.style.color = "#9bd";
     const note = el("textarea", ticket.handling_note || ""); note.placeholder = "Investigation notes";
     const status = document.createElement("select"); for (const value of ["open", "investigating", "resolved"]) { const opt = el("option", value); opt.value = value; status.append(opt); } status.value = ticket.status;
@@ -111,6 +115,25 @@ async function show(id) {
       updateForm(renderedForm);
       try {
         await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify(payload) });
+        // The list may have been rebuilt or another ticket selected during POST.
+        if (pendingSaves.get(id) === payload) {
+          for (const row of list.querySelectorAll(".row")) {
+            if (row.dataset.id === id) row.querySelector(".ticket-status").textContent = payload.status.toUpperCase();
+          }
+        }
+        // If reload fails, Discard and draft comparisons still need the saved values.
+        // Reselection may have replaced the form while the POST was in flight.
+        if (renderedForm?.id === id && pendingSaves.get(id) === payload) {
+          renderedForm.ticket.handling_note = payload.note;
+          renderedForm.ticket.status = payload.status;
+          renderedForm.meta.textContent = ticketMeta(renderedForm.ticket);
+        }
+        // A detail request started before this save can still return the old values
+        // if the list reload fails. Leave requests for other tickets alone.
+        if (selected === id) {
+          ++showGeneration;
+          detailMessage.textContent = "";
+        }
         pendingSaves.set(id, null);
         message.textContent = "Saved";
         await load();
@@ -138,7 +161,7 @@ async function show(id) {
     const raw = el("pre", JSON.stringify({ report: ticket.report, server_state: ticket.server_state, server_log: ticket.server_log }, null, 2));
     const rawDetails = document.createElement("details"); rawDetails.append(el("summary", "Full state and logs"), raw);
     detail.replaceChildren(heading, meta, facts, logLink, actions, note, discard, rawDetails);
-    renderedForm = { id, status, note, save, discard };
+    renderedForm = { id, ticket, meta, status, note, save, discard };
     updateForm(renderedForm);
     rendered = id; markCurrent();
     detailMessage.textContent = "";

@@ -6,7 +6,9 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 against main `728d4831`.
+Updated 2026-12-31 on `codex/youngman-native-regex`, from main `ebc6629a7`.
+Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
+Review `66b9d502` landed as `edbc1f371`.
 
 ## Rules of the loop
 
@@ -49,14 +51,17 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 
 | Entry | State |
 |---|---|
-| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran** (attempt g64-e2, 2026-12-30): SSA accepted, LLVM emitted, built and run; all five outputs equal the authored values (offsets (4,3), edge_pairs (6,2), edge lengths 2.828427…) |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | **Stop 8, open**: `CompilationSubdivisionRequired`: region value 2 (input `map_name` in `_load_geometry_maps`) has no settled dtype: a loop over a literal list of strings.  Codex hit the same stop. |
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `f26b076a` in `geo-f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Cleared stops 8, 9 and 10. On `dfbbbbea`, `ctor-dfbbbbea` reached stop 11 in 700.8 s. No accepted SSA or native result. |
+| Constructor plus `evaluate` on the unit sphere | **Open.** With the native regex declarations the standard sheet extracts 144/144 graphs and reaches the two unresolved resource scopes in `Autograd.grad` and `_disk_timing_entropy`. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
-`_PickleTensorPayloadLowerer`, which writes `tensor_payload` (LZ77 + Huffman,
-the repository's own lowerable compression) through shell host calls; it is
-not a Python callout.
+`_PickleTensorPayloadLowerer`. The installed `_tensor_payload_receipt` in
+`src/transmogrifier/graph/python_special_cases.py` declares both codec
+operations as `repository_python` via `shell_io.external_references` and
+`cpython-c-api`. Count them as Python callouts until the codec itself lowers.
+Neither operation ran in these attempts.
 
 ## Forward stops (geometry, then constructor)
 
@@ -70,7 +75,77 @@ not a Python callout.
 | 5 | native union call needs per-alternative frame binding (`norm(x, dim=1)`, `ord: Union[int, str] = 2`) | a folded union subject's payload formals were not retired with its tag | landed |
 | 6 | `dynamic-growth-unavailable: private sequence 69 has no proven capacity` | the display's fixed arena took rows only from a consumer's shape | landed; g64-e2 ran |
 | 7 | `MissingResourceControlTopology` on the map cache `with open(...)` | methods of an imported class were bound to module globals only; `open` resolved to None | 4fb93bfd, `tests/test_class_method_builtin_bindings.py` |
-| 8 | **open**: `map_name` in `_load_geometry_maps` has no settled dtype | not traced on this branch yet | — |
+| 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
+| 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `f26b076a`, `tests/test_specialized_field_merge.py`. |
+| 10 | Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | `dfbbbbea`, `tests/test_held_receiver_class_proof.py`. |
+| 11 | **open**. `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | In `_build_triangle_map`, call 128 binds loop value 10 (`triangle`) to formal 2 (`edges_to_lookup`). Neither has a class row. There is no inventory entry for the formal. | — |
+
+The compiler's existing scalar class propagation in `topological_reducer`
+now uses the loop's operand cell, the exact display layout and all member
+class cells. They must agree on class and precision width. A list that
+can change or escape does not qualify. Existing specialization and ABI
+readers take the resulting class without a new dtype rule.
+
+The full float64 refusal is in `F:/scratch/codex-youngman-map-loop/ctor-base`.
+From this checkout run `py -3.11 -u F:/scratch/codex-youngman-map-loop/probe.py slice`
+for the authored cache methods through the first loop, returning the map count.
+The slice reached X10 in 52 s. The full retry in `ctor-69f01e0d` stopped
+at 9 after 1086 s. Neither run reached LLVM.
+
+Stop 9 reproduces in 44 s with the original conditional write, network
+arm and forwarding method. Run from the Turing root with the scratch path
+above as `$s` in PowerShell.
+
+    py -3.11 -u $s/field_trace.py $s/real_field.py run
+
+The slice's field Phi 24 became an alias of formal 0. Read 25 still
+observed the MERGED cell for 24. In the repaired book both 24 and 25
+are proven `"tetrahedron"`, comparison 26 is false and result 28 is 7.
+The fold verifies that the Phi derives from the recorded field value
+and cites its field-state cell alongside the existing operand and
+specialization proofs. The rule needs a decided test and an immutable
+scalar. It leaves mutable storage and the R7 slice aliases alone.
+The clone is retired. The short form with a `None` network field also
+exposes a later record-slot ABI refusal. Full attempts decide the next
+numbered stop.
+
+Geometry ran in g64-e2 on 2026-12-30, then regressed to 9 on
+`c5e557e5` in `geo-69f01e0d` (327.7 s). For the restored run see
+`geo-f26b076a/check.log`. The saved SSA has no external references.
+Re-emitting it and running the resulting LLVM artifact gave the four
+authored sign triples, scalar 4.0, all six ordered pairs with i < j,
+six lengths of sqrt(8) and tile size (2, 2, 2). The check uses NumPy
+array equality with strict shape and dtype checks.
+
+    py -3.11 -u $s/check_geometry.py $s/geo-f26b076a
+
+In the stop 10 book (`ctor-f26b076a`, 718.9 s) the geometry selection is correct. In
+`YoungManAlgorithm._configure_geometry`, call 6 binds value 4 to
+`CompositeGeometry.configure_geometry` formal 3. The class proof on 4
+names the wrapper field declaration and the operand identities but lacks
+the held class declaration. The alias from `configure_geometry` to
+`define_offsets` exists. The chain from the constructor breaks earlier.
+
+The reducer now includes the unique Map IR declaration of the field's
+class among the causes of its value class. The existing alias writer
+and field transfer then carry the precision through the held object.
+The 24 s test checks the alias's actual, its declaration and the
+literal at the nested reader. It stops at the compilation-unit plan.
+The full retry (`ym_entry.20261231T151846.failed.log.xz`) has the alias
+on call 6 and the precision transfer through call 178. The source literal
+for 199 is `float64` in the original and all three recorded forks.
+
+Stop 11 is the next refusal. The missing caller proof and the callee's
+retained `enumerate` are separate questions. See the earlier evidence in
+`docs/hazards/20261201T130200Z_claude-guarded-append-keeps-its-loop.md`.
+The scratch repro uses the verbatim method and two literal pairs. On
+`dfbbbbea` this **passes input 0** and instead reaches X11 after 58.44 s.
+For the full program trace the class and layout of the two edge rows
+at `triangles.append((e1, e2))` through `enumerate(triangles)` to value
+10 before changing anything in the callee. The tensor constructor's
+requested output dtype cannot prove the class of its input.
+
+    py -3.11 -u $s/edge_lookup.py
 
 ## Trainer-card reverse stops
 
@@ -101,6 +176,14 @@ The trainer card's BACKWARD slot is the graph backward of its forward
   twice (`REVISE without a changed source`).
 - X9: two sequential inner loops carrying `y` inside an outer loop:
   `storage_root: no source cell` (reported by the holodeck lane).
+- X10 (originally numbered 9 in the slice receipt at `69f01e0d`). Only the
+  cache slice reached `IndexedStore` at `maps[map_name] = loaded_map`.
+  Region 0 captures (4, 2, 18), records only (2, 4) and refuses output 23.
+  The missing element dtype in the payload load receipt is a separate
+  boundary concern. The cause of this store refusal is still open.
+- X11 (literal-pair slice only). The canonical identity for Indexed 23
+  is `edge_tensor[::-1]`, with base 22 and index 10. The host scalar
+  check reports `missing_source_value_class`. The cause is open.
 - A class tuple `(int, np.integer, slice)` folds to `()` when `isinstance`
   cannot be decided.  It is harmless so far, but it is a wrong fact.
 - X2, X3 (literal constant views read wrong natively) were reported by the
@@ -120,6 +203,19 @@ The trainer card's BACKWARD slot is the graph backward of its forward
     `re`: compile it once; failing that, switch each use to the backend's
     own regex; an executable call (an `exec()` row in Nodus) is the last
     resort;
+  - remeasured tetrahedron float64 at `f26b076a` (746.9 s, directory
+    `evaluate-f26b076a`). The lexical reducer sees an IfExp selecting
+    `State()` or the incoming parameter. `state.flags = flags` needs
+    that object's storage. The default is declared but there is no
+    complete caller binding inventory at this point. Python 3.11's
+    `re/_compiler.py` line 745 calls `_parser.parse(p, flags)`. Its
+    omission alone cannot establish the value for all calls. Both commands
+    below reproduce the refusal through the public entry. Neither emits
+    dual IR or runs any regex implementation.
+
+        py -3.11 -u $s/observe_regex.py evaluate $s/evaluate-retry
+        py -3.11 -u $s/observe_regex.py $s/parser_state.py
+
   - the plan for writing dual IR as Nodus rows, with the owner's D1–D3
     answers, is `F:/scratch/youngman-dual-ir/DUAL_IR_TO_NODUS_PLAN_2026-12-30.md`.
     Neither the writer nor the audit of what Python constructs become once
@@ -131,6 +227,215 @@ The trainer card's BACKWARD slot is the graph backward of its forward
   purpose: `compiler_source_expression_cuts.py`, an opt-in runtime that execs
   an edited authored method and rebinds it on its class (beside the
   compiler's activation path).  It is kept on `claude/youngman-codex-carry`.
+
+## How the sphere entry reaches regex (original investigation)
+
+YoungMan contains no regex call. The sphere entry leaves both
+`compute_vertex_normals` and `gradient_normals` false. The source walk
+still discovers `Autograd.grad` at the guarded call in
+`young_man_algorithm.py:1335`, then `GradTape` in `autograd.py`.
+The class uses `re.compile` for optional label exclusions (line 248).
+`required_cache` uses `re.escape` and `re.search` on backward-rule source
+to distinguish references to values from references to their shapes
+(line 753). The discovery log in `evaluate-f26b076a` shows these at
+work items 222, 457, 538, 631 and 630. Discovery alone says nothing
+about which calls run. The sphere entry has never produced a mesh here.
+
+On `d62887dc2`, Windows Python 3.11.7, all probes used
+`lower_ast_source_to_ssa`. The normal contract allows a Python host
+and explicitly pursues the Python regex implementation by rule
+`stdlib-re-module-is-real-program`. With that contract, an entry returning
+only `re.compile("ab")` reached the same `parse` refusal on `state.flags`
+in 60.6 s (`re-default-compile`). No SSA or executable. The short
+`parser_state.py` repro above isolates the selected object's storage.
+
+For diagnosis only, `re-text.yaml` in scratch gives the three identities
+explicit `cpython-c-api` boundaries ahead of that rule. It declares
+Unicode code point arguments, opaque pattern and match results, and a
+UTF-8 sequence result for escape. The installed contract is unchanged.
+The remaining declarations match the original after resolving the
+sheet's relative roots. The scratch sheet points at the measured
+checkout. To reproduce on a different tree, regenerate the scratch
+sheets from that Turing root with `py -3.11 $s/re_contract.py` followed
+by `py -3.11 $s/re_text_contract.py`. For these commands set
+`$s = 'F:/scratch/codex-youngman-map-loop'`. Use fresh output tags and
+run one compiler at a time.
+
+    py -3.11 -u $s/re_test.py retry-original default compile
+    py -3.11 -u $s/re_test.py retry-literal re-text compile
+    py -3.11 -u $s/re_test.py retry-parameter re-text compile_arg
+    py -3.11 -u $s/re_test.py retry-search re-text search
+    py -3.11 -u $s/re_test.py retry-escape re-text escape
+    py -3.11 -u $s/re_test.py retry-sphere re-text evaluate
+
+Both `re.compile("ab")` and `re.compile(p)` with `p: str` and input
+`"ab"` reached SSA and Fortran emission. Neither built. The shell
+interface declares a scalar `a0_length`. The Fortran call passes the
+rank-one length storage for sequence 0. See `re-text-compile` and
+`re-text-argument`. In the literal case the concordance's
+`GlyphComponent.glyph_tokens` also match the two emitted negative
+integers. The CPython text adapter expects code points 97 and 98.
+The rank error comes first, so this second disagreement was observed
+in the records only. No regex callout ran.
+
+An earlier contract without text argument declarations
+(`re-host-compile`) built an executable that exited zero. Its Fortran
+contained `! UNSUPPORTED Call` and returned zero. Exclude it from
+coverage and check `emitted.complete` before building.
+
+Two other isolated callout probes used the same text declarations.
+`re.escape("a.b")` stopped in SSA lowering. The result at value 1
+had no resident sequence status cell (`re-host-escape`). A search
+for the parameter `foo` in `"foo + 1"` reached a Fortran shortfall
+on `NoneValue` in the probe's `is not None` check (`re-host-search`).
+Autograd uses a truth test. The comparison shortfall describes the
+probe alone.
+
+### Sphere with the three diagnostic boundaries (open)
+
+The full tetrahedron float64 constructor plus `evaluate` entry in
+`evaluate-re-watch` is the same source as `evaluate-f26b076a`. All three
+regex calls were declared boundaries. Turing extracted 144/144 lexical
+graphs, then refused two resource scopes in
+`exception_graph.finalize_resource_admission_demands`
+(`MissingResourceControlTopology`, 485.0 s including finalization).
+No accepted SSA, binary, mesh, or runtime calls. An earlier process
+(`evaluate-re-text`) exited mid-stack-dump without a Python exception.
+The completed retry used the repository attempt's thread watchdog.
+
+Join `native_exception_control_gap` to `source_resource_admission_demand`
+by the exact `ingestion_value` in the failed identity log. Both gaps
+need entry, exit and cleanup edges.
+
+- `Autograd.grad`, `autograd.py:1310–1311`, ingestion node
+  `2766860874128`. The factory is selected into `backward_context`
+  from `nullcontext()` or `self.no_grad()`. For `with backward_context`
+  the demand records `(None, None, ())` and reports
+  `missing_canonical_call_identity`. The direct-call reader only
+  handles an `ast.Call` at the context expression.
+- `_disk_timing_entropy`, `abstraction_methods/random.py:222`, ingestion
+  node `2766858256976`. The demand has the call for
+  `tempfile.NamedTemporaryFile(delete=True)` and its keyword input.
+  The callable proof is missing (`missing_callable_identity`). The
+  source walk found `Random.set_seed`, `_reset_gen`, `random_generator`,
+  `make_csprng`, `get_entropy` and the disk helper. It did not run them.
+
+These are separate from the constructor's map-cache scopes at stop 7.
+Check the concorded control activity and caller bindings for the
+actual entry before admitting these demands. Any live scope needs the
+factory identity and all three control edges. No installed rule or
+refusal was changed by this experiment.
+
+The stock contract reproduces both gaps in 25.1 s without any regex
+or tensor code. Run `py -3.11 -u $s/scope_probe.py retry-scopes`.
+The source in `re_scopes.py` selects a `nullcontext` into a local,
+uses `with` on that name, then uses `with` on a direct
+`tempfile.NamedTemporaryFile(delete=True)` call. Both gap reasons and
+both resource demand shapes match the full program in the
+`re-scopes` identity log. The probe stops during lowering.
+
+## Native regex and the next sphere stop (2026-12-31)
+
+The owner selected vendored PCRE2 and a native import boundary. The
+definition receipts for `re.compile`, `re.search`, `re.match`,
+`re.fullmatch` and `re.escape` now select `turing-pcre2-v1` in the C/Fortran
+shell. Other definitions retain their own extraction decisions. Earlier
+CPython experiments above are historical. The new rule makes no Python
+regex callout. See [the exact upstream source](../src/compiler/vendor/PCRE2.md).
+The Nodus `re` row in `c9daa27d` uses this same source. Its caller provides
+record count and width in one writable tensor. The direct MSVC test with
+AddressSanitizer passed without a graph or house.
+
+The standalone regression is `py -3.11 -m pytest -q tests/test_native_regex.py`.
+On base `ebc6629a7` the extraction test finds `ingest_python` and the
+execution test fails on `parse: state.flags` (`merged_object_write`, 43.79 s).
+The composite escape/search regression on that base stops at the same
+write in 49.39 s.
+The native branch passes both tests in 39.58 s. The executable checks
+`\bfoo\b(?!\.shape)` on a match after an excluded occurrence, a miss,
+a Unicode word boundary and a subject containing NUL. Expected branch
+results by hand are 17, 6, 6, 17. No Python callout or Python DLL.
+Source literal glyph tokens are identities. The external call retains
+the exact `source_glyph_sequence` cell and checks the literal against its
+glyphs before projecting UTF-8 bytes. A resident string parameter already
+has a UTF-8 column and its live count is the first cell of its length
+address. Only the declared nullable match handle uses zero for absence.
+
+Fix commit `09c4f94c` on `codex/youngman-native-regex` introduced
+`tests/test_native_regex.py`.
+The initial `re.escape` repro lacked a status cell. Once a writable
+sequence existed, comparing its whole status arena to 1 caused a
+span/scalar refusal. The next probe showed the descriptor still at
+sequence 2 after the result was versioned to 2305843010213693987.
+Carry the source result sequence id on the call and load the int32
+status from its address. The shell initializes capacity from the bound
+columns. An external result returned directly needs output storage only.
+The native binary returned the four cells 97, 92, 46, 98 for
+`re.escape("a.b")`. Feeding the result to search distinguished
+`xa.by` from `xaXby`. A standalone `re.compile(p)` for input `ab`
+also ran and returned a nonzero, launch-local opaque handle. That
+does not establish that a call on the pattern object works.
+
+All three native regex tests and
+`tests/test_fortran_c_shell.py::test_c_shell_harness_feeds_a_str_entry_formal_as_its_utf8_sequence`
+passed together in 108.45 s. The binary checks used the C shell and
+gfortran, with no CPython regex call. PCRE2 syntax, Unicode properties,
+and option semantics can differ from Python. This is a subset of the
+module, with no LLVM regex execution receipt.
+
+### Two follow-up regex stops (open on 09c4f94c)
+
+Reproduce separately from the Turing root using system Python 3.11.
+Use `$s = 'F:/scratch/codex-youngman-map-loop'` and fresh output tags.
+Both probes use the public entry and the standard extraction sheet.
+The examples below are compiler repros. The sphere attempt above is
+the algorithm receipt.
+
+1. `py -3.11 -u $s/pc_exec.py <tag> default joined` in
+   `pc-joined-fresh` (17.9 s). The entry takes `param: str, body: str`
+   and uses the exact `if not re.search(rf"\b{re.escape(param)}\b(?!\.shape)", body)`
+   from `autograd.py:753`. Both functions have a
+   `source_extraction_identity`. The `source_glyph_sequence` for value 6
+   records component 5 with operand 4, projection `scalar` and no
+   `formatted_sequence_value_id`. The resident materializer correctly
+   refuses it. Preserve the native result's text class and its UTF-8
+   storage proof through formatted string composition. A glyph id and
+   a UTF-8 byte are different representations.
+2. `py -3.11 -u $s/pc_exec.py <tag> default method` in
+   `pc-method-fresh` (17.5 s). The entry takes `p: str, subject: str`,
+   assigns `rx = re.compile(p)`, then tests `if rx.search(subject)`.
+   Only `re.compile` has a regex extraction identity. The call at value
+   4 reaches final concordance with no dtype and only its execution
+   receipt. Preserve the declared result class and bind its method
+   through the receiver's concordance cells. A bare method spelling
+   is insufficient. The current shell releases handles after a launch.
+   A pattern saved on a tape across launches needs an ownership contract.
+
+Neither probe ran a binary. Neither replaces the earlier full-program
+stop at the two resource scopes.
+
+Full sphere, `$s/native-evaluate-first` under
+`F:/scratch/codex-youngman-map-loop`. Run
+`py -3.11 -u $s/re_test.py <fresh-tag> default evaluate` from Turing.
+The source is the previous sphere entry. With the new extraction rules
+the log records compile, search and escape as declared boundaries, then
+144/144 lexical graphs. No descent into the Python regex parser.
+At 545.8 s `MissingResourceControlTopology` refused both scopes before
+SSA completion. No sphere binary, callout execution or reverse pass.
+
+The failed identity log `regex_probe.20261231T191148.failed.log.xz`
+joins each `native_exception_control_gap` to its
+`source_resource_admission_demand` via the same `ingestion_value`.
+The two causes reproduced by `scope_probe.py` above are still open.
+
+* `2477901749488` in `Autograd.grad` lacks the canonical call of the
+  selected context manager behind `with backward_context`.
+* `2477880887904` in `_disk_timing_entropy` lacks the callable identity
+  for `tempfile.NamedTemporaryFile(delete=True)`.
+
+Recover the factories from their concorded bindings and preserve entry,
+exit and cleanup. The full attempt ran with the new declarations before
+the emission work, so it verifies source pursuit only.
 
 ## Test receipts
 
