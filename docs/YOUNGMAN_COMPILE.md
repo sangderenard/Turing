@@ -54,7 +54,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | Entry | State |
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `bc2628813` in `geo-bc262881` (235.6 s), `2dfa64a70` in `geo-2dfa64a7` (151.6 s), `fc63cc235` (133.0 s) and `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | On `8bc4f0108` the cross product acquires its vector geometry. `ctor-8bc4f010` reached stop 17b in 1372.7 s. Whole-row transport also remains open at stop 16. No accepted SSA or native result. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | On `d6dca0eea` the plane basis keeps both vector and scalar results. `ctor-d6dca0ee` reached stop 18 in 938.4 s. Whole-row transport also remains open at stop 16. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet extracts 144/144 graphs and converts the `Autograd.grad` context. Only `_disk_timing_entropy` still lacks resource edges at admission. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
@@ -617,7 +617,7 @@ saved module and checked all five results against NumPy. Values,
 shapes and dtypes matched exactly and the external reference set
 was empty.
 
-#### Stop 17b, scalar call result after loop rewiring
+#### Stop 17b, scalar call result after loop rewiring (fixed in `d6dca0eea`)
 
 At `8bc4f0108` the full constructor in `ctor-8bc4f010` again stopped
 in the terminal hierarchy with an untyped norm multiply 13 (1372.7 s).
@@ -641,7 +641,7 @@ after planning the second norm, both inputs to the plane calculation
 are vectors but 39 (first norm), 40 (division), 41 (cross) and 42
 (second norm) lack states. The observation ends in planning.
 
-Fix in this commit on `8bc4f0108`. In
+Fix `d6dca0eea` on `8bc4f0108`. In
 `tests/test_reprojected_call_result.py` the first norm's specialized
 return 17 is a known float64 scalar. The publisher accepted the scalar
 then skipped it because the extent tuple was empty. Restoring a withdrawn
@@ -665,6 +665,56 @@ unrelated vector and a mismatched scalar dtype. It passed with
 `test_full_norm_preserves_the_nested_return` in 185.95 s. Only those
 two controls execute LLVM. The next check is the full
 constructor. The whole sorted pair remains unverified in this path.
+
+### Stop 18, the random branch of force_direction (open)
+
+In `ctor-d6dca0ee` (938.4 s), `_build_triangle_map` fork 2 has
+scalar float64 on 330 and 333 and float64[3] on 331, 332 and 334
+after the loop rewrite. The terminal hierarchy gets past norm.
+See `ym_entry.20270101T025116.failed.log.xz`, the three attempt
+logs and `$s/phi18.log`. No accepted SSA, native artifact, cache codec
+execution or interpreter run.
+
+The next refusal is `_refuse_unsettled_host_scalars` on the Phi at
+272, consumed by multiply 273. Its other operand 233 is an int64 count.
+The test 264 and both data operands of 272 have exact identities.
+The normalized centroid 267 is float64[3]. The random call 97 has the
+size operand 96 but no result shape. The torque call 102 has the same
+problem. The two random calls have distinct source admissions.
+
+Reproduce from Turing with
+`py -3.11 -u F:/scratch/codex-youngman-map-loop/random_choice_plain.py`.
+The uninstrumented repro stopped on Phi 8 in 36.63 s. The source uses
+a float64[3] ProgramABI span for x and the normal extraction sheet and
+repository SSA reference.
+
+```python
+from src.common.tensors import AbstractTensor
+from src.common.tensors.abstraction_methods.random import RANDOM_KIND
+
+def root(x: AbstractTensor, use_random: bool, n: int):
+    if use_random:
+        direction = AbstractTensor.random_tensor((3,), device="cpu", kind=RANDOM_KIND.PRNG)
+    else:
+        direction = x
+    return direction * n
+```
+
+In the observed run (`$s/random_choice.py`, `$s/random-d6.log`),
+call 6 retains its static PRNG kind, its signature and the admission
+of `src.common.tensors.abstraction_methods.creation.random_tensor` as
+`random_source`. The descriptor is absent on 6, then on Phi 8 and
+multiply 9. The scalar diagnostic on 8 is downstream of that loss.
+Read the size and distribution of the admitted tensor request. Other
+requests sharing the canonical operator include scalar and like forms.
+Do not assign an assumed dtype to the Phi.
+
+The authored default PRNG draw requests a fresh seed at each invocation
+(`abstraction_methods/random.py:831`), expands it with SplitMix64 and
+uses Xoroshiro128**. The repository SSA feature
+`xoroshiro128ss_fill_double` takes **two initialized words**. The
+precompile mapping alone does not supply the seed or establish execution
+through this source entry. No seed or state policy was substituted.
 
 ## Other lanes
 
