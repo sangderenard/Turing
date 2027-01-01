@@ -37,6 +37,9 @@ function setEditPermission(editable) {
     for (const id of pendingSaves.keys()) pendingSaves.set(id, null);
   }
   // A failed detail reload must never leave controls from the previous permission.
+  clearRenderedForm();
+}
+function clearRenderedForm() {
   if (renderedForm) {
     renderedForm = null;
     rendered = null;
@@ -124,6 +127,9 @@ async function show(id) {
       updateForm(renderedForm);
       try {
         await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify(payload) });
+        // A permission change forgot this payload. A form loaded during the
+        // POST still has the old values. Require fresh detail before reuse.
+        if (rendered === id && pendingSaves.get(id) !== payload) clearRenderedForm();
         // The list may have been rebuilt or another ticket selected during POST.
         if (pendingSaves.get(id) === payload) {
           for (const row of list.querySelectorAll(".row")) {
