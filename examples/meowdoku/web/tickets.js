@@ -130,13 +130,17 @@ async function show(id) {
         }
         // A detail request started before this save can still return the old values
         // if the list reload fails. Leave requests for other tickets alone.
+        let invalidatedGeneration;
         if (selected === id) {
-          ++showGeneration;
+          invalidatedGeneration = ++showGeneration;
           detailMessage.textContent = "";
         }
         pendingSaves.set(id, null);
         message.textContent = "Saved";
         await load();
+        // A failed list reload may leave another ticket on screen after we
+        // canceled the return to this one. Never supersede a newer show().
+        if (invalidatedGeneration === showGeneration && rendered !== id) await show(id);
       } catch (error) {
         if (canEdit && pendingSaves.get(id) === payload) drafts.set(id, payload);
         message.textContent = error.message;
