@@ -472,7 +472,7 @@ six endpoint pairs, six lengths and tile size against NumPy. All five
 matched exactly including shapes and dtypes. No external references.
 This does not exercise the cache codecs, constructor, or sphere mesh.
 
-#### Stop 16a, a loop over a list after writes
+#### Stop 16a, a loop over a list after writes (fixed in `874d40809`)
 
 The source always built a list of (angle, edge) pairs, sorted it and
 selected whole edges. See `e1e6adb02`. The temporary key conversion
@@ -507,8 +507,15 @@ passed in 84.38 s with the repair. The plan check covers a populated
 pair list, ranked rows, a nonempty display reordered by sort, and an
 untouched empty list. Native LLVM on the digit loop gave 0, 1 and 1234
 for counts 0, 1 and 4 with zero gated findings and no external calls.
-The plan check ends at discovery. Sorted whole-row transport remains
-open pending the next attempt.
+The plan check ends at discovery.
+
+On `874d40809`, `sorted-874d4080` reached the fixed-column guard in
+43.7 s. In `sorted_pair_rows.20270101T004352.failed.log.xz` fork 1,
+53 and 63 kept their element and generator operands. The next stop in
+`project_appended_pair_member_reads` is explicit. Zip target 9 of list
+11 reaches tuple 22 alongside key 7 and is appended to list 15 at 23.
+There are no literal column reads of 9. The existing guard rejects this
+whole value. No SSA or artifact. No stack sample before the 60 s timer.
 
 The static tuple control passed. The following two earlier tests failed
 identically on this branch and that same clean base, before discovery.
@@ -518,6 +525,33 @@ The next investigation is which row proofs are missing at publication.
   has no committed pair layout.
 - `tests/test_youngman_comprehension_pair_selectors.py::test_row_pair_comprehension_selected_indices_keep_vertex_width[comp-then-zip]`
   reads `int` where the selected endpoint must be `int64`.
+
+#### Stop 16b, resident column proofs before zip
+
+The `pair` test's archived book shows the enumerated tensor installing
+two int64 column proofs on 5 and 6. This invalidated their cast readers
+23 and 24. The pair layout survey ran with both readers withdrawn.
+The same loss occurs on 281 and 282 in the constructor before the
+survey for list 103. Later queries could restore the casts too late.
+The publisher now replays the existing operand dependency cone after
+all changed columns have been installed, before surveying readers.
+
+In `comp-then-zip`, the projections on 4 and 5 went from `int` to
+`int64` and back to `int`. A query for the zip input reached the two
+indices again. Because a primitive class was present the reader bypassed
+the current projection. The local tensor already carried the provisional
+`int`, so the rule returned that cached width without even entering its
+loop fallback. Reordering the fallback failed the same test and was
+reverted. The descriptor reader now consults the derivation of the
+current resolved state. An edge from the declared projected iterable
+stage supplies the width. The ordinary range rule is unchanged.
+
+Re-run the two exact test IDs above and `tests/test_enumerated_tensor_row.py`.
+The extended enumerated case reads the cast states before any descriptor
+query can repair them. It failed with cast 10 withdrawn on the base
+(36.78 s). All three passed together after the repair (110.94 s).
+These are source planning observations only. The whole-row use in the
+sorted repro remains the next explicit guard.
 
 ## Other lanes
 

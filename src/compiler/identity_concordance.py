@@ -23858,6 +23858,7 @@ PROVEN_SHAPE_PAGE = declare_page(
     tuple,
 )
 PROVEN_SHAPE_STAGE = declare_stage("proven_shape")
+PROJECTED_ITERABLE_TYPE_STAGE = declare_stage("projected_iterable_type")
 PROVEN_SHAPE_SOURCE_NOT_ON_BOOK = declare_reason(
     "proven_shape_source_not_on_book"
 )
