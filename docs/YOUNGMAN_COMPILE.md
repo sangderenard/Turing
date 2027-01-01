@@ -334,8 +334,7 @@ edge from this entry into the Python random module in the failed book.
 The three independent tensor PRNG calls on lines 515–517 still run in
 the authored body. The seed guard controls only the seed change.
 
-Fix commit `Preserve a proven None through receiver field transfers` on
-`codex/youngman-none-field-proof` repairs a loss in
+Fix commit `f4441cc27` on `codex/youngman-none-field-proof` repairs a loss in
 `post_receiver_field_transfers`. The literal reader already distinguishes
 `(None, proof)` from `(None, ())`. The writer discarded both. It now
 requires proof and posts the original value using the existing read,
