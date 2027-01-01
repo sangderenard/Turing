@@ -53,8 +53,8 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | Entry | State |
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `fc63cc235` in `geo-fc63cc23` (133.0 s), also `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 12. On `fc63cc235`, `ctor-fc63cc23` reached stop 13 in 499.2 s. No accepted SSA or native result. |
-| Constructor plus `evaluate` on the unit sphere | **Open.** With the native regex declarations the standard sheet extracts 144/144 graphs and reaches the two unresolved resource scopes in `Autograd.grad` and `_disk_timing_entropy`. No mesh. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 13. On `7dbb9e51e`, `ctor-7dbb9e51` reached stop 14 in 529.9 s. No accepted SSA or native result. |
+| Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet extracts 144/144 graphs and converts the `Autograd.grad` context. Only `_disk_timing_entropy` still lacks resource edges at admission. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
@@ -81,7 +81,8 @@ Neither operation ran in these attempts.
 | 10 | Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | `dfbbbbea`, `tests/test_held_receiver_class_proof.py`. |
 | 11 | `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | `eaaa59031` carries whole appended tuple classes from zip row 2 through call 128, triangle 10 and the callee's enumerated formal. Confirmed in the full retry on `265a4639`. | `tests/test_appended_tuple_iteration.py`, `tests/test_tuple_projection_boundaries.py` |
 | 12 | X11 in the full constructor. Indexed value 23 was consumed as a host scalar. | `ec1f233fd` derives the basic slice's class from the tensor, the selector and the indexing operator. Confirmed on `fc63cc235`. | `tests/test_tensor_slice_source_class.py`, `$s/edge_lookup.py` |
-| 13 | **open**. `UnsettledRegionType`, Mul 9 in `nonzero`. | Initial count 8 is an int. The other operand is loop input 1 with no class. Both extent loops read Phi 45 of the shape tuple and the fallback (1,). | `ctor-fc63cc23` |
+| 13 | `UnsettledRegionType`, Mul 9 in `nonzero`. | Initial count 8 is an int. The other operand is loop input 1 with no class. Both extent loops read Phi 45 of the shape tuple and the fallback (1,). | `01cf18578`, `tests/test_tensor_shape_iteration_class.py`. Confirmed on `7dbb9e51e`. |
+| 14 | **open**. `UnsettledRegionType`, Mul 13 in `norm`. | Both operands are x 3. The linked specialization has no physical descriptor for the centroid and plane normal. | `ctor-7dbb9e51` |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -366,8 +367,48 @@ For 46 binds 1 and For 47 binds 2 from the same Phi 45 of (1,)
 and `tuple(self.shape)`. The input-1 regression failed on `fc63cc235`
 in 27.91 s. `tests/test_tensor_shape_iteration_class.py` and
 `tests/test_iterated_display_class.py` passed in 51.16 s with this fix.
-They stop at the plan. The next check is the retained specialization
-in the full constructor.
+They stop at the plan. The integrated constructor at `7dbb9e51e`
+passed the `nonzero` obligations and reached `norm`.
+
+### Stop 14, missing descriptors in a full-tensor norm
+
+Read the `ym_entry.20261231T205047.failed.log.xz` concordance alongside
+`ctor-7dbb9e51`. Both operands of Mul 13 refer to x 3 in fork 5 of
+`src.common.tensors.linalg.norm`. The default dim is None. Control 69
+selects the body and control 12 selects the Euclidean norm. This is
+live work. Do not borrow x from fork 4 (geometry, float64[6,3], dim=1)
+or fork 6 (edge vector, float64[3]).
+
+The call edges link two inputs from `_build_triangle_map` fork 2.
+
+* Call 266 reads centroid Phi 258. Its zero arm 257 is float64[3].
+  The mean at 187 reduces Indexed 167 along axis zero. The source is
+  float64[4,3] value 16 and the selector 165 is a rank-one Boolean mask.
+  The descriptor dropped the row extents and the physical ABI even
+  reduced the rank to one. The two arms could no longer agree.
+* Call 333 reads cross product 332. Its left input divides 327 by call
+  330. The return-site slot of the selected full norm at 17 was retired
+  in fork 6 along with the rejected returns. Check the return-site
+  histories independently of the mask proof.
+
+The fix “Retain Boolean mask suffix axes in shape and ABI proofs” separates
+Boolean prefix selection from integer gathering. The mask consumes its
+prefix, leaving a runtime count and the known unindexed extents. The
+structural reader and the physical tensor arm now use the indexed
+value's own descriptor and shape receipt. No Phi relaxation, runtime
+count estimate or tensor implementation change.
+
+Run `tests/test_boolean_prefix_shape.py` and the two selectors
+`test_selected_rows_keep_only_proven_axes` and
+`test_leading_axis_reduction_uses_dynamic_sequence_row_shape` in
+`tests/test_callsite_formal_shape_concordance.py`. The original
+reduction fixture also failed on the base. Its missing ingestion cells
+are now posted before requesting a shape proof. With those cells,
+the seven Boolean cases failed and both controls passed on the clean
+`7dbb9e51e` tree (18.66 s). All nine passed with the fix (22.02 s).
+The public-entry test observes the exact dynamic float64 row at ABI
+publication. It does not emit a backend artifact. Next check the
+integrated constructor with the independent return-site fix.
 
 ## Other lanes
 
@@ -377,9 +418,10 @@ in the full constructor.
   - the constructor's dual IR is captured for all 8 configurations (4
     geometries × float64 and float32), under
     `F:/scratch/youngman-dual-ir/4fb93bfd/`;
-  - `evaluate` stops in every configuration inside Python's regex parser
+  - Before the native regex work, `evaluate` stopped in every configuration inside Python's regex parser
     (`re/_parser.py`, a `merged_object_write` on `state.flags`).  That stop
-    belongs to this compiler record and is open.  The owner's ranking for
+    was passed by the standard sphere sheet below. The other seven
+    configurations have not been rerun. The owner's ranking for
     `re`: compile it once; failing that, switch each use to the backend's
     own regex; an executable call (an `exec()` row in Nodus) is the last
     resort;
@@ -569,7 +611,8 @@ The remaining refusal is exactly `resource_enter`, `resource_exit`,
 stream. It has no declared temporary creation, delete-on-close or
 descriptor sync operation. The probe stops before emission. It ran no
 file operation from the source program, callout or sphere computation.
-The full sphere has not been rerun for this repair.
+The integrated sphere retry on `7dbb9e51e` confirmed these three missing
+operations and no missing factory identity.
 
 ## Native regex and the next sphere stop (2026-12-31)
 
@@ -672,7 +715,7 @@ the algorithm receipt.
 
 The original probes stopped before execution. The joined probe now runs
 natively. The bound pattern method and cross-launch ownership are open.
-The full program's last measured stops are the two resource scopes.
+The latest full attempt below retains only the temporary-file scope.
 
 Full sphere, `$s/native-evaluate-first` under
 `F:/scratch/codex-youngman-map-loop`. Run
@@ -738,9 +781,32 @@ The test in `tests/test_selected_context_ingestion.py` now also follows
 and checks the conversion and guarded cleanup on its real method body.
 On `fc63cc235` the watched case found zero conversions (15.34 s). On
 the fixed branch the watched case and the descriptor exclusion passed
-in 8.90 s. The observer stops after pursuit. The next check is the full
-sphere, including exception ingestion and the independent temporary-file
-scope. No backend or callout ran in these tests.
+in 8.90 s. The observer stops after pursuit. No backend or callout ran
+in these tests.
+
+### Integrated sphere retry on 7dbb9e51e
+
+`py -3.11 -u $s/re_test.py eval-7dbb9e51 default evaluate` reached
+144/144 lexical graphs and numeric call contracts. At 335.7 s,
+`MissingResourceControlTopology` named one scope. The identity log
+`regex_probe.20261231T205825.failed.log.xz` records the conversion of
+`Autograd.grad` body 10. Its sole remaining resource demand is
+`_disk_timing_entropy` value 2650869620144. The factory has its identity,
+and the missing operations are resource_enter, resource_exit and cleanup.
+This is a source admission result. No SSA, native artifact or mesh ran.
+
+The entry omits jitter_seed. The default None reaches the constructor
+field write 334. The source path is evaluate 23, tile_grid 17, field
+read 28, generate_jitter 49 and the guard at 109 comparing the formal
+with None (106). Call 108 in its body is the only incoming call to
+Random.set_seed from outside that subgraph. Ordinary random_tensor draws
+elsewhere are separate. The resource check runs before the planner
+specializes this guard. In the earlier full book, removing just this
+edge from a read-only reachability count reduced 109 functions to 54.
+This count is diagnostic and is not a control proof. Source pursuit,
+control IR and thread admission currently share the activation record.
+Do not rewrite that record to hide a demanded scope. The execution
+decision and the native temporary-file lifetime remain open.
 
 ## Test receipts
 

@@ -34438,6 +34438,38 @@ def _tensor_descriptor_rule(
                     index_shape = tuple(
                         map(int, index_descriptor.get("shape") or ())
                     )
+                    if index_dtype == "bool":
+                        # points[mask] consumes the mask's entire prefix.
+                        # Even a constant mask *shape* says nothing about
+                        # the number of true entries. Only that leading
+                        # count is new. Preserve the unindexed row axes for
+                        # reductions such as points[mask].mean(axis=0).
+                        mask_rank = int(index_descriptor["rank"])
+                        base_rank = int(base_descriptor["rank"])
+                        if mask_rank > base_rank or (
+                            index_shape and base_shape
+                            and index_shape != base_shape[:mask_rank]
+                        ):
+                            return None
+                        suffix = None
+                        if len(base_shape) == base_rank:
+                            suffix = base_shape[mask_rank:]
+                        elif mask_rank == base_rank:
+                            suffix = ()
+                        elif base_descriptor.get("sequence_row_shape") is not None:
+                            row = tuple(map(int, base_descriptor["sequence_row_shape"]))
+                            if len(row) == base_rank - 1:
+                                suffix = row[mask_rank - 1:]
+                        return {
+                            "shape": (),
+                            "dtype": _recorded_dtype(
+                                base_descriptor.get("dtype"),
+                                "boolean-index base tensor", base,
+                            ),
+                            "rank": 1 + base_rank - mask_rank,
+                            "metadata_state": "dynamic",
+                            **({"sequence_row_shape": suffix} if suffix is not None else {}),
+                        }
                     result_rank = int(index_descriptor["rank"]) + max(
                         int(base_descriptor["rank"]) - 1, 0,
                     )
@@ -36726,6 +36758,20 @@ def _fold_callsite_structural_values(
                     ):
                         source_rank = max(int(base_fact.rank or 0), 1)
                         result_rank = int(selector_fact.rank) + source_rank - 1
+                    elif (
+                        isinstance(selector_fact, _ProgramABIValueFact)
+                        and selector_fact.storage == "span"
+                        and selector_fact.dtype == "bool"
+                        and isinstance(selector_fact.rank, int)
+                        and selector_fact.rank >= 1
+                    ):
+                        # The basic-index syntax above treats a bare name as
+                        # a scalar. Read the same indexed value as the shape
+                        # transformation instead of publishing that guess.
+                        selection = _tensor_descriptor(graph, int(node_id))
+                        if selection is None:
+                            return unresolved
+                        result_rank = int(selection["rank"])
                 if base is not None and int(base) in graph.G:
                     base_data = graph.G.nodes[int(base)]
                     base_attributes = dict(base_data.get("attributes") or {})

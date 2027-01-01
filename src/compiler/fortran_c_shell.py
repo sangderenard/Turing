@@ -29592,7 +29592,8 @@ def _class_surface_ssa_program(
         descriptor_state_cell = None
         if exact_descriptor is not None and process_owner is not None:
             from .identity_concordance import (
-                SHAPE_STATE_PAGE, shape_scope_of,
+                SHAPE_STATE_PAGE, concordant_shape_transformation_state,
+                shape_scope_of, shape_transformation_state,
             )
 
             descriptor_state_cell = shape_identity_book.latest_ref(
@@ -29908,6 +29909,26 @@ def _class_surface_ssa_program(
                 # class's generic dtype above, the class receipt's rank is no
                 # evidence against the value's own exact static extents.
                 rank = len(exact_shape)
+            row_shape = contract.get("sequence_row_shape")
+            if (
+                identity in {
+                    "AbstractTensor",
+                    "src.common.tensors.abstraction.AbstractTensor",
+                }
+                and storage == "span" and not shape and exact_dynamic
+                and descriptor_state_cell is not None
+                and exact_descriptor.get("sequence_row_shape") is not None
+                and exact_rank == 1 + len(exact_descriptor["sequence_row_shape"])
+                and row_shape is None
+                and concordant_shape_transformation_state(
+                    *descriptor_state_cell.row, book=shape_identity_book,
+                ) == shape_transformation_state(exact_descriptor)
+            ):
+                # A selected row sequence has a runtime count, but its
+                # own shape cell proves rank and row extents together.
+                # Do not substitute the tensor class's flat-span default.
+                rank = exact_rank
+                row_shape = exact_descriptor["sequence_row_shape"]
             if primitive_receipt is not None and rank and not shape:
                 # A primitive span has one dynamic extent.
                 shape = (-1,) * rank
@@ -29989,8 +30010,8 @@ def _class_surface_ssa_program(
                 ),
                 (
                     None
-                    if contract.get("sequence_row_shape") is None
-                    else tuple(map(int, contract["sequence_row_shape"]))
+                    if row_shape is None
+                    else tuple(map(int, row_shape))
                 ),
             ))
         # Program: ``self.find_existing(domain, hi, lo)`` with ``hi, lo``
