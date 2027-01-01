@@ -3140,6 +3140,15 @@ def _planned_scalar_dtypes(graph: Any) -> dict[int, str]:
             continue
         if attributes.get("aggregate_kind") not in {"list", "set", "dict"}:
             continue
+        if attributes.get("producer_kind") == "sequence_slice":
+            # An independent slice starts with the base's element class.
+            # Its writes can invalidate it, so this is only a candidate
+            # for the same all-writers check used by list displays.
+            bases = [int(parent) for parent, role in data.get("parents") or ()
+                     if role == "base"]
+            if len(bases) == 1 and proven.get(bases[0]) in {"int64", "float64", "bool"}:
+                hypotheses[node_id] = proven[bases[0]]
+            continue
         if str(data.get("op") or data.get("type") or "").casefold().startswith(
             "indexed"
         ):
@@ -3273,10 +3282,10 @@ def _accepted_element_hypotheses(
 
 
 _CALLEE_RETURN_ACTIVE: set[int] = set()
-_CALLEE_PLAN_MEMO: dict[tuple[int, frozenset[int]], dict[int, str]] | None = None
+_CALLEE_PLAN_MEMO: dict[tuple[int, frozenset[int], tuple], dict[int, str]] | None = None
 
 
-def _callee_planned_dtypes(callee: Any) -> dict[int, str] | None:
+def _callee_planned_dtypes(callee: Any, actual_classes=None) -> dict[int, str] | None:
     """A callee's planned scalar dtypes, or ``None`` inside its own plan.
 
     Program: the Token Orchard core, whose methods read other methods'
@@ -3292,12 +3301,18 @@ def _callee_planned_dtypes(callee: Any) -> dict[int, str] | None:
     if id(callee) in _CALLEE_RETURN_ACTIVE:
         return None
     memo = _CALLEE_PLAN_MEMO
-    key = (id(callee), frozenset(_CALLEE_RETURN_ACTIVE))
+    # A trial in the caller must never seed a different call or publish
+    # assumed types to the callee's graph.
+    formals = tuple(sorted(
+        (name, dtype) for name, (dtype, _) in (actual_classes or {}).items()
+        if dtype is not None
+    ))
+    key = (id(callee), frozenset(_CALLEE_RETURN_ACTIVE), formals)
     if memo is not None and key in memo:
         return memo[key]
     _CALLEE_RETURN_ACTIVE.add(id(callee))
     try:
-        planned = _planned_scalar_dtypes_from(callee)
+        planned = _planned_scalar_dtypes_from(callee, trial_formals=dict(formals))
     finally:
         _CALLEE_RETURN_ACTIVE.discard(id(callee))
     if memo is not None:
@@ -3306,7 +3321,7 @@ def _callee_planned_dtypes(callee: Any) -> dict[int, str] | None:
 
 
 def _callee_return_scalar_dtype(
-    graph: Any, reference: int,
+    graph: Any, reference: int, actual_classes=None,
 ) -> tuple[str, str] | None:
     """The one class a callee's return sites state, or ``None``.
 
@@ -3330,7 +3345,7 @@ def _callee_return_scalar_dtype(
         return None
     if not site_values:
         return None
-    dtypes = _callee_planned_dtypes(callee)
+    dtypes = _callee_planned_dtypes(callee, actual_classes)
     if dtypes is None:
         return None
     found: list[str | None] = []
@@ -3697,6 +3712,7 @@ def _callee_return_member_dtype(
 def _planned_scalar_dtypes_from(
     graph: Any,
     *,
+    trial_formals: dict[str, str] | None = None,
     assumed_elements: dict[int, str] | None = None,
     observed_writers: dict[int, str | None] | None = None,
 ) -> dict[int, str]:
@@ -3714,6 +3730,7 @@ def _planned_scalar_dtypes_from(
     try:
         return _planned_scalar_dtypes_from_graph(
             graph,
+            trial_formals=trial_formals,
             assumed_elements=assumed_elements,
             observed_writers=observed_writers,
         )
@@ -3801,6 +3818,7 @@ def _declared_mapping_closure_contract(graph: Any, node_id: int):
 def _planned_scalar_dtypes_from_graph(
     graph: Any,
     *,
+    trial_formals: dict[str, str] | None = None,
     assumed_elements: dict[int, str] | None = None,
     observed_writers: dict[int, str | None] | None = None,
 ) -> dict[int, str]:
@@ -4444,6 +4462,7 @@ def _planned_scalar_dtypes_from_graph(
             ):
                 callee_dtype = _callee_return_scalar_dtype(
                     graph, int(method_reference),
+                    _call_actual_classes(graph, node_id, scalar) if assumed_elements else None,
                 )
                 if callee_dtype is not None:
                     settle(
@@ -4458,6 +4477,7 @@ def _planned_scalar_dtypes_from_graph(
             ):
                 callee_dtype = _callee_return_scalar_dtype(
                     graph, int(callee_reference),
+                    _call_actual_classes(graph, node_id, scalar) if assumed_elements else None,
                 )
                 if callee_dtype is not None:
                     settle(
@@ -4551,6 +4571,10 @@ def _planned_scalar_dtypes_from_graph(
                             or linked_class or ""
                         ).removeprefix("builtins.")
                     ))
+                    if (kind == "parameter" and trial_formals and not linked_class
+                            and not attributes.get("result_class_ref")
+                            and not attributes.get("aggregate_kind")):
+                        settle(scalar, node_id, trial_formals.get(attributes.get("binding_name")))
                     # Program: ``span_total(atoms, ...)`` with ``atoms``
                     # unannotated, called as ``span_total([n + 1, 4], 0,
                     # 2)`` (corpus c690).  Wrong record: the callsite
@@ -5473,7 +5497,9 @@ def _planned_scalar_dtypes_from_graph(
                 # ``g`` (corpus c740): it keeps ``g``'s row class.
                 outer = (
                     parents(G.nodes[base[0]], "base")
-                    if base and operation(G.nodes[base[0]]) == "indexed" else ()
+                    if base and operation(G.nodes[base[0]]) == "indexed"
+                    and (G.nodes[base[0]].get("attributes") or {}).get(
+                        "producer_kind") != "sequence_slice" else ()
                 )
                 if outer and outer[0] in row_element:
                     settle(row_element, node_id, row_element[outer[0]])
