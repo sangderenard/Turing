@@ -344,11 +344,11 @@ receiver. That call already owns the `source_extraction_identity` for
 callable with a function address and a receiver. It lost the proof when
 the external factory had neither.
 
-On `codex/youngman-tempfile-resource`, `require_callable` follows the
-demand's exact source to its extraction cell for receiverless calls.
+In fix `a25c2adfd` on `codex/youngman-tempfile-resource`,
+`require_callable` follows the demand's exact source to its extraction
+cell for receiverless calls.
 The control gap cites that cell directly. Local bound methods still
-require their address and receiver. Find the fix commit with
-`git log -1 --diff-filter=A -- tests/test_external_resource_evidence.py`.
+require their address and receiver.
 
 Run `py -3.11 -m pytest -q tests/test_external_resource_evidence.py`.
 The aliased import failed on `c36ef3e5` in 28.46 s with the extra
