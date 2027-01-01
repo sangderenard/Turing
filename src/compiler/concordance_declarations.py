@@ -992,6 +992,13 @@ SOURCE_DEFINITION = declare_page("source_definition_concordance", (
 SOURCE_PURSUIT_ACTIVATION = declare_page("source_pursuit_activation_concordance", (
     RowField("module", K.SCOPE), RowField("qualname", K.NAME),
 ), bool)
+# Exact match and calling occurrence, with selected case and canonical member.
+SOURCE_ENUM_MATCH_ARM = declare_page("source_enum_match_arm", (
+    RowField("match", K.PAGE_REF), RowField("call", K.PAGE_REF),
+), tuple)
+SOURCE_BOUND_FIELD_METHOD = declare_page("source_bound_field_method", (
+    RowField("owner", K.NAME), RowField("field", K.NAME),
+), tuple)
 CALLABLE_IDENTITY = declare_page("callable_identity_concordance", (
     RowField("numeric_scope", K.SCOPE), RowField("node_id", K.VALUE_ID),
 ), int)

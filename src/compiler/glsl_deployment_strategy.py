@@ -9250,6 +9250,20 @@ def _build_shell_hierarchy_plan(
             _fixed_width_row_width(int(value_id))
             record = _value_shape_dtype(value_id)
             node = graph.G.nodes.get(int(value_id), {})
+            if (node.get("type") in {"Const", "const", "Constant"}
+                    and isinstance(_constant_value(node), bytes)):
+                from .concorded_literals import literal as source_literal
+                from .source_evidence_resolver import ClassEvidence, require_class
+                from ..common.tensors.topological_reducer import _source_numeric_scope
+
+                payload, proof = source_literal(graph, int(value_id))
+                evidence = require_class(_source_numeric_scope(graph.G), int(value_id))
+                if (isinstance(payload, bytes) and proof and isinstance(evidence, ClassEvidence)
+                        and evidence.class_identity == "builtins.bytes"):
+                    # Resident bytes use one native integer column per octet.
+                    return (record[0], (len(payload),), "int64"), _dtype_producer_cells(
+                        graph, int(value_id), evidence.class_cell, *proof,
+                    )
             if node.get("type") == "Input" and (
                 node.get("attributes") or {}
             ).get("binding_kind") == "loop":
@@ -13558,6 +13572,19 @@ def _dispatch_metadata_rule(graph: Any, node_id: int) -> Any:
             in {"list", "bytes", "bytearray"}
         ):
             continue
+        if node_type == "Add" and isinstance(contract_value, bytes):
+            # A literal's resident sequence is materialized later. The
+            # byte concatenation already has a class proof for both exact
+            # operands. Dropping it here left an unwritten result arena.
+            from ..common.tensors.topological_reducer import _source_numeric_scope
+            from .identity_concordance import current_identity_book
+            from .source_evidence_resolver import ClassEvidence, require_class
+            evidence = require_class(
+                _source_numeric_scope(graph.G), int(data.get("value_id", node_id)),
+                book=current_identity_book(),
+            )
+            if isinstance(evidence, ClassEvidence) and evidence.class_identity == "builtins.bytes":
+                continue
         try:
             flatten_tensor_constant(parent_data.get("constant"))
         except (TypeError, ValueError):
