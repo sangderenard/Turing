@@ -1766,6 +1766,25 @@ def _source_sequence_snapshots(graph_obj: Any):
     return tuple(mutations)
 
 
+def _source_integer_byte_materializations(graph_obj: Any):
+    """The call's exact source receipt owns both its extent and its writer.
+
+    For ``n.to_bytes(4, "little")`` the result is a fresh bytes value.
+    Declaring an arena alone leaves it empty. The receiver must be read
+    and the rows written at the call's own control activity, on every visit.
+    """
+    from .source_integer_octets import integer_octet_call
+
+    for node_id, data in graph_obj.nodes(data=True):
+        if (data.get("attributes") or {}).get("producer_kind") != "int_to_bytes":
+            continue
+        record = integer_octet_call(graph_obj, int(node_id))
+        if record is None or record[0].operation != "int_to_bytes":
+            raise ValueError(f"resident bytes producer {node_id} has no integer octet contract")
+        fact, cell = record
+        yield int(node_id), int(data.get("value_id", node_id)), fact, cell
+
+
 def _source_sequence_slices(graph_obj: Any):
     """A unit-stride list slice is a new sequence filled from its source.
 
@@ -1843,6 +1862,7 @@ def _source_sequence_slices(graph_obj: Any):
         # for the slice operation so its row type and storage come from the
         # same existing sequence contract.
         arguments, spellings = [storage_value_id], []
+        static_bounds = {}
         if folded:
             if not (isinstance(selector_literal, slice) and selector_literal.step is None
                     and integer_or_none(selector_literal.start)
@@ -1850,6 +1870,7 @@ def _source_sequence_slices(graph_obj: Any):
                 continue
             spellings = ["" if bound is None else f"c{int(bound)}"
                          for bound in (selector_literal.start, selector_literal.stop)]
+            static_bounds = {"lower": selector_literal.start, "upper": selector_literal.stop}
         else:
             if str(selector_data.get("type") or selector_data.get("op")) != "Slice":
                 continue
@@ -1867,6 +1888,7 @@ def _source_sequence_slices(graph_obj: Any):
                     break
                 if is_literal:
                     spellings.append("" if literal is None else f"c{int(literal)}")
+                    static_bounds[role] = literal
                 else:
                     arguments.append(value_id(bounds[role]))
                     spellings.append(f"v{value_id(bounds[role])}")
@@ -1874,10 +1896,18 @@ def _source_sequence_slices(graph_obj: Any):
                 pass
             if len(spellings) != 2:
                 continue
+            if "lower" not in bounds:
+                static_bounds["lower"] = None
+        low, high = static_bounds.get("lower"), static_bounds.get("upper")
+        row_limit = None
+        if ("lower" in static_bounds and type(high) is int and high >= 0
+                and (low is None or type(low) is int and low >= 0)):
+            row_limit = max(0, high - (low or 0))
         mutations.append(ControlSequenceMutation(
             value_id(node_id), "slice", tuple(arguments),
             int(node_id), policy="duplicates",
             argument_kind="slice:" + ":".join(spellings),
+            slice_row_limit=row_limit,
         ))
     return tuple(mutations)
 
@@ -2664,7 +2694,7 @@ _NONESCAPING_COLLECTION_CALLS = frozenset({
     "builtins.frozenset", "builtins.dict", "builtins.sorted", "builtins.sum",
     "builtins.min", "builtins.max", "builtins.any", "builtins.all",
     "builtins.zip", "builtins.reversed", "builtins.isinstance",
-    "builtins.id", "builtins.str", "builtins.repr",
+    "builtins.id", "builtins.str", "builtins.repr", "builtins.int.from_bytes",
 })
 
 
@@ -2892,6 +2922,8 @@ def _static_sequence_capacity_survey(
         nonmutating_call_ids=nonmutating_call_ids,
         linked_bounded_ids=linked_bounded_ids,
     )
+    for _, value_id, fact, _ in _source_integer_byte_materializations(graph_obj):
+        bounds[value_id] = int(fact.octet_limit)
     local_lists = {int(node_id): len(data["expr_obj"].elts)
                    for node_id, data in graph_obj.nodes(data=True)
                    if isinstance(data.get("expr_obj"), ast.List)}
@@ -3050,7 +3082,12 @@ def _static_sequence_capacity_survey(
         if destination in unbounded_snapshots or destination in escaped_snapshots:
             bounds.pop(destination, None)
             continue
-        if source in bounds:
+        if mutation.slice_row_limit is not None:
+            # Even a caller-owned span of unknown length supplies at most
+            # stop - start rows. The copy still uses its actual clipped length.
+            limit = mutation.slice_row_limit
+            bounds[destination] = min(limit, bounds.get(source, limit)) + snapshot_growth[destination]
+        elif source in bounds:
             bounds[destination] = bounds[source] + snapshot_growth[destination]
         elif str(
             (graph_obj.nodes.get(source) or {}).get("type") or ""
@@ -4230,6 +4267,16 @@ def _sequence_append_call_mutations(
     ))
     mutations.extend(_source_sequence_snapshots(graph_obj))
     mutations.extend(_source_sequence_slices(graph_obj))
+    for node_id, value_id, fact, cell in _source_integer_byte_materializations(graph_obj):
+        mutations.append(ControlSequenceMutation(
+            sequence_value_id=value_id,
+            operator=fact.operation,
+            argument_value_ids=(int(fact.operand_id),),
+            effect_node_id=node_id,
+            policy="duplicates",
+            extraction_identity=_source_extraction_identity(graph_obj, node_id),
+            source_contract_cell=cell,
+        ))
     recorded_effect_ids = {
         int(mutation.effect_node_id) for mutation in mutations
     }

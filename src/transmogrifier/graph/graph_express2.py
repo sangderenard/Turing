@@ -43,6 +43,7 @@ from .python_special_cases import (
     python_dispatch_entry_expressions,
 )
 from .python_identity_programs import resolve_python_identity
+from ...compiler.concordance_declarations import static_symbol_module
 from .closure_values import lower_returned_closures
 from ...common.tensors.operator_catalog import (
     include_ast_parent_outside_abstract_tensor,
@@ -5289,7 +5290,7 @@ def _expand_unresolved_ast_parents(
         if extraction_decision is not None:
             node._extraction_contract = extraction_decision.receipt()
         identity_text = ".".join(filter(None, (
-            str(getattr(identity_target, "__module__", "")),
+            str(static_symbol_module(identity_target) or ""),
             str(getattr(
                 identity_target,
                 "__qualname__",
@@ -5337,7 +5338,7 @@ def _expand_unresolved_ast_parents(
             if resolve_host_code_identity(identity_target) is None:
                 continue
         identity = (
-            str(getattr(identity_target, "__module__", "")),
+            str(static_symbol_module(identity_target) or ""),
             str(getattr(
                 identity_target,
                 "__qualname__",
@@ -5915,7 +5916,7 @@ def _expand_unresolved_ast_parents(
         if not callable(target):
             return None
         identity = (
-            str(getattr(target, "__module__", "")),
+            str(static_symbol_module(target) or ""),
             str(getattr(target, "__qualname__", getattr(target, "__name__", ""))),
         )
         definition = target_definitions.get(identity)
@@ -5962,11 +5963,15 @@ def _expand_unresolved_ast_parents(
     # only after pursuit, and must be consumed before publishing remaining
     # callee edges and extraction boundaries.
     converted = lower_selected_context_managers(module, manager_template)
+    from ...compiler.native_openssl import project_direct_digests
+    native_methods, consumed_receivers = project_direct_digests(
+        all_calls, call_owners, lexical_parents, module, node_bindings, include,
+    )
     for call in tuple(dict.fromkeys(all_calls)):
-        if call in converted:
+        if call in converted or call in consumed_receivers:
             continue
         call_bindings = node_bindings.get(id(call), root_bindings)
-        target = call_target(call, call_bindings)
+        target = native_methods.get(call) or call_target(call, call_bindings)
         if inspect.ismethod(target):
             target = target.__func__
         if isinstance(target, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -5974,7 +5979,7 @@ def _expand_unresolved_ast_parents(
             # this definition: class-table dispatch remains authoritative.
             continue
         target_identity = ".".join(filter(None, (
-            str(getattr(target, "__module__", "")),
+            str(static_symbol_module(target) or ""),
             str(getattr(
                 target,
                 "__qualname__",
@@ -6010,12 +6015,14 @@ def _expand_unresolved_ast_parents(
             unresolved_name = call.func.attr
         else:
             unresolved_name = type(call.func).__name__
-        target = call_target(call, call_bindings)
+        target = native_methods.get(call) or call_target(call, call_bindings)
         identity_target = (
             target.__func__ if inspect.ismethod(target) else target
         )
         if not callable(identity_target):
             reason = "dynamic_or_primitive"
+        elif call in native_methods:
+            reason = "declared_boundary"
         elif include is not None and not include(identity_target):
             reason = "declared_boundary"
         elif _source_ast_definition(identity_target) is None:
@@ -6032,7 +6039,7 @@ def _expand_unresolved_ast_parents(
                 "column": getattr(call, "col_offset", None),
                 "reason": reason,
                 "target_module": (
-                    str(getattr(identity_target, "__module__", ""))
+                    str(static_symbol_module(identity_target) or "")
                     if callable(identity_target) else None
                 ),
                 "target_qualname": (

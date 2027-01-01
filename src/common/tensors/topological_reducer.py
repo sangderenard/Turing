@@ -29,6 +29,7 @@ from ...compiler.native_compiler_accelerators import (
     lexicographical_topological_order,
 )
 from ...compiler.identity_concordance import current_identity_book
+from ...compiler.concordance_declarations import static_symbol_module
 from ...compiler.call_argument_binding import (
     _callsite_parameter_name,
     _expanded_callsite_argument_edges,
@@ -2660,7 +2661,7 @@ def _static_symbol_definition_cell(target: Any) -> Any:
 
     from ...compiler.concordance_declarations import (
         BACKWARD_RULE_DEFINITION, CLASS_DECLARATION, INGESTION, INGEST_SOURCE,
-        STATIC_SYMBOL_DEFINITION, StaticSymbolFact, StaticSymbolKind, static_symbol_module,
+        STATIC_SYMBOL_DEFINITION, StaticSymbolFact, StaticSymbolKind,
     )
     from ...compiler.identity_concordance import Novel
 
@@ -6236,10 +6237,19 @@ def _project_enumerated_tuple_formal(graph, scope, formal, records, element_clas
                 G.nodes[target].setdefault("attributes", {})["result_class_ref"] = element_class
 
 
-def _post_tensor_slice_class(graph, node, data, expression, scope, page):
-    """An authored basic slice is a view. Integer indexing can return a scalar."""
+def _declare_bytes_result_layout(attributes):
+    """A fresh bytes result has one octet column, writable during construction."""
+    attributes.update(
+        aggregate_kind="bytes", sequence_column_count=1,
+        sequence_key_columns=(), sequence_writable=True,
+        sequence_column_dtypes=("int64",),
+    )
+
+
+def _post_basic_slice_class(graph, node, data, expression, scope, page):
+    """Project a settled base class through an authored basic slice."""
     from ...compiler.control_activity import _ingested_kinds_from_identity
-    from ...compiler.process_graph_facts import operands
+    from ...compiler.process_graph_facts import local_value, operands
 
     if not isinstance(expression.slice, ast.Slice) or not isinstance(expression.ctx, ast.Load):
         return False
@@ -6258,6 +6268,32 @@ def _post_tensor_slice_class(graph, node, data, expression, scope, page):
     if source is None:
         return False
     identity, limbs, *_ = page.cell(source.row, source.column)
+    if _canonical_source_class_identity(identity) == "builtins.bytes":
+        # In data = acquire(n); data[0:4], the reached call result can
+        # settle after lexical slice projection. Once the selector folds
+        # to a constant the row collector otherwise takes the whole slice
+        # for one scalar read. Recover both contracts from the same exact
+        # operand and class as the ordinary basic slice, before planning.
+        target = getattr(graph, "G", graph)
+        base_node = local_value(graph, base)
+        if base_node is None:
+            return False
+        attributes = target.nodes[base_node].setdefault("attributes", {})
+        if attributes.get("aggregate_kind") is None:
+            result = book.page(_SOURCE_CALL_RESULT_IDENTITY).latest(source.row)
+            if result is None or _canonical_source_class_identity(result[1]) != "builtins.bytes":
+                return False
+            _declare_bytes_result_layout(attributes)
+        if attributes.get("aggregate_kind") != "bytes":
+            return False
+        projected = data.setdefault("attributes", {})
+        _declare_bytes_result_layout(projected)
+        projected.update(result_class_ref="bytes", producer_kind="sequence_slice")
+        _concord_source_value_class(
+            scope, value, "builtins.bytes", source="authored bytes slice",
+            provenance=_Derived((node_identity_cell(graph, node), edge, base, selector, source)),
+        )
+        return True
     result = _abstract_tensor_operator_class(expression, (identity,))
     if result is None:
         return False
@@ -6928,7 +6964,7 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
             isinstance(expression, ast.Subscript)
             and str(data.get("type") or "") == "Indexed"
         ):
-            if _post_tensor_slice_class(
+            if _post_basic_slice_class(
                 graph, int(node_id), data, expression, scope, page,
             ) or _post_bytes_element_read_class(
                 graph, int(node_id), data, expression, scope,
@@ -12769,7 +12805,7 @@ def _normalize_lexical_values(
             function_table.lexical_reference(target_name) if target_name else None
         )
         target_identity = (
-            str(getattr(target, "__module__", "") or ""),
+            str(static_symbol_module(target) or ""),
             str(getattr(target, "__qualname__", "") or ""),
         )
         if all(target_identity):
@@ -16238,7 +16274,7 @@ def _normalize_lexical_values(
                     else callee.value
                 )
                 identity = ".".join(filter(None, (
-                    str(getattr(identity_target, "__module__", "")),
+                    str(static_symbol_module(identity_target) or ""),
                     str(getattr(
                         identity_target,
                         "__qualname__",
@@ -16965,7 +17001,7 @@ def _normalize_lexical_values(
                 if (
                     call_attributes.get("extraction_action") == "use_native"
                     and native_contract.get("action") == "use_native"
-                    and native_dtype in {"float64", "utf8_sequence"}
+                    and native_dtype in {"float64", "utf8_sequence", "bytes_sequence"}
                 ):
                     # Program: ``t = time.time(); return t + 1.0`` (ticket
                     # b043a7c9, case 6b7d429f; also ``time.perf_counter()``
@@ -16989,12 +17025,17 @@ def _normalize_lexical_values(
                     _concord_source_value_class(
                         value_class_scope,
                         int(node_id),
-                        "builtins.str" if native_dtype == "utf8_sequence" else "builtins.float",
+                        {"utf8_sequence": "builtins.str", "bytes_sequence": "builtins.bytes",
+                         "float64": "builtins.float"}[native_dtype],
                         source=f"use_native {native_dtype} result",
                         provenance=(
                             _Derived(call_sources) if call_sources else None
                         ),
                     )
+                    if native_dtype == "bytes_sequence":
+                        # The broker writes this one resident octet column.
+                        # Publish its layout before linked call settlement.
+                        _declare_bytes_result_layout(call_attributes)
                 page_declaration_cell = None
                 if isinstance(expression.func, ast.Attribute):
                     if (
@@ -34996,6 +35037,10 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
     # concrete type of an unannotated ``self``/``other`` formal.  Settle the
     # two facts together rather than relying on traversal order.
     compile_substage("topology: settle numeric operator call contracts")
+    from ...compiler.source_integer_octets import post_integer_octet_calls
+    for entry in function_table:
+        if getattr(entry, "graph", None) is not None:
+            post_integer_octet_calls(entry.graph)
     for _round in range(max(len(tuple(function_table)), 1) + 1):
         operator_classes_changed = False
         for entry in compile_iter(function_table, "numeric-call-contracts",

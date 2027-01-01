@@ -931,7 +931,7 @@ scratch observer then misread the lazy planner accessor as a map
 while inspecting the exception. Its partial parents.log does not
 prove which _block actuals had settled.
 
-#### Authored seed A5, integer from input bytes (open)
+#### Authored seed A5, integer from input bytes
 
 `$s/diagwords.py octets` reproduces the Add refusal with no loop,
 tuple assignment, or system access. From a bytes parameter n, form
@@ -950,7 +950,7 @@ because the native boundary has no recorded result_dtype. The input
 ABI is a rank-one int64 span of builtins.bytes. No runtime,
 interpreter, CPython callback or OS entropy is involved in this repro.
 
-Partial fix commit `Share the static symbol module between extraction and the concordance`
+Partial fix commit `3de23a085`, `Share the static symbol module between extraction and the concordance`
 after `22f8348c2`. With TURING_DEBUG_EXTERNAL_REFERENCE=1,
 octets-id.log identified call 6 as `int.from_bytes`, classified by
 the generic native extension rule as host_system. Its CPython
@@ -971,6 +971,111 @@ a separate system operation. The installed turing-system-v1 adapter
 supports scalar and UTF-8 results for C and Fortran. Arbitrary bytes
 must retain their binary values. The LLVM takeover measured earlier
 calls the OS from its native seed provider directly.
+
+Fix commit `7b2fd0759`, `Lower concorded integer byte conversions through shared SSA`
+on `codex/youngman-integer-bytes` after `c29112053`. The builtin
+identities had no sequence query or writer. The compiler now binds
+the extracted callable and its exact operands in SOURCE_INTEGER_OCTETS.
+The same receipt supplies the integer class, range and live-byte read
+or the fresh bytes class, storage extent and writer. A constant slice
+limit bounds storage even on a caller span, while actual length controls
+the read. The return audit checks the writer's own receiver, source
+class and specialization before transferring ownership to the public ABI.
+
+Run `py -3.11 -m pytest -q tests/test_integer_octets.py`. On the base
+the conversion results were absent at Ret. All three tests passed in
+118.09 s in `$s/bytes-4.log`. LLVM ran empty and clipped reads, a
+four-byte round trip checked by direction, eight-byte unsigned maximum,
+signed minimum and both byte orders for reads. Little-endian writes
+returned [3, 0, 0, 0] and [4, 3, 2, 255]. Zero audit findings and no
+Python callouts. The reader is limited to eight live octets. The writer
+uses a static length. Order and signedness must be known at compile time.
+
+The integrated retry is `$s/prng-a8`. The two remaining external
+operations on this path are OS entropy through the shell and SHA-256
+through the native library. A timing for either operation, or for the
+seed alone, is insufficient for the full three-element request.
+
+#### Authored seed A6, system entropy and linked bytes
+
+Fix commit `91f9e0a18`, `Route LLVM binary entropy results through the declared system shell`
+after `7b2fd0759`. On that base, all three cases in
+`tests/test_llvm_shell_entropy.py` failed. A runtime-length
+`os.urandom(n)` had no binary result contract. The native takeover
+also obtained its own OS entropy without using the shell gate.
+Both now require the authorized native process shell. The ordered
+external call reserves a resident column and checks status before
+the bytes can be consumed. The SSA result retains the heap owner and
+element dtype, separately from the pointer. No CPython callback.
+
+The linked repro in `$s/entropy-link-obs-2.log` showed the late bytes
+class at result 1 of acquire. The folded slice selector 4 left subscript
+5 classified both as a scalar load and as a sequence arena. The existing
+slice fixed point now projects the resolved base's class and layout with
+the exact selector and call result evidence. The audit remains strict.
+
+Run `py -3.11 -m pytest -q tests/test_llvm_shell_entropy.py
+tests/test_uniform_prng_constructor.py::test_uniform_prng_constructor_at_join`.
+The profile rejection and the native PRNG join passed in entropy-check-1.
+After the ownership and slice repairs the runtime-sized and linked tests
+passed separately in 31.67 and 42.23 s. LLVM handled 0, 48, 513, refused
+-1, then handled 8. The linked case compared a word against the same four
+returned octets with hand-computed weights at lengths 4, 48, 513.
+Direct public return of OS-owned bytes is outside this receipt.
+
+The integrated retry `$s/prng-a8` with the integer repairs stopped after
+495.643 s at Add 4 in _qr. Its parents.log shows list 170, copy 171,
+and reads 172–175 all int64. Call 176 binds them to formals 0–3. None
+of these formals had a dtype. The next check is that linked argument
+transfer. The independent digest test on the base also refuses its first
+indexed read from hashlib.sha256(data).digest().
+
+#### Authored seed A7, indexed actuals known only during linked settlement
+
+Fix commit `d7338c52d`, `Carry settled indexed scalar types over concorded call arguments`
+after `91f9e0a18`. A method builds a list with a record field, copies
+it and passes two reads to a static method which returns (a+b, b) to
+the same two positions in a loop. The first Add lost both argument
+types in `$s/mix-static-red.log`. The early callsite plans in
+obs-mix-2 have no answer even when recomputed. In obs-mix-3, during
+ABI rounds 1 and 2 the writer-checked scalar planner proves int64 for
+15 and 17 while the tensor descriptor and ABI query both return None.
+The extra observer after refusal then tried to read a closed book.
+
+Settlement now reads the current round's scalar plan on the full graph,
+including its function table. It cites the exact formal's CALL_EDGE and
+the actual's dtype producer cells. It leaves declared storage intact.
+Run `py -3.11 -m pytest -q tests/test_linked_indexed_actual.py`. LLVM
+ran 11 + 2*n for 3, -7 and 2**54 in the passing test (56.51 s).
+Zero audit findings or external slots. The next integrated check is
+`$s/prng-a9` at _qr. The digest operation is still independent.
+
+#### Authored seed A8, directly consumed SHA-256 handle
+
+Fix commit `Concord direct SHA-256 receivers and lower their binary results to OpenSSL`
+after `d7338c52d`. The reduced digest in `$s/digest-red.log` had no
+settled dtype for its first returned byte. The descriptor alone does
+not identify the constructor. The extraction policy now qualifies
+the native method by its exact receiver factory, including in the
+decision cache. SOURCE_DIRECT_NATIVE_RECEIVER records the constructor,
+method and argument spans and both static symbols. Only an immediately
+consumed fresh receiver uses the OpenSSL one-shot call. It shares
+the native library loader with the existing PRNG takeover.
+
+Run `py -3.11 -m pytest -q tests/test_llvm_hashlib_digest.py`.
+All three passed in 84.91 s. LLVM executed the installed OpenSSL
+adapter with no Python callouts and returned all 32 checked bytes for
+abc and the empty input. An authored class with the same spellings
+returned 42, and the policy excluded the free and wrong-factory
+descriptors. No claim about saved or updated hash objects.
+
+`$s/prng-n2/metrics.json` retimes the native three-float64 draw
+after the shell gate and shared loader. Build 36.524 s, first call
+5780.2 us, then 50 warmups and 21 batches of 250 prepared invocations.
+Per draw the median of batch means was 70.5988 us, mean 76.9240 us
+and p95 89.3668 us. Zero concordance findings and no Python callouts.
+This is the native takeover. See the separate retry `$s/prng-a9`
+for the authored seed producer.
 
 ### Stop 19, the nested centroid row index (open)
 
