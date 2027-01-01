@@ -189,7 +189,7 @@ both passed in 30.35 s. The tests check the source proofs for the
 mask expression, the other three operators, an integer shift and
 a reflected shift whose tensor method is absent.
 
-Find the fix with `git log -1 --diff-filter=A -- tests/test_tensor_bitwise_source_class.py`.
+The declaration fix is `e6bd754dd`.
 These tests stop at the compilation-unit plan. They emit no artifact and
 run no Python callout. The constructor still needs a separate proof for
 the shape iteration variable feeding `Mul` 9. No full retry on this branch.
