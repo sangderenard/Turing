@@ -6,7 +6,8 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-native-regex`, from main `ebc6629a7`.
+Updated 2026-12-31 on `codex/youngman-compiler-continuation`, from the
+native regex review `ba3114d2` at `c36ef3e5` (main base `ebc6629a7`).
 Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
 Review `66b9d502` landed as `edbc1f371`.
 
@@ -155,7 +156,7 @@ tuple 345, append 346, sort 194 and comprehension input 3. Indexed reads
 315 and 318 feed tuple 319, then append 320 and enumerated triangle 10.
 The callee sees no class for either the actual or its members.
 
-The fix in this commit uses the existing aggregate, mutation, sort and
+The fix in `eaaa59031` uses the existing aggregate, mutation, sort and
 operand cells. A complete inventory of appended tuples can prove the
 class of a whole row or a column. Sorting retains the classes. The list
 comprehension's element and an integer index prove the class of each
@@ -450,7 +451,7 @@ the algorithm receipt.
    storage proof through formatted string composition. A glyph id and
    a UTF-8 byte are different representations.
 
-   **Fixed for the joined probe** in `Carry native UTF-8 results through source glyph recipes`
+   **Fixed for the joined probe** in `c51384477`
    on `codex/youngman-native-text-glyphs` (base `c36ef3e5`). The native
    result class publisher had only admitted float64. The declared
    `utf8_sequence` result now supplies `builtins.str` and the default
@@ -481,8 +482,9 @@ the algorithm receipt.
    is insufficient. The current shell releases handles after a launch.
    A pattern saved on a tape across launches needs an ownership contract.
 
-Neither original probe ran a binary. Neither replaces the earlier full-program
-stop at the two resource scopes.
+The original probes stopped before execution. The joined probe now runs
+natively. The bound pattern method and cross-launch ownership are open.
+The full program's last measured stops are the two resource scopes.
 
 Full sphere, `$s/native-evaluate-first` under
 `F:/scratch/codex-youngman-map-loop`. Run
