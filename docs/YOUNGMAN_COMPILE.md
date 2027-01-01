@@ -439,8 +439,8 @@ the emission work, so it verifies source pursuit only.
 
 ### Selected generator context in Autograd.grad
 
-Fix commit `Preserve selected context entry and cleanup through source pursuit`
-on `codex/youngman-selected-context` (base `c36ef3e50`). The sphere's
+Fix commit `323151ccf` on `codex/youngman-selected-context`
+(base `c36ef3e50`). The sphere's
 `2477901749488` is an authored `With` on a local name. Its two calls
 were known after pursuit. The earlier context inliner only saw a name,
 and later resource admission asked that name for a single call identity.
@@ -459,7 +459,7 @@ Escaping bindings, unproved calls and suppressing managers keep their scope.
 Run `py -3.11 -m pytest -q tests/test_selected_context_ingestion.py`.
 The test aliases the imports and changes the original predicate in the
 body. On the base it stopped at `MissingResourceControlTopology`
-(31.88 s). The fixed source reached a unit plan (23.67 s). No backend
+(31.88 s). The fixed source reached a unit plan (22.40 s). No backend
 artifact or callout ran. Next, repeat the full sphere after integrating the
 independent `NamedTemporaryFile` work. The full attempt has not yet
 verified either scope with this change.
