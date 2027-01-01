@@ -52,8 +52,8 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 
 | Entry | State |
 |---|---|
-| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `f26b076a` in `geo-f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 11. On `265a4639`, `ctor-265a4639` reached stop 12 (X11) in 516.4 s. No accepted SSA or native result. |
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `fc63cc235` in `geo-fc63cc23` (133.0 s), also `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 12. On `fc63cc235`, `ctor-fc63cc23` reached stop 13 in 499.2 s. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** With the native regex declarations the standard sheet extracts 144/144 graphs and reaches the two unresolved resource scopes in `Autograd.grad` and `_disk_timing_entropy`. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
@@ -80,7 +80,8 @@ Neither operation ran in these attempts.
 | 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `f26b076a`, `tests/test_specialized_field_merge.py`. |
 | 10 | Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | `dfbbbbea`, `tests/test_held_receiver_class_proof.py`. |
 | 11 | `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | `eaaa59031` carries whole appended tuple classes from zip row 2 through call 128, triangle 10 and the callee's enumerated formal. Confirmed in the full retry on `265a4639`. | `tests/test_appended_tuple_iteration.py`, `tests/test_tuple_projection_boundaries.py` |
-| 12 | **open**. X11 in the full constructor. Indexed value 23 was consumed as a host scalar. | The base of `edge_tensor[::-1]` has an AbstractTensor class. The numeric fixed point only checks Indexed for a bytes element class before skipping the operator rule. | `$s/edge_lookup.py` |
+| 12 | X11 in the full constructor. Indexed value 23 was consumed as a host scalar. | `ec1f233fd` derives the basic slice's class from the tensor, the selector and the indexing operator. Confirmed on `fc63cc235`. | `tests/test_tensor_slice_source_class.py`, `$s/edge_lookup.py` |
+| 13 | **open**. `UnsettledRegionType`, Mul 9 in `nonzero`. | Initial count 8 is an int. The other operand is loop input 1 with no class. Both extent loops read Phi 45 of the shape tuple and the fallback (1,). | `ctor-fc63cc23` |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -295,6 +296,31 @@ passed 23 and stopped at 45.11 s on the exception's formatted edge.
 In `$s/artifacts/identity_logs/edge_slice.20261231T201644.failed.log.xz`,
 component 15 of JoinedStr 16 has a scalar projection with no resident
 producer. No SSA acceptance, execution or callout in this retry.
+
+### Integrated receipts on fc63cc235
+
+The full constructor's `ym_entry.20261231T202537.failed.log.xz` retains
+the AbstractTensor class at both 22 and 23. Its first refusal is now
+`count * extent` in the compositional `nonzero`. The dynamic rank-one
+specialization has `shape` at Phi 45, with (1,) at 7 and
+`tuple(self.shape)` at 40. Neither loop input 1 nor 2 gets a class.
+The caller's bitwise mask also lacks the tensor operator class after
+the shift of two known tensors. The smaller exception-text refusal
+remains separate. The installed tuple formatter needs member identities
+for the current row. All three native backends also explicitly refuse
+dynamic exception messages without a native message owner.
+
+The integrated geometry check ran `$s/check_geometry.py $s/geo-fc63cc23`
+against the saved SSA. The native outputs matched NumPy exactly, including
+shapes and dtypes, and the module had no external references.
+
+`$s/re_test.py eval-fc63cc23 default evaluate` finalized all 144 graphs
+and stopped at 413.9 s. No sphere SSA, backend run or mesh. The log
+`regex_probe.20261231T203535.failed.log.xz` retains the tempfile factory
+identity, with only entry, exit and cleanup missing at 2095177835968.
+At 2095169020368, `Autograd.grad` still lacked a canonical call at the
+selected context despite the focused test. The receiver is represented
+by the class and its watched instance during full pursuit.
 
 ## Other lanes
 
