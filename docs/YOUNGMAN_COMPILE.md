@@ -161,8 +161,8 @@ constant 1 (node 23) into list 36 at the position held by loop target 4.
 The list's only other use is tuple conversion 58. The loop composer
 could publish the members of a private list built by append, but had
 no corresponding rule for a list copied from a tuple and changed by
-insert. The structural fold correctly
-withholds a mutated list's initializer from readers.
+insert. The structural fold correctly withholds a mutated list's
+initializer from readers.
 
 The loop composer now checks the authored mutation and builtin identities
 through their canonical copies, including specializations. For a fresh
@@ -172,13 +172,11 @@ the ordered members via the existing loop unroller and operand writer.
 The initial shape and the final shape keep separate identities.
 
 Run `py -3.11 -m pytest -q tests/test_graph_reverse_of_an_axis_sum.py`.
-With the repair on `codex/youngman-r1-shape-insert` it passed in 51.25 s.
+With fix `ee4e7085b` on `codex/youngman-r1-shape-insert` it passed in 51.25 s.
 LLVM emitted the VJP and ran it without a Python callout. All twelve
 entries matched NumPy's `2 * points * seed[:, None]` exactly with
 nonuniform incoming gradients. The next check is the three-column
 sphere VJP through `index_adjoint` on the integrated branch.
-Find the fix with
-`git log -1 --diff-filter=A -- tests/test_graph_reverse_of_an_axis_sum.py`.
 
 ## Trainer-card reverse stops
 
@@ -188,7 +186,7 @@ The trainer card's BACKWARD slot is the graph backward of its forward
 
 | # | Stop | Cause | Fix |
 |---|---|---|---|
-| R1 | `UnsettledRegionType` on `G` of `expand_to` | The unroller had no member publication for a private list populated by insertion | Fixed on `codex/youngman-r1-shape-insert`, verified by the LLVM axis-sum VJP above |
+| R1 | `UnsettledRegionType` on `G` of `expand_to` | The unroller had no member publication for a private list populated by insertion | `ee4e7085b`, verified by the LLVM axis-sum VJP above |
 | R2 | loop exit has no control ownership (`index_adjoint`) | stale span row; backward-rule graphs had no control IR | c8e665e8 |
 | R3 | conflicting physical ProgramABI for a callee's formal | the `slices` literal took a float64 rank-0 descriptor | 90e812bc |
 | R4–R7 | unfolded guards in `index_adjoint` (`reversed`, `any` over a generator, merge of a specialized formal) | see the commit messages | 4fbc455a |
