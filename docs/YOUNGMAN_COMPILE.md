@@ -53,7 +53,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | Entry | State |
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `fc63cc235` in `geo-fc63cc23` (133.0 s), also `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 13. On `7dbb9e51e`, `ctor-7dbb9e51` reached stop 14 in 529.9 s. No accepted SSA or native result. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through the first refusal at stop 14. On `8748596e3`, `ctor-8748596e` reached stop 15 in 579.4 s. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet extracts 144/144 graphs and converts the `Autograd.grad` context. Only `_disk_timing_entropy` still lacks resource edges at admission. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
@@ -82,7 +82,8 @@ Neither operation ran in these attempts.
 | 11 | `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | `eaaa59031` carries whole appended tuple classes from zip row 2 through call 128, triangle 10 and the callee's enumerated formal. Confirmed in the full retry on `265a4639`. | `tests/test_appended_tuple_iteration.py`, `tests/test_tuple_projection_boundaries.py` |
 | 12 | X11 in the full constructor. Indexed value 23 was consumed as a host scalar. | `ec1f233fd` derives the basic slice's class from the tensor, the selector and the indexing operator. Confirmed on `fc63cc235`. | `tests/test_tensor_slice_source_class.py`, `$s/edge_lookup.py` |
 | 13 | `UnsettledRegionType`, Mul 9 in `nonzero`. | Initial count 8 is an int. The other operand is loop input 1 with no class. Both extent loops read Phi 45 of the shape tuple and the fallback (1,). | `01cf18578`, `tests/test_tensor_shape_iteration_class.py`. Confirmed on `7dbb9e51e`. |
-| 14 | **open**. `UnsettledRegionType`, Mul 13 in `norm`. | Both operands are x 3. The linked specialization has no physical descriptor for the centroid and plane normal. | `ctor-7dbb9e51` |
+| 14 | `UnsettledRegionType`, Mul 13 in `norm`. | Both operands are x 3. The linked specialization had no physical descriptor for the centroid and plane normal. | `44f78be57` masks, `caff989af` live returns. Plane normal shape remains open. |
+| 15 | **open**. `CompilationSubdivisionRequired` for input 11 (`v1`) in `_build_triangle_map`. | The tensor row reader accepted flat targets only. Loop 289 unpacks the second result of enumerate 235. | `ctor-8748596e`, `tests/test_enumerated_tensor_row.py` |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -391,7 +392,7 @@ The call edges link two inputs from `_build_triangle_map` fork 2.
   in fork 6 along with the rejected returns. Check the return-site
   histories independently of the mask proof.
 
-The fix “Retain Boolean mask suffix axes in shape and ABI proofs” separates
+The fix `44f78be57` separates
 Boolean prefix selection from integer gathering. The mask consumes its
 prefix, leaving a runtime count and the known unindexed extents. The
 structural reader and the physical tensor arm now use the indexed
@@ -409,6 +410,31 @@ the seven Boolean cases failed and both controls passed on the clean
 The public-entry test observes the exact dynamic float64 row at ABI
 publication. It does not emit a backend artifact. Next check the
 integrated constructor with the independent return-site fix.
+
+### Stop 15, unpacking an enumerated tensor row
+
+On `8748596e3` the log `ym_entry.20261231T213852.failed.log.xz`
+records 167 as dynamic rank two with row shape (3,), and both mean
+187 and centroid Phi 258 as float64[3]. In the full-norm forks 5 and 6,
+41 is now retired and 17 is retained. The last recorded shape states
+of 330, 331, 332 and 333 still show invalidation after comprehension
+specialization. Passing the previous first refusal does not establish
+that the plane calculation has a result.
+
+The next refusal is the input to `int(v1)` at call 281. Its argument 11
+and 282's argument 13 are the actual loop targets. The later comprehension
+uses different versions. The indexed source is int64[6,2] parameter 5.
+The existing tensor row publisher checked flat targets and never saw the
+two columns under enumerate's second target. The fix “Follow enumerated
+tensor rows through the exact argument and target bindings” checks the
+exact SOURCE_PYTHON_IDENTITY and both operand cells. It preserves the
+counter independently. The ordinary rank and width checks and each
+column's binding and occurrence proof remain mandatory.
+
+`tests/test_enumerated_tensor_row.py` failed on `8748596e3` with no
+selected row (47.34 s). The repaired publisher proved both columns and
+their shape, argument and occurrence sources (27.40 s). This is a
+publication test. Next check the specialized constructor.
 
 ## Other lanes
 

@@ -3758,15 +3758,18 @@ def appended_pair_member_reads(graph: Any, sequence: int, target: int, loop: int
 
 
 def tensor_row_iteration_targets(graph: Any, loop: int):
-    """Exact flat row destructuring of a tensor iteration, before lowering.
+    """Exact destructuring of a tensor row, directly or under enumerate.
 
     This establishes the source/target relationship only. The caller must
     additionally prove that the source tensor's second extent is the tuple
     width; a name match or a collection's scalar dtype is insufficient.
     """
-    from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell
+    from ..common.tensors.topological_reducer import (
+        _occurrence_cell, _source_numeric_scope, node_identity_cell,
+    )
     from .concordance_declarations import (
         CANONICAL_RELABEL, INGESTION_VALUE, NAME_BINDING, REDUCTION, BindingFact,
+        SOURCE_PYTHON_IDENTITY,
     )
     from .identity_concordance import (
         _canonical_identity_base, _identity_bases_of, current_identity_book,
@@ -3779,20 +3782,53 @@ def tensor_row_iteration_targets(graph: Any, loop: int):
     if not isinstance(expression,(ast.For,ast.comprehension)):
         return ()
     target=expression.target
-    if (not isinstance(target,(ast.Tuple,ast.List)) or not target.elts or
-            not all(isinstance(item,ast.Name) and isinstance(item.ctx,ast.Store) for item in target.elts) or
-            len({item.id for item in target.elts})!=len(target.elts)):
+    if not isinstance(target, (ast.Tuple, ast.List)) or not target.elts:
         return ()
     sources=tuple(int(parent) for parent,role in data.get("parents") or ()
                   if role in {"iter","iterable"} and parent in G)
     declared=(data.get("attributes") or {}).get("loop_target_bindings") or {}
-    if len(sources)!=1 or set(declared)!={item.id for item in target.elts}:
+    if len(sources)!=1:
         return ()
     source,=sources
     book=current_identity_book()
     loop_edges,loop_cell=operands(graph,loop)
     source_cell=node_identity_cell(graph,source)
     if tuple(parent for parent,role in loop_edges if role in {"iter","iterable"})!=(source_cell,):
+        return ()
+    enumeration = ()
+    targets = target.elts
+    if len(targets) == 2 and isinstance(targets[1], (ast.Tuple, ast.List)):
+        # for i, (u, v) in enumerate(pairs): the counter has its own
+        # induction identity. Only a proven builtin projects the inner
+        # target from the tensor at its first operand.
+        if not isinstance(targets[0], ast.Name) or not targets[1].elts:
+            return ()
+        source_scope = G.graph.get("authored_function_identity") or _source_numeric_scope(G)
+        identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (source_scope, source))
+        if identity is None:
+            return ()
+        fact = book.page(SOURCE_PYTHON_IDENTITY).cell(identity.row, identity.column)
+        if (not isinstance(fact, tuple) or fact[:1] != ("builtins.enumerate",)
+                or _identity_bases_of(book, identity, source) != {
+                    _canonical_identity_base(book, source_cell)
+                }):
+            return ()
+        edges, call_cell = operands(graph, source)
+        actuals = tuple(cell for cell, role in edges if role == "arg:0")
+        if len(actuals) != 1 or call_cell is None:
+            return ()
+        actual, = actuals
+        if actual.row[1] not in G or node_identity_cell(graph, actual.row[1]) != actual:
+            return ()
+        enumeration = (source_cell, identity, call_cell)
+        source, source_cell = actual.row[1], actual
+        target = targets[1]
+        targets = (targets[0], *target.elts)
+    if (not all(isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                for item in targets)
+            or len({item.id for item in targets}) != len(targets)
+            or set(declared) != {item.id for item in targets}
+            or len(set(declared.values())) != len(targets)):
         return ()
     scope=G.graph.get("lexical_read_scope")
     histories=G.graph.get("identity_table") or {}
@@ -3819,7 +3855,7 @@ def tensor_row_iteration_targets(graph: Any, loop: int):
         if (binding is None or not isinstance(fact,BindingFact) or fact.value_id!=value or
                 fact.authored or _identity_bases_of(book,binding,value)!={canonical}):
             return ()
-        members.append((value,(source_cell,loop_cell,member,binding,occurrence)))
+        members.append((value,(source_cell,loop_cell,member,binding,occurrence,*enumeration)))
     if len({value for value,_ in members})!=len(members):
         return ()
     return source,tuple(members)
