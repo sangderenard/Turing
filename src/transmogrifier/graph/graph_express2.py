@@ -36,6 +36,7 @@ from .python_special_cases import (
     extraction_receipt,
     interpret_python_special_case,
     is_python_static_literal,
+    lower_selected_context_managers,
     lower_python_shell_file_contexts,
     lower_python_threading,
     method_receiver_formal,
@@ -53,7 +54,7 @@ import time
 from src.compiled_regions import compiled_region
 import threading
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 
@@ -5837,7 +5838,65 @@ def _expand_unresolved_ast_parents(
             and len(source_identity) == 2
         )
     }
+
+    def pursued_definition(target):
+        if not callable(target):
+            return None
+        identity = (
+            str(getattr(target, "__module__", "")),
+            str(getattr(target, "__qualname__", getattr(target, "__name__", ""))),
+        )
+        definition = target_definitions.get(identity)
+        if definition is None:
+            # Binding refinements may have changed the worklist key. The
+            # admitted definition still bears the original source identity.
+            definition = definitions_by_source_identity.get(identity)
+        return definition
+
+    def manager_template(call):
+        bindings = node_bindings.get(id(call), root_bindings)
+        target = call_target(call, bindings)
+        if target is nullcontext:
+            return nullcontext, call
+        if inspect.ismethod(target):
+            target = target.__func__
+        definition = pursued_definition(target)
+        if not isinstance(definition, ast.FunctionDef) or len(definition.decorator_list) != 1:
+            return None
+        decorator, = definition.decorator_list
+        # The decorator was evaluated outside the generator code. The
+        # wrapper's closure is contextlib's, not the defining module's.
+        original = inspect.unwrap(target)
+        if not inspect.isgeneratorfunction(original):
+            return None
+        if _resolve_ast_parent_reference(
+            decorator, original.__globals__,
+        ) is contextmanager:
+            if (isinstance(call.func, ast.Attribute)
+                    and method_receiver_formal(definition) is not None
+                    and len(definition.args.args) == len(call.args) + 1):
+                owner = _resolve_ast_parent_reference(call.func.value, bindings)
+                # Discovery can carry the instance or its receiver schema.
+                # Look on the type, since a module or instance attribute
+                # containing a free function does not bind a receiver.
+                schema = owner if inspect.isclass(owner) else type(owner)
+                if inspect.getattr_static(schema, call.func.attr, None) is not target:
+                    return None
+                # A normal method's descriptor binds the receiver. Do not
+                # supply it to a staticmethod or an arbitrary attribute.
+                bound = copy.copy(call)
+                bound.args = [call.func.value, *call.args]
+                return definition, bound
+            return definition, call
+        return None
+
+    # A selected manager needs both factory identities. They are known
+    # only after pursuit, and must be consumed before publishing remaining
+    # callee edges and extraction boundaries.
+    converted = lower_selected_context_managers(module, manager_template)
     for call in tuple(dict.fromkeys(all_calls)):
+        if call in converted:
+            continue
         call_bindings = node_bindings.get(id(call), root_bindings)
         target = call_target(call, call_bindings)
         if inspect.ismethod(target):
@@ -5858,26 +5917,7 @@ def _expand_unresolved_ast_parents(
             # The call node itself carries the declarative operator/program
             # replacement.  It must not acquire a FunctionTable callee edge.
             continue
-        definition = None
-        if callable(target):
-            identity = (
-                str(getattr(target, "__module__", "")),
-                str(
-                    getattr(
-                        target,
-                        "__qualname__",
-                        getattr(target, "__name__", ""),
-                    )
-                ),
-            )
-            definition = target_definitions.get(identity)
-            if definition is None:
-                # Binding revisions can refine a call's receiver after its
-                # source body was admitted under an earlier worklist cache
-                # key.  The submitted AST carries the exact module/qualname
-                # identity on every discovered definition; use that durable
-                # source record before considering any spelling fallback.
-                definition = definitions_by_source_identity.get(identity)
+        definition = pursued_definition(target)
         # Program: Token Orchard's _byte_values calls builtins.bytes(payload),
         # but the lexical fallback linked it to String.bytes. An already
         # resolved callable owns this edge even when its source is unavailable.

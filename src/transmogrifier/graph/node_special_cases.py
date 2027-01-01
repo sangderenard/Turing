@@ -344,10 +344,18 @@ class _ContextInliner(ast.NodeTransformer):
     effects and dropping them silently is the failure this avoids.
     """
 
-    def __init__(self, resolver) -> None:
+    def __init__(self, resolver, occupied=()) -> None:
         self.resolver = resolver
         self.counter = 0
         self.inlined: list[str] = []
+        self.occupied = occupied
+
+    def fresh_prefix(self):
+        while True:
+            self.counter += 1
+            tag = f"__ctx{self.counter}_"
+            if not any(name.startswith(tag) for name in self.occupied):
+                return tag
 
     @staticmethod
     def _halves(definition: ast.FunctionDef):
@@ -411,8 +419,7 @@ class _ContextInliner(ast.NodeTransformer):
         is assigned once and the manager's own code proceeds normally.
         """
 
-        self.counter += 1
-        tag = f"__ctx{self.counter}_"
+        tag = self.fresh_prefix()
         parameters = [argument.arg for argument in definition.args.args]
         owned = set(parameters) | {
             node.id

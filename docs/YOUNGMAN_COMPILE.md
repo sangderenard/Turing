@@ -437,6 +437,33 @@ Recover the factories from their concorded bindings and preserve entry,
 exit and cleanup. The full attempt ran with the new declarations before
 the emission work, so it verifies source pursuit only.
 
+### Selected generator context in Autograd.grad
+
+Fix commit `Preserve selected context entry and cleanup through source pursuit`
+on `codex/youngman-selected-context` (base `c36ef3e50`). The sphere's
+`2477901749488` is an authored `With` on a local name. Its two calls
+were known after pursuit. The earlier context inliner only saw a name,
+and later resource admission asked that name for a single call identity.
+The repro under `F:/scratch/codex-selected-context/base` records the same
+missing canonical call at `2420953837344`.
+
+The post-pursuit pass now joins the adjacent, single-use assignment and
+scope. It accepts the actual `contextlib.nullcontext` and simple
+`@contextmanager` generators held by `source_definition_concordance`.
+The `source_resource_conversion` row derives from the original scope,
+binding, predicate, use, factory calls and generator source. A saved truth
+value selects entry and cleanup around one body. The generator's depth
+increment and finally decrement go through ordinary exception ingestion.
+Escaping bindings, unproved calls and suppressing managers keep their scope.
+
+Run `py -3.11 -m pytest -q tests/test_selected_context_ingestion.py`.
+The test aliases the imports and changes the original predicate in the
+body. On the base it stopped at `MissingResourceControlTopology`
+(31.88 s). The fixed source reached a unit plan (23.67 s). No backend
+artifact or callout ran. Next, repeat the full sphere after integrating the
+independent `NamedTemporaryFile` work. The full attempt has not yet
+verified either scope with this change.
+
 ## Test receipts
 
 Regression runs compare against the same tests on the base commit; several
