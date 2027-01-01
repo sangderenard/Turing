@@ -906,6 +906,72 @@ caller instead unpacks a tuple into a chain of indexed stores.
 Check computed tuple members against the call's actuals and check
 that later stores contribute their types to the same storage.
 
+Partial fix commit `Plan computed tuple members with concorded call arguments`
+on `codex/youngman-tuple-writers` after `ecc367791`. Changing only
+the helper return to `a + b, b` and unpacking it into the two slice
+elements reproduced the refusal at Add 2 in combine. The tuple
+planner received the argument types but only read them for a bare
+formal in the returned tuple. It now plans computed members using
+the same per-call trial types as scalar returns. Argument binding
+uses the existing expanded callsite edges.
+
+Run `py -3.11 -m pytest -q tests/test_slice_writer_call.py -k tuple`.
+It failed on `ecc367791` in 96.14 s and passed in 113.76 s on the
+repair under load. LLVM produced the same three hand-checked results
+and preserved the original. No audit findings or external slots.
+The next check is the authored seed producer, including the byte
+decodes that supply the initial state. The tuple regression alone
+does not establish a dtype for those decodes.
+
+The retry after `22f8348c2` in `$s/prng-a7` completed structural
+preparation of all 42 shells and ABI settlement. It stopped at Add
+4 in _qr again after 502.237 s of lowering. No artifact. Read
+metrics.json, phases.log, stacks.log and traceback.txt. A separate
+scratch observer then misread the lazy planner accessor as a map
+while inspecting the exception. Its partial parents.log does not
+prove which _block actuals had settled.
+
+#### Authored seed A5, integer from input bytes (open)
+
+`$s/diagwords.py octets` reproduces the Add refusal with no loop,
+tuple assignment, or system access. From a bytes parameter n, form
+`words = [11, int.from_bytes(n[0:4], "little")]`, copy the list,
+then call a two-input Add on the indexed elements. In octets-1.log
+the input and slice 5 have a bytes class, call 7 has no dtype,
+list 8 and slice 10 supply no type to arguments 12 and 14, and
+the helper refuses its first Add. This took 42.24 s including imports.
+The _block list uses eight key words from w32 and three nonce words
+from this conversion. The isolated repro proves a missing contract
+independently of other potential failures on that path.
+
+`$s/byteproducer.py octets` returns just the integer conversion.
+octets-direct.log reports external-reference-result at callsite 6
+because the native boundary has no recorded result_dtype. The input
+ABI is a rank-one int64 span of builtins.bytes. No runtime,
+interpreter, CPython callback or OS entropy is involved in this repro.
+
+Partial fix commit `Share the static symbol module between extraction and the concordance`
+after `22f8348c2`. With TURING_DEBUG_EXTERNAL_REFERENCE=1,
+octets-id.log identified call 6 as `int.from_bytes`, classified by
+the generic native extension rule as host_system. Its CPython
+binding has neither __module__ nor __objclass__. Extraction missed
+the __self__ class while STATIC_SYMBOL_DEFINITION recorded it.
+Both now use the same declaring module from the concordance.
+
+`tests/test_extraction_contract.py::test_bound_builtin_extraction_agrees_with_static_symbol_definition`
+failed on the base in 3.10 s and passed in 5.61 s. Two bound
+classmethods and two instance methods agree with their symbol rows.
+math.sin and os.urandom retain their native extension classification.
+
+The isolated retry in octets-id-fix.log reports no external calls.
+Only the slice is in a region. Final concordance correctly refuses
+output 6 because the entry Ret returns nothing. The integer conversion
+still needs an implementation. No artifact or timing. OS entropy is
+a separate system operation. The installed turing-system-v1 adapter
+supports scalar and UTF-8 results for C and Fortran. Arbitrary bytes
+must retain their binary values. The LLVM takeover measured earlier
+calls the OS from its native seed provider directly.
+
 ### Stop 19, the nested centroid row index (open)
 
 On `88988f7f0` the unmodified float64 constructor progressed through

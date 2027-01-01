@@ -19,6 +19,7 @@ its own section.
 from __future__ import annotations
 
 import ast
+import types
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, NamedTuple
@@ -4829,6 +4830,27 @@ class StaticSymbolKind(Enum):
 class StaticSymbolFact:
     kind: StaticSymbolKind
     digest: str | None
+
+
+def static_symbol_module(obj: Any) -> str | None:
+    """Declaring module for both extraction and STATIC_SYMBOL_DEFINITION.
+
+    A bound builtin such as int.from_bytes has no module or __objclass__.
+    Its receiver is the class itself. For an instance method such as
+    "".join the receiver's class owns the declaration. A native module
+    function must retain its module identity.
+    """
+    module = getattr(obj, "__module__", None)
+    if module is not None:
+        return module
+    owner = getattr(obj, "__objclass__", None)
+    if owner is None:
+        receiver = getattr(obj, "__self__", None)
+        if isinstance(receiver, type):
+            owner = receiver
+        elif receiver is not None and not isinstance(receiver, types.ModuleType):
+            owner = type(receiver)
+    return getattr(owner, "__module__", None)
 
 
 @dataclass(frozen=True)
