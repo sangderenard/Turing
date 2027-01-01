@@ -87,6 +87,7 @@
   $('sharing').addEventListener('submit', async event => {
     event.preventDefault(); if ($('sharing').hidden || !current || busy || !current.can_share) return;
     const id = current.id, visibility = $('visibility').value, viewVersion = detailVersion, expected = current.access.revision;
+    const sameView = version => detailVersion === version && current && current.id === id;
     if (visibility === 'public' && !$('signoff').checked) return status('Check the owner sign-off before publishing.');
     if (visibility === 'group' && !$('group').value) return status('Choose a group you belong to.');
     busy = true; $('save').disabled = true; $('cancel').disabled = true;
@@ -97,11 +98,16 @@
       const verified = await call(`/api/reports/${id}`);
       if (verified.report.access.visibility !== visibility || verified.report.access.revision !== expected + 1)
         throw new Error('Sharing changed again before readback');
-      if (detailVersion === viewVersion && current && current.id === id) {
-        await detail(id); await listing(); status('Sharing saved and read back.');
-      }
-    } catch (error) { status(error.message + ' Refresh before retrying; no automatic write retry.'); }
-    finally { busy = false; $('save').disabled = false; $('cancel').disabled = false; }
+      if (!sameView(viewVersion)) return;
+      const refresh = detail(id);
+      const refreshVersion = detailVersion;
+      await refresh;
+      if (!sameView(refreshVersion)) return;
+      await listing();
+      if (sameView(refreshVersion)) status('Sharing saved and read back.');
+    } catch (error) {
+      if (sameView(viewVersion)) status(error.message + ' Refresh before retrying; no automatic write retry.');
+    } finally { busy = false; $('save').disabled = false; $('cancel').disabled = false; }
   });
   window.addEventListener('hashchange', () => detail(location.hash.slice(1)));
   (async () => {
