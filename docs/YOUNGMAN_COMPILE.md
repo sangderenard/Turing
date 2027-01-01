@@ -763,6 +763,108 @@ cleanup edges. The producer did not reach a native fill or emit a binary.
 There is no runtime ratio. This is the same open resource problem as
 evaluate. The full constructor reached stop 19.
 
+#### Authored seed A1, a static enum match selected too late
+
+Fix commit `Select concorded enum match arms before source pursuit` on
+`codex/youngman-authored-seed` from `48c85ed8e`. The worklist merged
+same-class enum arguments into one lookup context and visited all arms.
+For directly called discovered functions the compiler now records the
+call span, actual, formal, match, declared member and selected case.
+A later unknown or disagreeing call reopens the other demands before
+source projection. Resource admission remains unchanged.
+
+`py -3.11 -m pytest -q tests/test_enum_match_pursuit.py` went from one
+failure and one pass on the base to two passes in 50.83 s. The selected
+case ran natively (11 gives 18) without a Python callout. A second caller
+that needs the temporary file still gets the original refusal.
+
+#### Authored seed A2, stored bound method
+
+`py -3.11 -u tools/youngman_prng_attempt.py authored OUT` now reaches
+17 functions instead of 39. In `$s/prng-a2` only the OS source is
+pursued. After 24.317 s the compiler refuses `CSPRNG.random_bytes_fn`
+as a non-whitelisted host callback. The constructor actual is the
+authored bound method `ch.keystream`. The receiver and source method
+must travel together. No whitelist or Python callback was added. No
+authored seed execution time exists for this attempt.
+
+Fix commit `Concord captured source methods with their stored receivers`
+on `codex/youngman-authored-seed`, following A1 (`c4d096632`).
+Method discovery only retained direct calls. The record's Callable
+declaration survived but the defining method and receiver did not.
+The pursuit worklist now follows an exact captured method and keeps
+the declaration separate from its storage. The method and receiver,
+constructor actuals, assignments and field reads are linked in the
+identity book. This applies to a single required positional Callable
+field with a single proved receiver class and implementation across
+the constructions. Unproven callbacks retain their admission checks.
+
+`py -3.11 -m pytest -q tests/test_bound_callable_state.py` failed on
+`c4d096632` with the stored callback refusal. It passed in 27.63 s on
+the fix. LLVM ran two calls on the same state, giving 18 and 4 for
+starting values 4 and -3 with no external slots or audit findings.
+
+#### Authored seed A3, literal bytes in concatenation
+
+The integrated pursuit retry in `$s/prng-a3` got through all 42
+structural shells including random_bytes, keystream and _block.
+It stopped at 338.413 s in lowering, before emission. In make_csprng
+the fold records 11 as `b"key"` and 12 as `b"nonce"`. Host scalar
+planning refuses 11 with missing_source_value_class. The literal
+writer records the value but omits its bytes class. The bytes Add
+rule needs class evidence for both operands. No authored draw
+runtime has been measured.
+
+Fix commit `Carry byte literals through concorded sequence concatenation`
+after `439acd6a0` (A2). Record the class at the literal writer. Match
+the exact ingestion value across the operand scope's recorded fork.
+The dispatcher formerly dropped an Add with a constant byte operand
+as metadata. Its output descriptor survived with no writer. Keep the
+proven bytes Add in its region and carry the literal's exact extent
+and resident column type into that region.
+
+`py -3.11 -m pytest -q tests/test_literal_bytes_prefix.py` reproduced
+the same refusal on `439acd6a0` in 25.12 s. An intermediate artifact
+returned a zero pointer. With the fix the test passed in 54.97 s.
+It ran LLVM with zero audit findings and no external slots, returning
+the five octets [107, 0, 255, 31, 65] and length 5 for the three-byte
+prefix and runtime input [31, 65]. The PRNG attempt now shares the
+main attempt's stack watchdog.
+
+#### Authored seed A2b, receiver activation across a selected match
+
+The integrated retry in `$s/prng-a4` hit the stored-callback refusal
+again after 64.657 s of lowering. This run did not reach A3. A3 is
+verified by its LLVM regression only. The last A2 tightening moved
+method activation ahead of physical match projection to permit later
+callers to widen the worklist. The activation check still walked both
+assignments of `ch`, one in the CHACHA20 arm and one in the default,
+so the selected method had no activation receipt at worklist close.
+The selected-arm call itself was present exactly once. See the
+source-pursuit trace in `$s/traceA-1.log`.
+
+Fix commit `Use concorded match arms when activating captured methods`
+after `81e67e542` (A3). Read the same SOURCE_ENUM_MATCH_ARM receipts
+when checking receiver assignment and escape during pursuit. A later
+caller can still widen the choices until the worklist closes.
+`tests/test_bound_callable_state.py::test_selected_arm_alone_supplies_receiver`
+failed on that base in 48.62 s. With the fix it passed in 53.62 s.
+The selected arm preserves the input while the default would reset
+it to zero. LLVM returned 18 and 4 with no external slots or findings.
+
+#### Authored seed A4, type of the first quarter-round Add (open)
+
+`$s/prng-a5` crossed the callback and byte-literal refusals and
+prepared all 42 structural shells. It stopped during lowering after
+482.146 s at region value 4 in ChaCha20._qr, the first `a + b`.
+The static method takes four unannotated parameters. Its eight call
+sites in _block index the copy `x = state[:]`. State includes int
+literals, a masked counter and little-endian int.from_bytes results.
+The planner could not settle a dtype from either the inputs or the
+callers. The precise break in the evidence chain remains open.
+No artifact or authored runtime. See phases.log, stacks.log,
+traceback.txt and metrics.json under that attempt.
+
 ### Stop 19, the nested centroid row index (open)
 
 On `88988f7f0` the unmodified float64 constructor progressed through

@@ -10342,6 +10342,8 @@ def _normalize_lexical_values(
             if isinstance(literal_expression.value, float)
             else "builtins.str"
             if isinstance(literal_expression.value, str)
+            else "builtins.bytes"
+            if isinstance(literal_expression.value, bytes)
             # The literal ``None`` is the one value of ``NoneType``: its
             # class is the literal's own, DERIVED from its literal cell, so
             # an ``x if c else None`` arm or ``f is None`` operand is a
@@ -27404,7 +27406,10 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
         distinct = tuple(dict.fromkeys(identities))
         return distinct[0] if len(distinct) == 1 else None
 
+    from ...compiler.source_bound_callable import bound_receiver_fields
     for owner_name, class_definition in class_definitions.items():
+        for field, receiver in bound_receiver_fields(class_definition, class_definitions):
+            note_field_class(owner_name, field, receiver)
         for member in class_definition.body:
             declared_class = (
                 declared_field_class(member.annotation)
@@ -29131,7 +29136,10 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                 in class_field_classes.items()
                 if owner == class_name
             },
-            "field_callables": class_field_callables(definition),
+            "field_callables": {
+                field: annotation for field, annotation in class_field_callables(definition).items()
+                if field not in dict(bound_receiver_fields(definition, class_definitions))
+            },
             # ``@dataclass(frozen=True)``: no assignment rebinds a field
             # after construction (the declaration, not a host instance).
             "frozen_record": any(

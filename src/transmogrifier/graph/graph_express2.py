@@ -1107,7 +1107,7 @@ def _attach_external_methods(retained_class, definition):
     return definition
 
 
-def _filter_discovered_definition(definition, module):
+def _filter_discovered_definition(definition, module, *, captures=()):
     """Discard unreferenced class surface before recursive discovery."""
 
     if not isinstance(definition, ast.ClassDef):
@@ -1128,6 +1128,7 @@ def _filter_discovered_definition(definition, module):
     # ``bitor``; later numerical lowering then had no right to project this
     # structural set operation into scalar arithmetic.
     retained_methods = set(requested_attributes)
+    retained_methods.update(captures)
     retained_methods.add("__new__")
     retained_methods.add("__init__")
     pending = list(retained_methods)
@@ -4639,6 +4640,14 @@ def _expand_unresolved_ast_parents(
             )
 
     started = time.perf_counter()
+    from ...compiler.source_enum_match import (
+        finish_matches, match_demands, selected_position,
+    )
+
+    # Only functions newly reached through a direct call qualify. Public
+    # roots and methods that can be activated independently stay general.
+    enum_choices = {}
+
     def lexical_calls(definition):
         """Calls executed by one definition, excluding nested definitions.
 
@@ -4651,6 +4660,14 @@ def _expand_unresolved_ast_parents(
         calls = []
 
         class Visitor(ast.NodeVisitor):
+            def visit_Match(self, node):
+                selection = enum_choices.get(definition, {}).get(node)
+                if selection is None:
+                    self.generic_visit(node)
+                else:
+                    for statement in node.cases[selected_position(selection)].body:
+                        self.visit(statement)
+
             def visit_Call(self, node):
                 calls.append(node)
                 self.generic_visit(node)
@@ -5188,7 +5205,16 @@ def _expand_unresolved_ast_parents(
                 ),
             )
 
-    while pending_calls:
+    from ...compiler.source_bound_callable import captured_methods, project_bound_fields
+    while True:
+        if not pending_calls:
+            for method, capture in project_bound_fields(
+                    module, all_calls, call_owners, node_bindings, target_definitions,
+                    enum_choices=enum_choices):
+                if id(method) not in activated_definitions:
+                    requeue_definition(method, demand=call_demand(capture))
+            if not pending_calls:
+                break
         if max_work_items and work_items >= max_work_items:
             raise RuntimeError(
                 "extraction contract python max_work_items exceeded: "
@@ -5326,10 +5352,23 @@ def _expand_unresolved_ast_parents(
         )
         if identity in target_definitions:
             definition = target_definitions[identity]
+            widened = False
+            choices = enum_choices.get(definition)
+            if choices:
+                observed = match_demands(
+                    definition, target_bindings[identity], node, owner_definition, call_bindings,
+                )
+                for match, cells in tuple(choices.items()):
+                    proof = observed.get(match)
+                    if proof is None or selected_position((proof,)) != selected_position(cells):
+                        del choices[match]
+                        widened = True
+                    elif proof not in cells:
+                        cells.append(proof)
             combined, bindings_changed = _merge_ast_bindings(
                 target_bindings.get(identity, {}), argument_bindings,
             )
-            if bindings_changed or id(definition) not in activated_definitions:
+            if widened or bindings_changed or id(definition) not in activated_definitions:
                 # Class admission registers method identities without executing
                 # their bodies. The first reachable call must activate a method
                 # even when its receiver/arguments equal those registration
@@ -5516,7 +5555,11 @@ def _expand_unresolved_ast_parents(
                 source_definition._process_graph_boundary_callable = (
                     source_target
                 )
-        source_definition = _filter_discovered_definition(source_definition, module)
+        source_definition = _filter_discovered_definition(
+            source_definition, module,
+            captures=captured_methods(source_target, all_calls, node_bindings)
+            if isinstance(source_definition, ast.ClassDef) else (),
+        )
         # The source normalizers read declaration markers by what the
         # defining module binds their names to (``_read_compiled_region_
         # markers``); a discovered definition carries no imports of its own,
@@ -5827,6 +5870,16 @@ def _expand_unresolved_ast_parents(
                         ),
                     )
         if id(node) not in latent_call_ids:
+            if isinstance(source_definition, ast.FunctionDef) and any(
+                isinstance(stmt, ast.Match) for stmt in source_definition.body
+            ):
+                proofs = match_demands(
+                    source_definition, definition_bindings, node, owner_definition, call_bindings,
+                )
+                if proofs:
+                    enum_choices[source_definition] = {
+                        match: [proof] for match, proof in proofs.items()
+                    }
             requeue_definition(source_definition, demand=call_demand(node))
         if profile_verbose:
                 print(
@@ -5837,6 +5890,10 @@ def _expand_unresolved_ast_parents(
                     f"work_items={work_items} elapsed={time.perf_counter() - started:.3f}s",
                     flush=True,
                 )
+
+    for definition, choices in enum_choices.items():
+        finish_matches(definition, choices)
+    project_bound_fields(module, all_calls, call_owners, node_bindings, target_definitions)
 
     parent_links = []
     unresolved_calls = []
