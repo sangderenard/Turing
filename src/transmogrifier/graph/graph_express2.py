@@ -43,6 +43,7 @@ from .python_special_cases import (
     python_dispatch_entry_expressions,
 )
 from .python_identity_programs import resolve_python_identity
+from ...compiler.concordance_declarations import static_symbol_module
 from .closure_values import lower_returned_closures
 from ...common.tensors.operator_catalog import (
     include_ast_parent_outside_abstract_tensor,
@@ -5289,7 +5290,7 @@ def _expand_unresolved_ast_parents(
         if extraction_decision is not None:
             node._extraction_contract = extraction_decision.receipt()
         identity_text = ".".join(filter(None, (
-            str(getattr(identity_target, "__module__", "")),
+            str(static_symbol_module(identity_target) or ""),
             str(getattr(
                 identity_target,
                 "__qualname__",
@@ -5337,7 +5338,7 @@ def _expand_unresolved_ast_parents(
             if resolve_host_code_identity(identity_target) is None:
                 continue
         identity = (
-            str(getattr(identity_target, "__module__", "")),
+            str(static_symbol_module(identity_target) or ""),
             str(getattr(
                 identity_target,
                 "__qualname__",
@@ -5915,7 +5916,7 @@ def _expand_unresolved_ast_parents(
         if not callable(target):
             return None
         identity = (
-            str(getattr(target, "__module__", "")),
+            str(static_symbol_module(target) or ""),
             str(getattr(target, "__qualname__", getattr(target, "__name__", ""))),
         )
         definition = target_definitions.get(identity)
@@ -5974,7 +5975,7 @@ def _expand_unresolved_ast_parents(
             # this definition: class-table dispatch remains authoritative.
             continue
         target_identity = ".".join(filter(None, (
-            str(getattr(target, "__module__", "")),
+            str(static_symbol_module(target) or ""),
             str(getattr(
                 target,
                 "__qualname__",
@@ -6032,7 +6033,7 @@ def _expand_unresolved_ast_parents(
                 "column": getattr(call, "col_offset", None),
                 "reason": reason,
                 "target_module": (
-                    str(getattr(identity_target, "__module__", ""))
+                    str(static_symbol_module(identity_target) or "")
                     if callable(identity_target) else None
                 ),
                 "target_qualname": (

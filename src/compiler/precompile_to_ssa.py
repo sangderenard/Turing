@@ -15935,6 +15935,129 @@ class _ControlSSABuilder(TiledObject):
             self.branch(complete)
         self.current = complete
 
+    def _lower_int_from_bytes(
+        self, query: SequenceQueryBlock, descriptor: SSASequenceDescriptor,
+        storage: tuple[SSAValue, ...], length: SSAValue, attributes: dict[str, Any],
+    ) -> None:
+        """Fold the live octets, most significant first, inside the source query."""
+        from .native_faults import INT_OVERFLOW
+        from .ssa_call_input_adapters import _numeric_conversion_attributes
+
+        from .concordance_declarations import IntegerOctetCall, SOURCE_INTEGER_OCTETS
+
+        cell = query.source_contract_cell
+        if (cell.page != SOURCE_INTEGER_OCTETS
+                or self._book().latest_ref(cell.page, cell.row) != cell
+                or cell.row[1] != query.result_value_id):
+            raise ValueError("integer octet query lost the conversion's source identity")
+        fact = self._book().page(cell.page).cell(cell.row, cell.column)
+        if (not isinstance(fact, IntegerOctetCall) or fact.operation != query.operation
+                or fact.operand_id != query.sequence_value_id):
+            raise ValueError("integer octet query disagrees with its exact operand")
+        dtype = fact.integer_dtype
+        limit = fact.octet_limit
+        if (
+            descriptor.column_dtypes != ("int64",)
+            or any(descriptor.column_shapes) or descriptor.key_columns
+            or descriptor.live_flags_value_id is not None or descriptor.child_pools
+            or fact.byte_order not in {"little", "big"} or type(fact.signed) is not bool
+            or type(limit) is not int or not 0 <= limit <= 8
+            or dtype not in {"int64", "uint64"}
+            or (fact.signed and dtype != "int64")
+            or (not fact.signed and limit == 8 and dtype != "uint64")
+        ):
+            self.shortfalls.append(SSALoweringShortfall(
+                "ssa-sequence", query.operation, self.function_name,
+                "int.from_bytes needs one dense int64 octet column and a proved "
+                "byte order, signedness and representable width of at most eight octets",
+            ))
+            return
+
+        def emit_value(op, *args, result_dtype="int64", transform=CONTROL_EXPRESSION):
+            value = self.fresh_value(dtype=result_dtype, transform=transform, operands=args)
+            self.emit(op, list(args), value, attributes=attributes)
+            return value
+
+        def predicate(op, left, right):
+            return emit_value(op, left, right, result_dtype="bool", transform=CONTROL_PREDICATE)
+
+        data, _, capacity = storage[:3]
+        zero = self.constant_value(0, length, dtype="int64")
+        one = self.constant_value(1, length, dtype="int64")
+        upper = self.constant_value(limit, length, dtype="int64")
+        initial = zero if dtype == "int64" else self.constant_value(0, length, dtype=dtype)
+        radix = self.constant_value(256, data, dtype=dtype)
+        # A slice may be shorter than its upper bound, including empty. Never
+        # read past the live prefix, or silently truncate a wider integer.
+        valid = predicate(Handler.LAnd, predicate(Handler.Ge, length, zero),
+                          predicate(Handler.Le, length, capacity))
+        valid = predicate(Handler.LAnd, valid, predicate(Handler.Le, length, upper))
+        header = self.new_block("int_from_bytes_header")
+        body = self.new_block("int_from_bytes_body")
+        done = self.new_block("int_from_bytes_done")
+        invalid = self.new_block("int_from_bytes_invalid_extent")
+        preheader = self.current
+        self.conditional_branch(valid, header, invalid)
+        self.current = invalid
+        self.emit(Handler.Call, [], attributes={
+            **attributes, "callee": "turing_validation_error", "error_code": INT_OVERFLOW,
+        })
+        if self._fault_exit is None:
+            self._fault_exit = self.new_block("int_from_bytes_fault_exit")
+        self.branch(self._fault_exit)
+
+        self.current = header
+        next_index = self.fresh_value(
+            dtype="int64", transform=CONTROL_EXPRESSION, operands=(length, one),
+        )
+        next_word = self.fresh_value(
+            dtype=dtype, transform=CONTROL_EXPRESSION, operands=(data, length, radix),
+        )
+        incoming = {**attributes, "incoming_blocks": (preheader.name, body.name)}
+        index = self.fresh_value(
+            dtype="int64", transform=PHI_LOOP_HEADER, operands=(zero, next_index),
+        )
+        word = self.fresh_value(
+            dtype=dtype, transform=PHI_LOOP_HEADER, operands=(initial, next_word),
+        )
+        self.emit(Handler.Phi, [zero, next_index], index, attributes=incoming)
+        self.emit(Handler.Phi, [initial, next_word], word, attributes=incoming)
+        self.conditional_branch(predicate(Handler.Lt, index, length), body, done)
+
+        self.current = body
+        position = index
+        if fact.byte_order == "little":
+            position = emit_value(Handler.Sub, emit_value(Handler.Sub, length, one), index)
+        address = emit_value(Handler.GetElementPtr, data, position,
+                             result_dtype="ptr", transform=ADDRESS)
+        octet = emit_value(Handler.Load, address, transform=LOAD)
+        if fact.signed:
+            # Interpret only the leading byte as signed. Each subsequent
+            # prefix still fits int64, even for the eight-byte minimum.
+            high = self.constant_value(128, octet, dtype="int64")
+            negative = predicate(Handler.LAnd, predicate(Handler.Eq, index, zero),
+                                 predicate(Handler.Ge, octet, high))
+            octet = emit_value(Handler.Select, negative, emit_value(Handler.Sub, octet, radix), octet)
+        elif dtype == "uint64":
+            unsigned = self.fresh_value(dtype=dtype, transform=CONTROL_CAST, operands=(octet,))
+            self.emit(Handler.Cast, [octet], unsigned, attributes={
+                **attributes, **_numeric_conversion_attributes(octet.dtype, dtype),
+                "source_dtype": octet.dtype, "target_dtype": dtype,
+            })
+            octet = unsigned
+        shifted = emit_value(Handler.Mul, word, radix, result_dtype=dtype)
+        self.emit(Handler.Add, [shifted, octet], next_word, attributes=attributes)
+        self.emit(Handler.Add, [index, one], next_index, attributes=attributes)
+        self.branch(header)
+
+        self.current = done
+        result = self.produced_value(
+            int(query.result_value_id), dtype=dtype,
+            claim_provisional_definition=True, cause=(word,),
+        )
+        self.emit(Handler.Cast, [word], result, attributes={**attributes, "target_dtype": dtype})
+        self._bind_sequence_query_result(query, result, word, cell)
+
     def lower_sequence_query(
         self,
         query: SequenceQueryBlock,
@@ -16121,6 +16244,9 @@ class _ControlSSABuilder(TiledObject):
             self.emit(
                 Handler.Load, [length_address], length, attributes=attributes,
             )
+        if query.operation == "int_from_bytes":
+            self._lower_int_from_bytes(query, descriptor, storage, length, attributes)
+            return
         if query.operation == "any":
             preheader = self.current
             header = self.new_block("sequence_any_header")
@@ -18550,11 +18676,15 @@ class _ControlSSABuilder(TiledObject):
             raise ValueError(
                 f"{location}: native sort has no exact source contract"
             )
+        if operation == "int_to_bytes" and mutation.source_contract_cell is None:
+            raise ValueError(f"{location}: integer octets have no exact source contract")
         if mutation.source_contract_cell is not None:
             from .concordance_declarations import (
                 SOURCE_GLYPH_SEQUENCE,
+                SOURCE_INTEGER_OCTETS,
                 SOURCE_OPTIONAL_GLYPH_CARRY,
                 SOURCE_SORT_CONTRACT,
+                IntegerOctetCall,
                 SourceGlyphSequence,
                 SourceOptionalGlyphCarry,
                 SourceSortContract,
@@ -18570,15 +18700,27 @@ class _ControlSSABuilder(TiledObject):
             sort_page = self._book().registry.pages.get(
                 SOURCE_SORT_CONTRACT.name
             )
+            octet_page = self._book().registry.pages.get(SOURCE_INTEGER_OCTETS.name)
             if getattr(cell, "page", None) not in {
-                glyph_page, optional_page, sort_page,
+                glyph_page, optional_page, sort_page, octet_page,
             }:
                 raise ValueError(
                     f"{location}: sequence source cell is not a resident "
                     "sequence contract"
                 )
             fact = self._book().page(cell.page).cell(cell.row, cell.column)
-            if isinstance(fact, SourceSortContract):
+            if operation == "int_to_bytes":
+                admitted = (
+                    cell.page == octet_page
+                    and self._book().latest_ref(SOURCE_INTEGER_OCTETS, cell.row) == cell
+                    and isinstance(fact, IntegerOctetCall)
+                    and fact.operation == operation
+                    and int(cell.row[1]) == int(mutation.sequence_value_id)
+                    and tuple(mutation.argument_value_ids) == (fact.operand_id,)
+                    and mutation.policy == "duplicates"
+                )
+                integer_octets = fact
+            elif isinstance(fact, SourceSortContract):
                 expected_arguments = tuple(map(int, fact.argument_value_ids))
                 expected_kind = str(fact.argument_kind)
                 authored_operation = str(fact.operation)
@@ -18978,7 +19120,8 @@ class _ControlSSABuilder(TiledObject):
             **({
                 "column_count": 1,
                 "column_dtypes": ("int64",),
-            } if operation == "glyph_token_lookup_copy" else {}),
+            } if operation in {"glyph_token_lookup_copy", "int_to_bytes"} else {}),
+            dtype_sources=(mutation.source_contract_cell,) if operation == "int_to_bytes" else (),
         )
         if destination is None:
             return
@@ -20265,6 +20408,24 @@ class _ControlSSABuilder(TiledObject):
             call_arguments = tuple(self.ssa_value_objects[int(formal.id)]
                                    for formal in lowering.entry.args)
             borrowed_span_sources = (*borrowed_span_sources, local_cell)
+        elif operation == "int_to_bytes":
+            from .ir_sequence_tables import lower_sequence_int_to_bytes
+
+            expression = mutation.argument_expressions[0] if mutation.argument_expressions else None
+            receiver = (
+                self.lower_control_expression(expression) if expression is not None
+                else self.external_value(integer_octets.operand_id)
+            )
+            if receiver.shape:
+                raise ValueError(f"{location}: integer octet receiver must be scalar")
+            lowering = lower_sequence_int_to_bytes(
+                destination, receiver_dtype=receiver.dtype,
+                octet_limit=integer_octets.octet_limit,
+                byte_order=integer_octets.byte_order, signed=integer_octets.signed,
+                function_name=self._sequence_helper_name(int(destination.sequence_id), operation),
+                first_value_id=GLOBAL_MONOTONIC_IDS.peek(),
+            )
+            call_arguments = (*self.sequence_storage_values[destination.sequence_id], receiver)
         elif operation in {"append", "add"}:
             expected_columns = len(destination.column_value_ids)
             record_slots = self.sequence_row_record_slots.get(
@@ -21269,6 +21430,7 @@ class _ControlSSABuilder(TiledObject):
             dtype="int", transform=REGION_CALL_RESULT,
             operands=(*call_arguments, *borrowed_span_sources, *self._sequence_mutation_call_sources(mutation),
                       *self._sequence_helper_call_sources(lowering.entry),
+                      *((mutation.source_contract_cell,) if operation == "int_to_bytes" else ()),
                       *((mutation.snapshot_cell,)
                         if mutation.snapshot_cell is not None else ())),
         )
@@ -21286,6 +21448,8 @@ class _ControlSSABuilder(TiledObject):
                    if mutation.argument_kind == "return_edge_sequence" else {}),
                 **({"source_sequence_snapshot_cell": mutation.snapshot_cell}
                    if mutation.snapshot_cell is not None else {}),
+                **({"source_integer_octets": mutation.source_contract_cell}
+                   if operation == "int_to_bytes" else {}),
                 "native_type_tag_sequence": native_type_tag_sequence_receipt,
                 **({
                     "ssa_deferred_record_row": deferred_record_row,

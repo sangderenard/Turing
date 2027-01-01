@@ -931,7 +931,7 @@ scratch observer then misread the lazy planner accessor as a map
 while inspecting the exception. Its partial parents.log does not
 prove which _block actuals had settled.
 
-#### Authored seed A5, integer from input bytes (open)
+#### Authored seed A5, integer from input bytes
 
 `$s/diagwords.py octets` reproduces the Add refusal with no loop,
 tuple assignment, or system access. From a bytes parameter n, form
@@ -950,7 +950,7 @@ because the native boundary has no recorded result_dtype. The input
 ABI is a rank-one int64 span of builtins.bytes. No runtime,
 interpreter, CPython callback or OS entropy is involved in this repro.
 
-Partial fix commit `Share the static symbol module between extraction and the concordance`
+Partial fix commit `3de23a085`, `Share the static symbol module between extraction and the concordance`
 after `22f8348c2`. With TURING_DEBUG_EXTERNAL_REFERENCE=1,
 octets-id.log identified call 6 as `int.from_bytes`, classified by
 the generic native extension rule as host_system. Its CPython
@@ -971,6 +971,30 @@ a separate system operation. The installed turing-system-v1 adapter
 supports scalar and UTF-8 results for C and Fortran. Arbitrary bytes
 must retain their binary values. The LLVM takeover measured earlier
 calls the OS from its native seed provider directly.
+
+Fix commit `Lower concorded integer byte conversions through shared SSA`
+on `codex/youngman-integer-bytes` after `c29112053`. The builtin
+identities had no sequence query or writer. The compiler now binds
+the extracted callable and its exact operands in SOURCE_INTEGER_OCTETS.
+The same receipt supplies the integer class, range and live-byte read
+or the fresh bytes class, storage extent and writer. A constant slice
+limit bounds storage even on a caller span, while actual length controls
+the read. The return audit checks the writer's own receiver, source
+class and specialization before transferring ownership to the public ABI.
+
+Run `py -3.11 -m pytest -q tests/test_integer_octets.py`. On the base
+the conversion results were absent at Ret. All three tests passed in
+118.09 s in `$s/bytes-4.log`. LLVM ran empty and clipped reads, a
+four-byte round trip checked by direction, eight-byte unsigned maximum,
+signed minimum and both byte orders for reads. Little-endian writes
+returned [3, 0, 0, 0] and [4, 3, 2, 255]. Zero audit findings and no
+Python callouts. The reader is limited to eight live octets. The writer
+uses a static length. Order and signedness must be known at compile time.
+
+The integrated retry is `$s/prng-a8`. The two remaining external
+operations on this path are OS entropy through the shell and SHA-256
+through the native library. A timing for either operation, or for the
+seed alone, is insufficient for the full three-element request.
 
 ### Stop 19, the nested centroid row index (open)
 

@@ -1823,7 +1823,7 @@ RECORD_OWNED_RETURN_PROJECTION = declare_page(
 
 @dataclass(frozen=True)
 class SourceOwnedSequenceReturn:
-    """An authored bytes concat returned from its exact source slot."""
+    """A fresh bytes result, its producer evidence and exact return slot."""
 
     result_cell: Ref
     return_slot_cell: Ref
@@ -3869,6 +3869,11 @@ class SSABlockKind(Enum):
     SEQUENCE_MAXIMUM_LATCH = "sequence_maximum_latch"
     SEQUENCE_MAXIMUM_EXIT = "sequence_maximum_exit"
     SEQUENCE_SUM_HEADER = "sequence_sum_header"
+    INT_FROM_BYTES_HEADER = "int_from_bytes_header"
+    INT_FROM_BYTES_BODY = "int_from_bytes_body"
+    INT_FROM_BYTES_DONE = "int_from_bytes_done"
+    INT_FROM_BYTES_INVALID_EXTENT = "int_from_bytes_invalid_extent"
+    INT_FROM_BYTES_FAULT_EXIT = "int_from_bytes_fault_exit"
     SEQUENCE_SUM_BODY = "sequence_sum_body"
     SEQUENCE_SUM_EXIT = "sequence_sum_exit"
     SEQUENCE_COUNT_HEADER = "sequence_count_header"
@@ -5564,6 +5569,24 @@ SOURCE_NUMERIC_SPECIALIZATION = declare_transform(
 SOURCE_PYTHON_IDENTITY = declare_page("source_python_identity_concordance", (
     RowField("numeric_scope", K.SCOPE), RowField("node", K.VALUE_ID),
 ), tuple)
+
+
+@dataclass(frozen=True)
+class IntegerOctetCall:
+    """One exact builtin conversion of a resident byte column or integer."""
+
+    operation: str
+    operand_id: int
+    octet_limit: int
+    byte_order: str
+    signed: bool
+    integer_dtype: str
+
+
+SOURCE_INTEGER_OCTETS = declare_page("source_integer_octets", (
+    RowField("numeric_scope", K.SCOPE), RowField("node", K.VALUE_ID),
+), IntegerOctetCall)
+
 #: The inert builtin iterable row contract ingested from
 #: ``python_identity_programs.BUILTIN_ITERABLE_ELEMENTS``. Row is the exact
 #: builtin class identity, fact is (element class, native scalar dtype).

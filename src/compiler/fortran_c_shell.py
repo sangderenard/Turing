@@ -19206,8 +19206,23 @@ def _install_lexical_sequence_queries(
 
     queries = []
     unsupported = []
+    from .source_integer_octets import integer_octet_call
+
     for node_id, data in sorted(graph_obj.nodes(data=True)):
         expression = data.get("expr_obj")
+        conversion = integer_octet_call(graph, node_id) if isinstance(expression, ast.Call) else None
+        if conversion is not None:
+            fact, proof = conversion
+            if fact.operation == "int_from_bytes":
+                queries.append(SequenceQueryBlock(
+                    result_value_id=int(data.get("value_id", node_id)),
+                    sequence_value_id=fact.operand_id,
+                    operation=fact.operation,
+                    source_call_node_id=int(node_id),
+                    extraction_identity="builtins.int.from_bytes",
+                    source_contract_cell=proof,
+                ))
+            continue
         # Program: ``xs = [6, 6, 6, n]; xs.count(6) * 10 + xs.index(6)``
         # (fuzzer p3_7).  Wrong record: nothing lowered the two list
         # methods, so their results became public inputs (the native
@@ -25559,8 +25574,8 @@ def _native_row_dtype(dtype: Any) -> bool:
     )
 
 
-def _owned_concat_return_proof(graph_obj, value_id, is_concat, book):
-    """Prove the authored bytes Add tree and the exact slot returning it."""
+def _owned_bytes_return_proof(graph_obj, value_id, is_concat, book):
+    """Prove a fresh bytes producer and the exact slot returning it."""
     from .concordance_declarations import CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS, RETURN_SITE_SLOT
     from .concorded_literals import origin_cell
     from .source_bytes_concat_class import _class_matches_operand
@@ -25629,6 +25644,14 @@ def _owned_concat_return_proof(graph_obj, value_id, is_concat, book):
     chain = visit(value_id)
     if chain is None:
         return None
+    if not chain[0]:
+        # A bytes class alone does not prove ownership. A direct
+        # int.to_bytes result is fresh by its exact conversion recipe.
+        from .source_integer_octets import integer_octet_call
+        conversion = integer_octet_call(graph_obj, value_id)
+        if conversion is None or conversion[0].operation != "int_to_bytes":
+            return None
+        chain = ((conversion[1],), chain[1])
     result_cell = book.latest_ref(CANONICAL_VALUE, (source_scope, int(value_id)))
     try:
         result_origin = origin_cell(book, result_cell)
@@ -26036,8 +26059,13 @@ def _settle_linked_dynamic_sequences(
 
         for value_id in output_ids:
             key = (id(graph_obj), value_id)
-            if key in linked and value_id not in _bounds and is_add(value_id):
-                proof = _owned_concat_return_proof(graph_obj, value_id, is_add, book)
+            if key in linked and (
+                value_id not in _bounds and is_add(value_id)
+                or (graph_obj.nodes.get(value_id, {}).get("attributes") or {}).get(
+                    "producer_kind"
+                ) == "int_to_bytes"
+            ):
+                proof = _owned_bytes_return_proof(graph_obj, value_id, is_add, book)
                 if proof is not None:
                     seeds.add(key)
         # ``r = [0] * 3; return r``: a replicated list is born here as a
@@ -36744,10 +36772,18 @@ def _class_surface_ssa_program(
         }
 
         if late_book is not None and late_type_scope is not None:
-            for result_id in sorted(output_history_ids & concat_by_result.keys()):
-                if result_id in sequence_capacity_bounds:
-                    continue
-                proof = _owned_concat_return_proof(
+            # A fixed number of octets bounds an internal arena but does
+            # not give a returned value a lifetime. Transfer this fresh
+            # result through the same owner, length and release ABI as a
+            # bytes concatenation, with its own exact source proof.
+            octet_results = {
+                int(mutation.sequence_value_id)
+                for mutation in _control_sequence_mutations(control.root)
+                if mutation.operator == "int_to_bytes"
+            }
+            candidates = (concat_by_result.keys() - sequence_capacity_bounds.keys()) | octet_results
+            for result_id in sorted(output_history_ids & candidates):
+                proof = _owned_bytes_return_proof(
                     graph_obj, result_id, concat_by_result.__contains__, late_book,
                 )
                 if proof is None:
@@ -36767,6 +36803,9 @@ def _class_surface_ssa_program(
                     mode=Mode.CONCORD,
                 )
                 owned_source_returns.append((result_id, receipt))
+                if result_id in octet_results:
+                    dynamic_sequence_ids.add(result_id)
+                    sequence_capacity_bounds.pop(result_id, None)
         dynamic_sequence_ids.update(
             int(result_id)
             for result_id, *_operands in sequence_concats
@@ -38047,7 +38086,7 @@ def _class_surface_ssa_program(
                 ),
                 *sequence_capacity_sources,
             )))
-            # The source return receipt admitted this fresh bytes concat to
+            # The source return receipt admitted this fresh bytes producer to
             # the existing owned-heap path. Complete that one identity with
             # its actual SSA descriptor and owner before any public reader
             # can expose it across the C boundary.

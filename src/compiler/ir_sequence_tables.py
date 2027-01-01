@@ -2971,6 +2971,186 @@ def lower_sequence_fill(
     return SSASequenceLowering((function,))
 
 
+def lower_sequence_int_to_bytes(
+    descriptor: SSASequenceDescriptor,
+    *,
+    receiver_dtype: str,
+    octet_limit: int,
+    byte_order: str,
+    signed: bool,
+    function_name: str | None = None,
+    first_value_id: int | None = None,
+) -> SSASequenceLowering:
+    """Write a fixed-width integer as resident octets in the declared order.
+
+    For ``n.to_bytes(1, signed=True)``, masking alone would silently turn
+    128 into the encoding of -128. Check representability before writing
+    any rows. Publish the length only after the entire value is stored.
+    """
+    from ..transmogrifier.dtype_layout import resolve
+    from .native_faults import INT_OVERFLOW
+
+    operation = "int_to_bytes"
+    unsupported = _unsupported_destination(descriptor, operation, allow_dynamic=True)
+    if unsupported is not None:
+        return unsupported
+    if (tuple(descriptor.column_dtypes) != ("int64",) or descriptor.key_columns
+            or any(descriptor.column_shapes) or descriptor.live_flags_value_id is not None):
+        raise ValueError("integer octets require one flat unkeyed int64 column")
+    if (type(octet_limit) is not int or not 0 <= octet_limit < (1 << 63)
+            or byte_order not in {"big", "little"} or type(signed) is not bool):
+        raise ValueError("invalid integer octet contract")
+    layout = resolve(receiver_dtype)
+    if layout is None or layout.kind not in {"int", "uint"}:
+        raise ValueError(f"integer octets require an integer receiver, got {receiver_dtype!r}")
+
+    name = function_name or f"ssa_sequence_{descriptor.sequence_id}_{operation}"
+    storage = _storage_values(descriptor)
+    column, length, capacity = storage[:3]
+    reserve = None
+    if descriptor.capacity_policy is SSASequenceCapacityPolicy.DYNAMIC:
+        reservation = lower_sequence_reserve(descriptor, function_name=name + "__reserve")
+        if not reservation.complete:
+            return reservation
+        reserve = reservation.entry
+    builder = _Builder(_first_fresh_identity(
+        descriptor, values=storage, minimum=first_value_id,
+    ))
+    receiver = builder.fresh(receiver_dtype)
+    entry = builder.block("entry")
+    zero = builder.const(entry, 0, dtype="int64")
+    one = builder.const(entry, 1, dtype="int64")
+    requested = builder.const(entry, octet_limit, dtype="int64")
+    # Keep the full native width, including unsigned high bits. Widen
+    # small words so the shift count and mask fit even for an int8 input.
+    word = receiver
+    if layout.byte_size < 8:
+        word = builder.fresh("int64")
+        builder.emit(entry, "Cast", [receiver], word, attributes={
+            "source_dtype": receiver_dtype, "target_dtype": "int64",
+        })
+    mask = builder.const(entry, 255, dtype=word.dtype)
+    shift = builder.const(entry, 8, dtype=word.dtype)
+    last = builder.const(entry, octet_limit - 1, dtype="int64") if byte_order == "big" else None
+    # Only construct bounds stricter than the receiver's own layout. In
+    # particular, a long output never calls for an out-of-layout constant.
+    checks = []
+    if layout.kind == "int" and (not signed or octet_limit < layout.byte_size):
+        # For width zero Python admits 0, and also -1 when signed. The
+        # ordinary zero-trip loop publishes length 0 without a row store.
+        minimum = -(1 << max(0, 8 * octet_limit - 1)) if signed else 0
+        checks.append(builder.fresh("bool"))
+        builder.emit(entry, "Ge", [
+            word, builder.const(entry, minimum, dtype=word.dtype),
+        ], checks[-1])
+    if (octet_limit < layout.byte_size
+            or octet_limit == layout.byte_size and signed and layout.kind == "uint"):
+        maximum = (1 << max(0, 8 * octet_limit - int(signed))) - 1
+        checks.append(builder.fresh("bool"))
+        builder.emit(entry, "Le", [
+            word, builder.const(entry, maximum, dtype=word.dtype),
+        ], checks[-1])
+    # Shr on a native word can be logical. Beyond that word's last
+    # byte, the padding of a signed result comes from the original sign.
+    padding = None
+    if signed and layout.kind == "int" and octet_limit > layout.byte_size:
+        negative = builder.fresh("bool")
+        builder.emit(entry, "Lt", [word, builder.const(entry, 0, dtype=word.dtype)], negative)
+        padding = builder.fresh("int64")
+        builder.emit(entry, "Select", [
+            negative, builder.const(entry, 255, dtype="int64"), zero,
+        ], padding)
+        width = builder.const(entry, layout.byte_size, dtype="int64")
+    check_capacity = entry
+    if checks:
+        fits = checks[0]
+        if len(checks) == 2:
+            fits = builder.fresh("bool")
+            builder.emit(entry, "And", checks, fits)
+        check_capacity = builder.block("check_capacity")
+        overflow = builder.block("overflow")
+        builder.cond(entry, fits, check_capacity, overflow)
+        builder.emit(overflow, "Call", [], attributes={
+            "callee": "turing_validation_error", "error_code": INT_OVERFLOW,
+            "source_linked": True, "ssa_sequence_operation": operation,
+            "failure": "integer_out_of_range",
+        })
+        builder.emit(overflow, "Ret", [builder.const(overflow, 3)])
+
+    header = builder.block("octet_header")
+    body = builder.block("octet_body")
+    latch = builder.block("octet_latch")
+    complete = builder.block("complete")
+    full = builder.block("capacity_exhausted")
+    within_capacity = builder.fresh("bool")
+    if reserve is None:
+        builder.emit(check_capacity, "Le", [requested, capacity], within_capacity)
+        _raise_fixed_capacity_exhausted(builder, full, operation)
+    else:
+        # A returned bytes value owns a heap cell even when the requested
+        # count is static. Reserve before taking any interior address.
+        reserved = builder.fresh("int")
+        builder.emit(check_capacity, "Call", [*storage, requested], reserved, attributes={
+            "callee": reserve.name, "source_linked": True,
+        })
+        builder.emit(check_capacity, "Lt", [
+            reserved, builder.const(check_capacity, 2),
+        ], within_capacity)
+    builder.cond(check_capacity, within_capacity, header, full)
+    builder.emit(full, "Ret", [builder.const(full, 2)])
+    index, next_index = builder.fresh("int64"), builder.fresh("int64")
+    remaining, shifted = builder.fresh(word.dtype), builder.fresh(word.dtype)
+    incoming = (check_capacity.name, latch.name)
+    builder.emit(header, "Phi", [zero, next_index], index, attributes={"incoming_blocks": incoming})
+    builder.emit(header, "Phi", [word, shifted], remaining, attributes={"incoming_blocks": incoming})
+    continues = builder.fresh("bool")
+    builder.emit(header, "Lt", [index, requested], continues)
+    builder.cond(header, continues, body, complete)
+    octet = builder.fresh(word.dtype)
+    builder.emit(body, "BitAnd", [remaining, mask], octet)
+    if word.dtype != "int64":
+        converted = builder.fresh("int64")
+        builder.emit(body, "Cast", [octet], converted, attributes={
+            "source_dtype": word.dtype, "target_dtype": "int64",
+        })
+        octet = converted
+    if padding is not None:
+        in_word, padded = builder.fresh("bool"), builder.fresh("int64")
+        builder.emit(body, "Lt", [index, width], in_word)
+        builder.emit(body, "Select", [in_word, octet, padding], padded)
+        octet = padded
+    position = index
+    if last is not None:
+        position = builder.fresh("int64")
+        builder.emit(body, "Sub", [last, index], position)
+    address = builder.fresh("ptr")
+    builder.emit(body, "GetElementPtr", [column, position], address)
+    builder.emit(body, "Store", [octet, address])
+    builder.branch(body, latch)
+    builder.emit(latch, "Shr", [remaining, shift], shifted)
+    builder.emit(latch, "Add", [index, one], next_index)
+    builder.branch(latch, header)
+    length_slot = builder.fresh("ptr")
+    builder.emit(complete, "GetElementPtr", [length, zero], length_slot)
+    builder.emit(complete, "Store", [requested, length_slot])
+    status_ok = builder.const(complete, 1)
+    builder.emit(complete, "Ret", [status_ok])
+    function = Function(
+        name, [*storage, receiver], builder.blocks,
+        metadata={
+            "ssa_sequence_operation": operation,
+            "sequence_id": descriptor.sequence_id,
+            "status_values": {"filled": 1, "capacity_exhausted": 2, "overflow": 3},
+            "sequence_array_argument_ids": (
+                column.id, length.id,
+                *((descriptor.heap_owner_value_id,) if descriptor.heap_owner_value_id is not None else ()),
+            ),
+            "named_outputs": (("status", int(status_ok.id)),),
+        },
+    )
+    return SSASequenceLowering((function, *((reserve,) if reserve is not None else ())))
+
+
 def lower_sequence_append_fill(
     descriptor: SSASequenceDescriptor,
     *,
@@ -6286,6 +6466,7 @@ __all__ = [
     "lower_sequence_add",
     "lower_glyph_key_add",
     "lower_sequence_fill",
+    "lower_sequence_int_to_bytes",
     "lower_sequence_aggregate_constants",
     "lower_sequence_append",
     "lower_record_sequence_append_with_child_copy",

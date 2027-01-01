@@ -29,6 +29,7 @@ from ...compiler.native_compiler_accelerators import (
     lexicographical_topological_order,
 )
 from ...compiler.identity_concordance import current_identity_book
+from ...compiler.concordance_declarations import static_symbol_module
 from ...compiler.call_argument_binding import (
     _callsite_parameter_name,
     _expanded_callsite_argument_edges,
@@ -2660,7 +2661,7 @@ def _static_symbol_definition_cell(target: Any) -> Any:
 
     from ...compiler.concordance_declarations import (
         BACKWARD_RULE_DEFINITION, CLASS_DECLARATION, INGESTION, INGEST_SOURCE,
-        STATIC_SYMBOL_DEFINITION, StaticSymbolFact, StaticSymbolKind, static_symbol_module,
+        STATIC_SYMBOL_DEFINITION, StaticSymbolFact, StaticSymbolKind,
     )
     from ...compiler.identity_concordance import Novel
 
@@ -12769,7 +12770,7 @@ def _normalize_lexical_values(
             function_table.lexical_reference(target_name) if target_name else None
         )
         target_identity = (
-            str(getattr(target, "__module__", "") or ""),
+            str(static_symbol_module(target) or ""),
             str(getattr(target, "__qualname__", "") or ""),
         )
         if all(target_identity):
@@ -16238,7 +16239,7 @@ def _normalize_lexical_values(
                     else callee.value
                 )
                 identity = ".".join(filter(None, (
-                    str(getattr(identity_target, "__module__", "")),
+                    str(static_symbol_module(identity_target) or ""),
                     str(getattr(
                         identity_target,
                         "__qualname__",
@@ -34996,6 +34997,10 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
     # concrete type of an unannotated ``self``/``other`` formal.  Settle the
     # two facts together rather than relying on traversal order.
     compile_substage("topology: settle numeric operator call contracts")
+    from ...compiler.source_integer_octets import post_integer_octet_calls
+    for entry in function_table:
+        if getattr(entry, "graph", None) is not None:
+            post_integer_octet_calls(entry.graph)
     for _round in range(max(len(tuple(function_table)), 1) + 1):
         operator_classes_changed = False
         for entry in compile_iter(function_table, "numeric-call-contracts",
