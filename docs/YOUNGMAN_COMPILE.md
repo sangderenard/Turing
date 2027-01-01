@@ -401,6 +401,28 @@ the algorithm receipt.
    refuses it. Preserve the native result's text class and its UTF-8
    storage proof through formatted string composition. A glyph id and
    a UTF-8 byte are different representations.
+
+   **Fixed for the joined probe** in `Carry native UTF-8 results through source glyph recipes`
+   on `codex/youngman-native-text-glyphs` (base `c36ef3e5`). The native
+   result class publisher had only admitted float64. The declared
+   `utf8_sequence` result now supplies `builtins.str` and the default
+   interpolation keeps the actual result sequence. Canonical literal
+   cells travel with the recipe across graph forks. The resident
+   materializer checks the literals against their glyphs before writing
+   bytes, then the native consumer reads the joined column and live length.
+   Mixed token and byte recipes remain unsupported.
+
+   `tests/test_native_regex.py::test_joined_native_text_keeps_its_utf8_producer`
+   failed on the base at component 5 in 34.07 s. It passed in 62.82 s
+   with five Fortran/C shell runs using native PCRE2 and no Python callout,
+   including a literal dot, a Unicode parameter and refusal of `foo.shape`
+   alone. The separate `glyph-02` probe returned 17 for `foo.shape + foo`.
+   `test_native_regex_search_executes` passed in 52.66 s with the literal
+   argument's book-backed token proof. The existing
+   `test_string_slice_and_len_formatting_have_exact_resident_producers`
+   passed its planning check in 18.65 s. The next independent regex stop
+   is the compiled-pattern method below.
+   This probe does not exercise the sphere's resource scopes.
 2. `py -3.11 -u $s/pc_exec.py <tag> default method` in
    `pc-method-fresh` (17.5 s). The entry takes `p: str, subject: str`,
    assigns `rx = re.compile(p)`, then tests `if rx.search(subject)`.
@@ -411,7 +433,7 @@ the algorithm receipt.
    is insufficient. The current shell releases handles after a launch.
    A pattern saved on a tape across launches needs an ownership contract.
 
-Neither probe ran a binary. Neither replaces the earlier full-program
+Neither original probe ran a binary. Neither replaces the earlier full-program
 stop at the two resource scopes.
 
 Full sphere, `$s/native-evaluate-first` under

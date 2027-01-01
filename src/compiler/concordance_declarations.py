@@ -154,6 +154,9 @@ class SourceGlyphComponent:
     projection_source_value_id: int | None = None
     projection_transform: str | None = None
     projection_operation_cell: Ref | None = None
+    #: The canonical fact for the authored literal. When a consumer
+    #: needs UTF-8 the bytes are projected from this fact, never from IDs.
+    literal_value_cell: Ref | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +164,14 @@ class SourceGlyphSequence:
     """The exact ordered source recipe for one dynamic string value."""
 
     components: tuple
+
+    @property
+    def is_utf8_composition(self) -> bool:
+        """A join of existing UTF-8 spans and their literal separators."""
+        return any(c.projection_kind == "utf8_sequence" for c in self.components) and all(
+            c.kind == "literal" or c.projection_kind == "utf8_sequence"
+            for c in self.components
+        )
 
 
 @dataclass(frozen=True)

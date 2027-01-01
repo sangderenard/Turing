@@ -16478,12 +16478,11 @@ def _normalize_lexical_values(
                     dict(native_contract)
                     if isinstance(native_contract, Mapping) else {}
                 )
+                native_dtype = (native_contract.get("parameters") or {}).get("result_dtype")
                 if (
                     call_attributes.get("extraction_action") == "use_native"
                     and native_contract.get("action") == "use_native"
-                    and dict(native_contract.get("parameters") or {}).get(
-                        "result_dtype"
-                    ) == "float64"
+                    and native_dtype in {"float64", "utf8_sequence"}
                 ):
                     # Program: ``t = time.time(); return t + 1.0`` (ticket
                     # b043a7c9, case 6b7d429f; also ``time.perf_counter()``
@@ -16498,8 +16497,8 @@ def _normalize_lexical_values(
                     # supplies the return dtype itself.  Rule: the contract
                     # is the authority for a native boundary's result; a
                     # float64 result is a Python float, published here like
-                    # the ``builtins.len`` intrinsic above.  Only float64 is
-                    # read as a class: the contract's int64 also transports
+                    # the ``builtins.len`` intrinsic above. A declared UTF-8
+                    # result is text. The contract's int64 also transports
                     # handles (``lzma.open``), which are not Python ints.
                     call_sources = tuple(filter(None, (
                         node_identity_cell(graph, int(node_id)),
@@ -16507,8 +16506,8 @@ def _normalize_lexical_values(
                     _concord_source_value_class(
                         value_class_scope,
                         int(node_id),
-                        "builtins.float",
-                        source="use_native float64 result",
+                        "builtins.str" if native_dtype == "utf8_sequence" else "builtins.float",
+                        source=f"use_native {native_dtype} result",
                         provenance=(
                             _Derived(call_sources) if call_sources else None
                         ),
@@ -18504,8 +18503,26 @@ def _normalize_lexical_values(
                 annotated_string = str(parameter_annotation) in {
                     "str", "builtins.str", "<class 'str'>",
                 }
+                # Interpolating a text result with the default conversion
+                # preserves the existing sequence. An arbitrary str class
+                # alone only proves the semantic type, not the storage.
+                boundary = operand_attributes.get("extraction_contract") or {}
+                native_text = (
+                    declared_identity == "builtins.str"
+                    and value_class_cell is not None
+                    and isinstance(boundary, Mapping)
+                    and boundary.get("action") == "use_native"
+                    and (boundary.get("parameters") or {}).get("result_dtype")
+                    == "utf8_sequence"
+                    and isinstance(component, ast.FormattedValue)
+                    and component.conversion in {-1, ord("s")}
+                    and component.format_spec is None
+                )
+                if native_text:
+                    component_sources.append(value_class_cell)
                 projection_kind = (
-                    "enum_name" if enum_name_cell is not None
+                    "utf8_sequence" if native_text
+                    else "enum_name" if enum_name_cell is not None
                     else "record" if record_identity is not None
                     else "string_token" if annotated_string or declared_identity in {
                         "str", "builtins.str",
@@ -19118,6 +19135,7 @@ def _normalize_lexical_values(
                     projection_value_ids=projection_value_ids,
                     projection_components=projection_components,
                     enum_table_cell=enum_name_cell,
+                    formatted_sequence_value_id=operand_value_id if native_text else None,
                     projection_source_value_id=projection_source_value_id,
                     projection_transform=projection_transform,
                     projection_operation_cell=projection_operation_cell,
@@ -25098,6 +25116,27 @@ def _normalize_lexical_values(
             )))),
             mode=_Mode.CONCORD,
         )
+    from ...compiler.concordance_declarations import (
+        SOURCE_LITERAL_VALUE, SOURCE_SEQUENCE_MUTATION,
+        SOURCE_SORT_CONTRACT, SourceSortContract,
+    )
+    # Relabel literal facts first. A glyph recipe can then name its exact
+    # literal cell even when a fork changes the recipe's lexical scope.
+    literal_page = book.page(SOURCE_LITERAL_VALUE)
+    for row in tuple(literal_page.scope_rows(value_class_scope)):
+        if int(row[1]) not in mapping:
+            continue
+        book.post(
+            SOURCE_LITERAL_VALUE,
+            (value_class_scope, int(mapping[int(row[1])])),
+            literal_page.latest(row),
+            stage=_CANONICAL_RELABEL_STAGE,
+            provenance=_Derived((
+                book.latest_ref(SOURCE_LITERAL_VALUE, row),
+                canonical_cells[int(row[1])],
+            )),
+            mode=_Mode.CONCORD,
+        )
     # Dynamic-string recipes are source facts over graph identities.  Carry
     # both their owner row and every component/operand identity through the
     # same canonical relabel.  The source row remains historical evidence;
@@ -25207,6 +25246,13 @@ def _normalize_lexical_values(
                 ),
                 projection_transform=component.projection_transform,
                 projection_operation_cell=component.projection_operation_cell,
+                literal_value_cell=(
+                    book.latest_ref(SOURCE_LITERAL_VALUE, (
+                        value_class_scope, int(mapping[int(component.component_value_id)]),
+                    ))
+                    if component.kind == "literal" and source_fact.is_utf8_composition
+                    else None
+                ),
             )
         canonical_components = tuple(
             canonical_glyph_component(component)
@@ -25245,6 +25291,10 @@ def _normalize_lexical_values(
             for component in glyph_component_tree(component)
             if component.projection_operation_cell is not None
         )
+        provenance.extend(
+            component.literal_value_cell for component in canonical_components
+            if component.literal_value_cell is not None
+        )
         book.post(
             _SOURCE_GLYPH_SEQUENCE,
             target_row,
@@ -25282,25 +25332,6 @@ def _normalize_lexical_values(
                 formatted_attributes[
                     "source_glyph_component"
                 ] = canonical_component
-    from ...compiler.concordance_declarations import (
-        SOURCE_LITERAL_VALUE, SOURCE_SEQUENCE_MUTATION,
-        SOURCE_SORT_CONTRACT, SourceSortContract,
-    )
-    literal_page = book.page(SOURCE_LITERAL_VALUE)
-    for row in tuple(literal_page.scope_rows(value_class_scope)):
-        if int(row[1]) not in mapping:
-            continue
-        book.post(
-            SOURCE_LITERAL_VALUE,
-            (value_class_scope, int(mapping[int(row[1])])),
-            literal_page.latest(row),
-            stage=_CANONICAL_RELABEL_STAGE,
-            provenance=_Derived((
-                book.latest_ref(SOURCE_LITERAL_VALUE, row),
-                canonical_cells[int(row[1])],
-            )),
-            mode=_Mode.CONCORD,
-        )
     sort_page = book.page(SOURCE_SORT_CONTRACT)
     canonical_sort_contract_cells = {}
     mutation_page = book.page(SOURCE_SEQUENCE_MUTATION)

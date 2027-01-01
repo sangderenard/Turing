@@ -65,6 +65,7 @@ def _source_glyph_sequence_materializations(
         CONTROL_PROGRAM_BUILD,
         GLYPH_SEQUENCE_STEP,
         SOURCE_GLYPH_SEQUENCE,
+        SOURCE_LITERAL_VALUE,
         SourceGlyphSequence,
     )
     from .control_source import ControlSequenceMutation
@@ -159,6 +160,37 @@ def _source_glyph_sequence_materializations(
     for source_row in candidate_rows:
         if len(source_row) == 2:
             rows_by_value.setdefault(int(source_row[1]), source_row)
+    # Each literal also has its own glyph recipe. Use the declared physical
+    # representation of the encompassing composition when initializing its
+    # component. Literal text comes from the source page, never by decoding
+    # a StringTable token as a character.
+    utf8_literals = {}
+    for row in rows_by_value.values():
+        recipe = page.latest(row)
+        if not isinstance(recipe, SourceGlyphSequence) or not recipe.is_utf8_composition:
+            continue
+        from .string_table import string_token
+
+        for component in recipe.components:
+            if component.kind != "literal":
+                continue
+            value_id = int(component.component_value_id)
+            literal_cell = component.literal_value_cell
+            text = (book.page(SOURCE_LITERAL_VALUE).cell(literal_cell.row, literal_cell.column)
+                    if literal_cell is not None and literal_cell.page == SOURCE_LITERAL_VALUE else None)
+            if not isinstance(text, str) or tuple(map(string_token, text)) != component.glyph_tokens:
+                raise ValueError(f"UTF-8 composition has no exact source literal at {row!r}: {value_id}")
+            utf8_literals[value_id] = text.encode("utf-8")
+            declaration_cells.setdefault(value_id, []).extend((
+                literal_cell, book.latest_ref(SOURCE_GLYPH_SEQUENCE, row),
+            ))
+
+    def literal_policy(component):
+        value_id = int(component.component_value_id)
+        if value_id in utf8_literals:
+            return f"literal_bytes={utf8_literals[value_id].hex()}"
+        return f"literal_glyphs={tuple(map(int, component.glyph_tokens))!r}"
+
     for row in rows_by_value.values():
         if len(row) != 2 or int(row[1]) not in nodes_by_value:
             continue
@@ -177,6 +209,10 @@ def _source_glyph_sequence_materializations(
         joined_id = int(row[1])
         if joined_id in compiled_validation_diagnostic_ids:
             continue
+        if (not fact.is_utf8_composition and any(
+                component.projection_kind == "utf8_sequence"
+                for component in fact.components)):
+            raise ValueError(f"mixed UTF-8 and token projections in source recipe {row!r}")
         literal_alternate = (
             len(fact.components) == 1
             and str(fact.components[0].kind) == "literal"
@@ -201,8 +237,7 @@ def _source_glyph_sequence_materializations(
             declare(cell, (joined_id, "duplicates", 1, False))
             initializations.append((
                 joined_id,
-                "literal_glyphs="
-                f"{tuple(map(int, fact.components[0].glyph_tokens))!r}",
+                literal_policy(fact.components[0]),
                 1,
             ))
             continue
@@ -279,12 +314,7 @@ def _source_glyph_sequence_materializations(
                 str(component.kind) != "literal",
             ))
             if str(component.kind) == "literal":
-                rows = tuple((int(token),) for token in component.glyph_tokens)
-                initializations.append((
-                    component_id,
-                    f"literal_glyphs={tuple(row[0] for row in rows)!r}",
-                    1,
-                ))
+                initializations.append((component_id, literal_policy(component), 1))
             return component_id
 
         for component in fact.components:
