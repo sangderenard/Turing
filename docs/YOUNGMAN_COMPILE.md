@@ -816,3 +816,36 @@ files fail there already (see the hazard entries).  On this branch
 `test_literal_return_of_unrolled_helper_call.py` pass;
 `test_shape_tuple_arithmetic_folds_before_the_reshape` fails its three cases
 on `llvm.copysign.f64` in the C lane, the same at 4fbc455a.
+
+### Constructor follow-up — full norm return in _build_triangle_map
+
+Fix `caff989af` on `codex/youngman-live-returns`, based on `7dbb9e51e`.
+The constructor stopped at `norm` value 13 (`x*x`) with no settled
+shape. In the separate float64[3] specialization of the same method,
+the call on 327 supplies the denominator of 331, the left input of
+cross 332. The fold lost the return that should provide that denominator.
+
+The writer trace reproduced the loss on the installed `AbstractTensor.norm`.
+Control 12 selected the full reduction ending at 17. Control 36 then
+selected the axis reduction ending at 41. Only 61 and 64 were in its
+rejected tail, yet the writer also marked 17 unreachable. The outer
+guard 69 selected `dim is None`. Its arm ended in exception packet
+statements after ingestion, so reading just the last statement missed
+the nested decision. A dynamic earlier return also failed silently on
+native LLVM, returning 13 instead of 16 for a positive input of 4.
+
+The fold now retires exact rejected return-site cells. It follows the
+specialized copy's recorded decisions through nested guards and keeps
+the exit merge while multiple sites remain live. The trace now shows
+41 retired by decisions 69 and 12, leaving 17 as the sole result.
+
+Run `py -3.11 -m pytest -q tests/test_live_terminal_returns.py`.
+Both tests failed on the base. The full norm reached an unproven
+physical call to `append_decimal_integer_glyphs` before emission.
+Both passed after the fix (64.30 s together) with zero audit findings.
+Native LLVM gave 16 and 5 for the dynamic inputs 4 and -4, and 5.0
+for the full norm of [3.0, 4.0, 0.0]. No Python callouts.
+
+Next, rerun the full constructor to check the other `norm` copy fed
+by centroid 258 and cross 332. These focused runs do not establish
+its dtype or show that the constructor emitted a working artifact.
