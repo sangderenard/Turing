@@ -53,8 +53,8 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 
 | Entry | State |
 |---|---|
-| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `2dfa64a70` in `geo-2dfa64a7` (151.6 s), `fc63cc235` (133.0 s) and `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 15. On `2dfa64a70`, `ctor-2dfa64a7` reached stop 16 in 556.4 s. No accepted SSA or native result. |
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `bc2628813` in `geo-bc262881` (235.6 s), `2dfa64a70` in `geo-2dfa64a7` (151.6 s), `fc63cc235` (133.0 s) and `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | On `bc2628813` the two comprehension producers survive. `ctor-bc262881` reached stop 17 in 837.9 s. Whole-row transport also remains open at stop 16. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet extracts 144/144 graphs and converts the `Autograd.grad` context. Only `_disk_timing_entropy` still lacks resource edges at admission. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
@@ -519,14 +519,14 @@ whole value. No SSA or artifact. No stack sample before the 60 s timer.
 
 The static tuple control passed. The following two earlier tests failed
 identically on this branch and that same clean base, before discovery.
-The next investigation is which row proofs are missing at publication.
+The missing proofs are traced below.
 
 - `tests/test_loop_composer.py::test_authored_zip_pair_layout_requires_every_live_use[pair]`
   has no committed pair layout.
 - `tests/test_youngman_comprehension_pair_selectors.py::test_row_pair_comprehension_selected_indices_keep_vertex_width[comp-then-zip]`
   reads `int` where the selected endpoint must be `int64`.
 
-#### Stop 16b, resident column proofs before zip
+#### Stop 16b, resident column proofs before zip (fixed in `bc2628813`)
 
 The `pair` test's archived book shows the enumerated tensor installing
 two int64 column proofs on 5 and 6. This invalidated their cast readers
@@ -552,6 +552,70 @@ query can repair them. It failed with cast 10 withdrawn on the base
 (36.78 s). All three passed together after the repair (110.94 s).
 These are source planning observations only. The whole-row use in the
 sorted repro remains the next explicit guard.
+
+### Stop 17, the norm of a cross product
+
+The full `constructor float64` attempt on `bc2628813`, `ctor-bc262881`,
+prepared 51 shells and settled 760 ABI contracts over 238 call edges.
+At 837.9 s the terminal hierarchy refused `norm` value 13 (`x*x`).
+The phases, sampled stacks and traceback are in the attempt folder.
+No SSA or artifact. Neither cache codec ran.
+
+In `ym_entry.20270101T011044.failed.log.xz`, `_build_triangle_map` fork
+2 kept both operands of 313 and 323. List 103 now has two int64 columns.
+Its selectors 12 and 14 have int64 and 323 has float64 rows of width 3.
+Loop materialization published 353 as the resident midpoint sequence.
+The stack and the two indexed reads now use 353. Both subtractions
+327 and 329 finish as float64[3].
+
+The norm spelling matches an earlier failure, but the specialized full
+reduction in scope 5 still has float64[3] at 13 and scalar float64 at
+17. The extra scope 6 has no tensor specialization for x. The call at
+333 receives cross 332. Its inputs are 331 (327 divided by the first
+norm 330) and 329. The last states of 330, 331 and 332 are withdrawn
+by `loop-continuation-rewired`. Cross 332 never had a resolved state
+in this copy, even before withdrawal.
+
+#### Static cross identity (this commit on `bc2628813`)
+
+Run `py -3.11 -m pytest -q tests/test_source_cross_norm.py`. Its
+source computes the norm of the cross of two float64[3] inputs. On
+`bc2628813` it reached the same multiply 13. In the reduced root both
+arguments of value 2 have the right shape, but the result has none.
+The operator candidate was cross. The resolved callable was the
+scaling closure `src.common.tensors.power_scale._static_seam.<locals>.seam`.
+No declaration linked the installed static method to its vector geometry.
+All closures of this factory shared an empty-receiver static symbol.
+Ingesting the signatures of cat and cross in one book reproduced an
+actual disagreement on the second signature.
+
+The public static slot now distinguishes these bindings in
+`static_symbol_definition`. The reducer checks the installed descriptor,
+the factory code and the captured name, rule and original function.
+The public slot and the captured function must declare the same operator
+program. Its `source_python_identity_concordance` record derives from
+the call and the exact `source_callable_signature` chain. Cross uses the
+existing three-vector plan, including the repository component pairs.
+AbstractTensor places components on the left operand's selected axis.
+The trailing plan requires that axis to remain last after broadcasting.
+This does not implement other axes or arbitrary explicit dimensions.
+
+The first fixed LLVM run (96.58 s) returned 12, 0 and 5 for the three
+hand-computed cases with zero gated findings and no external references.
+The two small identity and axis checks failed on the `dc3497281` tree
+in 5.81 s. All three pass in 95.62 s. The first test of the provenance
+expected a direct signature edge even on a relabeled row. The corrected
+test follows each exact projection to the authored identity, then its
+signature. The two static cat tests, the runtime cross/contraction
+batch control and the live full-norm test also passed. The next
+integrated check is constructor, including 330
+and 331 after loop rewiring. Whole-row transport remains open.
+
+The geometry retry on `bc2628813` ran LLVM in 235.6 s.
+`py -3.11 $s/check_geometry.py $s/geo-bc262881` re-emitted the
+saved module and checked all five results against NumPy. Values,
+shapes and dtypes matched exactly and the external reference set
+was empty.
 
 ## Other lanes
 

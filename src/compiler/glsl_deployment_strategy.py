@@ -30890,8 +30890,14 @@ def _tensor_descriptor_rule(
                 dynamic = [side.get("metadata_state") == "dynamic" for side in sides]
                 equation = None if is_cross else graph.G.nodes[roles["arg:0"]].get("constant")
                 if not any(dynamic):
-                    result_shape = (static_trailing_cross_shape(*shapes) if is_cross
-                                    else static_trailing_einsum_shape(equation, *shapes))
+                    if is_cross:
+                        result_shape = static_trailing_cross_shape(
+                            *shapes, component_axis_from_left=attributes.get(
+                                "component_axis_from_left", False,
+                            ),
+                        )
+                    else:
+                        result_shape = static_trailing_einsum_shape(equation, *shapes)
                     if result_shape is not None:
                         return {"shape": result_shape, "dtype": "float64",
                                 "rank": len(result_shape)}
@@ -30904,7 +30910,14 @@ def _tensor_descriptor_rule(
                         tails = [tuple(side.get("sequence_row_shape") or ())
                                  if runtime else shape
                                  for side, runtime, shape in zip(sides, dynamic, shapes, strict=True)]
-                        if any(tail and tail[-1] == 3 for tail in tails):
+                        if attributes.get("component_axis_from_left"):
+                            # The authored operation auto-selects a different
+                            # axis when a trailing dimension is not three.
+                            if ranks[0] >= ranks[1] and all(
+                                tail and tail[-1] == 3 for tail in tails
+                            ):
+                                rank = max(ranks)
+                        elif any(tail and tail[-1] == 3 for tail in tails):
                             rank = max(ranks)
                     if rank is not None:
                         return {"shape": (), "dtype": "float64", "rank": rank,
