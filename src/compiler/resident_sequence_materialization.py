@@ -65,6 +65,7 @@ def _source_glyph_sequence_materializations(
         CONTROL_PROGRAM_BUILD,
         GLYPH_SEQUENCE_STEP,
         SOURCE_GLYPH_SEQUENCE,
+        SOURCE_LITERAL_VALUE,
         SourceGlyphSequence,
     )
     from .control_source import ControlSequenceMutation
@@ -159,6 +160,37 @@ def _source_glyph_sequence_materializations(
     for source_row in candidate_rows:
         if len(source_row) == 2:
             rows_by_value.setdefault(int(source_row[1]), source_row)
+    # Each literal also has its own glyph recipe. Use the declared physical
+    # representation of the encompassing composition when initializing its
+    # component. Literal text comes from the source page, never by decoding
+    # a StringTable token as a character.
+    utf8_literals = {}
+    for row in rows_by_value.values():
+        recipe = page.latest(row)
+        if not isinstance(recipe, SourceGlyphSequence) or not recipe.is_utf8_composition:
+            continue
+        from .string_table import string_token
+
+        for component in recipe.components:
+            if component.kind != "literal":
+                continue
+            value_id = int(component.component_value_id)
+            literal_cell = component.literal_value_cell
+            text = (book.page(SOURCE_LITERAL_VALUE).cell(literal_cell.row, literal_cell.column)
+                    if literal_cell is not None and literal_cell.page == SOURCE_LITERAL_VALUE else None)
+            if not isinstance(text, str) or tuple(map(string_token, text)) != component.glyph_tokens:
+                raise ValueError(f"UTF-8 composition has no exact source literal at {row!r}: {value_id}")
+            utf8_literals[value_id] = text.encode("utf-8")
+            declaration_cells.setdefault(value_id, []).extend((
+                literal_cell, book.latest_ref(SOURCE_GLYPH_SEQUENCE, row),
+            ))
+
+    def literal_policy(component):
+        value_id = int(component.component_value_id)
+        if value_id in utf8_literals:
+            return f"literal_bytes={utf8_literals[value_id].hex()}"
+        return f"literal_glyphs={tuple(map(int, component.glyph_tokens))!r}"
+
     for row in rows_by_value.values():
         if len(row) != 2 or int(row[1]) not in nodes_by_value:
             continue
@@ -177,6 +209,10 @@ def _source_glyph_sequence_materializations(
         joined_id = int(row[1])
         if joined_id in compiled_validation_diagnostic_ids:
             continue
+        if (not fact.is_utf8_composition and any(
+                component.projection_kind == "utf8_sequence"
+                for component in fact.components)):
+            raise ValueError(f"mixed UTF-8 and token projections in source recipe {row!r}")
         literal_alternate = (
             len(fact.components) == 1
             and str(fact.components[0].kind) == "literal"
@@ -201,8 +237,7 @@ def _source_glyph_sequence_materializations(
             declare(cell, (joined_id, "duplicates", 1, False))
             initializations.append((
                 joined_id,
-                "literal_glyphs="
-                f"{tuple(map(int, fact.components[0].glyph_tokens))!r}",
+                literal_policy(fact.components[0]),
                 1,
             ))
             continue
@@ -279,12 +314,7 @@ def _source_glyph_sequence_materializations(
                 str(component.kind) != "literal",
             ))
             if str(component.kind) == "literal":
-                rows = tuple((int(token),) for token in component.glyph_tokens)
-                initializations.append((
-                    component_id,
-                    f"literal_glyphs={tuple(row[0] for row in rows)!r}",
-                    1,
-                ))
+                initializations.append((component_id, literal_policy(component), 1))
             return component_id
 
         for component in fact.components:
@@ -3728,15 +3758,18 @@ def appended_pair_member_reads(graph: Any, sequence: int, target: int, loop: int
 
 
 def tensor_row_iteration_targets(graph: Any, loop: int):
-    """Exact flat row destructuring of a tensor iteration, before lowering.
+    """Exact destructuring of a tensor row, directly or under enumerate.
 
     This establishes the source/target relationship only. The caller must
     additionally prove that the source tensor's second extent is the tuple
     width; a name match or a collection's scalar dtype is insufficient.
     """
-    from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell
+    from ..common.tensors.topological_reducer import (
+        _occurrence_cell, _source_numeric_scope, node_identity_cell,
+    )
     from .concordance_declarations import (
         CANONICAL_RELABEL, INGESTION_VALUE, NAME_BINDING, REDUCTION, BindingFact,
+        SOURCE_PYTHON_IDENTITY,
     )
     from .identity_concordance import (
         _canonical_identity_base, _identity_bases_of, current_identity_book,
@@ -3749,20 +3782,53 @@ def tensor_row_iteration_targets(graph: Any, loop: int):
     if not isinstance(expression,(ast.For,ast.comprehension)):
         return ()
     target=expression.target
-    if (not isinstance(target,(ast.Tuple,ast.List)) or not target.elts or
-            not all(isinstance(item,ast.Name) and isinstance(item.ctx,ast.Store) for item in target.elts) or
-            len({item.id for item in target.elts})!=len(target.elts)):
+    if not isinstance(target, (ast.Tuple, ast.List)) or not target.elts:
         return ()
     sources=tuple(int(parent) for parent,role in data.get("parents") or ()
                   if role in {"iter","iterable"} and parent in G)
     declared=(data.get("attributes") or {}).get("loop_target_bindings") or {}
-    if len(sources)!=1 or set(declared)!={item.id for item in target.elts}:
+    if len(sources)!=1:
         return ()
     source,=sources
     book=current_identity_book()
     loop_edges,loop_cell=operands(graph,loop)
     source_cell=node_identity_cell(graph,source)
     if tuple(parent for parent,role in loop_edges if role in {"iter","iterable"})!=(source_cell,):
+        return ()
+    enumeration = ()
+    targets = target.elts
+    if len(targets) == 2 and isinstance(targets[1], (ast.Tuple, ast.List)):
+        # for i, (u, v) in enumerate(pairs): the counter has its own
+        # induction identity. Only a proven builtin projects the inner
+        # target from the tensor at its first operand.
+        if not isinstance(targets[0], ast.Name) or not targets[1].elts:
+            return ()
+        source_scope = G.graph.get("authored_function_identity") or _source_numeric_scope(G)
+        identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (source_scope, source))
+        if identity is None:
+            return ()
+        fact = book.page(SOURCE_PYTHON_IDENTITY).cell(identity.row, identity.column)
+        if (not isinstance(fact, tuple) or fact[:1] != ("builtins.enumerate",)
+                or _identity_bases_of(book, identity, source) != {
+                    _canonical_identity_base(book, source_cell)
+                }):
+            return ()
+        edges, call_cell = operands(graph, source)
+        actuals = tuple(cell for cell, role in edges if role == "arg:0")
+        if len(actuals) != 1 or call_cell is None:
+            return ()
+        actual, = actuals
+        if actual.row[1] not in G or node_identity_cell(graph, actual.row[1]) != actual:
+            return ()
+        enumeration = (source_cell, identity, call_cell)
+        source, source_cell = actual.row[1], actual
+        target = targets[1]
+        targets = (targets[0], *target.elts)
+    if (not all(isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                for item in targets)
+            or len({item.id for item in targets}) != len(targets)
+            or set(declared) != {item.id for item in targets}
+            or len(set(declared.values())) != len(targets)):
         return ()
     scope=G.graph.get("lexical_read_scope")
     histories=G.graph.get("identity_table") or {}
@@ -3789,7 +3855,7 @@ def tensor_row_iteration_targets(graph: Any, loop: int):
         if (binding is None or not isinstance(fact,BindingFact) or fact.value_id!=value or
                 fact.authored or _identity_bases_of(book,binding,value)!={canonical}):
             return ()
-        members.append((value,(source_cell,loop_cell,member,binding,occurrence)))
+        members.append((value,(source_cell,loop_cell,member,binding,occurrence,*enumeration)))
     if len({value for value,_ in members})!=len(members):
         return ()
     return source,tuple(members)

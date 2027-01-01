@@ -26394,6 +26394,33 @@ def _structural_literal_value(value):
     return False
 
 
+def _authored_if_controls(graph):
+    controls = {}
+    for control_id, record in _source_control_records(graph.G).items():
+        if isinstance(record["expression"], ast.If):
+            controls.setdefault(_ast_source_signature(record["expression"]), []).append(control_id)
+    return controls
+
+
+def _selected_structural_arm(book, scope, controls, statement):
+    """Read one authored If's proven arm in this exact callsite copy."""
+    from .concordance_declarations import SOURCE_CONTROL_SPECIALIZATION
+
+    matches = controls.get(_ast_source_signature(statement), ())
+    if len(matches) != 1:
+        return None
+    cell = book.latest_ref(SOURCE_CONTROL_SPECIALIZATION, (scope, matches[0]))
+    if cell is None:
+        return None
+    decision = book.page(SOURCE_CONTROL_SPECIALIZATION).cell(cell.row, cell.column)
+    if not isinstance(decision, dict) or decision.get("proof") != "structural_constant_predicate":
+        return None
+    arm = decision.get("selected_role")
+    if arm not in {"body", "orelse"}:
+        return None
+    return cell, getattr(statement, arm)
+
+
 def _normal_integer_return(graph, parameters, parameter_cells):
     """Read a pure literal return on one proved path through a source copy.
 
@@ -26411,7 +26438,7 @@ def _normal_integer_return(graph, parameters, parameter_cells):
     """
     from ..common.tensors.topological_reducer import node_identity_cell
     from .concordance_declarations import (
-        PROVEN_LITERAL, RETURN_SITE_SLOT, SOURCE_CONTROL_SPECIALIZATION,
+        PROVEN_LITERAL, RETURN_SITE_SLOT,
         SOURCE_EXCEPTION_INGESTION,
     )
     from .identity_concordance import current_identity_book
@@ -26441,10 +26468,7 @@ def _normal_integer_return(graph, parameters, parameter_cells):
     )
     book = current_identity_book()
     scope = _control_specialization_scope(graph)
-    controls = {}
-    for control_id, record in _source_control_records(graph.G).items():
-        if isinstance(record["expression"], ast.If):
-            controls.setdefault(_ast_source_signature(record["expression"]), []).append(control_id)
+    controls = _authored_if_controls(graph)
     causes = [cell for name in sorted(names) for cell in parameter_cells[name]]
     inactive_packets = set()
 
@@ -26500,20 +26524,12 @@ def _normal_integer_return(graph, parameters, parameter_cells):
                 inactive_packets.update(targets)
             continue
         if isinstance(statement, ast.If) and pure(statement.test):
-            matches = controls.get(_ast_source_signature(statement), ())
-            if len(matches) != 1:
+            selected = _selected_structural_arm(book, scope, controls, statement)
+            if selected is None:
                 return None
-            cell = book.latest_ref(SOURCE_CONTROL_SPECIALIZATION, (scope, matches[0]))
-            if cell is None:
-                return None
-            decision = book.page(SOURCE_CONTROL_SPECIALIZATION).cell(cell.row, cell.column)
-            if not isinstance(decision, dict) or decision.get("proof") != "structural_constant_predicate":
-                return None
-            arm = decision.get("selected_role")
-            if arm not in {"body", "orelse"}:
-                return None
+            cell, statements = selected
             causes.append(cell)
-            remaining[:0] = getattr(statement, arm)
+            remaining[:0] = statements
             continue
         if not isinstance(statement, ast.Return) or not pure(statement.value):
             return None
@@ -34438,6 +34454,38 @@ def _tensor_descriptor_rule(
                     index_shape = tuple(
                         map(int, index_descriptor.get("shape") or ())
                     )
+                    if index_dtype == "bool":
+                        # points[mask] consumes the mask's entire prefix.
+                        # Even a constant mask *shape* says nothing about
+                        # the number of true entries. Only that leading
+                        # count is new. Preserve the unindexed row axes for
+                        # reductions such as points[mask].mean(axis=0).
+                        mask_rank = int(index_descriptor["rank"])
+                        base_rank = int(base_descriptor["rank"])
+                        if mask_rank > base_rank or (
+                            index_shape and base_shape
+                            and index_shape != base_shape[:mask_rank]
+                        ):
+                            return None
+                        suffix = None
+                        if len(base_shape) == base_rank:
+                            suffix = base_shape[mask_rank:]
+                        elif mask_rank == base_rank:
+                            suffix = ()
+                        elif base_descriptor.get("sequence_row_shape") is not None:
+                            row = tuple(map(int, base_descriptor["sequence_row_shape"]))
+                            if len(row) == base_rank - 1:
+                                suffix = row[mask_rank - 1:]
+                        return {
+                            "shape": (),
+                            "dtype": _recorded_dtype(
+                                base_descriptor.get("dtype"),
+                                "boolean-index base tensor", base,
+                            ),
+                            "rank": 1 + base_rank - mask_rank,
+                            "metadata_state": "dynamic",
+                            **({"sequence_row_shape": suffix} if suffix is not None else {}),
+                        }
                     result_rank = int(index_descriptor["rank"]) + max(
                         int(base_descriptor["rank"]) - 1, 0,
                     )
@@ -36726,6 +36774,20 @@ def _fold_callsite_structural_values(
                     ):
                         source_rank = max(int(base_fact.rank or 0), 1)
                         result_rank = int(selector_fact.rank) + source_rank - 1
+                    elif (
+                        isinstance(selector_fact, _ProgramABIValueFact)
+                        and selector_fact.storage == "span"
+                        and selector_fact.dtype == "bool"
+                        and isinstance(selector_fact.rank, int)
+                        and selector_fact.rank >= 1
+                    ):
+                        # The basic-index syntax above treats a bare name as
+                        # a scalar. Read the same indexed value as the shape
+                        # transformation instead of publishing that guess.
+                        selection = _tensor_descriptor(graph, int(node_id))
+                        if selection is None:
+                            return unresolved
+                        result_rank = int(selection["rank"])
                 if base is not None and int(base) in graph.G:
                     base_data = graph.G.nodes[int(base)]
                     base_attributes = dict(base_data.get("attributes") or {})
@@ -40127,30 +40189,46 @@ def _fold_callsite_structural_values(
             function_body, source_index = containing_statement_list(
                 list(graph.G.graph.get("function_body") or ())
             ) or ((), None)
-            # Only a terminal arm of a TOP-LEVEL ``if`` is the function's one
-            # exit (every path through it returns there): its slots become
-            # the roots and the other return sites are retired below.  A
-            # nested terminal arm leaves its own statement list; return sites
-            # after that list (``return`` after the retry loop) stay
-            # reachable and keep the function's exit merge.
+            # A top-level terminal arm supplies the fallthrough result.
+            # Earlier exits retain their own sites in the function's merge.
             top_level_terminal = (
                 source_index is not None
                 and tuple(function_body)
                 == tuple(graph.G.graph.get("function_body") or ())
             )
-            selected_statements = (
-                tuple(expression.body)
-                if selected_role == "body"
-                else tuple(expression.orelse)
-            )
-            if (
-                source_index is not None
-                and selected_statements
-                and isinstance(selected_statements[-1], (ast.Return, ast.Raise))
-            ):
+            # Program: norm(x) selects "dim is None" and, inside it, the
+            # already folded order guard returning sqrt(sum(x*x)) (17).
+            # The authored arm ends in exception packet statements. Reading
+            # only its last statement left the axis reduction (41) live.
+            # Follow the copy's proven If decisions to the first exit,
+            # without leaving a loop, with, or try through an inner return.
+            from .planner_concordance_posts import _control_specialization_scope
+            from .ssa_record_return_state import return_site_cell_for, return_site_span
+            remaining = list(getattr(expression, selected_role))
+            terminal = None
+            nested_decisions = []
+            controls = None
+            while remaining:
+                statement = remaining.pop(0)
+                if isinstance(statement, (ast.Return, ast.Raise)):
+                    terminal = statement
+                    break
+                if isinstance(statement, ast.If):
+                    if controls is None:
+                        controls = _authored_if_controls(graph)
+                    selected = _selected_structural_arm(
+                        fold_book, _control_specialization_scope(graph), controls, statement,
+                    )
+                    if selected is not None:
+                        decision, statements = selected
+                        nested_decisions.append(decision)
+                        remaining[:0] = statements
+            if source_index is not None and terminal is not None:
+                tail = function_body[source_index + 1:]
+                rejected_statements = (*rejected_statements, *tail)
                 rejected_signatures.update(
                     _ast_source_signature(member)
-                    for statement in function_body[source_index + 1:]
+                    for statement in tail
                     for member in ast.walk(statement)
                 )
             # Program: ``if domain == DOMAIN_TEXT: return TEXT_EMPTY_TOKEN``
@@ -40166,18 +40244,8 @@ def _fold_callsite_structural_values(
             # hold is refused by name.
             selected_span = None
             selected_slot_values = ()
-            if (
-                selected_statements
-                and isinstance(selected_statements[-1], ast.Return)
-                and selected_statements[-1].value is not None
-            ):
-                returned_expression = selected_statements[-1].value
-                selected_span = (
-                    int(returned_expression.lineno),
-                    int(getattr(returned_expression, "col_offset", -1)),
-                    int(getattr(returned_expression, "end_lineno", -1)),
-                    int(getattr(returned_expression, "end_col_offset", -1)),
-                )
+            if isinstance(terminal, ast.Return) and terminal.value is not None:
+                selected_span = return_site_span(terminal.value)
                 selected_slot_values = tuple(map(int, dict(
                     graph.G.graph.get("return_slot_values") or {}
                 ).get(selected_span, ())))
@@ -40329,6 +40397,18 @@ def _fold_callsite_structural_values(
             )
             ingestion_scope = graph.G.graph.get("ingestion_value_scope")
             rejected_return_site_cells = set()
+            # A returned name can alias a resident value outside the arm.
+            # Its occurrence was consumed at reduction, but its exact
+            # return-site cell still belongs to the rejected statement.
+            if source_index is not None and (
+                control_data.get("attributes") or {}
+            ).get("unrolled_from") is None:
+                for statement in rejected_statements:
+                    for member in ast.walk(statement):
+                        if isinstance(member, ast.Return) and member.value is not None:
+                            site = return_site_cell_for(graph, member.value)
+                            if site is not None:
+                                rejected_return_site_cells.add(site)
             for node_id in rejected_nodes:
                 if node_id not in graph.G:
                     continue
@@ -40362,7 +40442,7 @@ def _fold_callsite_structural_values(
             graph.G.graph[
                 "structurally_specialized_conditional_node_ids"
             ] = tuple(dict.fromkeys(map(int, specialized)))
-            round_cells.extend(_post_control_specialization(
+            decisions = _post_control_specialization(
                 graph, int(retained_control_id),
                 {
                     "graph_control_id": int(control_id),
@@ -40373,7 +40453,17 @@ def _fold_callsite_structural_values(
                     "proof": "structural_constant_predicate",
                 },
                 int(predicate_id), predicate_known=True,
-            ))
+            )
+            round_cells.extend(decisions)
+            # Program: if x > 0: return x*x; if order == 2: return x+9.
+            # Folding the second guard retired the first return as well,
+            # giving 13 for x=4 instead of 16. A terminal guard rejects
+            # only the other arm and its lexical tail. Post exactly those
+            # return-site identities with the decisions that removed them.
+            if rejected_return_site_cells:
+                _post_pruned_return_sites(
+                    graph, rejected_return_site_cells, (*decisions, *nested_decisions),
+                )
             for node_id in sorted(rejected_nodes, reverse=True):
                 remove_node(node_id)
             # Program: ``raise ValueError(f"(0..{SERIAL_BITS})")`` with a
@@ -40422,9 +40512,13 @@ def _fold_callsite_structural_values(
                     }
             remove_node(int(control_id))
             identities = graph.G.graph.get("identity_table") or {}
-            return_sites_pruned_for_selected_arm = False
             if selected_slot_values and top_level_terminal:
                 graph.roots = list(selected_slot_values)
+            from .source_call_return_class import has_multiple_live_return_sites
+            if (selected_slot_values and top_level_terminal
+                    and not has_multiple_live_return_sites(
+                        fold_book, _control_specialization_scope(graph),
+                    )):
                 # The roots are the selected site's slots, not the return
                 # STATEMENT's value (for ``return a, b, c`` the Tuple node).
                 # The per-slot values of every return site are recorded by
@@ -40441,7 +40535,6 @@ def _fold_callsite_structural_values(
                 # name-history repair then feeds the tuple to
                 # ``_propose_dt_pen(metrics, ...)`` and refuses the call with
                 # ``aggregate call binding for 'metrics' ... 3 != 0``.
-                return_slots = dict(graph.G.graph.get("return_slot_values") or {})
                 output_names = tuple(
                     graph.G.graph.get("function_outputs") or ()
                 )
@@ -40458,38 +40551,7 @@ def _fold_callsite_structural_values(
                     )
                     if slot_value is not None and int(slot_value) in graph.G:
                         identities[str(output_name)] = (int(slot_value),)
-                if top_level_terminal:
-                    # The source return ledger is also an output authority.
-                    # A proven top-level terminal arm makes later return
-                    # sites unreachable; retaining their slots can otherwise
-                    # restore the rejected fallback during SSA publication.
-                    # The selected site is identified by its span (the
-                    # ledger's own key); comparing slot tuples against the
-                    # statement's value id only ever matched single-slot
-                    # returns.
-                    selected_sites = {
-                        site: slots for site, slots in return_slots.items()
-                        if site == selected_span
-                    }
-                    if selected_sites:
-                        graph.G.graph["return_slot_values"] = selected_sites
-                        _post_pruned_return_sites(
-                            graph, selected_sites, int(retained_control_id),
-                        )
-                        return_sites_pruned_for_selected_arm = True
-            if (
-                rejected_return_site_cells
-                and not return_sites_pruned_for_selected_arm
-            ):
-                # A structural fold inside a loop can reject a Return arm
-                # while its retained arm continues the loop and has no
-                # terminal Return of its own. Keep every other site, including
-                # accepted returns elsewhere in the loop, and retire only the
-                # exact return-site Refs attached to rejected source nodes.
-                _post_pruned_return_sites(
-                    graph, {}, int(retained_control_id),
-                    rejected_sites=rejected_return_site_cells,
-                )
+                graph.G.graph["return_slot_values"] = {selected_span: selected_slot_values}
             # Versions whose nodes the arm removal took revise to
             # ``Unresolved(BINDING_VERSION_REMOVED)`` (plan 80, A2.7).
             _post_identity_table_mutation(graph, removed=(

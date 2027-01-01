@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import networkx as nx
 import numpy as np
+import pytest
 
 from src.compiler.glsl_deployment_strategy import (
     _concorded_value_type_descriptor,
@@ -1093,6 +1094,67 @@ def test_axis_reduction_keeps_tracked_result_when_operand_rank_is_unsettled():
         end_identity_book(token)
 
 
+def _register_shape_inputs(graph, book):
+    # These fixtures construct the input graph directly. The shape writer
+    # requires the same node identities that normal ingestion supplies.
+    scope = book.mint_scope(graph.G.graph["function_name"], READ_SCOPE_FORK)
+    graph.G.graph["ingestion_value_scope"] = scope
+    for node, data in graph.G.nodes(data=True):
+        book.post(
+            INGESTION_VALUE, (scope, node),
+            NodeFact(data.get("type"), data.get("op"), data.get("label")),
+            stage=READ_SCOPE_FORK, provenance=Novel(INGEST_SOURCE, ()),
+            mode=Mode.CONCORD,
+        )
+
+
+@pytest.mark.parametrize("selector, suffix", [
+    ({"dtype": "bool", "shape": (), "rank": 1, "metadata_state": "dynamic"}, (3, 2)),
+    ({"dtype": "bool", "shape": (4,), "rank": 1}, (3, 2)),
+    ({"dtype": "bool", "shape": (4, 3), "rank": 2}, (2,)),
+    ({"dtype": "bool", "shape": (4, 3, 2), "rank": 3}, ()),
+    ({"dtype": "bool", "shape": (4, 1), "rank": 2}, None),
+    ({"dtype": "bool", "shape": (4, 3, 2, 1), "rank": 4}, None),
+    ({"dtype": "int64", "shape": (1, 2), "rank": 2}, (3, 2)),
+])
+def test_selected_rows_keep_only_proven_axes(selector, suffix):
+    graph = ProcessGraph(materialize_memory=False)
+    graph.G.graph["function_name"] = "select_rows"
+    for node, descriptor in enumerate((
+        {"shape": (4, 3, 2), "rank": 3, "dtype": "float64"}, selector,
+    )):
+        graph.G.add_node(node, type="Input", op="input", value_id=node,
+                         tensor=descriptor, parents=[])
+    graph.G.add_node(2, type="Indexed", op="Indexed", value_id=2,
+                     parents=[(0, "base"), (1, "index")])
+    graph.G.add_node(3, type="mean", op="mean", value_id=3,
+                     attributes={"tensor_candidate": "mean", "dim": 0},
+                     parents=[(2, "operand")])
+    graph.G.add_edges_from(((0, 2), (1, 2), (2, 3)))
+    book, token = begin_identity_book()
+    try:
+        _register_shape_inputs(graph, book)
+        selected = _tensor_descriptor(graph, 2)
+        if suffix is None:
+            assert selected is None
+        elif selector["dtype"] == "int64":
+            assert selected == {"dtype": "float64", "shape": (1, 2, 3, 2), "rank": 4}
+        else:
+            assert selected == {
+                "dtype": "float64", "shape": (), "rank": 1 + len(suffix),
+                "metadata_state": "dynamic", "sequence_row_shape": suffix,
+            }
+            assert proven_shape_of(shape_scope_of(graph), 2) is None
+            reduced = _tensor_descriptor(graph, 3)
+            assert reduced["shape"] == suffix
+            assert reduced["rank"] == len(suffix)
+            assert reduced["dtype"] == "float64"
+            if suffix:
+                assert proven_shape_of(shape_scope_of(graph), 3) == suffix
+    finally:
+        end_identity_book(token)
+
+
 def test_leading_axis_reduction_uses_dynamic_sequence_row_shape():
     """A dynamic row count does not hide the statically known row extents."""
 
@@ -1118,8 +1180,9 @@ def test_leading_axis_reduction_uses_dynamic_sequence_row_shape():
     )
     graph.G.add_edge(0, 1)
 
-    _book, token = begin_identity_book()
+    book, token = begin_identity_book()
     try:
+        _register_shape_inputs(graph, book)
         assert _tensor_descriptor(graph, 1) == {
             "shape": (3,), "dtype": "float64", "rank": 1,
         }

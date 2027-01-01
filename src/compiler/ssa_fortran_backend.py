@@ -3482,7 +3482,8 @@ class _FunctionEmitter:
         return f"t{value_id}{index}"
 
     def _external_sequence_operands(self, argument, sequence, descriptor):
-        if sequence["encoding"] == "utf8" and "source_glyph_cell" in sequence:
+        if (sequence["encoding"] == "utf8" and "source_glyph_cell" in sequence
+                and not sequence.get("resident_utf8")):
             from .string_table import string_token
 
             producer = self._producers.get(int(argument.id))
