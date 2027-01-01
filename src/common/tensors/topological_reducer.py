@@ -6219,10 +6219,159 @@ def _post_tensor_slice_class(graph, node, data, expression, scope, page):
     return True
 
 
+def _primitive_sequence_return_class(annotation):
+    """Read a homogeneous primitive element declaration on a sequence return."""
+    primitive_element_classes = {
+        "int": "builtins.int", "float": "builtins.float",
+        "bool": "builtins.bool",
+    }
+    if isinstance(annotation, ast.Constant) and isinstance(
+        annotation.value, str
+    ):
+        try:
+            annotation = ast.parse(annotation.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if not isinstance(annotation, ast.Subscript):
+        return None
+    container = (
+        annotation.value.id if isinstance(annotation.value, ast.Name)
+        else ""
+    )
+    if container not in {
+        "list", "List", "set", "Set", "frozenset", "tuple", "Tuple",
+    }:
+        return None
+    element = annotation.slice
+    if container in {"tuple", "Tuple"} and isinstance(element, ast.Tuple):
+        positions = [
+            item for item in element.elts
+            if not (
+                isinstance(item, ast.Constant) and item.value is Ellipsis
+            )
+        ]
+        if not positions or (
+            len(positions) != len(element.elts)
+            and not (len(positions) == 1 and len(element.elts) == 2)
+        ):
+            return None
+        names = {
+            item.id if isinstance(item, ast.Name) else None
+            for item in positions
+        }
+        if len(names) != 1:
+            return None
+        element = positions[0]
+    if not isinstance(element, ast.Name):
+        return None
+    return primitive_element_classes.get(element.id)
+
+
+def _iterable_member_class(graph, display, scope, seen=frozenset()):
+    """Prove one element class without assigning a value to any dynamic extent."""
+    from ...compiler.concordance_declarations import SOURCE_PYTHON_IDENTITY
+    from ...compiler.glsl_deployment_strategy import _mutated_sequence_node_ids
+    from ...compiler.process_graph_facts import operands
+
+    G = getattr(graph, "G", graph)
+    book = current_identity_book()
+    page = book.page(_SOURCE_VALUE_CLASS)
+    source = int(display.row[-1])
+    if source in seen or source not in G or node_identity_cell(graph, source) != display:
+        return None
+    data = G.nodes[source]
+    expr = data.get("expr_obj")
+    members, member_operands = operands(graph, source)
+    if str(data.get("type")).casefold() == "phi" or isinstance(expr, ast.IfExp):
+        arms = {role: cell for cell, role in members}
+        if len(members) != 3 or set(arms) != {"body", "orelse", "test"}:
+            return None
+        left = _iterable_member_class(graph, arms["body"], scope, seen | {source})
+        right = _iterable_member_class(graph, arms["orelse"], scope, seen | {source})
+        if left is None or right is None or left[:2] != right[:2]:
+            return None
+        return (*left[:2], (display, member_operands, *left[2], *right[2]))
+
+    if isinstance(expr, ast.Call):
+        authored = G.graph.get("authored_function_identity") or scope
+        identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (authored, source))
+        args = {role: cell for cell, role in members}
+        if (identity is None or len(members) != 2 or set(args) != {"callee", "arg:0"}
+                or book.page(identity.page).cell(identity.row, identity.column)[0] != "builtins.tuple"):
+            return None
+        inner = _iterable_member_class(graph, args["arg:0"], scope, seen | {source})
+        if inner is None:
+            return None
+        return (*inner[:2], (display, identity, member_operands, *inner[2]))
+
+    if isinstance(expr, ast.Attribute) and isinstance(expr.ctx, ast.Load):
+        import inspect
+        from .abstraction import AbstractTensor
+
+        if len(members) != 1 or members[0][1] != "value":
+            return None
+        receiver = members[0][0]
+        cell = book.latest_ref(_SOURCE_VALUE_CLASS, (scope, receiver.row[-1]))
+        tensor = _canonical_source_class_identity(
+            f"{AbstractTensor.__module__}.{AbstractTensor.__qualname__}"
+        )
+        if cell is None or page.cell(cell.row, cell.column)[0] != tensor:
+            return None
+        prop = inspect.getattr_static(AbstractTensor, expr.attr, None)
+        if not isinstance(prop, property) or prop is not AbstractTensor.shape:
+            return None
+        getter = prop.fget
+        definition = _static_symbol_definition_cell(getter)
+        if definition is None:
+            return None
+        annotation = inspect.signature(getter).return_annotation
+        identity = _primitive_sequence_return_class(ast.Constant(value=annotation))
+        if identity is None:
+            return None
+        return identity, 1, (display, member_operands, receiver, cell, definition)
+
+    if seen and not members and data.get("type") in {"Constant", "Const"}:
+        # A structural copy can fold the immutable fallback display before
+        # numeric propagation. The literal proof owns its member types.
+        from ...compiler.concorded_literals import literal
+
+        value, causes = literal(graph, source)
+        if (type(value) is tuple and value and causes
+                and all(type(member) is int for member in value)):
+            return "builtins.int", 1, (display, member_operands, *causes)
+        return None
+
+    layout_cell = book.latest_ref(_SOURCE_AGGREGATE_LAYOUT, display.row)
+    if layout_cell is None:
+        return None
+    layout = book.page(_SOURCE_AGGREGATE_LAYOUT).cell(layout_cell.row, layout_cell.column)
+    if (not isinstance(layout, _SourceAggregateLayout)
+            or layout.aggregate_kind not in {"list", "tuple"} or not layout.members
+            or layout.conditional_cell is not None
+            or (seen and layout.aggregate_kind != "tuple")):
+        return None
+    if (any(role != "elts" for _, role in members)
+            or tuple(cell for cell, _ in members) != tuple(m.value_cell for m in layout.members)
+            or (layout.aggregate_kind == "list" and source in _mutated_sequence_node_ids(G))):
+        return None
+    classes = tuple(
+        book.latest_ref(_SOURCE_VALUE_CLASS, (scope, member.value_id))
+        for member in layout.members
+    )
+    if None in classes:
+        return None
+    facts = tuple(page.cell(cell.row, cell.column) for cell in classes)
+    if (any(not isinstance(fact, tuple) or len(fact) < 2 for fact in facts)
+            or len({fact[:2] for fact in facts}) != 1 or facts[0][0] == "unknown"):
+        return None
+    identity, limbs = facts[0][:2]
+    return identity, limbs, (display, layout_cell, member_operands, *classes)
+
+
 def _project_iterated_display_class(
     graph: Any, loop_id: int, expression: ast.For, scope: Any,
 ) -> bool:
-    """Derive a single loop binding's class from an unchanged display.
+    """Derive a single loop binding's class from all of its iterable sources.
 
     YoungMan's cache loop passed a key to a method and indexed a dict with
     it. All eleven list members had string class rows but the loop Input
@@ -6230,7 +6379,6 @@ def _project_iterated_display_class(
     prove its element class, and its initializer stops being such a proof
     when the collection can change.
     """
-    from ...compiler.glsl_deployment_strategy import _mutated_sequence_node_ids
     from ...compiler.process_graph_facts import operands
 
     if not isinstance(expression.target, ast.Name):
@@ -6249,40 +6397,16 @@ def _project_iterated_display_class(
     iterables = [cell for cell, role in links if role == "iterable"]
     if len(iterables) != 1:
         return False
-    display, = iterables
-    layout_cell = book.latest_ref(_SOURCE_AGGREGATE_LAYOUT, display.row)
-    if layout_cell is None:
+    proof = _iterable_member_class(graph, iterables[0], scope)
+    if proof is None:
         return False
-    layout = book.page(_SOURCE_AGGREGATE_LAYOUT).cell(layout_cell.row, layout_cell.column)
-    if (not isinstance(layout, _SourceAggregateLayout)
-            or layout.aggregate_kind not in {"list", "tuple"} or not layout.members
-            or layout.conditional_cell is not None):
-        return False
-    source = int(display.row[-1])
-    if source not in G or node_identity_cell(graph, source) != display:
-        return False
-    members, member_operands = operands(graph, source)
-    if (any(role != "elts" for _, role in members)
-            or tuple(cell for cell, _ in members) != tuple(m.value_cell for m in layout.members)
-            or (layout.aggregate_kind == "list" and source in _mutated_sequence_node_ids(G))):
-        return False
-    classes = tuple(
-        book.latest_ref(_SOURCE_VALUE_CLASS, (scope, member.value_id))
-        for member in layout.members
-    )
-    if None in classes:
-        return False
-    facts = tuple(page.cell(cell.row, cell.column) for cell in classes)
-    if (any(not isinstance(fact, tuple) or len(fact) < 2 for fact in facts)
-            or len({fact[:2] for fact in facts}) != 1 or facts[0][0] == "unknown"):
-        return False
-    identity, limbs = facts[0][:2]
+    identity, limbs, sources = proof
     _concord_source_value_class(
         scope, target_value, identity, precision_limbs=limbs,
         source="iterated display member projection",
         provenance=_Derived(tuple(dict.fromkeys((
             node_identity_cell(graph, target), node_identity_cell(graph, loop_id),
-            loop_operands, display, layout_cell, member_operands, *classes,
+            loop_operands, *sources,
         )))),
     )
     G.nodes[target].setdefault("attributes", {})["result_class_ref"] = identity
@@ -30444,10 +30568,6 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
     # element is one primitive class (``list[int]``, ``tuple[int, int]``,
     # ``tuple[int, ...]``) states the call result's element class, with its
     # ``function_return_annotation`` cell, as a parameter annotation does.
-    primitive_element_classes = {
-        "int": "builtins.int", "float": "builtins.float",
-        "bool": "builtins.bool",
-    }
     returned_element_by_reference: dict[int, tuple[str, Any]] = {}
 
     def returned_element(definition: Any) -> tuple[str, Any] | None:
@@ -30455,47 +30575,7 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
             definition = graph.G.nodes[definition].get("expr_obj")
         if not isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return None
-        annotation = definition.returns
-        if isinstance(annotation, ast.Constant) and isinstance(
-            annotation.value, str
-        ):
-            try:
-                annotation = ast.parse(annotation.value, mode="eval").body
-            except SyntaxError:
-                return None
-        if not isinstance(annotation, ast.Subscript):
-            return None
-        container = (
-            annotation.value.id if isinstance(annotation.value, ast.Name)
-            else ""
-        )
-        if container not in {
-            "list", "List", "set", "Set", "frozenset", "tuple", "Tuple",
-        }:
-            return None
-        element = annotation.slice
-        if container in {"tuple", "Tuple"} and isinstance(element, ast.Tuple):
-            positions = [
-                item for item in element.elts
-                if not (
-                    isinstance(item, ast.Constant) and item.value is Ellipsis
-                )
-            ]
-            if not positions or (
-                len(positions) != len(element.elts)
-                and not (len(positions) == 1 and len(element.elts) == 2)
-            ):
-                return None
-            names = {
-                item.id if isinstance(item, ast.Name) else None
-                for item in positions
-            }
-            if len(names) != 1:
-                return None
-            element = positions[0]
-        if not isinstance(element, ast.Name):
-            return None
-        element_class = primitive_element_classes.get(element.id)
+        element_class = _primitive_sequence_return_class(definition.returns)
         row = getattr(definition, "_turing_source_span_row", None)
         if element_class is None or not isinstance(row, tuple) or len(row) < 2:
             return None

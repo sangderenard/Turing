@@ -296,6 +296,23 @@ In `$s/artifacts/identity_logs/edge_slice.20261231T201644.failed.log.xz`,
 component 15 of JoinedStr 16 has a scalar projection with no resident
 producer. No SSA acceptance, execution or callout in this retry.
 
+### Stop 13, iteration of an unknown tensor shape
+
+In “Derive shape loop classes from the property and each immutable arm”,
+the loop class projection follows exact operands of the tuple copy
+and both arms of a conditional. The same primitive return declaration
+reader handles the installed tensor shape getter. This proves each
+dimension is an int without needing its runtime value or assigning
+the rank-zero fallback to an unknown shape.
+
+The constructor's `nonzero` had Mul 9 reading 8 and unclassified 1.
+For 46 binds 1 and For 47 binds 2 from the same Phi 45 of (1,)
+and `tuple(self.shape)`. The input-1 regression failed on `fc63cc235`
+in 27.91 s. `tests/test_tensor_shape_iteration_class.py` and
+`tests/test_iterated_display_class.py` passed in 51.16 s with this fix.
+They stop at the plan. The next check is the retained specialization
+in the full constructor.
+
 ## Other lanes
 
 - The dual-IR lane (YoungMan through dual IR to Nodus rows, on the Meowdoku
