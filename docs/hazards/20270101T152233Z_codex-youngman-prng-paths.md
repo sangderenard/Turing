@@ -29,3 +29,10 @@ resource refusal until callsite evidence proves the arm dead or the
 resource edges exist. See docs/YOUNGMAN_COMPILE.md and
 tools/youngman_prng_attempt.py. Results are under
 F:/scratch/codex-youngman-map-loop. No whole-constructor claim.
+
+Integrated on 88988f7f0. The full constructor passed the former Phi
+refusal and stopped after 1207.6 s on input 2 in _centroids_to_tensor.
+The same name occurs at two sites. The list comprehension binds 1,
+the nested loop binds 2. See centroid_method.py in the same scratch
+directory for the 23 s repro. Geometry ran in 260.1 s and all five
+outputs matched exactly. No constructor or authored seed artifact.

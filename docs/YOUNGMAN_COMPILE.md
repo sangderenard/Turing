@@ -54,7 +54,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | Entry | State |
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `bc2628813` in `geo-bc262881` (235.6 s), `2dfa64a70` in `geo-2dfa64a7` (151.6 s), `fc63cc235` (133.0 s) and `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | On `d6dca0eea` the plane basis keeps both vector and scalar results. `ctor-d6dca0ee` reached stop 18 in 938.4 s. Whole-row transport also remains open at stop 16. No accepted SSA or native result. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | On `88988f7f0` the random branch passes the former Phi refusal. `ctor-88988f7f` reached stop 19 in 1207.6 s. Whole-row transport also remains open at stop 16. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet extracts 144/144 graphs and converts the `Autograd.grad` context. Only `_disk_timing_entropy` still lacks resource edges at admission. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
@@ -666,7 +666,7 @@ unrelated vector and a mismatched scalar dtype. It passed with
 two controls execute LLVM. The next check is the full
 constructor. The whole sorted pair remains unverified in this path.
 
-### Stop 18, the random branch of force_direction (native repro passed)
+### Stop 18, the random branch of force_direction (passed in constructor)
 
 In `ctor-d6dca0ee` (938.4 s), `_build_triangle_map` fork 2 has
 scalar float64 on 330 and 333 and float64[3] on 331, 332 and 334
@@ -716,7 +716,7 @@ uses Xoroshiro128**. The repository SSA feature
 precompile mapping alone does not supply the seed or establish execution
 through this source entry.
 
-Fix commit `Lower concorded uniform PRNG tensor requests through LLVM`
+Fix `88988f7f0`, `Lower concorded uniform PRNG tensor requests through LLVM`,
 on `codex/youngman-prng-paths` from `c5e35fd54`. The reducer now records
 declared enum members, including aliases, by canonical definition. The
 exact admitted creation callable, PRNG member and size operand supply
@@ -761,7 +761,41 @@ includes every arm of get_entropy before the PRNG_SYS.OS_URANDOM
 binding is specialized. Resource admission requires enter, exit and
 cleanup edges. The producer did not reach a native fill or emit a binary.
 There is no runtime ratio. This is the same open resource problem as
-evaluate. The full constructor is the next integration check.
+evaluate. The full constructor reached stop 19.
+
+### Stop 19, the nested centroid row index (open)
+
+On `88988f7f0` the unmodified float64 constructor progressed through
+structural preparation of all 51 shells and stopped in stage 9 after
+1207.6 s. See `$s/ctor-88988f7f/{phases.log,stacks.log,traceback.txt}`.
+The terminal hierarchy refused input 2, bitmask, in
+`_centroids_to_tensor`. No SSA was accepted, no constructor binary ran
+and the declared pickle cache callouts were not executed.
+
+From this checkout run
+`py -3.11 -u F:/scratch/codex-youngman-map-loop/centroid_method.py`.
+This diagnostic reads the original method from the algorithm file. A
+producer appends a range index and float64[3] input as one tuple, then
+returns the list to that method. It reproduces the exact refusal in
+23.00 s of lowering (`$s/centroid-method-88988f7f.log`). In producer
+copy 1, input 0 has integer class, input 2 has shape [3], tuple 5 is
+appended at 6. In the consumer the comprehension 23 binds bitmask 1
+and the separate nested For 12 binds bitmask 2 and x/y/z 5/6/7. The
+indexed store 29 reads 2. Both index descriptors are missing. The two
+same-spelled targets are distinct and must stay distinct.
+
+`_project_appended_tuple_classes` reads a local list's mutations and
+requires flat names for a direct tuple target. The actual list is
+returned across a call, and the store loop has a nested target. The
+formal enumerate projector also requires an enumerate call. Next trace
+the member proofs from the returned list through actual/formal binding
+to each projection path, checking aliasing and all writes before using
+them. Do not assign an integer based on the name or index use.
+
+Geometry regression on the same commit, `$s/geo-88988f7f`, emitted and
+ran LLVM in 260.1 s. The independent replay in
+`$s/geo-88988f7f-verify.log` matched all five outputs exactly, including
+dtype and shape, with no Python callouts.
 
 ## Other lanes
 
