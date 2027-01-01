@@ -80,6 +80,8 @@
     } catch (error) { if (version === listVersion) status(error.message); }
   }
   $('scope').addEventListener('change', () => {
+    // An unchanged fragment would prevent the same report link from firing hashchange.
+    if (location.hash) history.replaceState(history.state, '', location.href.split('#')[0]);
     ++detailVersion; selectedId = null; current = null; $('detail').hidden = true; listing();
   });
   $('refresh').addEventListener('click', () => { listing(); if (selectedId) detail(selectedId); });
