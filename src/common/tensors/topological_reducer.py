@@ -2660,7 +2660,7 @@ def _static_symbol_definition_cell(target: Any) -> Any:
 
     from ...compiler.concordance_declarations import (
         BACKWARD_RULE_DEFINITION, CLASS_DECLARATION, INGESTION, INGEST_SOURCE,
-        STATIC_SYMBOL_DEFINITION, StaticSymbolFact, StaticSymbolKind,
+        STATIC_SYMBOL_DEFINITION, StaticSymbolFact, StaticSymbolKind, static_symbol_module,
     )
     from ...compiler.identity_concordance import Novel
 
@@ -2675,24 +2675,7 @@ def _static_symbol_definition_cell(target: Any) -> Any:
                 return (cls.__module__, f"{cls.__qualname__}.{obj.name}")
         if isinstance(obj, types.ModuleType):
             return (str(obj.__name__), "")
-        module = getattr(obj, "__module__", None)
-        if module is None:
-            # A slot/method descriptor of a builtin class (``dict.keys``),
-            # or a builtin classmethod bound to its class
-            # (``dict.fromkeys``), declares no module of its own: it is
-            # declared where its class is.
-            owner_class = getattr(obj, "__objclass__", None)
-            if owner_class is None:
-                bound_to = getattr(obj, "__self__", None)
-                if isinstance(bound_to, type):
-                    owner_class = bound_to
-                elif bound_to is not None and not isinstance(
-                    bound_to, types.ModuleType,
-                ):
-                    # A builtin method bound to an instance (``"".join``)
-                    # is declared where the instance's class is.
-                    owner_class = type(bound_to)
-            module = getattr(owner_class, "__module__", None)
+        module = static_symbol_module(obj)
         qualname = getattr(obj, "__qualname__", None) or getattr(
             obj, "__name__", None,
         )

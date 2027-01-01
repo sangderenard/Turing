@@ -1,6 +1,7 @@
 """An indexed read supplies a callee that writes back into the same slice."""
 
 import numpy as np
+import pytest
 
 from src.compiler.extraction_contract import ExtractionContract
 from src.compiler.fortran_c_shell import lower_ast_source_to_ssa
@@ -10,16 +11,20 @@ from src.compiler.ssa_llvm_backend import (
 )
 
 
-def test_typed_slice_recurrence_through_call(tmp_path):
+@pytest.mark.parametrize(("returns", "targets"), [
+    ("a + b", "copied[0]"),
+    ("a + b, b", "copied[0], copied[1]"),
+], ids=["scalar", "tuple"])
+def test_typed_slice_recurrence_through_call(tmp_path, returns, targets):
     module, outputs, exports = lower_ast_source_to_ssa(
-        """def combine(a, b):
-    return a + b
+        f"""def combine(a, b):
+    return {returns}
 
 def root(n: int):
     words = [11, n]
     copied = words[:]
     for i in range(2):
-        copied[0] = combine(copied[0], copied[1])
+        {targets} = combine(copied[0], copied[1])
     return copied[0], words[0]
 """, "root", name="copied_rows",
         extraction_contract=ExtractionContract("extraction_contracts/program_extraction.yaml"),

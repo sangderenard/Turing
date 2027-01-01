@@ -3540,7 +3540,7 @@ def _call_actual_classes(
         return {}
     receiver, positional, _all = _method_parameter_layout(callee)
     classes: dict[str, tuple[str | None, tuple[int, int] | None]] = {}
-    for parent, role in data.get("parents") or ():
+    for parent, role in _expanded_callsite_argument_edges(caller, call_id):
         name = _callsite_parameter_name(str(role), receiver, positional)
         if name is None or name == receiver:
             continue
@@ -3588,7 +3588,10 @@ def _callee_return_member_dtype(
         return None
     if not site_values:
         return None
-    dtypes = _callee_planned_dtypes(callee)
+    # A computed member (return a + b, b) needs this call's argument
+    # bindings while planning the expression. Looking up a bare formal
+    # at the return leaf cannot recover them after the Add was planned.
+    dtypes = _callee_planned_dtypes(callee, actual_classes)
     if dtypes is None:
         return None
     book = current_identity_book()
