@@ -33109,6 +33109,11 @@ def _tensor_descriptor_rule(
                         continue
                     node = graph.G.nodes[operand]
                     attributes = node.get("attributes") or {}
+                    if _settled_scalar_call_result(graph, operand, side):
+                        # A selected scalar return can broadcast even when
+                        # its source class is a tensor. An empty placeholder
+                        # has no live return transformation and cannot.
+                        continue
                     if (
                         attributes.get("program_abi_storage") == "scalar"
                         and int(attributes.get("program_abi_rank", 0)) == 0
@@ -42754,7 +42759,10 @@ def _concorded_single_call_result_descriptor(
     if int(node_id) not in graph.G:
         return None, None
     data = graph.G.nodes[int(node_id)]
-    if str(data.get("op") or data.get("type") or "").casefold() != "call":
+    # A canonical operator can still be an authored call with a callee
+    # edge. Its opcode alone does not decide whether that edge exists.
+    if (str(data.get("op") or data.get("type") or "").casefold() != "call"
+            and not isinstance(data.get("expr_obj"), ast.Call)):
         return None, None
     attributes = data.get("attributes") or {}
     reference = attributes.get("callee_ref", attributes.get("method_ref"))
@@ -42777,6 +42785,26 @@ def _concorded_single_call_result_descriptor(
         return None, None
     descriptor = _descriptor_from_callsite_receipt(decision[0])
     return descriptor, book.latest_ref(CALLSITE_RETURN_SPECIALIZATION_PAGE, row)
+
+
+def _settled_scalar_call_result(graph, operand, descriptor):
+    """Require the current shape edge and this call's single return to agree."""
+    from .identity_concordance import (
+        SHAPE_STATE_PAGE, current_identity_book, shape_transformation_state,
+    )
+
+    if not descriptor_states_a_shape(descriptor) or descriptor.get("rank") != 0:
+        return False
+    decision, cell = _concorded_single_call_result_descriptor(graph, operand)
+    expected = shape_transformation_state(descriptor)
+    if cell is None or shape_transformation_state(decision) != expected:
+        return False
+    caller, callee, value = cell.row
+    state = current_identity_book().page(SHAPE_STATE_PAGE).latest((caller, value))
+    return state == ("resolved", expected, (
+        caller, value, callee, ("return",),
+        "callsite_return_specialization", "call_result", "return",
+    ))
 
 
 def _publish_source_record_constructor_views(graph: Any) -> int:
@@ -43852,6 +43880,34 @@ def _callsite_literal_shell_type(
             return
         extents = tuple(descriptor.get("shape") or ())
         if not extents:
+            # A retained comprehension rewired to its LoopResult withdraws
+            # the first norm in cross(v / norm(v), w). Its selected return
+            # now proves a scalar again. A scalar has no extents to publish
+            # on PROVEN_SHAPE, but it does have a shape transformation.
+            from .identity_concordance import (
+                SHAPE_STATE_PAGE, current_identity_book, record_shape_transformation,
+                shape_scope_of, shape_transformation_state,
+            )
+
+            target = int(data.get("value_id", node_id))
+            scope = shape_scope_of(caller)
+            book = current_identity_book()
+            state = book.page(SHAPE_STATE_PAGE).latest((scope, target))
+            if not isinstance(state, tuple) or state[:1] != ("invalidated",):
+                return
+            decision, cell = _concorded_single_call_result_descriptor(caller, node_id)
+            if (cell is None or cell.row[1] != shape_scope_of(original)
+                    or shape_transformation_state(decision) != shape_transformation_state(descriptor)):
+                return
+            sources = _callsite_return_shape_sources(
+                caller, original, specialized_graph, int(node_id), int(candidate), descriptor,
+            )
+            record_shape_transformation(
+                shape_scope_of(original), ("return",), scope, target,
+                stage="callsite_return_specialization", operation="call_result",
+                role="return", source_state=descriptor, target_state=descriptor,
+                source_cells=(cell, *sources),
+            )
             return
         from .identity_concordance import record_proven_shape, shape_scope_of
 

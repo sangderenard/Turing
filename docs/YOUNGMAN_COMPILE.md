@@ -54,7 +54,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | Entry | State |
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `bc2628813` in `geo-bc262881` (235.6 s), `2dfa64a70` in `geo-2dfa64a7` (151.6 s), `fc63cc235` (133.0 s) and `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | On `bc2628813` the two comprehension producers survive. `ctor-bc262881` reached stop 17 in 837.9 s. Whole-row transport also remains open at stop 16. No accepted SSA or native result. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | On `8bc4f0108` the cross product acquires its vector geometry. `ctor-8bc4f010` reached stop 17b in 1372.7 s. Whole-row transport also remains open at stop 16. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** The standard sheet extracts 144/144 graphs and converts the `Autograd.grad` context. Only `_disk_timing_entropy` still lacks resource edges at admission. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
@@ -576,7 +576,7 @@ norm 330) and 329. The last states of 330, 331 and 332 are withdrawn
 by `loop-continuation-rewired`. Cross 332 never had a resolved state
 in this copy, even before withdrawal.
 
-#### Static cross identity (this commit on `bc2628813`)
+#### Stop 17a, static cross identity (fixed in `8bc4f0108`)
 
 Run `py -3.11 -m pytest -q tests/test_source_cross_norm.py`. Its
 source computes the norm of the cross of two float64[3] inputs. On
@@ -616,6 +616,55 @@ The geometry retry on `bc2628813` ran LLVM in 235.6 s.
 saved module and checked all five results against NumPy. Values,
 shapes and dtypes matched exactly and the external reference set
 was empty.
+
+#### Stop 17b, scalar call result after loop rewiring
+
+At `8bc4f0108` the full constructor in `ctor-8bc4f010` again stopped
+in the terminal hierarchy with an untyped norm multiply 13 (1372.7 s).
+It prepared 51 shells and settled 760 contracts over 238 call edges.
+No accepted SSA or artifact. Neither cache codec ran.
+
+In `ym_entry.20270101T021036.failed.log.xz`, call 333 first sees a
+different descriptor from 266 and 330. In rounds 2 and 3 all three
+read `84c45d58af5d`. The return decision for 333 revises unknown to
+scalar float64. The state of 332 now reaches float64[3] and 333 reaches
+scalar float64. Replacing the projections of the comprehension and then
+rewiring to loop result 353 withdraws the downstream states. The two
+subtractions 327 and 329 settle again. The first norm 330, division 331,
+cross 332 and second norm 333 remain withdrawn. The extra norm scope 6
+has an unknown rank-one input.
+
+The two-vector control with normalization before cross still runs LLVM
+and returns 4, 0 and 5 (121.06 s). The smaller source with the active
+pair list and midpoint comprehension reproduces the loss. Immediately
+after planning the second norm, both inputs to the plane calculation
+are vectors but 39 (first norm), 40 (division), 41 (cross) and 42
+(second norm) lack states. The observation ends in planning.
+
+Fix in this commit on `8bc4f0108`. In
+`tests/test_reprojected_call_result.py` the first norm's specialized
+return 17 is a known float64 scalar. The publisher accepted the scalar
+then skipped it because the extent tuple was empty. Restoring a withdrawn
+scalar now requires the exact selected return and a matching single-result
+decision. A numerical opcode may still carry the source Call and its
+callee edge. Reading only the generic Call opcode missed it.
+
+Restoring that state alone still failed. At the second call the division
+queried a proven vector and a proven scalar, then classified the scalar
+as an unsettled tensor placeholder. The elementwise check now accepts
+the current return transformation when its source and target are the
+same callee and caller value as the matching return decision. No new
+reduction spelling or assumption about the width of an empty shape.
+
+The base refused at the input to call 42 in 115.48 s. With both repairs
+the repro passed in 89.96 s. With `TURING_DEBUG_CALLSITE_ARGUMENTS=norm`
+and `TURING_DEBUG_CALL_RESULT_SHAPE=1`, 39 and 42 both receive
+float64[3] and return scalar float64. The extended test rejects an
+unrelated vector and a mismatched scalar dtype. It passed with
+`test_cross_supplies_the_full_norm_input` and
+`test_full_norm_preserves_the_nested_return` in 185.95 s. Only those
+two controls execute LLVM. The next check is the full
+constructor. The whole sorted pair remains unverified in this path.
 
 ## Other lanes
 
