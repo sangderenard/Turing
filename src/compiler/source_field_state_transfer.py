@@ -338,7 +338,10 @@ def post_receiver_field_transfers(book: Any = None, *, omitted_default=None) -> 
                         )))), mode=Mode.CONCORD,
                     )
                 receipts[(key, node)] = receipt
-                if info["literal"] is None:
+                # A constructor can bind an omitted parameter to None. Its
+                # default and operand cells distinguish that literal from
+                # an unknown or conflicting actual, which has no proof.
+                if not info["literal_proof"]:
                     continue
                 for observed_cell in reads:
                     read = states.cell(observed_cell.row, observed_cell.column).value

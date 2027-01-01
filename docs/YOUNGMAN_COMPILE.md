@@ -397,6 +397,37 @@ need entry, exit and cleanup edges.
   source walk found `Random.set_seed`, `_reset_gen`, `random_generator`,
   `make_csprng`, `get_entropy` and the disk helper. It did not run them.
 
+The later `native-evaluate-first` book shows where that path begins.
+The sole constructor call (entry 5) omits `jitter_seed`. The held default
+is `None`. The sole canonical write is constructor receiver 9, formal 4.
+The constructed object reaches `evaluate` via entry call 23 and then
+`tile_grid` via call 17. Its observed field value 28 is the explicit
+keyword actual at call 49 for `generate_jitter` formal 0. The other
+authored setter, `enable_jitter`, is absent from this closure.
+
+In `generate_jitter` If 109 owns call 108 to `Random.set_seed` under
+test 107 (`jitter_seed is not None`, literal 106). That call is the only
+edge from this entry into the Python random module in the failed book.
+The three independent tensor PRNG calls on lines 515–517 still run in
+the authored body. The seed guard controls only the seed change.
+
+Fix commit `f4441cc27` on `codex/youngman-none-field-proof` repairs a loss in
+`post_receiver_field_transfers`. The literal reader already distinguishes
+`(None, proof)` from `(None, ())`. The writer discarded both. It now
+requires proof and posts the original value using the existing read,
+field, alias, default and call evidence. Run
+`py -3.11 -m pytest -q tests/test_none_field_transfer.py`. On `c36ef3e50`
+the read returned `MISSING` (37.00 s). On the fixed checkout (base
+`17873bfa8`, which includes `c36ef3e50`) the test passed in 32.26 s.
+It inspects a public-entry unit plan. Both calls omit one default. An
+unknown input and two disagreeing actuals remain unproved.
+
+The next gap is the timing of source demand. Field transfer normally
+runs in deployment planning, after resource admission. The failed sphere
+has a pursuit activation for the disk helper. The field fix alone does
+not reconsider that activation or admit the resource. No sphere rerun
+or backend execution is claimed for this change.
+
 These are separate from the constructor's map-cache scopes at stop 7.
 Check the concorded control activity and caller bindings for the
 actual entry before admitting these demands. Any live scope needs the
