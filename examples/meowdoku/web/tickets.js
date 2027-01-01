@@ -22,6 +22,15 @@ detailMessage.setAttribute("role", "status");
 const saveMessage = el("span", "");
 saveMessage.setAttribute("role", "status");
 message.after(detailMessage, saveMessage);
+// A save can fail while the next detail is loading. Keep failures visible
+// outside their own forms regardless of which response arrives first.
+function updateSaveMessage() {
+  const failures = [];
+  for (const [id, draft] of drafts) {
+    if (id !== rendered && draft.failure) failures.push(draft.failure);
+  }
+  saveMessage.textContent = failures.join(" ");
+}
 async function request(url, options) {
   const response = await fetch(url, { cache: "no-store", ...options });
   // A proxy error page (502/504 from Apache) or a login redirect is HTML, not JSON.
@@ -167,10 +176,7 @@ async function show(id) {
         const failure = `Could not save ticket ${id}. ${error.message}`;
         if (canEdit && pendingSaves.get(id) === payload) {
           drafts.set(id, { ...payload, failure });
-          if (rendered !== id) {
-            saveMessage.dataset.id = id;
-            saveMessage.textContent = failure;
-          }
+          updateSaveMessage();
         } else {
           message.textContent = failure;
         }
@@ -196,9 +202,8 @@ async function show(id) {
     const rawDetails = document.createElement("details"); rawDetails.append(el("summary", "Full state and logs"), raw);
     detail.replaceChildren(heading, meta, facts, logLink, actions, note, discard, warning, rawDetails);
     renderedForm = { id, ticket, meta, status, note, save, discard, warning };
-    if (saveMessage.dataset.id === id) saveMessage.textContent = "";
     updateForm(renderedForm);
-    rendered = id; markCurrent();
+    rendered = id; markCurrent(); updateSaveMessage();
     detailMessage.textContent = "";
     // On failure the detail and the mark stay on the ticket already on screen; only the latest request reports.
   } catch (error) { if (generation === showGeneration) detailMessage.textContent = `Could not load ticket ${id}. ${error.message}`; }
