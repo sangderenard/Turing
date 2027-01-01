@@ -850,9 +850,12 @@ def _loop_carried_storage_aliases(graph_obj) -> dict[int, int]:
                  if str(role) == "base" and parent in graph_obj),
                 None,
             )
-            if base is not None and node_kind(base) == "indexed":
+            if (base is not None and node_kind(base) == "indexed"
+                    and (graph_obj.nodes[base].get("attributes") or {}).get(
+                        "producer_kind") != "sequence_slice"):
                 # ``g[i][1] = v`` writes a row of the list ``g``: its version
-                # is the outer list's storage, not the row view's.
+                # is the outer list's storage. A slice already owns a new
+                # sequence. Its stores version the slice itself.
                 outer = next(
                     (parent for parent, role in graph_obj.nodes[base].get("parents") or ()
                      if str(role) == "base" and parent in graph_obj

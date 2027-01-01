@@ -753,6 +753,15 @@ call took 4514.3 us. After 50 warmups, the median and p95 of 21 means
 of 250 prepared calls were 62.656 and 68.502 us per draw, including the
 host invocation. Import time, queueing and SSA snapshot time are excluded.
 
+For the same three-element float64 uniform request with no module seed,
+`$s/authored-python-timing.json` records 218.639 us median and 254.119 us
+p95 for the uncompiled Python tensor call. The native takeover's median
+was 3.49 times faster in these separate runs. The generator-only median
+of 142.682 us excludes tensor creation and is a different workload.
+These are timing observations only. The authored lowering probe below
+isolates the two seed words. A complete compiled timing must include
+the draw itself.
+
 The authored seed producer in `$s/prng-a1` reached 39 functions and
 stopped in lowering after 49.368 s (58.056 s in the original probe).
 The exact With 2851620541232 in phases.log owns
@@ -864,6 +873,38 @@ The planner could not settle a dtype from either the inputs or the
 callers. The precise break in the evidence chain remains open.
 No artifact or authored runtime. See phases.log, stacks.log,
 traceback.txt and metrics.json under that attempt.
+
+Partial fix commit `Check slice writer cycles across calls and preserve copied storage`
+on `codex/youngman-slice-writers`, based on `a82675862` including
+`d090d41ed` (A2b). The smaller unannotated call on two indexed
+arguments returned 14 on LLVM without a loop (`$s/copy-a4-1.log`).
+Writing the call's result back into the slice in a loop reproduced
+the Add refusal (`$s/copy-a4-loop.log`). Arguments 10 and 12 read
+slice 5, whose element type needed the result of call 13 for store 14.
+The planner skipped all indexed nodes when proposing element types,
+and tried the generic callee without its arguments' types. It now
+checks a slice's initial element type against all writers. Trial
+callee plans include the bound argument types in the memo key.
+
+The first emitted binary wrote the slice and then read the original
+list on exit (11 instead of 17). The alias walk mistook the indexed
+slice for a borrowed row in a nested list. The slice's declared
+producer kind now keeps the original and copied storage separate.
+
+`tests/test_slice_writer_call.py` initially failed on the base at
+the helper Add. The final test reads the copy and the original.
+LLVM returned 17, -3 and 36028797018963979 for inputs 3, -7 and
+2**54. The original remained 11. No audit findings or external slots.
+The regression and `tests/test_unannotated_list_element_dtypes.py::test_int_float_cycle_is_refused_by_name`
+passed in 141.50 s on this shared machine.
+
+The integrated retry in `$s/prng-a6` prepared all 42 shells but
+stopped again at value 4 of _qr after 2325.445 s of lowering under
+load. See phases.log, stacks.log, traceback.txt and metrics.json.
+No artifact. The new test covers one scalar return. The authored
+caller instead unpacks a tuple into a chain of indexed stores.
+Check computed tuple members against the call's actuals and check
+that later stores contribute their types to the same storage.
 
 ### Stop 19, the nested centroid row index (open)
 
