@@ -25648,12 +25648,15 @@ def _owned_bytes_return_proof(graph_obj, value_id, is_concat, book):
         return None
     if not chain[0]:
         # A bytes class alone does not prove ownership. A direct
-        # int.to_bytes result is fresh by its exact conversion recipe.
+        # int.to_bytes result or generator join is fresh by its own recipe.
+        from .source_bytes_join import byte_join_cell
         from .source_integer_octets import integer_octet_call
         conversion = integer_octet_call(graph_obj, value_id)
-        if conversion is None or conversion[0].operation != "int_to_bytes":
+        recipe = (conversion[1] if conversion and conversion[0].operation == "int_to_bytes"
+                  else byte_join_cell(graph_obj, value_id))
+        if recipe is None:
             return None
-        chain = ((conversion[1],), chain[1])
+        chain = ((recipe,), chain[1])
     result_cell = book.latest_ref(CANONICAL_VALUE, (source_scope, int(value_id)))
     try:
         result_origin = origin_cell(book, result_cell)
@@ -26059,6 +26062,7 @@ def _settle_linked_dynamic_sequences(
             node = graph_obj.nodes.get(int(value_id), {})
             return (node.get("type") or node.get("op")) == "Add"
 
+        from .source_bytes_join import byte_join_cell
         for value_id in output_ids:
             key = (id(graph_obj), value_id)
             if key in linked and value_id not in _bounds:
@@ -26076,6 +26080,7 @@ def _settle_linked_dynamic_sequences(
                 or (graph_obj.nodes.get(value_id, {}).get("attributes") or {}).get(
                     "producer_kind"
                 ) == "int_to_bytes"
+                or byte_join_cell(graph_obj, value_id) is not None
             ):
                 proof = _owned_bytes_return_proof(graph_obj, value_id, is_add, book)
                 if proof is not None:
@@ -36827,11 +36832,14 @@ def _class_surface_ssa_program(
             # not give a returned value a lifetime. Transfer this fresh
             # result through the same owner, length and release ABI as a
             # bytes concatenation, with its own exact source proof.
+            from .source_bytes_join import byte_join_cell
             octet_results = {
                 int(mutation.sequence_value_id)
                 for mutation in _control_sequence_mutations(control.root)
                 if mutation.operator == "int_to_bytes"
             }
+            octet_results.update(value_id for value_id in output_history_ids
+                                 if byte_join_cell(graph_obj, value_id) is not None)
             candidates = (concat_by_result.keys() - sequence_capacity_bounds.keys()) | octet_results
             for result_id in sorted(output_history_ids & candidates):
                 proof = _owned_bytes_return_proof(

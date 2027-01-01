@@ -1706,6 +1706,7 @@ def _posted_physical_fields(function, value):
     from .concordance_declarations import (
         SSA_VALUE, SSA_VALUE_PHYSICAL_FIELDS, SSAValueFact,
     )
+    from .frame_identity_book import _frame_field_recorded
     from .identity_concordance import current_identity_book
 
     book = current_identity_book()
@@ -1716,9 +1717,11 @@ def _posted_physical_fields(function, value):
     )
     if not isinstance(fact, SSAValueFact):
         return None
+    # The freshened static-iterable load in a sequence join is a scalar.
+    # Its recorded rank 0 must survive the mint, just as on a frame lease.
     fields = {
         name: getattr(fact, name) for name in SSA_VALUE_PHYSICAL_FIELDS
-        if getattr(fact, name) not in (None, False)
+        if _frame_field_recorded(name, getattr(fact, name))
     }
     return fields or None
 

@@ -1785,6 +1785,22 @@ def _source_integer_byte_materializations(graph_obj: Any):
         yield int(node_id), int(data.get("value_id", node_id)), fact, cell
 
 
+def integer_byte_mutation(graph_obj, node_id, value_id, fact, cell, **control):
+    """One existing conversion writer, scheduled at its lexical or loop use."""
+    from .control_source import ControlSequenceMutation
+
+    return ControlSequenceMutation(
+        sequence_value_id=value_id,
+        operator=fact.operation,
+        argument_value_ids=(int(fact.operand_id),),
+        effect_node_id=node_id,
+        policy="duplicates",
+        extraction_identity=_source_extraction_identity(graph_obj, node_id),
+        source_contract_cell=cell,
+        **control,
+    )
+
+
 def _source_sequence_slices(graph_obj: Any):
     """A unit-stride list slice is a new sequence filled from its source.
 
@@ -4284,15 +4300,7 @@ def _sequence_append_call_mutations(
     mutations.extend(_source_sequence_snapshots(graph_obj))
     mutations.extend(_source_sequence_slices(graph_obj))
     for node_id, value_id, fact, cell in _source_integer_byte_materializations(graph_obj):
-        mutations.append(ControlSequenceMutation(
-            sequence_value_id=value_id,
-            operator=fact.operation,
-            argument_value_ids=(int(fact.operand_id),),
-            effect_node_id=node_id,
-            policy="duplicates",
-            extraction_identity=_source_extraction_identity(graph_obj, node_id),
-            source_contract_cell=cell,
-        ))
+        mutations.append(integer_byte_mutation(graph_obj, node_id, value_id, fact, cell))
     recorded_effect_ids = {
         int(mutation.effect_node_id) for mutation in mutations
     }

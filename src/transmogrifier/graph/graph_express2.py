@@ -4429,6 +4429,26 @@ def _expand_unresolved_ast_parents(
             return referenced
 
         lexical_target = _resolve_ast_parent_reference(call.func, call_bindings)
+        if lexical_target is None and isinstance(call.func, ast.Attribute):
+            # Literals and exact builtin constructions have no receiver name.
+            # Read the descriptor without evaluating the receiver.
+            syntax = call.func.value
+            receiver_type = None
+            if isinstance(syntax, ast.Constant):
+                receiver_type = type(syntax.value)
+            elif isinstance(syntax, ast.Call):
+                constructor = _resolve_ast_parent_reference(syntax.func, call_bindings)
+                if inspect.isclass(constructor) and static_symbol_module(constructor) == "builtins":
+                    receiver_type = constructor
+            descriptor = None if receiver_type is None else inspect.getattr_static(
+                receiver_type, call.func.attr, None,
+            )
+            if inspect.ismethoddescriptor(descriptor):
+                identity = ".".join(filter(None, (
+                    static_symbol_module(descriptor), descriptor.__qualname__,
+                )))
+                if resolve_python_identity(identity) is not None:
+                    lexical_target = descriptor
         if lexical_target is np.frombuffer and len(call.args) <= 4:
             # The source binding identifies the real NumPy callable, even
             # under an import alias. The dtype is representation metadata;

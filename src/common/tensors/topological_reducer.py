@@ -35038,6 +35038,7 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
     # two facts together rather than relying on traversal order.
     compile_substage("topology: settle numeric operator call contracts")
     from ...compiler.source_integer_octets import post_integer_octet_calls
+    from ...compiler.source_bytes_join import post_generator_byte_joins
     for entry in function_table:
         if getattr(entry, "graph", None) is not None:
             post_integer_octet_calls(entry.graph, declare=True)
@@ -35062,6 +35063,7 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
     for entry in function_table:
         if getattr(entry, "graph", None) is not None:
             post_integer_octet_calls(entry.graph)
+            post_generator_byte_joins(entry.graph)
     # A successful source call field effect may precede another call on the
     # same object.  Certify only the complete normal caller activity corridor;
     # this records control order without moving the field-state cursor.

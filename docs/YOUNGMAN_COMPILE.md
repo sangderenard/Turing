@@ -1090,7 +1090,7 @@ The reduced test `test_word_interval_in_copied_list` uses the same
 uses its full eight-byte guard as a width and sends uint64 to the
 int64 list append. The guard does not prove the slice length.
 
-Fix commit `Prove relative byte slice bounds through concorded expressions`. Settle the decoder recipe after the
+Fix commit `e38e5718`, `Prove relative byte slice bounds through concorded expressions`. Settle the decoder recipe after the
 numeric formal classes. Prove the two occurrences of 4*i using the
 existing pure expression comparison with exact operator, parameter
 and operand cells. Use the proven four-byte limit for both the slice
@@ -1103,6 +1103,33 @@ tests/test_integer_octets.py`. All four passed in 162.38 s.
 LLVM ran the runtime-indexed list case for full, high-bit, clipped
 and empty slices, with the hand-computed sums, zero findings and
 no Python callouts.
+
+#### Authored seed A10, ordered generator bytes join
+
+Fix commit `Lower generator byte joins through ordered resident extension` after `e38e5718`.
+The baseline fixture with a two-item range refused Indexed 25 after
+the generator join. Its independent bytearray.extend of returned bytes
+already passed. In join-obs-1.log the join has its exact builtin
+extraction and generator operands, but the yielded to_bytes on an
+int constructor expression lacks a class. Resolve the declared builtin
+descriptor on that receiver and admit each yield as ordered extend
+on the join's own buffer.
+
+The first corrected graph reached final audit. A replayed loop-body
+Load lost rank 0 when it was freshened. Reuse the shared predicate for
+present physical fields. The next artifact ran but the nonzero range
+exposed the latch advancing from the element instead of the position.
+An indexed result now takes a separate SSA version when it aliases
+its own selector.
+
+Run `py -3.11 -m pytest -q tests/test_bytes_gen_join.py`.
+The final ordered test in join-ordered-4.log passed in 44.89 s and
+checked two native inputs and octets across both chunks. Zero audit
+findings and no external slots. The ordinary extend case passed in
+join-ordered-1.log. The next integrated check enables pursuit of
+the actual creation.random_tensor definition with the canonical
+random_source key. Its first policy-only attempt `$s/prng-full-1`
+stopped in 28.819 s with an untyped tensor primitive at value 2.
 
 ### Stop 19, the nested centroid row index (open)
 

@@ -6085,6 +6085,8 @@ class LoopComposer:
             for output in attributes.get("loop_iteration_outputs", ())
         ))
         if not iteration_outputs and isinstance(expression, ast.comprehension):
+            from .source_bytes_join import byte_join_cell
+
             # A generator expression is itself the materializer when its
             # consumer is a reduction such as any/all/sum or receives it via
             # starred arguments.  Collection comprehensions and tuple/list
@@ -6113,7 +6115,17 @@ class LoopComposer:
                     )
                     if str(role) == "elt"
                 ), None)
-                if element_id is not None:
+                # A declared byte join consumes this yield in place. There
+                # is no intermediate scalar arena for the generator itself.
+                consumed = any(
+                    effect.source_contract_cell is not None
+                    and effect.argument_value_ids == (element_id,)
+                    and effect.source_contract_cell == byte_join_cell(
+                        graph, effect.state_input_id,
+                    )
+                    for effect in state_effects
+                )
+                if element_id is not None and not consumed:
                     iteration_outputs = (LoopIterationOutput(
                         value_id=element_id,
                         result_value_id=generator_owner,
@@ -8180,6 +8192,18 @@ def analyze_shader_loop_reductions(
                 result = ControlExpression("and", (result, predicate))
             return result
 
+        output_predicate = None
+        for condition_id in loop.condition_nodes:
+            predicate = (
+                structured_control_expression(int(condition_id))
+                or ControlExpression("value", value_id=int(condition_id))
+            )
+            output_predicate = (
+                predicate
+                if output_predicate is None
+                else ControlExpression("and", (output_predicate, predicate))
+            )
+
         for effect in loop.state_effects:
             if effect.mode not in {
                 LoopStateEffectMode.SEQUENCE_MUTATION,
@@ -8211,14 +8235,34 @@ def analyze_shader_loop_reductions(
             ):
                 policy = "unique"
             argument_kind = effect.argument_kind
+            join_cell = None
             if effect.operator == "extend" and len(effect.argument_value_ids) == 1:
                 from .resident_sequence_materialization import unrolled_generator_rows
+                from .source_bytes_join import byte_join_cell
 
                 argument_id = int(effect.argument_value_ids[0])
                 argument_node = graph.G.nodes.get(
                     argument_id, {}
                 )
                 argument_expression = argument_node.get("expr_obj")
+                join_cell = byte_join_cell(graph, effect.state_input_id)
+                if join_cell is not None:
+                    if join_cell != effect.source_contract_cell:
+                        raise ValueError("generator byte join changed its source effect")
+                    # Fresh conversions must run once per accepted yield,
+                    # before the span is copied and the next yield reuses it.
+                    from .source_integer_octets import integer_octet_call
+                    from .resident_sequence_materialization import integer_byte_mutation
+                    record = integer_octet_call(graph, argument_id)
+                    if record is not None and record[0].operation == "int_to_bytes":
+                        fact, cell = record
+                        sequence_mutations.append(integer_byte_mutation(
+                            graph.G, argument_id, argument_id, fact, cell,
+                            predicate_expression=output_predicate,
+                            argument_expressions=(structured_control_expression(
+                                int(fact.operand_id), aggregate_truth=False,
+                            ),),
+                        ))
                 if unrolled_generator_rows(graph.G, argument_id) is not None:
                     argument_kind = "sequence"
                 elif argument_kind == "value":
@@ -8230,8 +8274,9 @@ def analyze_shader_loop_reductions(
                         argument_kind = "filtered_sequence"
                     else:
                         argument_kind = "sequence"
-            mutation_arguments = expanded_row_arguments(
-                effect.argument_value_ids
+            mutation_arguments = (
+                effect.argument_value_ids if join_cell is not None else
+                expanded_row_arguments(effect.argument_value_ids)
             )
             sort_key_column = None
             sort_reverse = False
@@ -8318,10 +8363,10 @@ def analyze_shader_loop_reductions(
                 effect_node_id=int(effect.effect_node_id),
                 policy=policy,
                 argument_kind=(mapping_argument_kind or argument_kind),
-                predicate_expression=mutation_predicate(
+                predicate_expression=output_predicate if join_cell is not None else mutation_predicate(
                     int(effect.effect_node_id)
                 ),
-                argument_expressions=tuple(
+                argument_expressions=() if join_cell is not None else tuple(
                     structured_control_expression(int(value_id), aggregate_truth=False)
                     for value_id in mutation_arguments
                 ),
@@ -8331,7 +8376,7 @@ def analyze_shader_loop_reductions(
                     ) or {}).get("extraction_identity")
                     if int(effect.effect_node_id) in graph.G else None
                 ),
-                source_contract_cell=sort_contract_cell,
+                source_contract_cell=join_cell or sort_contract_cell,
                 sort_key_column=sort_key_column,
                 sort_reverse=sort_reverse,
             ))
@@ -8343,17 +8388,6 @@ def analyze_shader_loop_reductions(
         # must advance its output length only for accepted elements.  Publish
         # every iteration output through the same append ABI used by authored
         # lists, with the comprehension predicates attached to the effect.
-        output_predicate = None
-        for condition_id in loop.condition_nodes:
-            predicate = (
-                structured_control_expression(int(condition_id))
-                or ControlExpression("value", value_id=int(condition_id))
-            )
-            output_predicate = (
-                predicate
-                if output_predicate is None
-                else ControlExpression("and", (output_predicate, predicate))
-            )
         def publication(output, kind):
             # tuple((key,item) for key,item in value.items()): composer used
             # to keep only flattened1/0, losing the actual yielded producer3
