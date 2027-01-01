@@ -65,6 +65,12 @@ def _observe(out: Path, interval: float = 60.0):
     def phase(message: str) -> None:
         log.write(f"[{time.monotonic() - started:9.1f}s] {message}\n")
 
+    _start_watchdog(out, started, interval)
+    phase(f"pid {os.getpid()} started")
+    return phase
+
+
+def _start_watchdog(out: Path, started: float, interval: float = 60.0):
     def watchdog() -> None:
         main = threading.main_thread().ident
         while True:
@@ -76,8 +82,6 @@ def _observe(out: Path, interval: float = 60.0):
                     stream.write("".join(traceback.format_stack(frame)[-25:]))
 
     threading.Thread(target=watchdog, daemon=True).start()
-    phase(f"pid {os.getpid()} started")
-    return phase
 
 
 def main(argv: list[str]) -> int:

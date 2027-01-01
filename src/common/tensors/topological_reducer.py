@@ -10342,6 +10342,8 @@ def _normalize_lexical_values(
             if isinstance(literal_expression.value, float)
             else "builtins.str"
             if isinstance(literal_expression.value, str)
+            else "builtins.bytes"
+            if isinstance(literal_expression.value, bytes)
             # The literal ``None`` is the one value of ``NoneType``: its
             # class is the literal's own, DERIVED from its literal cell, so
             # an ``x if c else None`` arm or ``f is None`` operand is a

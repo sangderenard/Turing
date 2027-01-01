@@ -49,6 +49,8 @@ def main():
     out = args.directory.resolve()
     out.mkdir(parents=True, exist_ok=False)
     os.chdir(ROOT)
+    from tools.youngman_compile_attempt import _start_watchdog
+    _start_watchdog(out, time.monotonic())
 
     import numpy as np
     from src.common.tensors.accelerator_backends.c_backend_llvm_ssa import (

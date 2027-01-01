@@ -804,7 +804,7 @@ the constructions. Unproven callbacks retain their admission checks.
 the fix. LLVM ran two calls on the same state, giving 18 and 4 for
 starting values 4 and -3 with no external slots or audit findings.
 
-#### Authored seed A3, literal bytes in concatenation (open)
+#### Authored seed A3, literal bytes in concatenation
 
 The integrated pursuit retry in `$s/prng-a3` got through all 42
 structural shells including random_bytes, keystream and _block.
@@ -814,6 +814,34 @@ planning refuses 11 with missing_source_value_class. The literal
 writer records the value but omits its bytes class. The bytes Add
 rule needs class evidence for both operands. No authored draw
 runtime has been measured.
+
+Fix commit `Carry byte literals through concorded sequence concatenation`
+after `439acd6a0` (A2). Record the class at the literal writer. Match
+the exact ingestion value across the operand scope's recorded fork.
+The dispatcher formerly dropped an Add with a constant byte operand
+as metadata. Its output descriptor survived with no writer. Keep the
+proven bytes Add in its region and carry the literal's exact extent
+and resident column type into that region.
+
+`py -3.11 -m pytest -q tests/test_literal_bytes_prefix.py` reproduced
+the same refusal on `439acd6a0` in 25.12 s. An intermediate artifact
+returned a zero pointer. With the fix the test passed in 54.97 s.
+It ran LLVM with zero audit findings and no external slots, returning
+the five octets [107, 0, 255, 31, 65] and length 5 for the three-byte
+prefix and runtime input [31, 65]. The PRNG attempt now shares the
+main attempt's stack watchdog.
+
+#### Authored seed A2b, receiver activation across a selected match (open)
+
+The integrated retry in `$s/prng-a4` hit the stored-callback refusal
+again after 64.657 s of lowering. This run did not reach A3. A3 is
+verified by its LLVM regression only. The last A2 tightening moved
+method activation ahead of physical match projection to permit later
+callers to widen the worklist. The activation check still walked both
+assignments of `ch`, one in the CHACHA20 arm and one in the default,
+so the selected method had no activation receipt at worklist close.
+The selected-arm call itself was present exactly once. See the
+source-pursuit trace in `$s/traceA-1.log`.
 
 ### Stop 19, the nested centroid row index (open)
 
