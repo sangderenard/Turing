@@ -2,7 +2,7 @@
 'use strict';
 (() => {
   const $ = id => document.getElementById(id);
-  let account = false, current = null, nextOffset = null, listVersion = 0, detailVersion = 0, busy = false;
+  let account = false, current = null, selectedId = null, nextOffset = null, listVersion = 0, detailVersion = 0, busy = false;
   const status = value => { $('status').textContent = value; };
   async function call(path, body) {
     const response = await fetch(path, {credentials: 'same-origin', cache: 'no-store',
@@ -29,7 +29,9 @@
   async function detail(id) {
     const version = ++detailVersion;
     current = null; $('detail').hidden = true;
-    if (!/^[0-9a-f]{32}$/.test(id)) return;
+    // Keep the selection retryable even if fetching its content fails.
+    selectedId = /^[0-9a-f]{32}$/.test(id) ? id : null;
+    if (!selectedId) return;
     try {
       const value = await call(account ? `/api/reports/${id}` : `/api/reports/public/${id}`);
       if (version !== detailVersion) return;
@@ -78,9 +80,9 @@
     } catch (error) { if (version === listVersion) status(error.message); }
   }
   $('scope').addEventListener('change', () => {
-    ++detailVersion; current = null; $('detail').hidden = true; listing();
+    ++detailVersion; selectedId = null; current = null; $('detail').hidden = true; listing();
   });
-  $('refresh').addEventListener('click', () => { listing(); if (current) detail(current.id); });
+  $('refresh').addEventListener('click', () => { listing(); if (selectedId) detail(selectedId); });
   $('next').addEventListener('click', () => { if (nextOffset !== null) listing(nextOffset); });
   $('visibility').addEventListener('change', changeScope);
   $('cancel').addEventListener('click', restoreSharing);
