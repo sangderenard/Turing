@@ -87,6 +87,43 @@ def load_frame(directory, archive):
                          eye, direction, poses, updates)
 
 
+def recorded_moment(log, package, eye, direction, *, before=None):
+    """What a level's own recorder holds of its newest moment, or of the last one written by `before` (a packet's number).
+
+    `log` is a geometry-log folder. Each packet says what changed since the one before it (data_dish.h); a keyframe says
+    everything, so the moment is the last keyframe and what came after."""
+    stream = max(Path(log).glob('geometry-*/packets.index'), key=lambda path: path.stat().st_mtime).parent
+    head, change, piece = struct.Struct('<4I3Q2I'), np.dtype([('pose', '<u4'), ('mode', '<u4'), ('matrix', '<f4', 16)]), struct.Struct('<IIQ')
+    index = np.fromfile(stream / 'packets.index', dtype='<u8')[2:]
+    index = index[:len(index) // 3 * 3].reshape(-1, 3)
+    chosen = len(index) - 1 if before is None else int(np.searchsorted(index[:, 0], before, 'right')) - 1
+    if chosen < 0:
+        raise ValueError('The level has recorded nothing by then')
+    poses, updates = None, {}
+    with (stream / 'packets.sgd').open('rb') as packets:
+        for sequence, offset, _ in index[int(np.searchsorted(index[:, 0], index[chosen, 2])):chosen + 1].tolist():
+            packets.seek(offset)
+            packet = packets.read(struct.unpack('<Q', packets.read(8))[0])
+            magic, _, _, count, number, _, vertices, moved, meshes = head.unpack_from(packet)
+            if magic != 0x31444753 or number != sequence:
+                raise ValueError('The level\'s recording is not one of its geometry')
+            if poses is None:
+                poses = np.zeros((count, 4, 4), np.float32)
+            at = head.size
+            for which, matrix in zip(*(np.frombuffer(packet, change, moved, at)[k] for k in ('pose', 'matrix'))):
+                poses[which] = matrix.reshape(4, 4)
+            at += moved * change.itemsize
+            for _ in range(meshes):
+                first, length, _ = piece.unpack_from(packet, at)
+                at += piece.size
+                updates[first] = np.frombuffer(packet, '<f4', length * 6, at).reshape(-1, 6)
+                at += length * 24
+    if (Path(package) / 'geometry.f32').stat().st_size != vertices * 24:
+        raise ValueError('The recording is of another package')
+    return ArchivedFrame(Path(package), (int(index[0, 0]), int(index[chosen, 0])), (0, 0, 0),
+                         np.asarray(eye, float), np.asarray(direction, float), poses, updates)
+
+
 def expose_take(*, exporter, archive, take, first, count, camera_package, owner,
                 seconds, resolution, fps, card, capacity_bytes, shutter=None, sweeps_per_second=60,
                 progressive_stills=False, motion=None):

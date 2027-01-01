@@ -46,10 +46,50 @@ def nearest_focus(package):
     return min(float(rows[np.ravel_multi_index((0, k, 0, counts[3] // 2), counts)].split()[1]) for k in range(counts[1]))
 
 
+def screen_light(picture, corner=None, across=None, down=None, triangles=None, cells=None):
+    """A screen that is on, as the light it is: faces, the materials they have, and which has which.
+
+    `picture` (rows, columns, 3) is the light each cell gives off. A flat screen's first cell is at `corner`, and the picture goes
+    `across` and `down` from there; it is seen from the side `down` x `across` points to. A bent one brings its own `triangles`,
+    and the cell (row, column) each of them shows."""
+    picture = np.asarray(picture, np.float32)
+    rows, columns = picture.shape[:2]
+    # Equal colours share a material: 48 steps a channel, so that a picture does not bring one for each of its cells. The steps
+    # are even to the eye (cube root of light): even steps of light leave the dark colours of a picture three or four to choose from.
+    light = picture.reshape(-1, 3) if triangles is None else picture[tuple(np.asarray(cells, int).T)]
+    top = max(float(light.max()), 1e-9)
+    steps, shown = np.unique(np.round(np.cbrt(np.maximum(light, 0) / top) * 47).astype(int), axis=0, return_inverse=True)
+    shown = shown.ravel()
+    if triangles is None:
+        corner, across, down = (np.asarray(v, np.float64) for v in (corner, across, down))
+        # What is of one colour along a row is one face.
+        of = shown.reshape(rows, columns)
+        starts = np.ones((rows, columns), bool)
+        starts[:, 1:] = of[:, 1:] != of[:, :-1]
+        row, left = np.nonzero(starts)
+        right = np.append(left[1:], columns)
+        right[right == 0] = columns
+
+        def at(i, k):
+            return corner + (k / columns)[:, None] * across + ((row + i) / rows)[:, None] * down
+
+        triangles = np.stack([np.stack([at(0, left), at(1, left), at(1, right)], 1),
+                              np.stack([at(0, left), at(1, right), at(0, right)], 1)], 1).reshape(-1, 3, 3)
+        shown = np.repeat(of[row, left], 2)
+    material = np.zeros((len(steps), 16), np.float32)
+    material[:, 3] = material[:, 7] = 1.
+    material[:, 6] = 1.5
+    material[:, 8:11] = (steps / 47) ** 3 * top
+    return np.asarray(triangles, np.float32), material, shown
+
+
 def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_order=None, lamp_levels=None,
                      named_sources=None, source_groups=None, archived_frame=None, ownership_package=None,
-                     part_offsets=None, all_house=False, lasers=None, media=None):
-    """`lasers` receives {material: (group, named source)} of the lasers that shine in this scene, whose beams it then
+                     part_offsets=None, all_house=False, lasers=None, media=None, screens=(),
+                     seen_from=None):
+    """`all_house` takes the whole package: a level need then have no Bright Studio in it, and is lit by what shines in it and by
+    the sky. `screens` are the pictures that are on (`screen_light`). `seen_from` (eye, angle) leaves out the parts that are
+    smaller than that angle from there: a level has tens of thousands of chip legs and screws that no pixel of the photo can show. `lasers` receives {material: (group, named source)} of the lasers that shine in this scene, whose beams it then
     holds; `media`
     receives the scene's bodies of a named glass, as the light bake's volume_bodies."""
     if archived_frame is not None:
@@ -93,7 +133,8 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
                     camera_instances.update(instance_runs(record))
                 if record[0] == subject and record[2] == 'front' and float(record[3]) == 0.:
                     subject_fields = record
-    if low is None or not placements or not lamps:
+    studio = low is not None and bool(lamps)
+    if not placements or not (studio or all_house):
         raise ValueError('The package has no authored Bright Studio')
     # photo_room is the clearance for placing stands, not the scene bounds.
     # Keep the authored room geometry outside that rectangle, including its paper sweep.
@@ -101,7 +142,7 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
     groups = [shlex.split(line)[0] for line in
               (package / 'blueprint-geometry-groups.txt').read_text(encoding='utf-8').splitlines()]
     rooms = package / 'blueprint-geometry-rooms.txt'
-    if not rooms.is_file() and archived_frame is not None and ownership_package is not None:
+    if studio and not rooms.is_file() and archived_frame is not None and ownership_package is not None:
         for index_name in ('blueprint-geometry-groups.txt', 'blueprint-geometry-group-members.f64'):
             if (ownership_package / index_name).read_bytes() != (package / index_name).read_bytes():
                 raise ValueError('The room ownership index does not match the archived scene')
@@ -109,7 +150,7 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
     owned_groups = {group for group, location in
                     (shlex.split(line) for line in
                      rooms.read_text(encoding='utf-8').splitlines())
-                    if location == room}
+                    if location == room} if studio else set(groups)
     members = np.fromfile(package / 'blueprint-geometry-group-members.f64', dtype='<f8')
     if not owned_groups or len(members) != len(placements) or not np.isin(members, np.arange(len(groups))).all():
         raise ValueError('The camera room is missing its packaged geometry ownership')
@@ -166,6 +207,11 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
             triangles = triangles @ pose[:3, :3] + pose[3, :3]
         if part_offsets and index in part_offsets:
             triangles += part_offsets[index]
+        if seen_from is not None:
+            least, most = triangles.min(axis=(0, 1)), triangles.max(axis=(0, 1))
+            away = np.linalg.norm(np.clip(seen_from[0], least, most) - seen_from[0])
+            if np.linalg.norm(most - least) < seen_from[1] * away:
+                continue
         if index in subject_runs:
             if live_order is None:
                 triangles += offset
@@ -236,6 +282,11 @@ def capture_geometry(package, owner, subject=None, full_lamps=False, *, live_ord
         raise ValueError('No house geometry overlaps the camera scene')
     if not material_copies and not all_house:
         raise ValueError('No Bright Studio lamp surfaces overlap the bay')
+    for screen in screens:
+        lit, light, shown = screen_light(**screen)
+        batches.append(lit)
+        ids.append((shown + len(material_rows)).astype(np.int32))
+        material_rows += list(light)
     triangles = np.concatenate(batches)
     ids = np.concatenate(ids)
     positions = triangles.reshape(-1, 3)
