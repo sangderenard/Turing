@@ -7,6 +7,7 @@ import struct
 
 import pytest
 
+from src.compiler.concordance_declarations import SOURCE_GLYPH_SEQUENCE, SOURCE_LITERAL_VALUE
 from src.compiler.extraction_contract import ExtractionAction, ExtractionContract
 from src.compiler.fortran_c_shell import (
     compile_fortran_module_c_shell, lower_ast_source_to_ssa,
@@ -31,12 +32,25 @@ def test_only_declared_regex_definitions_are_native():
     assert contract.decide(search).parameters.get("native_abi") != "turing-pcre2-v1"
 
 
-def _emit(source, tmp_path, monkeypatch):
+def _emit(source, tmp_path, monkeypatch, *, text_receipts=None):
     monkeypatch.chdir(tmp_path)
     module, outputs, exports = lower_ast_source_to_ssa(
         source, "root", name="native_re", extraction_contract=ExtractionContract(CONTRACT),
         progress=lambda _: None, progress_bars=False,
     )
+    if text_receipts is not None:
+        book = module.metadata["identity_book"]
+        for function in module.functions.values():
+            for block in function.blocks.values():
+                for instr in block.instrs:
+                    sequences = (instr.attributes or {}).get("external_argument_sequences", ())
+                    for receipt in sequences:
+                        cell = receipt.get("source_glyph_cell")
+                        if cell is not None:
+                            assert cell.page == SOURCE_GLYPH_SEQUENCE
+                            assert cell.row[1] == receipt["sequence_id"]
+                            fact = book.page(cell.page).cell(cell.row, cell.column)
+                            text_receipts.append((receipt, fact, book))
     artifact = emit_module(module, name="native_re", outputs=outputs, extra_roots=exports)
     assert artifact.complete, artifact.shortfalls
     thunks = artifact.api.metadata["external_reference_thunks"]
@@ -47,14 +61,18 @@ def _emit(source, tmp_path, monkeypatch):
 def test_native_regex_search_executes(tmp_path, monkeypatch):
     if not fortran_compiler() or not shutil.which("cmake"):
         pytest.skip("requires CMake and a Fortran toolchain")
+    receipts = []
     artifact, entry = _emit(
         'import re as rx\n'
         'def root(subject: str):\n'
         '    if rx.search(r"\\bfoo\\b(?!\\.shape)", subject) is not None:\n'
         '        return 17\n'
         '    return 6\n',
-        tmp_path, monkeypatch,
+        tmp_path, monkeypatch, text_receipts=receipts,
     )
+    ((receipt, fact, _),) = receipts
+    assert not receipt.get("resident_utf8")
+    assert receipt["literal_glyphs"] == fact.components[0].glyph_tokens
     extents = {
         p.extent: 64 for p in artifact.api.entry_point(entry).parameters
         if p.source_name == "subject" and p.extent and p.extent.startswith("extent_dynamic")
@@ -113,3 +131,45 @@ def test_escape_preserves_resident_result_across_another_native_call(tmp_path, m
     assert run.returncode == 0, run.stderr
     data = (tmp_path / "build/final-outputs.bin").read_bytes()
     assert struct.unpack("=4q", data) == (97, 92, 46, 98)
+
+
+def test_joined_native_text_keeps_its_utf8_producer(tmp_path, monkeypatch):
+    """The pattern used by Autograd.required_cache, including its lookahead."""
+    if not fortran_compiler() or not shutil.which("cmake"):
+        pytest.skip("requires CMake and a Fortran toolchain")
+    receipts = []
+    artifact, entry = _emit(
+        'import re\n'
+        'def root(param: str, body: str):\n'
+        '    if not re.search(rf"\\b{re.escape(param)}\\b(?!\\.shape)", body):\n'
+        '        return 6\n'
+        '    return 17\n',
+        tmp_path, monkeypatch, text_receipts=receipts,
+    )
+    ((receipt, fact, book),) = receipts
+    assert receipt["resident_utf8"] and fact.is_utf8_composition
+    prefix, escaped, suffix = fact.components
+    assert escaped.formatted_sequence_value_id == escaped.operand_value_id
+    assert escaped.projection_kind == "utf8_sequence"
+    for part, text in ((prefix, r"\b"), (suffix, r"\b(?!\.shape)")):
+        cell = part.literal_value_cell
+        assert cell.page == SOURCE_LITERAL_VALUE
+        assert cell.row[1] == part.component_value_id
+        assert book.page(cell.page).cell(cell.row, cell.column) == text
+    extents = {
+        p.name: 64 for p in artifact.api.entry_point(entry).parameters
+        if p.role == "extent" and p.name.startswith("extent_dynamic")
+    }
+    for param, body, expected in (
+        ("foo", "foo.shape + foo", 17), ("foo", "foo.shape", 6),
+        ("foo", "foo.shape + foobar", 6),
+        ("a.b", "aXb", 6), ("é.b", "é.b.shape + é.b", 17),
+    ):
+        program = compile_fortran_module_c_shell(
+            artifact, {"param": param, "body": body}, tmp_path / "build",
+            entrypoint=entry, name="native_re", extent_overrides=extents,
+        )
+        run = program.run()
+        assert run.returncode == 0, run.stderr
+        (result,) = json.loads(run.stdout)["outputs"].values()
+        assert result["first"] == expected

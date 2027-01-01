@@ -6,7 +6,8 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-native-regex`, from main `ebc6629a7`.
+Updated 2026-12-31 on `codex/youngman-compiler-continuation`, from the
+native regex review `ba3114d2` at `c36ef3e5` (main base `ebc6629a7`).
 Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
 Review `66b9d502` landed as `edbc1f371`.
 
@@ -51,10 +52,10 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 
 | Entry | State |
 |---|---|
-| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `f26b076a` in `geo-f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Cleared stops 8, 9 and 10. On `dfbbbbea`, `ctor-dfbbbbea` reached stop 11 in 700.8 s. No accepted SSA or native result. |
+| `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `fc63cc235` in `geo-fc63cc23` (133.0 s), also `f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 12. On `fc63cc235`, `ctor-fc63cc23` reached stop 13 in 499.2 s. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** With the native regex declarations the standard sheet extracts 144/144 graphs and reaches the two unresolved resource scopes in `Autograd.grad` and `_disk_timing_entropy`. No mesh. |
-| Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
+| Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
 `_PickleTensorPayloadLowerer`. The installed `_tensor_payload_receipt` in
@@ -78,7 +79,9 @@ Neither operation ran in these attempts.
 | 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
 | 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `f26b076a`, `tests/test_specialized_field_merge.py`. |
 | 10 | Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | `dfbbbbea`, `tests/test_held_receiver_class_proof.py`. |
-| 11 | **open**. `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | In `_build_triangle_map`, call 128 binds loop value 10 (`triangle`) to formal 2 (`edges_to_lookup`). Neither has a class row. There is no inventory entry for the formal. | — |
+| 11 | `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | `eaaa59031` carries whole appended tuple classes from zip row 2 through call 128, triangle 10 and the callee's enumerated formal. Confirmed in the full retry on `265a4639`. | `tests/test_appended_tuple_iteration.py`, `tests/test_tuple_projection_boundaries.py` |
+| 12 | X11 in the full constructor. Indexed value 23 was consumed as a host scalar. | `ec1f233fd` derives the basic slice's class from the tensor, the selector and the indexing operator. Confirmed on `fc63cc235`. | `tests/test_tensor_slice_source_class.py`, `$s/edge_lookup.py` |
+| 13 | **open**. `UnsettledRegionType`, Mul 9 in `nonzero`. | Initial count 8 is an int. The other operand is loop input 1 with no class. Both extent loops read Phi 45 of the shape tuple and the fallback (1,). | `ctor-fc63cc23` |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -135,7 +138,7 @@ The full retry (`ym_entry.20261231T151846.failed.log.xz`) has the alias
 on call 6 and the precision transfer through call 178. The source literal
 for 199 is `float64` in the original and all three recorded forks.
 
-Stop 11 is the next refusal. The missing caller proof and the callee's
+Stop 11 was the next refusal. The missing caller proof and the callee's
 retained `enumerate` are separate questions. See the earlier evidence in
 `docs/hazards/20261201T130200Z_claude-guarded-append-keeps-its-loop.md`.
 The scratch repro uses the verbatim method and two literal pairs. On
@@ -147,6 +150,92 @@ requested output dtype cannot prove the class of its input.
 
     py -3.11 -u $s/edge_lookup.py
 
+### Stop 11, whole tuple class
+
+The failed constructor book has an empty list 103, two int values 281
+and 282, tuple 286 and append 287. Whole zip row 2 loses the class before
+tuple 345, append 346, sort 194 and comprehension input 3. Indexed reads
+315 and 318 feed tuple 319, then append 320 and enumerated triangle 10.
+The callee sees no class for either the actual or its members.
+
+The fix in `eaaa59031` uses the existing aggregate, mutation, sort and
+operand cells. A complete inventory of appended tuples can prove the
+class of a whole row or a column. Sorting retains the classes. The list
+comprehension's element and an integer index prove the class of each
+read. At the call, the existing inventory must agree on every actual
+before the exact enumerate projection can class the callee's row.
+
+The focused test failed at the first zip row on `c36ef3e5` in 19.08 s.
+It passed through the compilation-unit plan in 20.29 s, including the
+mixed-alias and extend refusals. No artifact or callout ran.
+
+The full retry `ctor-265a4639` at 516.4 s confirms the class chain in
+`ym_entry.20261231T200114.failed.log.xz`. Values 2, 3, 315, 318 and 10
+in the caller, then formal 2 and Input 0 in the callee, have tuple class.
+This settles the class obligation. No physical row has executed.
+The next refusal is the reversed slice (12). The same log records the
+tensor class of 22 and both the base 22 and Slice selector 10 of 23.
+
+    py -3.11 -m pytest -q -p no:cacheprovider tests/test_appended_tuple_iteration.py
+
+In `210600090` (“Require closed call and read inventories for tuple projections”)
+the same proof excludes indexed writes to a comprehension, permits
+direct unpacking loops, and requires an immutable actual from every
+reaching call. A second call omitting the argument contributes no
+actual binding. Its output must be live to exercise this case.
+`tests/test_tuple_projection_boundaries.py` failed at the defaulted
+formal on `d079956c2` in 30.39 s and passed in 20.19 s with the guard.
+The next refusal remains 12.
+
+## R1 evidence for a reduction gradient (2026-12-31)
+
+The trainer card's graph VJP of `(p * p).sum(dim=1)` failed on
+`c36ef3e5` in 54.14 s. The first unresolved formal was `G` in
+`expand_to`. The public source repro in
+`F:/scratch/codex-youngman-r1/read_fold.py` stopped earlier at `reshape`
+with no exact target shape, rank or element count.
+
+In the specialized `expand_reduction`, the concordance proves the input
+shape `(4,)` at 27 and the axes `(1,)` at 54. Mutation 38 inserts the
+constant 1 (node 23) into list 36 at the position held by loop target 4.
+The list's only other use is tuple conversion 58. The loop composer
+could publish the members of a private list built by append, but had
+no corresponding rule for a list copied from a tuple and changed by
+insert. The structural fold correctly withholds a mutated list's
+initializer from readers.
+
+The loop composer now checks the authored mutation and builtin identities
+through their canonical copies, including specializations. For a fresh
+copy of a proven integer tuple, one unconditional insert per proven
+index and only later tuple reads under the same guards, it publishes
+the ordered members via the existing loop unroller and operand writer.
+The initial shape and the final shape keep separate identities.
+
+Run `py -3.11 -m pytest -q tests/test_graph_reverse_of_an_axis_sum.py`.
+With fix `ee4e7085b` on `codex/youngman-r1-shape-insert` it passed in 51.25 s.
+LLVM emitted the VJP and ran it without a Python callout. All twelve
+entries matched NumPy's `2 * points * seed[:, None]` exactly with
+nonuniform incoming gradients.
+
+Axis 0 also ran natively in 55.31 s, with all twelve entries equal
+to `2 * points * seed[None, :]` in the scratch test
+`F:/scratch/codex-youngman-r1/test_insert_front.py`. In
+`tests/test_guarded_append_keeps_its_loop.py`, the guarded stack case
+remained resident through SSA (20.08 s) and the unconditional case
+unrolled and ran natively (19.59 s).
+
+### Full sphere reverse on the integrated branch
+
+On `eac16f4d7`, `py -3.11 -u $s/sphere_reverse.py reverse-eac16f4d`
+used the original trainer-card `F:/scratch/diff-card/sphere_card_net.py`
+on a (4, 3) graph input. The native graph reverse of the three squared
+columns emitted `training_motion__column_vjp.dll` with no shortfalls.
+At 127.9 s the LLVM runs matched `2 * points * seed[:, None]` exactly
+for seed `[1, -2, 0.5, 3]` and the four rows of the identity matrix.
+The DLL imports only the Windows runtime and kernel. The LLVM external
+declarations are math and memory operations. No Python callout ran.
+This is the field VJP. It does not run YoungMan's constructor or extract a mesh.
+
 ## Trainer-card reverse stops
 
 The trainer card's BACKWARD slot is the graph backward of its forward
@@ -155,7 +244,7 @@ The trainer card's BACKWARD slot is the graph backward of its forward
 
 | # | Stop | Cause | Fix |
 |---|---|---|---|
-| R1 | `UnsettledRegionType`: `G` of `expand_to` | `expand_reduction` mutates `list(G.shape)` with `.insert`; a mutated list is not folded | **open** |
+| R1 | `UnsettledRegionType` on `G` of `expand_to` | The unroller had no member publication for a private list populated by insertion | `ee4e7085b`, verified by the LLVM axis-sum VJP above |
 | R2 | loop exit has no control ownership (`index_adjoint`) | stale span row; backward-rule graphs had no control IR | c8e665e8 |
 | R3 | conflicting physical ProgramABI for a callee's formal | the `slices` literal took a float64 rank-0 descriptor | 90e812bc |
 | R4–R7 | unfolded guards in `index_adjoint` (`reversed`, `any` over a generator, merge of a specialized formal) | see the commit messages | 4fbc455a |
@@ -163,6 +252,36 @@ The trainer card's BACKWARD slot is the graph backward of its forward
 | R9 | the `index` formal reaches `result[index] = G` with no type | `bw_slice`'s generated `slices` constant had no class row | this branch: `process_graph_function_linking._admit_graph_tensor_classes` posts the literal's value and class rows from the constant's identity record |
 | R10 | structural slice `Const` reached LLVM with no address use | the structural fold took the forward tensor `slice` ops (saved outputs) for `slice(None)` | this branch: the structural slice constructor needs only bound operands |
 | R11 | `slice`: operation has no LLVM emission | the graph `slice` op carried no `basic_index` contract | this branch: the planner records it from the op's own `slices`; the shaped lowering admits it as `basic_index` |
+
+## Constructor mask class before `nonzero` (2026-12-31)
+
+The full attempt on `fc63cc235` stopped at `Mul` 9 in `nonzero`.
+The failed book `ym_entry.20261231T202537.failed.log.xz` also shows
+an earlier missing class in `_build_triangle_map`. The call at 168 maps
+actual 165 to formal `self` 3. The shape record already says bool,
+rank 1, runtime length. The class chain was incomplete.
+
+- In specialization `1abcef6abef238f9`, tensor constructors 40 and 42
+  and `arange` 162 have AbstractTensor result classes.
+- The left shift 163 consumes 42 and 162. Its class is missing. AND 164
+  consumes 40 and 163, then comparison 165 consumes 164 and integer 44.
+  Neither downstream result had a class.
+- The compiler's binary operator table omitted the five installed
+  bitwise methods. It now declares the two shifts and AND, OR and XOR.
+  The existing operator resolver requires the installed method and
+  both operand classes and cites their cells on the result.
+
+Run `py -3.11 -m pytest -q tests/test_tensor_bitwise_source_class.py`.
+On `17873bfa8` the tensor test failed at the right shift with
+`missing_source_value_class`. The negative case passed. With the change
+both passed in 30.35 s. The tests check the source proofs for the
+mask expression, the other three operators, an integer shift and
+a reflected shift whose tensor method is absent.
+
+The declaration fix is `e6bd754dd`.
+These tests stop at the compilation-unit plan. They emit no artifact and
+run no Python callout. The constructor still needs a separate proof for
+the shape iteration variable feeding `Mul` 9. No full retry on this branch.
 
 ## Found on the way, not yet investigated
 
@@ -181,13 +300,74 @@ The trainer card's BACKWARD slot is the graph backward of its forward
   Region 0 captures (4, 2, 18), records only (2, 4) and refuses output 23.
   The missing element dtype in the payload load receipt is a separate
   boundary concern. The cause of this store refusal is still open.
-- X11 (literal-pair slice only). The canonical identity for Indexed 23
+- X11 (literal-pair slice, now also stop 12). The canonical identity for Indexed 23
   is `edge_tensor[::-1]`, with base 22 and index 10. The host scalar
-  check reports `missing_source_value_class`. The cause is open.
+  check reports `missing_source_value_class`. See stop 12.
 - A class tuple `(int, np.integer, slice)` folds to `()` when `isinstance`
   cannot be decided.  It is harmless so far, but it is a wrong fact.
 - X2, X3 (literal constant views read wrong natively) were reported by the
   rigid-body lane; X4 and X5 were closed by 36c3bfb3.
+
+### Stop 12, the class of a reversed tensor slice
+
+In `ec1f233fd` (“Preserve tensor slice class through the declared indexing operator”),
+the class fixed point now follows the concorded base and selector of a
+basic slice read. In the failed full constructor on `265a4639`, 22 was
+an AbstractTensor from the tensor constructor's return annotation.
+Selector 10 was a Slice. Indexed 23 had both inputs but the only
+Indexed case in operator propagation was a bytes element read.
+The new proof derives from those operands, the base's class and the
+installed tensor indexing operator. It does not classify scalar indices.
+
+`tests/test_tensor_slice_source_class.py` failed on `265a4639` and
+passed in 23.70 s after the change. The public-entry plan checked two
+slices and negative cases. The verbatim method repro `$s/edge_lookup.py`
+passed 23 and stopped at 45.11 s on the exception's formatted edge.
+In `$s/artifacts/identity_logs/edge_slice.20261231T201644.failed.log.xz`,
+component 15 of JoinedStr 16 has a scalar projection with no resident
+producer. No SSA acceptance, execution or callout in this retry.
+
+### Integrated receipts on fc63cc235
+
+The full constructor's `ym_entry.20261231T202537.failed.log.xz` retains
+the AbstractTensor class at both 22 and 23. Its first refusal is now
+`count * extent` in the compositional `nonzero`. The dynamic rank-one
+specialization has `shape` at Phi 45, with (1,) at 7 and
+`tuple(self.shape)` at 40. Neither loop input 1 nor 2 gets a class.
+The caller's bitwise mask also lacks the tensor operator class after
+the shift of two known tensors. The smaller exception-text refusal
+remains separate. The installed tuple formatter needs member identities
+for the current row. All three native backends also explicitly refuse
+dynamic exception messages without a native message owner.
+
+The integrated geometry check ran `$s/check_geometry.py $s/geo-fc63cc23`
+against the saved SSA. The native outputs matched NumPy exactly, including
+shapes and dtypes, and the module had no external references.
+
+`$s/re_test.py eval-fc63cc23 default evaluate` finalized all 144 graphs
+and stopped at 413.9 s. No sphere SSA, backend run or mesh. The log
+`regex_probe.20261231T203535.failed.log.xz` retains the tempfile factory
+identity, with only entry, exit and cleanup missing at 2095177835968.
+At 2095169020368, `Autograd.grad` still lacked a canonical call at the
+selected context despite the focused test. The receiver is represented
+by the class and its watched instance during full pursuit.
+
+### Stop 13, iteration of an unknown tensor shape
+
+In `01cf18578` (“Derive shape loop classes from the property and each immutable arm”),
+the loop class projection follows exact operands of the tuple copy
+and both arms of a conditional. The same primitive return declaration
+reader handles the installed tensor shape getter. This proves each
+dimension is an int without needing its runtime value or assigning
+the rank-zero fallback to an unknown shape.
+
+The constructor's `nonzero` had Mul 9 reading 8 and unclassified 1.
+For 46 binds 1 and For 47 binds 2 from the same Phi 45 of (1,)
+and `tuple(self.shape)`. The input-1 regression failed on `fc63cc235`
+in 27.91 s. `tests/test_tensor_shape_iteration_class.py` and
+`tests/test_iterated_display_class.py` passed in 51.16 s with this fix.
+They stop at the plan. The next check is the retained specialization
+in the full constructor.
 
 ## Other lanes
 
@@ -320,6 +500,37 @@ need entry, exit and cleanup edges.
   source walk found `Random.set_seed`, `_reset_gen`, `random_generator`,
   `make_csprng`, `get_entropy` and the disk helper. It did not run them.
 
+The later `native-evaluate-first` book shows where that path begins.
+The sole constructor call (entry 5) omits `jitter_seed`. The held default
+is `None`. The sole canonical write is constructor receiver 9, formal 4.
+The constructed object reaches `evaluate` via entry call 23 and then
+`tile_grid` via call 17. Its observed field value 28 is the explicit
+keyword actual at call 49 for `generate_jitter` formal 0. The other
+authored setter, `enable_jitter`, is absent from this closure.
+
+In `generate_jitter` If 109 owns call 108 to `Random.set_seed` under
+test 107 (`jitter_seed is not None`, literal 106). That call is the only
+edge from this entry into the Python random module in the failed book.
+The three independent tensor PRNG calls on lines 515–517 still run in
+the authored body. The seed guard controls only the seed change.
+
+Fix commit `f4441cc27` on `codex/youngman-none-field-proof` repairs a loss in
+`post_receiver_field_transfers`. The literal reader already distinguishes
+`(None, proof)` from `(None, ())`. The writer discarded both. It now
+requires proof and posts the original value using the existing read,
+field, alias, default and call evidence. Run
+`py -3.11 -m pytest -q tests/test_none_field_transfer.py`. On `c36ef3e50`
+the read returned `MISSING` (37.00 s). On the fixed checkout (base
+`17873bfa8`, which includes `c36ef3e50`) the test passed in 32.26 s.
+It inspects a public-entry unit plan. Both calls omit one default. An
+unknown input and two disagreeing actuals remain unproved.
+
+The next gap is the timing of source demand. Field transfer normally
+runs in deployment planning, after resource admission. The failed sphere
+has a pursuit activation for the disk helper. The field fix alone does
+not reconsider that activation or admit the resource. No sphere rerun
+or backend execution is claimed for this change.
+
 These are separate from the constructor's map-cache scopes at stop 7.
 Check the concorded control activity and caller bindings for the
 actual entry before admitting these demands. Any live scope needs the
@@ -333,6 +544,32 @@ uses `with` on that name, then uses `with` on a direct
 `tempfile.NamedTemporaryFile(delete=True)` call. Both gap reasons and
 both resource demand shapes match the full program in the
 `re-scopes` identity log. The probe stops during lowering.
+
+### External factory identity (2026-12-31, control still open)
+
+The later native sphere attempt below has the same factory gap. Its
+`source_resource_admission_demand` for `_disk_timing_entropy` retains
+the exact ingestion call `2477880887520` with `kw:delete` and no
+receiver. That call already owns the `source_extraction_identity` for
+`tempfile.NamedTemporaryFile`. The resolver looked only for a local
+callable with a function address and a receiver. It lost the proof when
+the external factory had neither.
+
+In fix `a25c2adfd` on `codex/youngman-tempfile-resource`,
+`require_callable` follows the demand's exact source to its extraction
+cell for receiverless calls.
+The control gap cites that cell directly. Local bound methods still
+require their address and receiver.
+
+Run `py -3.11 -m pytest -q tests/test_external_resource_evidence.py`.
+The aliased import failed on `c36ef3e5` in 28.46 s with the extra
+`missing_callable_identity`. It passed in 25.53 s after the repair.
+The remaining refusal is exactly `resource_enter`, `resource_exit`,
+`cleanup`. The existing broker opens a supplied path and flushes the
+stream. It has no declared temporary creation, delete-on-close or
+descriptor sync operation. The probe stops before emission. It ran no
+file operation from the source program, callout or sphere computation.
+The full sphere has not been rerun for this repair.
 
 ## Native regex and the next sphere stop (2026-12-31)
 
@@ -401,6 +638,28 @@ the algorithm receipt.
    refuses it. Preserve the native result's text class and its UTF-8
    storage proof through formatted string composition. A glyph id and
    a UTF-8 byte are different representations.
+
+   **Fixed for the joined probe** in `c51384477`
+   on `codex/youngman-native-text-glyphs` (base `c36ef3e5`). The native
+   result class publisher had only admitted float64. The declared
+   `utf8_sequence` result now supplies `builtins.str` and the default
+   interpolation keeps the actual result sequence. Canonical literal
+   cells travel with the recipe across graph forks. The resident
+   materializer checks the literals against their glyphs before writing
+   bytes, then the native consumer reads the joined column and live length.
+   Mixed token and byte recipes remain unsupported.
+
+   `tests/test_native_regex.py::test_joined_native_text_keeps_its_utf8_producer`
+   failed on the base at component 5 in 34.07 s. It passed in 62.82 s
+   with five Fortran/C shell runs using native PCRE2 and no Python callout,
+   including a literal dot, a Unicode parameter and refusal of `foo.shape`
+   alone. The separate `glyph-02` probe returned 17 for `foo.shape + foo`.
+   `test_native_regex_search_executes` passed in 52.66 s with the literal
+   argument's book-backed token proof. The existing
+   `test_string_slice_and_len_formatting_have_exact_resident_producers`
+   passed its planning check in 18.65 s. The next independent regex stop
+   is the compiled-pattern method below.
+   This probe does not exercise the sphere's resource scopes.
 2. `py -3.11 -u $s/pc_exec.py <tag> default method` in
    `pc-method-fresh` (17.5 s). The entry takes `p: str, subject: str`,
    assigns `rx = re.compile(p)`, then tests `if rx.search(subject)`.
@@ -411,8 +670,9 @@ the algorithm receipt.
    is insufficient. The current shell releases handles after a launch.
    A pattern saved on a tape across launches needs an ownership contract.
 
-Neither probe ran a binary. Neither replaces the earlier full-program
-stop at the two resource scopes.
+The original probes stopped before execution. The joined probe now runs
+natively. The bound pattern method and cross-launch ownership are open.
+The full program's last measured stops are the two resource scopes.
 
 Full sphere, `$s/native-evaluate-first` under
 `F:/scratch/codex-youngman-map-loop`. Run
@@ -436,6 +696,51 @@ The two causes reproduced by `scope_probe.py` above are still open.
 Recover the factories from their concorded bindings and preserve entry,
 exit and cleanup. The full attempt ran with the new declarations before
 the emission work, so it verifies source pursuit only.
+
+### Selected generator context in Autograd.grad
+
+Fix commit `323151ccf` on `codex/youngman-selected-context`
+(base `c36ef3e50`). The sphere's
+`2477901749488` is an authored `With` on a local name. Its two calls
+were known after pursuit. The earlier context inliner only saw a name,
+and later resource admission asked that name for a single call identity.
+The repro under `F:/scratch/codex-selected-context/base` records the same
+missing canonical call at `2420953837344`.
+
+The post-pursuit pass now joins the adjacent, single-use assignment and
+scope. It accepts the actual `contextlib.nullcontext` and simple
+`@contextmanager` generators held by `source_definition_concordance`.
+The `source_resource_conversion` row derives from the original scope,
+binding, predicate, use, factory calls and generator source. A saved truth
+value selects entry and cleanup around one body. The generator's depth
+increment and finally decrement go through ordinary exception ingestion.
+Escaping bindings, unproved calls and suppressing managers keep their scope.
+
+Run `py -3.11 -m pytest -q tests/test_selected_context_ingestion.py`.
+The test aliases the imports and changes the original predicate in the
+body. On the base it stopped at `MissingResourceControlTopology`
+(31.88 s). The fixed source reached a unit plan (22.40 s). No backend
+artifact or callout ran.
+
+The integrated attempt at `fc63cc235` in `eval-fc63cc23` still refused
+`Autograd.grad` at ingestion value `2095169020368`. The earlier test
+called the manager directly on the imported instance. In the actual
+method, pursuit retains both the declaring class and the watched
+instance for `self`. The two receivers resolve to the same method.
+The context check looked for a descriptor on their alternatives
+container, so it produced no `source_resource_conversion`.
+
+Fix commit `34d261fc3` on `codex/youngman-selected-context`
+checks the descriptor on each candidate's class. All must identify the
+held method. A missing or different descriptor leaves admission pending.
+The test in `tests/test_selected_context_ingestion.py` now also follows
+`AbstractTensor.autograd.grad` through the installed extraction contract
+and checks the conversion and guarded cleanup on its real method body.
+On `fc63cc235` the watched case found zero conversions (15.34 s). On
+the fixed branch the watched case and the descriptor exclusion passed
+in 8.90 s. The observer stops after pursuit. The next check is the full
+sphere, including exception ingestion and the independent temporary-file
+scope. No backend or callout ran in these tests.
 
 ## Test receipts
 

@@ -14223,6 +14223,8 @@ class _ControlSSABuilder(TiledObject):
                         if not isinstance(fact, SourceGlyphSequence):
                             raise ValueError(f"invalid source text identity at {cell}")
                         receipt["source_glyph_cell"] = cell
+                        if fact.is_utf8_composition:
+                            receipt["resident_utf8"] = True
                         if len(fact.components) == 1 and fact.components[0].kind == "literal":
                             receipt["literal_glyphs"] = tuple(fact.components[0].glyph_tokens)
                 return receipt
