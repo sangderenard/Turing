@@ -28,27 +28,36 @@ async function request(url, options) {
   if (body === null) throw new Error(`HTTP ${response.status}: the server did not answer with JSON`);
   return body;
 }
+function setEditPermission(editable) {
+  if (canEdit === editable) return;
+  canEdit = editable;
+  if (!canEdit) {
+    drafts.clear();
+    // Forget submitted values, but keep each ticket locked until its POST settles.
+    for (const id of pendingSaves.keys()) pendingSaves.set(id, null);
+  }
+  // A failed detail reload must never leave controls from the previous permission.
+  if (renderedForm) {
+    renderedForm = null;
+    rendered = null;
+    detail.replaceChildren();
+    markCurrent();
+  }
+}
 let loadGeneration = 0;
 async function load() {
   // Refresh and post-save reloads can overlap. Only the latest may rebuild the list.
   const generation = ++loadGeneration;
   try {
-    const [who, result] = await Promise.all([request("/api/whoami"), request("/api/tickets")]);
+    // A failed list must not hide a revocation, even when whoami arrives last.
+    // Keep grants behind the successful paired refresh below.
+    const identity = request("/api/whoami").then(who => {
+      if (generation === loadGeneration && !who.edit) setEditPermission(false);
+      return who;
+    });
+    const [who, result] = await Promise.all([identity, request("/api/tickets")]);
     if (generation !== loadGeneration) return;
-    if (canEdit !== !!who.edit) {
-      canEdit = !!who.edit;
-      if (!canEdit) {
-        drafts.clear();
-        // Forget submitted values, but keep each ticket locked until its POST settles.
-        for (const id of pendingSaves.keys()) pendingSaves.set(id, null);
-      }
-      // A failed detail reload must never leave controls from the previous permission.
-      if (renderedForm) {
-        renderedForm = null;
-        rendered = null;
-        detail.replaceChildren();
-      }
-    }
+    setEditPermission(!!who.edit);
     if (renderedForm) updateForm(renderedForm);
     list.replaceChildren();
     for (const ticket of result.tickets) {
