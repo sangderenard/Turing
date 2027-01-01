@@ -972,7 +972,7 @@ supports scalar and UTF-8 results for C and Fortran. Arbitrary bytes
 must retain their binary values. The LLVM takeover measured earlier
 calls the OS from its native seed provider directly.
 
-Fix commit `Lower concorded integer byte conversions through shared SSA`
+Fix commit `7b2fd0759`, `Lower concorded integer byte conversions through shared SSA`
 on `codex/youngman-integer-bytes` after `c29112053`. The builtin
 identities had no sequence query or writer. The compiler now binds
 the extracted callable and its exact operands in SOURCE_INTEGER_OCTETS.
@@ -995,6 +995,40 @@ The integrated retry is `$s/prng-a8`. The two remaining external
 operations on this path are OS entropy through the shell and SHA-256
 through the native library. A timing for either operation, or for the
 seed alone, is insufficient for the full three-element request.
+
+#### Authored seed A6, system entropy and linked bytes
+
+Fix commit `Route LLVM binary entropy results through the declared system shell`
+after `7b2fd0759`. On that base, all three cases in
+`tests/test_llvm_shell_entropy.py` failed. A runtime-length
+`os.urandom(n)` had no binary result contract. The native takeover
+also obtained its own OS entropy without using the shell gate.
+Both now require the authorized native process shell. The ordered
+external call reserves a resident column and checks status before
+the bytes can be consumed. The SSA result retains the heap owner and
+element dtype, separately from the pointer. No CPython callback.
+
+The linked repro in `$s/entropy-link-obs-2.log` showed the late bytes
+class at result 1 of acquire. The folded slice selector 4 left subscript
+5 classified both as a scalar load and as a sequence arena. The existing
+slice fixed point now projects the resolved base's class and layout with
+the exact selector and call result evidence. The audit remains strict.
+
+Run `py -3.11 -m pytest -q tests/test_llvm_shell_entropy.py
+tests/test_uniform_prng_constructor.py::test_uniform_prng_constructor_at_join`.
+The profile rejection and the native PRNG join passed in entropy-check-1.
+After the ownership and slice repairs the runtime-sized and linked tests
+passed separately in 31.67 and 42.23 s. LLVM handled 0, 48, 513, refused
+-1, then handled 8. The linked case compared a word against the same four
+returned octets with hand-computed weights at lengths 4, 48, 513.
+Direct public return of OS-owned bytes is outside this receipt.
+
+The integrated retry `$s/prng-a8` with the integer repairs stopped after
+495.643 s at Add 4 in _qr. Its parents.log shows list 170, copy 171,
+and reads 172–175 all int64. Call 176 binds them to formals 0–3. None
+of these formals had a dtype. The next check is that linked argument
+transfer. The independent digest test on the base also refuses its first
+indexed read from hashlib.sha256(data).digest().
 
 ### Stop 19, the nested centroid row index (open)
 

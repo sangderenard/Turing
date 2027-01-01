@@ -18801,6 +18801,8 @@ def _install_external_reference_calls(control: Any, graph: Any, dispatch_subgrap
             keyword_argument_value_ids=keywords,
             result_value_id=int(data.get("value_id", node_id)),
             result_dtype=str(result_dtype),
+            result_length_argument=parameters.get("result_length_argument"),
+            result_length=parameters.get("result_length"),
             argument_sequence_ids=tuple(argument_sequence_ids),
             shell_abi=str(parameters["shell_abi"]),
             external_domain=str(parameters["external_domain"]),
@@ -26059,6 +26061,16 @@ def _settle_linked_dynamic_sequences(
 
         for value_id in output_ids:
             key = (id(graph_obj), value_id)
+            if key in linked and value_id not in _bounds:
+                boundary = _native_boundary_contract(graph_obj.nodes.get(value_id, {}))
+                parameters = boundary.get("parameters") or {}
+                if (boundary.get("action") == "use_native"
+                        and parameters.get("result_dtype") == "bytes_sequence"
+                        and (parameters.get("result_length_argument") is not None
+                             or parameters.get("result_length") is not None)):
+                    # A fresh binary result is sized inside its producer.
+                    # The exact linked return member must share that owner.
+                    seeds.add(key)
             if key in linked and (
                 value_id not in _bounds and is_add(value_id)
                 or (graph_obj.nodes.get(value_id, {}).get("attributes") or {}).get(
@@ -35629,18 +35641,21 @@ def _class_surface_ssa_program(
             graph,
             getattr(shell, "dispatch_subgraphs", ()),
         )
-        # An installed text result is born at its authored call, just like
+        # An installed sequence result is born at its authored call, just like
         # a sequence concat. Carry that exact graph identity into the
         # existing writable sequence declaration, including its status cell.
-        external_text_ids = set()
+        external_sequence_ids = set()
+        external_byte_ids = set()
         for callsite in external_reference_callsites:
             data = graph_obj.nodes[callsite]
             boundary = _native_boundary_contract(data)
             parameters = boundary.get("parameters") or {}
-            if parameters.get("result_dtype") != "utf8_sequence":
+            if parameters.get("result_dtype") not in {"utf8_sequence", "bytes_sequence"}:
                 continue
             value_id = int(data.get("value_id", callsite))
-            external_text_ids.add(value_id)
+            external_sequence_ids.add(value_id)
+            if parameters["result_dtype"] == "bytes_sequence":
+                external_byte_ids.add(value_id)
             if value_id not in declared_sequence_ids:
                 sequence_declarations = (*sequence_declarations, (
                     value_id, "duplicates", 1, True,
@@ -35651,6 +35666,13 @@ def _class_surface_ssa_program(
                     value_id, "duplicates", 1,
                 ))
                 initialized_sequence_ids.add(value_id)
+        if external_byte_ids:
+            # A byte read can declare the same column as a read-only view
+            # before its writer is installed. Its producer owns the status.
+            sequence_declarations = tuple(
+                (sequence_id, policy, columns, writable or sequence_id in external_byte_ids)
+                for sequence_id, policy, columns, writable in sequence_declarations
+            )
         _node_probe = os.environ.get("TURING_DEBUG_GRAPH_NODES")
         if _node_probe and _node_probe.split(":", 1)[0] in str(
             graph_obj.graph.get("function_name")
@@ -36492,6 +36514,9 @@ def _class_surface_ssa_program(
         # bindings (``_settle_linked_dynamic_sequences``); an output with no
         # caller binding is this function's public result.
         dynamic_sequence_ids = {
+            # Binary external results are sized by a runtime argument. A
+            # public result keeps the caller's supplied capacity contract.
+            *(external_byte_ids - output_history_ids),
             *(
                 int(value_id) for value_id in unbounded_local_sequences
                 if int(value_id) not in output_history_ids
@@ -37114,7 +37139,7 @@ def _class_surface_ssa_program(
                 sequence_capacity_sources=sequence_capacity_sources,
                 dynamic_sequence_ids=dynamic_sequence_ids,
                 sequence_column_dtypes={
-                    **{value_id: ("int64",) for value_id in external_text_ids},
+                    **{value_id: ("int64",) for value_id in external_sequence_ids},
                     # Program: f"a@{n}" (the token list returned by
                     # ``decimal_integer_glyph_tokens``).  Wrong record: the
                     # caller's view of a returned list was declared with no
@@ -74517,7 +74542,20 @@ def _lower_ast_source_to_ssa_impl(
             native_nodes_by_location.setdefault(location, []).append((
                 int(native_node_id), native_node_data, native_expression,
             ))
-        for boundary in extraction_boundaries:
+        # A native random_tensor request may need OS bytes when the module
+        # seed is unset. Resolve its dependency through the very same active
+        # extraction policy as an authored call. It needs a shell plan, but
+        # is not another authored occurrence of os.urandom.
+        from .concordance_declarations import SOURCE_RANDOM_TENSOR_REQUEST
+        shell_boundaries = extraction_boundaries
+        if current_identity_book().page(SOURCE_RANDOM_TENSOR_REQUEST).rows():
+            dependency = extraction_policy.decide(os.urandom).receipt()
+            if dependency["action"] != "use_native":
+                raise ValueError("the native PRNG requires a declared OS entropy broker")
+            shell_boundaries = (*shell_boundaries, {
+                "extraction_contract": dependency, "runtime_dependency": True,
+            })
+        for boundary in shell_boundaries:
             contract = dict(boundary.get("extraction_contract") or {})
             parameters = dict(contract.get("parameters") or {})
             capability = parameters.get("shell_capability")
@@ -74559,6 +74597,16 @@ def _lower_ast_source_to_ssa_impl(
                     "runtime_owner": parameters.get("runtime_owner"),
                     "shell_profiles": tuple(parameters.get("shell_profiles") or ()),
                 }
+                if parameters.get("result_dtype") == "bytes_sequence":
+                    plan.update(
+                        result_dtype="bytes_sequence",
+                        result_length=parameters.get("result_length"),
+                        result_length_argument=parameters.get("result_length_argument"),
+                        argument_sequences=tuple(
+                            (int(item["position"]), str(item["encoding"]))
+                            for item in parameters.get("argument_sequences") or ()
+                        ),
+                    )
                 previous_plan = native_reference_plans.setdefault(
                     identity, plan
                 )
@@ -74567,6 +74615,8 @@ def _lower_ast_source_to_ssa_impl(
                         "conflicting native boundary ABI declarations for "
                         f"{identity!r}"
                     )
+                if boundary.get("runtime_dependency"):
+                    continue
                 location = (
                     identity,
                     int(boundary.get("line", -1)),

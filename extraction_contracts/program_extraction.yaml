@@ -333,6 +333,10 @@ rules:
     match: {module: [nt, posix], qualname: getpid, occurrence: definition}
     action: use_native
     parameters: {loader: operating_system, symbol_resolution: broker, callbacks: reject, execution: shell_io.external_references, shell_capability: host_references, shell_abi: turing-shell-io-abi.external_references, external_domain: host_system, native_abi: turing-system-v1, runtime_owner: shell, shell_profiles: [c, fortran], result_dtype: int64}
+  - id: native-os-urandom-bytes-result
+    match: {module: [nt, posix], qualname: urandom, occurrence: definition}
+    action: use_native
+    parameters: {loader: operating_system, symbol_resolution: broker, callbacks: reject, execution: shell_io.external_references, shell_capability: host_references, shell_abi: turing-shell-io-abi.external_references, external_domain: host_system, native_abi: turing-system-v1, runtime_owner: shell, shell_profiles: [llvm], result_dtype: bytes_sequence, result_length_argument: 0}
   - id: native-os-environ-get-text-result
     match: {module: os, qualname: _Environ.get, occurrence: definition}
     action: use_native

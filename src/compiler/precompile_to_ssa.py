@@ -14237,8 +14237,62 @@ class _ControlSSABuilder(TiledObject):
                 self.external_value(value_id)
                 for _name, value_id in block.keyword_argument_value_ids
             )
+            encoding = {"utf8_sequence": "utf8", "bytes_sequence": "bytes"}.get(
+                str(block.result_dtype)
+            )
+            required = None
+            if block.result_length is not None:
+                if (encoding is None or block.result_length_argument is not None
+                        or type(block.result_length) is not int or block.result_length < 0):
+                    raise ValueError("invalid fixed external result extent")
+                required = self.constant_value(
+                    block.result_length, *arguments, dtype="int64",
+                )
+            if block.result_length_argument is not None:
+                index = int(block.result_length_argument)
+                if encoding is None or not 0 <= index < len(block.argument_value_ids):
+                    raise ValueError("external result lacks its declared length argument")
+                requested = arguments[index]
+                if str(requested.dtype) != "int64":
+                    if str(requested.dtype) not in {"int", "int32", "int16", "int8", "bool"}:
+                        raise ValueError("external result length requires an integer")
+                    extent = self.fresh_value(
+                        dtype="int64", transform=CONTROL_CAST, operands=(requested,),
+                    )
+                    self.emit(Handler.Cast, [requested], extent,
+                              attributes={"target_dtype": "int64"})
+                    arguments[index] = extent
+                required = arguments[index]
+            if encoding == "bytes" and required is None:
+                raise ValueError("binary external result requires its declared extent")
+            if required is not None:
+                descriptor = self.sequence_descriptors[int(block.result_value_id)]
+                if descriptor.capacity_policy is SSASequenceCapacityPolicy.DYNAMIC:
+                    self._reserve_owned_sequence(descriptor, required, location=path)
+            # os.urandom(n): the call versions the column address. A bare
+            # ptr inherited the arena's physical int64 element layout but
+            # lost the owner, so LLVM read the address as an integer.
+            # Derive the address contract from this exact resident column.
+            address_contract = {}
+            if encoding == "bytes" and descriptor.heap_owner_value_id is not None:
+                sequence_id = int(block.result_value_id)
+                column = self.sequence_storage_values[sequence_id][0]
+                owner = self.sequence_heap_owners[sequence_id]
+                if (descriptor.column_value_ids != (int(column.id),)
+                        or descriptor.column_dtypes != ("int64",)
+                        or int(owner.id) != descriptor.heap_owner_value_id
+                        or column.dtype != "ptr"
+                        or column.accounting.get("heap_owner_value_id") != int(owner.id)
+                        or column.accounting.get("heap_element_dtype") != descriptor.column_dtypes[0]):
+                    raise ValueError("binary result disagrees with its resident column or owner")
+                address_contract = {
+                    "heap_owner_value_id": int(owner.id),
+                    "heap_element_dtype": descriptor.column_dtypes[0],
+                }
             result = SSAValue(
-                int(block.result_value_id), dtype=str(block.result_dtype)
+                int(block.result_value_id),
+                dtype="ptr" if encoding == "bytes" else str(block.result_dtype),
+                accounting=address_contract,
             )
             self.emit(
                 Handler.Call,
@@ -14268,12 +14322,14 @@ class _ControlSSABuilder(TiledObject):
                     "object_policy": "shell-owned-opaque-handles",
                     "extraction_identity": str(block.identity),
                     **({
-                        "external_result_sequence": "utf8",
+                        "external_result_sequence": encoding,
+                        "external_result_length": block.result_length,
+                        "external_result_length_argument": block.result_length_argument,
                         # The call's SSA result may be versioned away from
                         # its already resident column. Keep the sequence
                         # identity from the call's declaration.
                         "external_result_sequence_id": int(block.result_value_id),
-                    } if str(block.result_dtype) == "utf8_sequence" else {}),
+                    } if encoding is not None else {}),
                 },
             )
             # CALL_RESULT: the external call's argument cells are the cause.
@@ -14281,13 +14337,13 @@ class _ControlSSABuilder(TiledObject):
                 int(block.result_value_id), result, BindingKind.CALL_RESULT,
                 *arguments,
             )
-            if str(block.result_dtype) == "utf8_sequence":
+            if encoding is not None:
                 status_arena = self.sequence_status_values.get(
                     int(block.result_value_id)
                 )
                 if status_arena is None:
                     raise ValueError(
-                        "UTF-8 external result has no exact resident sequence "
+                        "external result has no exact resident sequence "
                         f"status cell: value={block.result_value_id}"
                     )
                 # Compare the value the adapter wrote. Comparing the arena
@@ -14309,7 +14365,7 @@ class _ControlSSABuilder(TiledObject):
                     [status, self.constant_value(1, status)],
                     succeeded,
                     attributes={
-                        "external_result_status": "utf8_sequence",
+                        "external_result_status": str(block.result_dtype),
                         "source_callsite_id": int(block.callsite_id),
                     },
                 )
@@ -14324,10 +14380,16 @@ class _ControlSSABuilder(TiledObject):
                         "callee": "turing_validation_error",
                         "error_code": 73,
                         "extraction_identity": str(block.identity),
-                        "external_result_status": "utf8_sequence",
+                        "external_result_status": str(block.result_dtype),
                     },
                 )
-                self.branch(passed)
+                if encoding == "bytes":
+                    self._emit_resource_cleanup("return", path)
+                    if self._fault_exit is None:
+                        self._fault_exit = self.new_block("exception_fault_exit")
+                    self.branch(self._fault_exit)
+                else:
+                    self.branch(passed)
                 self.current = passed
             return
         if isinstance(block, FailureExitBlock):
@@ -15827,10 +15889,11 @@ class _ControlSSABuilder(TiledObject):
         )
         return address
 
-    def _reserve_owned_child_pool(self, descriptor, required, required_stride, *, location):
+    def _reserve_owned_sequence(self, descriptor, required, required_stride=None, *, location):
         """Use the incumbent context's typed reserve before deriving views."""
         from .ir_sequence_tables import lower_sequence_reserve
-        helper_name = self._sequence_helper_name(int(descriptor.sequence_id), "reserve_child_pool")
+        operation = "reserve_child_pool" if required_stride is not None else "reserve"
+        helper_name = self._sequence_helper_name(int(descriptor.sequence_id), operation)
         helper = self.sequence_helper_functions.get(helper_name)
         if helper is None:
             lowering = lower_sequence_reserve(descriptor, function_name=helper_name)
@@ -15840,16 +15903,27 @@ class _ControlSSABuilder(TiledObject):
                 return self.constant_value(False, required, dtype="bool")
             self._register_sequence_lowering(lowering)
             helper = self.sequence_helper_functions[helper_name]
-        status = self.fresh_value(dtype="int", transform=REGION_CALL_RESULT, operands=(required, required_stride))
-        self.emit(Handler.Call, [*self.sequence_storage_values[int(descriptor.sequence_id)], required, required_stride], status,
+        extents = (required, required_stride) if required_stride is not None else (required,)
+        status = self.fresh_value(dtype="int", transform=REGION_CALL_RESULT, operands=extents)
+        self.emit(Handler.Call, [*self.sequence_storage_values[int(descriptor.sequence_id)], *extents], status,
                   attributes={"callee": helper.name, "source_linked": True, "ssa_sequence_operation": "reserve", "sequence_id": int(descriptor.sequence_id)})
         valid = self.fresh_value(dtype="bool", transform=CONTROL_PREDICATE, operands=(status,))
         self.emit(Handler.Lt, [status, self.constant_value(2, status)], valid)
-        passed, failed, complete = (self.new_block(kind) for kind in ("validation_pass", "validation_fail", "if_merge"))
+        passed, failed = (self.new_block(kind) for kind in ("validation_pass", "validation_fail"))
+        complete = self.new_block("if_merge") if required_stride is not None else None
         self.conditional_branch(valid, passed, failed)
         self.current = failed
         self.emit(Handler.Call, [], attributes={"callee": "turing_validation_error", "error_code": 75,
-                  "failure": "invalid_extent", "binding": "owned_child_pool_reserve"})
+                  "failure": "invalid_extent", "binding": "owned_child_pool_reserve" if required_stride is not None else "owned_sequence_reserve"})
+        if complete is None:
+            # Failed reserve must not enter an external writer, even when
+            # the current arena happens to have a non-null old address.
+            self._emit_resource_cleanup("return", location)
+            if self._fault_exit is None:
+                self._fault_exit = self.new_block("exception_fault_exit")
+            self.branch(self._fault_exit)
+            self.current = passed
+            return valid
         self.branch(complete)
         self.current = passed
         self.branch(complete)
@@ -15924,7 +15998,7 @@ class _ControlSSABuilder(TiledObject):
                 # value appended a second, untyped formal (c639 borrowed
                 # Index: 18 argument slots for17 identities).
                 capacity = self.sequence_storage_values[int(parent.sequence_id)][len(parent.column_value_ids) + 1]
-                valid = self._reserve_owned_child_pool(parent, capacity, required, location=path)
+                valid = self._reserve_owned_sequence(parent, capacity, required, location=path)
                 append_block = self.new_block("sequence_mutation_selected")
                 self.conditional_branch(valid, append_block, skipped)
                 self.current = append_block
@@ -20236,7 +20310,7 @@ class _ControlSSABuilder(TiledObject):
                 self.emit(Handler.Add, [outer_length, self.constant_value(1, outer_length, dtype="int64")], next_length)
                 reserve_valid = None
                 if destination.heap_owner_value_id is not None:
-                    reserve_valid = self._reserve_owned_child_pool(destination, next_length,
+                    reserve_valid = self._reserve_owned_sequence(destination, next_length,
                         self.constant_value(1, outer_length, dtype="int64"), location=location)
                 outer_capacity = self.sequence_storage_values[int(destination.sequence_id)][len(destination.column_value_ids) + 1]
                 stride = self.external_value(pool.row_stride_value_id)

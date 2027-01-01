@@ -553,6 +553,9 @@ class ExternalReferenceCallBlock(TiledObject):
     # identity (for example ``builtins.OSError``).  Status is a compiler-owned
     # result distinct from the authored call's payload.
     failure_statuses: tuple[tuple[int, str], ...] = ()
+    # Positional scalar supplying this resident sequence's requested extent.
+    result_length_argument: int | None = None
+    result_length: int | None = None
 
 
 @dataclass(frozen=True)

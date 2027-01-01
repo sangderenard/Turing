@@ -12,7 +12,6 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <bcrypt.h>
 #ifndef TURING_LIBCRYPTO_LIBRARY
 #define TURING_LIBCRYPTO_LIBRARY "libcrypto-3.dll"
 #endif
@@ -23,21 +22,8 @@ static prng_library prng_open(void) {
 }
 static void prng_close(prng_library lib) { FreeLibrary(lib); }
 
-static int prng_os_bytes(unsigned char *out) {
-    HMODULE lib = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!lib) return -1;
-    typedef NTSTATUS (WINAPI *generate_fn)(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG);
-    generate_fn generate = (generate_fn)GetProcAddress(lib, "BCryptGenRandom");
-    int ok = generate && generate(NULL, out, 48, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
-    FreeLibrary(lib);
-    return ok ? 0 : -1;
-}
 #else
 #include <dlfcn.h>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <sys/random.h>
-#endif
 #ifndef TURING_LIBCRYPTO_LIBRARY
 #ifdef __APPLE__
 #define TURING_LIBCRYPTO_LIBRARY "libcrypto.3.dylib"
@@ -51,8 +37,10 @@ static prng_library prng_open(void) {
     return dlopen(TURING_LIBCRYPTO_LIBRARY, RTLD_NOW | RTLD_LOCAL);
 }
 static void prng_close(prng_library lib) { dlclose(lib); }
-static int prng_os_bytes(unsigned char *out) { return getentropy(out, 48); }
 #endif
+
+/* Supplied by the authorized native-process shell's system broker. */
+extern int turing_shell_urandom(unsigned char *out, size_t count);
 
 /* OpenSSL 3's opaque public ABI. No Python headers or runtime symbols. */
 typedef struct ossl_lib_ctx_st OSSL_LIB_CTX;
@@ -100,7 +88,7 @@ static int prng_draw(prng_library lib, uint64_t *out,
             if (EVP_Q_digest(NULL, "SHA256", NULL, message, length,
                              material + 32 * (i - 1), NULL) != 1) goto done;
         }
-    } else if (prng_os_bytes(material) != 0) {
+    } else if (turing_shell_urandom(material, 48) != 0) {
         goto done;
     }
     memcpy(input, "key", 3);
