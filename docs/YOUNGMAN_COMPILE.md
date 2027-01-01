@@ -460,9 +460,27 @@ Run `py -3.11 -m pytest -q tests/test_selected_context_ingestion.py`.
 The test aliases the imports and changes the original predicate in the
 body. On the base it stopped at `MissingResourceControlTopology`
 (31.88 s). The fixed source reached a unit plan (22.40 s). No backend
-artifact or callout ran. Next, repeat the full sphere after integrating the
-independent `NamedTemporaryFile` work. The full attempt has not yet
-verified either scope with this change.
+artifact or callout ran.
+
+The integrated attempt at `fc63cc235` in `eval-fc63cc23` still refused
+`Autograd.grad` at ingestion value `2095169020368`. The earlier test
+called the manager directly on the imported instance. In the actual
+method, pursuit retains both the declaring class and the watched
+instance for `self`. The two receivers resolve to the same method.
+The context check looked for a descriptor on their alternatives
+container, so it produced no `source_resource_conversion`.
+
+Fix commit `Verify selected context methods on every pursued receiver`
+checks the descriptor on each candidate's class. All must identify the
+held method. A missing or different descriptor leaves admission pending.
+The test in `tests/test_selected_context_ingestion.py` now also follows
+`AbstractTensor.autograd.grad` through the installed extraction contract
+and checks the conversion and guarded cleanup on its real method body.
+On `fc63cc235` the watched case found zero conversions (15.34 s). On
+the fixed branch the watched case and the descriptor exclusion passed
+in 8.90 s. The observer stops after pursuit. The next check is the full
+sphere, including exception ingestion and the independent temporary-file
+scope. No backend or callout ran in these tests.
 
 ## Test receipts
 
