@@ -1000,6 +1000,11 @@ SOURCE_ENUM_MATCH_ARM = declare_page("source_enum_match_arm", (
 SOURCE_BOUND_FIELD_METHOD = declare_page("source_bound_field_method", (
     RowField("owner", K.NAME), RowField("field", K.NAME),
 ), tuple)
+# An immediately consumed native receiver. The method's authored span owns
+# its constructor span, both static symbol definitions and the buffer span.
+SOURCE_DIRECT_NATIVE_RECEIVER = declare_page("source_direct_native_receiver", (
+    RowField("method_call", K.PAGE_REF),
+), tuple)
 CALLABLE_IDENTITY = declare_page("callable_identity_concordance", (
     RowField("numeric_scope", K.SCOPE), RowField("node_id", K.VALUE_ID),
 ), int)

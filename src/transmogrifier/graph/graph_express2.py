@@ -5963,11 +5963,15 @@ def _expand_unresolved_ast_parents(
     # only after pursuit, and must be consumed before publishing remaining
     # callee edges and extraction boundaries.
     converted = lower_selected_context_managers(module, manager_template)
+    from ...compiler.native_openssl import project_direct_digests
+    native_methods, consumed_receivers = project_direct_digests(
+        all_calls, call_owners, lexical_parents, module, node_bindings, include,
+    )
     for call in tuple(dict.fromkeys(all_calls)):
-        if call in converted:
+        if call in converted or call in consumed_receivers:
             continue
         call_bindings = node_bindings.get(id(call), root_bindings)
-        target = call_target(call, call_bindings)
+        target = native_methods.get(call) or call_target(call, call_bindings)
         if inspect.ismethod(target):
             target = target.__func__
         if isinstance(target, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -6011,12 +6015,14 @@ def _expand_unresolved_ast_parents(
             unresolved_name = call.func.attr
         else:
             unresolved_name = type(call.func).__name__
-        target = call_target(call, call_bindings)
+        target = native_methods.get(call) or call_target(call, call_bindings)
         identity_target = (
             target.__func__ if inspect.ismethod(target) else target
         )
         if not callable(identity_target):
             reason = "dynamic_or_primitive"
+        elif call in native_methods:
+            reason = "declared_boundary"
         elif include is not None and not include(identity_target):
             reason = "declared_boundary"
         elif _source_ast_definition(identity_target) is None:

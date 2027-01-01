@@ -504,7 +504,7 @@ def emit_native_external_reference_adapter(
     records = tuple(dict(thunk) for thunk in thunks)
     supported = {
         "turing-file-broker-v1", "turing-system-v1",
-        "turing-liblzma-v1", "turing-pcre2-v1",
+        "turing-liblzma-v1", "turing-pcre2-v1", "turing-openssl-v1",
     }
     unknown = sorted({
         str(record.get("native_abi") or "")
@@ -685,6 +685,8 @@ int turing_shell_urandom(unsigned char *out, size_t count) {
         from .native_faults import SOURCE_RAISE
 
         lines.extend((f"#define TURING_RE_RAISE {SOURCE_RAISE}u", '#include "runtime.h"'))
+    if any(record["native_abi"] == "turing-openssl-v1" for record in records):
+        lines.append('#include "turing_openssl.h"')
     for record in records:
         symbol = str(record["symbol"])
         identity = str(record["identity"])
@@ -713,6 +715,10 @@ int turing_shell_urandom(unsigned char *out, size_t count) {
         lines.append(f"void {symbol}({', '.join(arguments)}) {{")
         if record["native_abi"] == "turing-pcre2-v1":
             from .native_regex import emit_call
+
+            lines.append(emit_call(record, sequences, dtypes, result_dtype))
+        elif record["native_abi"] == "turing-openssl-v1":
+            from .native_openssl import emit_call
 
             lines.append(emit_call(record, sequences, dtypes, result_dtype))
         elif identity == "turing.native.files.remove" and sequences == {0: "unicode-codepoints"}:

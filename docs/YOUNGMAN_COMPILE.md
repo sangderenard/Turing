@@ -1032,7 +1032,7 @@ indexed read from hashlib.sha256(data).digest().
 
 #### Authored seed A7, indexed actuals known only during linked settlement
 
-Fix commit `Carry settled indexed scalar types over concorded call arguments`
+Fix commit `d7338c52d`, `Carry settled indexed scalar types over concorded call arguments`
 after `91f9e0a18`. A method builds a list with a record field, copies
 it and passes two reads to a static method which returns (a+b, b) to
 the same two positions in a loop. The first Add lost both argument
@@ -1049,6 +1049,33 @@ Run `py -3.11 -m pytest -q tests/test_linked_indexed_actual.py`. LLVM
 ran 11 + 2*n for 3, -7 and 2**54 in the passing test (56.51 s).
 Zero audit findings or external slots. The next integrated check is
 `$s/prng-a9` at _qr. The digest operation is still independent.
+
+#### Authored seed A8, directly consumed SHA-256 handle
+
+Fix commit `Concord direct SHA-256 receivers and lower their binary results to OpenSSL`
+after `d7338c52d`. The reduced digest in `$s/digest-red.log` had no
+settled dtype for its first returned byte. The descriptor alone does
+not identify the constructor. The extraction policy now qualifies
+the native method by its exact receiver factory, including in the
+decision cache. SOURCE_DIRECT_NATIVE_RECEIVER records the constructor,
+method and argument spans and both static symbols. Only an immediately
+consumed fresh receiver uses the OpenSSL one-shot call. It shares
+the native library loader with the existing PRNG takeover.
+
+Run `py -3.11 -m pytest -q tests/test_llvm_hashlib_digest.py`.
+All three passed in 84.91 s. LLVM executed the installed OpenSSL
+adapter with no Python callouts and returned all 32 checked bytes for
+abc and the empty input. An authored class with the same spellings
+returned 42, and the policy excluded the free and wrong-factory
+descriptors. No claim about saved or updated hash objects.
+
+`$s/prng-n2/metrics.json` retimes the native three-float64 draw
+after the shell gate and shared loader. Build 36.524 s, first call
+5780.2 us, then 50 warmups and 21 batches of 250 prepared invocations.
+Per draw the median of batch means was 70.5988 us, mean 76.9240 us
+and p95 89.3668 us. Zero concordance findings and no Python callouts.
+This is the native takeover. See the separate retry `$s/prng-a9`
+for the authored seed producer.
 
 ### Stop 19, the nested centroid row index (open)
 
