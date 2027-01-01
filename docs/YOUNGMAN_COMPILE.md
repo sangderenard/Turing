@@ -212,6 +212,25 @@ The trainer card's BACKWARD slot is the graph backward of its forward
 - X2, X3 (literal constant views read wrong natively) were reported by the
   rigid-body lane; X4 and X5 were closed by 36c3bfb3.
 
+### Stop 12, the class of a reversed tensor slice
+
+In “Preserve tensor slice class through the declared indexing operator”,
+the class fixed point now follows the concorded base and selector of a
+basic slice read. In the failed full constructor on `265a4639`, 22 was
+an AbstractTensor from the tensor constructor's return annotation.
+Selector 10 was a Slice. Indexed 23 had both inputs but the only
+Indexed case in operator propagation was a bytes element read.
+The new proof derives from those operands, the base's class and the
+installed tensor indexing operator. It does not classify scalar indices.
+
+`tests/test_tensor_slice_source_class.py` failed on `265a4639` and
+passed in 23.70 s after the change. The public-entry plan checked two
+slices and negative cases. The verbatim method repro `$s/edge_lookup.py`
+passed 23 and stopped at 45.11 s on the exception's formatted edge.
+In `$s/artifacts/identity_logs/edge_slice.20261231T201644.failed.log.xz`,
+component 15 of JoinedStr 16 has a scalar projection with no resident
+producer. No SSA acceptance, execution or callout in this retry.
+
 ## Other lanes
 
 - The dual-IR lane (YoungMan through dual IR to Nodus rows, on the Meowdoku

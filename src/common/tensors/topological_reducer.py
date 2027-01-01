@@ -5568,6 +5568,9 @@ def _abstract_tensor_operator_class(
         name = _TENSOR_COMPARE_DUNDERS.get(type(expression.ops[0]))
     elif isinstance(expression, ast.UnaryOp) and len(classes) == 1:
         name = _TENSOR_UNARY_DUNDERS.get(type(expression.op))
+    elif (isinstance(expression, ast.Subscript) and isinstance(expression.ctx, ast.Load)
+          and isinstance(expression.slice, ast.Slice) and classes == (tensor,)):
+        name = "__getitem__"
     dunder = None if name is None else getattr(AbstractTensor, name, None)
     if dunder is None:
         return None
@@ -6124,6 +6127,40 @@ def _project_appended_tuple_classes(graph: Any, scope: Any) -> bool:
     return changed
 
 
+def _post_tensor_slice_class(graph, node, data, expression, scope, page):
+    """An authored basic slice is a view. Integer indexing can return a scalar."""
+    from ...compiler.control_activity import _ingested_kinds_from_identity
+    from ...compiler.process_graph_facts import operands
+
+    if not isinstance(expression.slice, ast.Slice) or not isinstance(expression.ctx, ast.Load):
+        return False
+    value = int(data.get("value_id", node))
+    if page.latest((scope, value)) is not None:
+        return False
+    book = current_identity_book()
+    links, edge = operands(graph, node)
+    if len(links) != 2 or {role for _, role in links} != {"base", "index"}:
+        return False
+    parts = {role: cell for cell, role in links}
+    base, selector = parts["base"], parts["index"]
+    if _ingested_kinds_from_identity(selector, book) != {"Slice"}:
+        return False
+    source = book.latest_ref(_SOURCE_VALUE_CLASS, (scope, base.row[-1]))
+    if source is None:
+        return False
+    identity, limbs, *_ = page.cell(source.row, source.column)
+    result = _abstract_tensor_operator_class(expression, (identity,))
+    if result is None:
+        return False
+    tensor, method = result
+    _concord_source_value_class(
+        scope, value, tensor, precision_limbs=limbs, source="AbstractTensor basic slice",
+        provenance=_Derived((node_identity_cell(graph, node), edge, base, selector, source, method)),
+    )
+    data.setdefault("attributes", {})["result_class_ref"] = tensor
+    return True
+
+
 def _project_iterated_display_class(
     graph: Any, loop_id: int, expression: ast.For, scope: Any,
 ) -> bool:
@@ -6658,7 +6695,9 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
             isinstance(expression, ast.Subscript)
             and str(data.get("type") or "") == "Indexed"
         ):
-            if _post_bytes_element_read_class(
+            if _post_tensor_slice_class(
+                graph, int(node_id), data, expression, scope, page,
+            ) or _post_bytes_element_read_class(
                 graph, int(node_id), data, expression, scope,
             ):
                 changed = True
