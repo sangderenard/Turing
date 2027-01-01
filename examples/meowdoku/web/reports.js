@@ -40,16 +40,24 @@
       $('steps').replaceChildren(...current.next_steps.map(step => {
         const li = document.createElement('li'); li.textContent = step.text; return li;
       }));
-      $('sharing').hidden = !current.can_share;
-      if (current.can_share) {
+      $('sharing').hidden = true;
+      const note = $('sharing-note') || $('status');
+      note.textContent = current.can_share ? 'Loading sharing options...' : '';
+      $('detail').hidden = false;
+      if (!current.can_share) return;
+      try {
         const groups = await call('/api/account/groups');
         if (version !== detailVersion) return;
         $('group').replaceChildren(...groups.groups.map(group => {
           const option = document.createElement('option'); option.value = group.id; option.textContent = group.name; return option;
         }));
         restoreSharing();
+        $('sharing').hidden = false;
+        note.textContent = '';
+      } catch {
+        if (version === detailVersion)
+          note.textContent = 'Sharing options unavailable. Select Refresh to try again.';
       }
-      $('detail').hidden = false;
     } catch (error) { if (version === detailVersion) status(error.message); }
   }
   async function listing(offset = 0) {
@@ -77,7 +85,7 @@
   $('visibility').addEventListener('change', changeScope);
   $('cancel').addEventListener('click', restoreSharing);
   $('sharing').addEventListener('submit', async event => {
-    event.preventDefault(); if (!current || busy || !current.can_share) return;
+    event.preventDefault(); if ($('sharing').hidden || !current || busy || !current.can_share) return;
     const id = current.id, visibility = $('visibility').value, viewVersion = detailVersion, expected = current.access.revision;
     if (visibility === 'public' && !$('signoff').checked) return status('Check the owner sign-off before publishing.');
     if (visibility === 'group' && !$('group').value) return status('Choose a group you belong to.');
