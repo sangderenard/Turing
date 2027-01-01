@@ -763,6 +763,31 @@ cleanup edges. The producer did not reach a native fill or emit a binary.
 There is no runtime ratio. This is the same open resource problem as
 evaluate. The full constructor reached stop 19.
 
+#### Authored seed A1, a static enum match selected too late
+
+Fix commit `Select concorded enum match arms before source pursuit` on
+`codex/youngman-authored-seed` from `48c85ed8e`. The worklist merged
+same-class enum arguments into one lookup context and visited all arms.
+For directly called discovered functions the compiler now records the
+call span, actual, formal, match, declared member and selected case.
+A later unknown or disagreeing call reopens the other demands before
+source projection. Resource admission remains unchanged.
+
+`py -3.11 -m pytest -q tests/test_enum_match_pursuit.py` went from one
+failure and one pass on the base to two passes in 50.83 s. The selected
+case ran natively (11 gives 18) without a Python callout. A second caller
+that needs the temporary file still gets the original refusal.
+
+#### Authored seed A2, stored bound method (open)
+
+`py -3.11 -u tools/youngman_prng_attempt.py authored OUT` now reaches
+17 functions instead of 39. In `$s/prng-a2` only the OS source is
+pursued. After 24.317 s the compiler refuses `CSPRNG.random_bytes_fn`
+as a non-whitelisted host callback. The constructor actual is the
+authored bound method `ch.keystream`. The receiver and source method
+must travel together. No whitelist or Python callback was added. No
+authored seed execution time exists for this attempt.
+
 ### Stop 19, the nested centroid row index (open)
 
 On `88988f7f0` the unmodified float64 constructor progressed through
