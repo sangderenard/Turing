@@ -55,7 +55,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `f26b076a` in `geo-f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
 | `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 11. On `265a4639`, `ctor-265a4639` reached stop 12 (X11) in 516.4 s. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** With the native regex declarations the standard sheet extracts 144/144 graphs and reaches the two unresolved resource scopes in `Autograd.grad` and `_disk_timing_entropy`. No mesh. |
-| Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
+| Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | **Compiled and ran on LLVM.** Full three-column sphere VJP on `eac16f4d7` matched NumPy for a weighted gradient and all four Jacobian rows. No Python callouts. |
 
 The constructor's map cache (`pickle` + `open`) lowers through
 `_PickleTensorPayloadLowerer`. The installed `_tensor_payload_receipt` in
@@ -214,8 +214,7 @@ Run `py -3.11 -m pytest -q tests/test_graph_reverse_of_an_axis_sum.py`.
 With fix `ee4e7085b` on `codex/youngman-r1-shape-insert` it passed in 51.25 s.
 LLVM emitted the VJP and ran it without a Python callout. All twelve
 entries matched NumPy's `2 * points * seed[:, None]` exactly with
-nonuniform incoming gradients. The next check is the three-column
-sphere VJP through `index_adjoint` on the integrated branch.
+nonuniform incoming gradients.
 
 Axis 0 also ran natively in 55.31 s, with all twelve entries equal
 to `2 * points * seed[None, :]` in the scratch test
@@ -223,6 +222,18 @@ to `2 * points * seed[None, :]` in the scratch test
 `tests/test_guarded_append_keeps_its_loop.py`, the guarded stack case
 remained resident through SSA (20.08 s) and the unconditional case
 unrolled and ran natively (19.59 s).
+
+### Full sphere reverse on the integrated branch
+
+On `eac16f4d7`, `py -3.11 -u $s/sphere_reverse.py reverse-eac16f4d`
+used the original trainer-card `F:/scratch/diff-card/sphere_card_net.py`
+on a (4, 3) graph input. The native graph reverse of the three squared
+columns emitted `training_motion__column_vjp.dll` with no shortfalls.
+At 127.9 s the LLVM runs matched `2 * points * seed[:, None]` exactly
+for seed `[1, -2, 0.5, 3]` and the four rows of the identity matrix.
+The DLL imports only the Windows runtime and kernel. The LLVM external
+declarations are math and memory operations. No Python callout ran.
+This is the field VJP. It does not run YoungMan's constructor or extract a mesh.
 
 ## Trainer-card reverse stops
 
@@ -265,6 +276,25 @@ The trainer card's BACKWARD slot is the graph backward of its forward
   cannot be decided.  It is harmless so far, but it is a wrong fact.
 - X2, X3 (literal constant views read wrong natively) were reported by the
   rigid-body lane; X4 and X5 were closed by 36c3bfb3.
+
+### Stop 12, the class of a reversed tensor slice
+
+In `ec1f233fd` (“Preserve tensor slice class through the declared indexing operator”),
+the class fixed point now follows the concorded base and selector of a
+basic slice read. In the failed full constructor on `265a4639`, 22 was
+an AbstractTensor from the tensor constructor's return annotation.
+Selector 10 was a Slice. Indexed 23 had both inputs but the only
+Indexed case in operator propagation was a bytes element read.
+The new proof derives from those operands, the base's class and the
+installed tensor indexing operator. It does not classify scalar indices.
+
+`tests/test_tensor_slice_source_class.py` failed on `265a4639` and
+passed in 23.70 s after the change. The public-entry plan checked two
+slices and negative cases. The verbatim method repro `$s/edge_lookup.py`
+passed 23 and stopped at 45.11 s on the exception's formatted edge.
+In `$s/artifacts/identity_logs/edge_slice.20261231T201644.failed.log.xz`,
+component 15 of JoinedStr 16 has a scalar projection with no resident
+producer. No SSA acceptance, execution or callout in this retry.
 
 ## Other lanes
 
