@@ -5990,9 +5990,11 @@ def _project_appended_tuple_classes(graph: Any, scope: Any) -> bool:
             if (role == "value" and data.get("type") == "GetAttr"
                     and _live_process_uses(graph, child) == ()):
                 continue
-            if isinstance(expr, ast.comprehension) and role == "iter":
+            if ((isinstance(expr, ast.comprehension) and role == "iter")
+                    or (isinstance(expr, ast.For) and role == "iterable")):
                 continue
-            if not calls and isinstance(expr, ast.Subscript) and role == "base":
+            if (not calls and role == "base" and data.get("type") == "Indexed"
+                    and isinstance(expr, ast.Subscript) and isinstance(expr.ctx, ast.Load)):
                 continue
             identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (scope, child))
             if identity is None or not role.startswith("arg:"):
@@ -6115,7 +6117,7 @@ def _project_appended_tuple_classes(graph: Any, scope: Any) -> bool:
             if not prove_uses(node, {}, proof):
                 continue
             for child, role in G.nodes[node].get("children") or ():
-                if role != "base":
+                if role != "base" or G.nodes[child].get("type") != "Indexed":
                     continue
                 links, indexed = operands(graph, child)
                 indices = [ref.row[-1] for ref, r in links if r == "index"]
@@ -6125,6 +6127,62 @@ def _project_appended_tuple_classes(graph: Any, scope: Any) -> bool:
                 if index is not None and classes.cell(index.row, index.column)[0] == "builtins.int":
                     publish(child, elements, (*proof, indexed, index))
     return changed
+
+
+def _project_enumerated_tuple_formal(graph, scope, formal, records, element_class):
+    """Project enumerate's row after the called inventory proves its members.
+
+    The annotation pass runs before actual/formal binding. Only the immutable
+    actual's proof survives arbitrary callee code before this read.
+    """
+    from ...compiler.concordance_declarations import SOURCE_PYTHON_IDENTITY
+    from ...compiler.loop_composer import exact_enumerate_row_binding
+    from ...compiler.process_graph_facts import operands
+
+    book = current_identity_book()
+    for _, member_source, binding in records:
+        if binding is None or member_source.page != _SOURCE_VALUE_CLASS:
+            return
+        actual = book.page(binding.page).cell(binding.row, binding.column)[0]
+        if (member_source.row != (binding.row[0], actual.row[-1])
+                or book.page(member_source.page).cell(
+                    member_source.row, member_source.column,
+                )[0] != "builtins.tuple"):
+            return
+
+    G = graph.G
+    for iterator in G.successors(formal):
+        identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (scope, iterator))
+        if (identity is None or book.page(identity.page).cell(
+                identity.row, identity.column,
+        )[0] != "builtins.enumerate"):
+            continue
+        args, call_operands = operands(graph, iterator)
+        if (node_identity_cell(graph, formal), "arg:0") not in args:
+            continue
+        for loop in G.successors(iterator):
+            attrs = G.nodes[loop].get("attributes") or {}
+            bindings = (attrs.get("loop_target_bindings") or {}).items()
+            targets = exact_enumerate_row_binding(graph, loop, iterator, bindings, "")
+            if not targets:
+                continue
+            links, loop_operands = operands(graph, loop)
+            if (node_identity_cell(graph, iterator), "iterable") not in links:
+                continue
+            for origin, target, _, projection in targets:
+                if (origin != formal or projection is not None
+                        or book.latest_ref(_SOURCE_VALUE_CLASS, (scope, target)) is not None):
+                    continue
+                _concord_source_value_class(
+                    scope, target, element_class,
+                    source="enumerated called inventory element class",
+                    provenance=_Derived(tuple(dict.fromkeys((
+                        *(cell for record in records for cell in record[1:]),
+                        identity, call_operands, loop_operands,
+                        node_identity_cell(graph, target),
+                    )))),
+                )
+                G.nodes[target].setdefault("attributes", {})["result_class_ref"] = element_class
 
 
 def _post_tensor_slice_class(graph, node, data, expression, scope, page):
@@ -34655,6 +34713,16 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
             # a record naming none, or another, leaves the formal alone.
             records = tuple(evidence.get("elements") or ())
             named = {record[0] for record in records}
+            # An omitted default has a reachability row but no actual. A
+            # caller's element annotation cannot stand in for that other
+            # invocation. The same applies to exposed pursuit roots.
+            if any(isinstance(record[1], _Ref) and record[1].page == _SOURCE_VALUE_CLASS
+                   for record in records):
+                from ...compiler.source_field_state_transfer import reaching_source_calls
+                incoming = reaching_source_calls(current_identity_book(), callee_scope)
+                bindings = {record[2].row[:3] for record in records if record[2] is not None}
+                if not incoming or set(incoming) != bindings or len(bindings) != len(records):
+                    continue
             callee_graph = evidence["graph"]
             formal_attributes = callee_graph.nodes[int(formal_id)].setdefault(
                 "attributes", {}
@@ -34670,50 +34738,9 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                     "sequence_element_class_ref": element_class,
                     "sequence_element_annotation_cell": records[0][1],
                 })
-                # enumerate(formal) projects the same element as formal[i].
-                # The annotation pass precedes actual/formal binding. Reuse
-                # the exact counter/row projection after the inventory closes.
-                from ...compiler.loop_composer import exact_enumerate_row_binding
-                from ...compiler.process_graph_facts import operands
-                from ...compiler.concordance_declarations import SOURCE_PYTHON_IDENTITY
-                book = current_identity_book()
-                wrapper = evidence["wrapper"]
-                for iterator in callee_graph.successors(int(formal_id)):
-                    identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (callee_scope, int(iterator)))
-                    if (identity is None or any(record[2] is None for record in records)
-                            or book.page(identity.page).cell(identity.row, identity.column)[0]
-                            != "builtins.enumerate"):
-                        continue
-                    args, call_operands = operands(wrapper, iterator)
-                    if (node_identity_cell(callee_graph, int(formal_id)), "arg:0") not in args:
-                        continue
-                    for loop in callee_graph.successors(iterator):
-                        attrs = callee_graph.nodes[loop].get("attributes") or {}
-                        bindings = (attrs.get("loop_target_bindings") or {}).items()
-                        targets = exact_enumerate_row_binding(
-                            callee_graph, loop, iterator, bindings, "",
-                        )
-                        if not targets:
-                            continue
-                        links, loop_operands = operands(wrapper, loop)
-                        if (node_identity_cell(callee_graph, iterator), "iterable") not in links:
-                            continue
-                        for origin, target, _, projection in targets:
-                            if (origin != formal_id or projection is not None or
-                                    book.latest_ref(_SOURCE_VALUE_CLASS, (callee_scope, target)) is not None):
-                                continue
-                            _concord_source_value_class(
-                                callee_scope, target, element_class,
-                                source="enumerated called inventory element class",
-                                provenance=_Derived(tuple(dict.fromkeys((
-                                    *(cell for record in records for cell in record[1:]),
-                                    identity, call_operands, loop_operands,
-                                    node_identity_cell(callee_graph, target),
-                                )))),
-                            )
-                            callee_graph.nodes[target].setdefault("attributes", {})[
-                                "result_class_ref"
-                            ] = element_class
+                _project_enumerated_tuple_formal(
+                    evidence["wrapper"], callee_scope, int(formal_id), records, element_class,
+                )
                 for index_id in tuple(callee_graph.successors(int(formal_id))):
                     index_data = callee_graph.nodes[index_id]
                     index_parents = {
