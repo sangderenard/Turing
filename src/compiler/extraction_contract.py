@@ -1670,12 +1670,9 @@ class ExtractionContract:
         )
         definition_target = type(target) if occurrence == "instance" else target
 
-        owner = getattr(definition_target, "__objclass__", None)
+        from .concordance_declarations import static_symbol_module
 
-        module = str(
-            getattr(definition_target, "__module__", None)
-            or getattr(owner, "__module__", "")
-        )
+        module = str(static_symbol_module(definition_target) or "")
         qualname = str(getattr(
             definition_target,
             "__qualname__",

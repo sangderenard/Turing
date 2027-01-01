@@ -143,6 +143,34 @@ def test_source_availability_is_probed_once_per_exact_definition(monkeypatch):
     assert len(probes) == before + 1
 
 
+def test_bound_builtin_extraction_agrees_with_static_symbol_definition():
+    from src.common.tensors.topological_reducer import _static_symbol_definition_cell
+    from src.compiler.concordance_declarations import STATIC_SYMBOL_DEFINITION
+    from src.compiler.identity_concordance import begin_identity_book, end_identity_book
+
+    contract = ExtractionContract(CONTRACT)
+    book, token = begin_identity_book()
+    try:
+        for target, owner, method in (
+            (int.from_bytes, int, "from_bytes"),
+            (dict.fromkeys, dict, "fromkeys"),
+            ((8).to_bytes, int, "to_bytes"),
+            ("".join, str, "join"),
+        ):
+            name = f"{owner.__qualname__}.{method}"
+            row = ("builtins", name, f"builtins.{owner.__qualname__}")
+            symbol = _static_symbol_definition_cell(target)
+            assert symbol is not None and symbol == book.latest_ref(STATIC_SYMBOL_DEFINITION, row)
+            selected = contract.decide(target)
+            assert selected.subject.identity == f"builtins.{name}"
+            assert selected.subject.classification == "builtin"
+            assert selected.action is ExtractionAction.INTRINSIC
+        assert contract.subject(math.sin).classification == "native_extension"
+        assert contract.subject(os.urandom).classification == "native_extension"
+    finally:
+        end_identity_book(token)
+
+
 def test_default_contract_draws_python_native_and_decompile_lines():
     contract = ExtractionContract(CONTRACT)
 
