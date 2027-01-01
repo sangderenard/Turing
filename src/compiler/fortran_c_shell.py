@@ -30542,7 +30542,15 @@ def _class_surface_ssa_program(
                     note_shape(wrapper.G, value_id, ('native object graph producer', (), 'opaque_ref', 'reference'))
                     changed = True
             _fold_callsite_structural_values(wrapper)
-        round_list_elements: dict[int, dict[int, str]] = {}
+        round_scalar_types: dict[int, dict[int, str]] = {}
+
+        def round_plan(owner):
+            from .glsl_deployment_strategy import _planned_scalar_dtypes
+
+            if id(owner) not in round_scalar_types:
+                round_scalar_types[id(owner)] = _planned_scalar_dtypes(graph_wrappers[id(owner)])
+            return round_scalar_types[id(owner)]
+
         for caller_graph, caller_id, callee_graph, callee_id in compile_iter(
             linked_value_edges, "abi-edges", label="abi settlement: call edges",
         ):
@@ -30596,6 +30604,35 @@ def _class_surface_ssa_program(
                 descriptor = _tensor_descriptor(
                     graph_wrappers[id(caller_graph)], int(caller_id),
                 )
+                # A copied list populated from a record field can settle only
+                # after the field ABI arrives. The writer-checked plan then
+                # knows the scalar read, even though no tensor descriptor
+                # was available during the earlier callsite specialization.
+                # Carry that proof on this exact argument edge.
+                if (descriptor is None and not (source or {}).get("dtype")
+                        and (source or {}).get("storage") in {None, "scalar"}
+                        and caller_graph.nodes.get(int(caller_id), {}).get("type") == "Indexed"):
+                    edges = tuple(
+                        edge for owner, actual, edge in linked_formal_sources.get(
+                            (id(callee_graph), int(callee_id)), (),
+                        ) if owner is caller_graph and actual == int(caller_id) and edge is not None
+                    )
+                    if edges:
+                        from .glsl_deployment_strategy import (
+                            _dtype_producer_cells, _planned_scalar_actual_descriptor,
+                        )
+                        wrapper = graph_wrappers[id(caller_graph)]
+                        descriptor = _planned_scalar_actual_descriptor(
+                            wrapper, int(caller_id), planned=round_plan(caller_graph),
+                        )
+                        if descriptor is not None:
+                            cells = linked_value_type_source_cells_by_graph.setdefault(
+                                id(callee_graph), {},
+                            )
+                            cells[int(callee_id)] = tuple(dict.fromkeys((
+                                *cells.get(int(callee_id), ()),
+                                *_dtype_producer_cells(wrapper, int(caller_id), *edges),
+                            )))
                 if (
                     _descriptor_states_a_shape(descriptor)
                     and descriptor.get("metadata_state") != "dynamic"
@@ -30645,18 +30682,7 @@ def _class_surface_ssa_program(
                 # (``_planned_scalar_dtypes``: the join of its writers) is
                 # its span contract across the call edge, as an
                 # annotation's would be.
-                elements = round_list_elements.get(id(caller_graph))
-                if elements is None:
-                    from types import SimpleNamespace as _ElementGraph
-                    from .glsl_deployment_strategy import (
-                        _planned_scalar_dtypes as _list_element_dtypes,
-                    )
-
-                    elements = _list_element_dtypes(
-                        _ElementGraph(G=caller_graph)
-                    )
-                    round_list_elements[id(caller_graph)] = elements
-                element = elements.get(int(caller_id))
+                element = round_plan(caller_graph).get(int(caller_id))
                 if element in {"int64", "float64", "bool"}:
                     source = {
                         **dict(source or {}),

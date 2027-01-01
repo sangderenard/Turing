@@ -1523,7 +1523,9 @@ def _returned_aggregate_call_cell(
     )
 
 
-def _planned_scalar_actual_descriptor(caller: Any, argument_id: int) -> Any:
+def _planned_scalar_actual_descriptor(
+    caller: Any, argument_id: int, *, planned: dict[int, str] | None = None,
+) -> Any:
     """A scalar actual's rank-0 descriptor from the caller's proven dtype.
 
     Program: ``hist = [1, 2]; pick(hist[seed % 2], n)`` with ``def
@@ -1534,8 +1536,9 @@ def _planned_scalar_actual_descriptor(caller: Any, argument_id: int) -> Any:
     the caller's own planner proves the read is int64 (the list's element
     type, joined from its writers).  Rule: a non-aggregate actual whose
     dtype ``_planned_scalar_dtypes`` proves is that rank-0 scalar.  The
-    plan is memoized on the graph by its node/edge stamp, exactly as the
-    host-scalar query does.
+    early plan is memoized like the host-scalar query. Linked ABI
+    settlement passes its current round's plan, since field and writer
+    proofs can arrive without changing any nodes or edges.
     """
 
     G = caller.G
@@ -1546,12 +1549,14 @@ def _planned_scalar_actual_descriptor(caller: Any, argument_id: int) -> Any:
         "program_abi_record_identity"
     ):
         return None
-    stamp = (G.number_of_nodes(), G.number_of_edges())
-    memo = G.graph.get("_host_scalar_planned")
-    if memo is None or memo[0] != stamp:
-        memo = (stamp, _planned_scalar_dtypes(caller))
-        G.graph["_host_scalar_planned"] = memo
-    dtype = memo[1].get(int(argument_id))
+    if planned is None:
+        stamp = (G.number_of_nodes(), G.number_of_edges())
+        memo = G.graph.get("_host_scalar_planned")
+        if memo is None or memo[0] != stamp:
+            memo = (stamp, _planned_scalar_dtypes(caller))
+            G.graph["_host_scalar_planned"] = memo
+        planned = memo[1]
+    dtype = planned.get(int(argument_id))
     if dtype not in {"int64", "float64", "bool"}:
         return None
     return {"shape": (), "dtype": str(dtype), "rank": 0}

@@ -998,7 +998,7 @@ seed alone, is insufficient for the full three-element request.
 
 #### Authored seed A6, system entropy and linked bytes
 
-Fix commit `Route LLVM binary entropy results through the declared system shell`
+Fix commit `91f9e0a18`, `Route LLVM binary entropy results through the declared system shell`
 after `7b2fd0759`. On that base, all three cases in
 `tests/test_llvm_shell_entropy.py` failed. A runtime-length
 `os.urandom(n)` had no binary result contract. The native takeover
@@ -1029,6 +1029,26 @@ and reads 172–175 all int64. Call 176 binds them to formals 0–3. None
 of these formals had a dtype. The next check is that linked argument
 transfer. The independent digest test on the base also refuses its first
 indexed read from hashlib.sha256(data).digest().
+
+#### Authored seed A7, indexed actuals known only during linked settlement
+
+Fix commit `Carry settled indexed scalar types over concorded call arguments`
+after `91f9e0a18`. A method builds a list with a record field, copies
+it and passes two reads to a static method which returns (a+b, b) to
+the same two positions in a loop. The first Add lost both argument
+types in `$s/mix-static-red.log`. The early callsite plans in
+obs-mix-2 have no answer even when recomputed. In obs-mix-3, during
+ABI rounds 1 and 2 the writer-checked scalar planner proves int64 for
+15 and 17 while the tensor descriptor and ABI query both return None.
+The extra observer after refusal then tried to read a closed book.
+
+Settlement now reads the current round's scalar plan on the full graph,
+including its function table. It cites the exact formal's CALL_EDGE and
+the actual's dtype producer cells. It leaves declared storage intact.
+Run `py -3.11 -m pytest -q tests/test_linked_indexed_actual.py`. LLVM
+ran 11 + 2*n for 3, -7 and 2**54 in the passing test (56.51 s).
+Zero audit findings or external slots. The next integrated check is
+`$s/prng-a9` at _qr. The digest operation is still independent.
 
 ### Stop 19, the nested centroid row index (open)
 
