@@ -361,8 +361,8 @@ glyphs before projecting UTF-8 bytes. A resident string parameter already
 has a UTF-8 column and its live count is the first cell of its length
 address. Only the declared nullable match handle uses zero for absence.
 
-Fix commit on `codex/youngman-native-regex` is the one introducing
-`tests/test_native_regex.py` (`git log -1 --diff-filter=A -- tests/test_native_regex.py`).
+Fix commit `09c4f94c` on `codex/youngman-native-regex` introduced
+`tests/test_native_regex.py`.
 The initial `re.escape` repro lacked a status cell. Once a writable
 sequence existed, comparing its whole status arena to 1 caused a
 span/scalar refusal. The next probe showed the descriptor still at
@@ -382,6 +382,37 @@ passed together in 108.45 s. The binary checks used the C shell and
 gfortran, with no CPython regex call. PCRE2 syntax, Unicode properties,
 and option semantics can differ from Python. This is a subset of the
 module, with no LLVM regex execution receipt.
+
+### Two follow-up regex stops (open on 09c4f94c)
+
+Reproduce separately from the Turing root using system Python 3.11.
+Use `$s = 'F:/scratch/codex-youngman-map-loop'` and fresh output tags.
+Both probes use the public entry and the standard extraction sheet.
+The examples below are compiler repros. The sphere attempt above is
+the algorithm receipt.
+
+1. `py -3.11 -u $s/pc_exec.py <tag> default joined` in
+   `pc-joined-fresh` (17.9 s). The entry takes `param: str, body: str`
+   and uses the exact `if not re.search(rf"\b{re.escape(param)}\b(?!\.shape)", body)`
+   from `autograd.py:753`. Both functions have a
+   `source_extraction_identity`. The `source_glyph_sequence` for value 6
+   records component 5 with operand 4, projection `scalar` and no
+   `formatted_sequence_value_id`. The resident materializer correctly
+   refuses it. Preserve the native result's text class and its UTF-8
+   storage proof through formatted string composition. A glyph id and
+   a UTF-8 byte are different representations.
+2. `py -3.11 -u $s/pc_exec.py <tag> default method` in
+   `pc-method-fresh` (17.5 s). The entry takes `p: str, subject: str`,
+   assigns `rx = re.compile(p)`, then tests `if rx.search(subject)`.
+   Only `re.compile` has a regex extraction identity. The call at value
+   4 reaches final concordance with no dtype and only its execution
+   receipt. Preserve the declared result class and bind its method
+   through the receiver's concordance cells. A bare method spelling
+   is insufficient. The current shell releases handles after a launch.
+   A pattern saved on a tape across launches needs an ownership contract.
+
+Neither probe ran a binary. Neither replaces the earlier full-program
+stop at the two resource scopes.
 
 Full sphere, `$s/native-evaluate-first` under
 `F:/scratch/codex-youngman-map-loop`. Run
