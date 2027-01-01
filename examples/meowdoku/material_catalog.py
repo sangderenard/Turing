@@ -319,3 +319,8 @@ MATERIAL_CATALOG["planned_blue_glass"] = _surface(
     (0.25, 0.78, 1.0), roughness=0.10, transmission=1.0,
     opacity=0.0, ior=1.0, spec_strength=0.20, shininess=40,
     inner_color=(0.20, 0.62, 0.85))
+
+# Authored matte olive powder finish. It carries no measured spectral signature.
+MATERIAL_CATALOG["tactical_olive"] = _surface(
+    (0.084, 0.099, 0.058), roughness=0.85, metallic=0.,
+    spec_strength=0.075, shininess=7, grain=0.033)
