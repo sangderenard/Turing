@@ -23,7 +23,7 @@ def captured_methods(cls, calls, bindings):
                 yield arg.attr
 
 
-def _receiver(call, owner, scope):
+def _receiver(call, owner, scope, decisions):
     """Prove a local bound directly once to construction of its exact class."""
     if (len(call.args) != 1 or call.keywords
             or not isinstance(call.args[0], ast.Attribute)
@@ -40,13 +40,23 @@ def _receiver(call, owner, scope):
     if (not inspect.isfunction(method) or method is not vars(receiver).get(actual.attr)
             or method.__name__ != actual.attr):
         return None
-    stores = [n for n in ast.walk(owner) if isinstance(n, ast.Name)
+    # The worklist is still open. Read the same arm receipts as lexical
+    # call pursuit, leaving the authored match intact for later callers.
+    from .source_enum_match import selected_position
+
+    nodes = tuple(
+        node for statement in owner.body
+        for root in (statement.cases[selected_position(decisions[statement])].body
+                     if statement in decisions else (statement,))
+        for node in ast.walk(root)
+    )
+    stores = [n for n in nodes if isinstance(n, ast.Name)
               and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del))]
     if len(stores) != 1 or any(
             isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
-            and n is not actual.value for n in ast.walk(owner)):
+            and n is not actual.value for n in nodes):
         return None
-    for node in ast.walk(owner):
+    for node in nodes:
         if (isinstance(node, ast.Assign) and node.targets == stores
                 and isinstance(node.value, ast.Call)
                 and isinstance(node.value.func, ast.Name)
@@ -55,7 +65,7 @@ def _receiver(call, owner, scope):
     return None
 
 
-def project_bound_fields(module, calls, owners, bindings, definitions, *, discover=False):
+def project_bound_fields(module, calls, owners, bindings, definitions, *, enum_choices=None):
     """Store the bound receiver for a closed, never-reassigned Callable slot.
 
     Every construction must provide the same method identity. The data
@@ -106,8 +116,10 @@ def project_bound_fields(module, calls, owners, bindings, definitions, *, discov
         annotation = _resolve_ast_parent_reference(declaration.annotation.value, vars(namespace))
         if annotation is not typing.Callable and annotation is not collections.abc.Callable:
             continue
-        captures = [_receiver(call, owners.get(id(call)), bindings[id(call)])
-                    for call in constructions]
+        captures = [
+            _receiver(call, owner, bindings[id(call)], (enum_choices or {}).get(owner, {}))
+            for call in constructions for owner in (owners.get(id(call)),)
+        ]
         if any(item is None for item in captures):
             continue
         receiver, method, _ = captures[0]
@@ -139,7 +151,7 @@ def project_bound_fields(module, calls, owners, bindings, definitions, *, discov
                    or (n.attr == method.__name__ and isinstance(n.ctx, (ast.Store, ast.Del))))
                for n in ast.walk(module)):
             continue
-        if discover:
+        if enum_choices is not None:
             demands.append((target, constructions[0]))
             continue
         activation = book.latest_ref(SOURCE_PURSUIT_ACTIVATION, (method.__module__, method.__qualname__))

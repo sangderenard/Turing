@@ -5210,7 +5210,7 @@ def _expand_unresolved_ast_parents(
         if not pending_calls:
             for method, capture in project_bound_fields(
                     module, all_calls, call_owners, node_bindings, target_definitions,
-                    discover=True):
+                    enum_choices=enum_choices):
                 if id(method) not in activated_definitions:
                     requeue_definition(method, demand=call_demand(capture))
             if not pending_calls:

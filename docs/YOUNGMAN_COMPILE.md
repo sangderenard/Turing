@@ -831,7 +831,7 @@ the five octets [107, 0, 255, 31, 65] and length 5 for the three-byte
 prefix and runtime input [31, 65]. The PRNG attempt now shares the
 main attempt's stack watchdog.
 
-#### Authored seed A2b, receiver activation across a selected match (open)
+#### Authored seed A2b, receiver activation across a selected match
 
 The integrated retry in `$s/prng-a4` hit the stored-callback refusal
 again after 64.657 s of lowering. This run did not reach A3. A3 is
@@ -842,6 +842,28 @@ assignments of `ch`, one in the CHACHA20 arm and one in the default,
 so the selected method had no activation receipt at worklist close.
 The selected-arm call itself was present exactly once. See the
 source-pursuit trace in `$s/traceA-1.log`.
+
+Fix commit `Use concorded match arms when activating captured methods`
+after `81e67e542` (A3). Read the same SOURCE_ENUM_MATCH_ARM receipts
+when checking receiver assignment and escape during pursuit. A later
+caller can still widen the choices until the worklist closes.
+`tests/test_bound_callable_state.py::test_selected_arm_alone_supplies_receiver`
+failed on that base in 48.62 s. With the fix it passed in 53.62 s.
+The selected arm preserves the input while the default would reset
+it to zero. LLVM returned 18 and 4 with no external slots or findings.
+
+#### Authored seed A4, type of the first quarter-round Add (open)
+
+`$s/prng-a5` crossed the callback and byte-literal refusals and
+prepared all 42 structural shells. It stopped during lowering after
+482.146 s at region value 4 in ChaCha20._qr, the first `a + b`.
+The static method takes four unannotated parameters. Its eight call
+sites in _block index the copy `x = state[:]`. State includes int
+literals, a masked counter and little-endian int.from_bytes results.
+The planner could not settle a dtype from either the inputs or the
+callers. The precise break in the evidence chain remains open.
+No artifact or authored runtime. See phases.log, stacks.log,
+traceback.txt and metrics.json under that attempt.
 
 ### Stop 19, the nested centroid row index (open)
 

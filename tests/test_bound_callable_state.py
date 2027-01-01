@@ -1,6 +1,7 @@
 """A callable supplied as a source method retains its bound instance."""
 
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Callable
 
 import numpy as np
@@ -35,10 +36,33 @@ def _make(start: int) -> _Reader:
     return _Reader(counter.step)
 
 
+class _Mode(Enum):
+    STEP = auto()
+    OTHER = auto()
+
+
+def _make_by_mode(start: int, mode: _Mode) -> _Reader:
+    match mode:
+        case _Mode.STEP:
+            counter = _Counter(start)
+            return _Reader(counter.step)
+        case _:
+            counter = _Counter(0)
+            return _Reader(counter.step)
+
+
 def test_bound_receiver_is_native_state(tmp_path):
+    _check_reader(tmp_path, "make(x)", {"make": _make})
+
+
+def test_selected_arm_alone_supplies_receiver(tmp_path):
+    _check_reader(tmp_path, "make(x, Mode.STEP)", {"make": _make_by_mode, "Mode": _Mode})
+
+
+def _check_reader(tmp_path, construction, bindings):
     module, outputs, exports = lower_ast_source_to_ssa(
-        "def root(x: int):\n    reader = make(x)\n    return reader.read(3) + reader.read(4)\n",
-        "root", name="bound_method_slot", python_bindings={"make": _make},
+        f"def root(x: int):\n    reader = {construction}\n    return reader.read(3) + reader.read(4)\n",
+        "root", name="bound_method_slot", python_bindings=bindings,
         extraction_contract=ExtractionContract("extraction_contracts/program_extraction.yaml"),
         progress=lambda _: None, progress_bars=False, identity_log_level="summary",
     )
