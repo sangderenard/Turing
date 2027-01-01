@@ -30309,6 +30309,10 @@ def _tensor_descriptor(
                 scalar_answer, scalar_cells = _source_primitive_scalar_descriptor(graph, int(node_id))
                 if scalar_answer is not None:
                     source_cells = scalar_cells
+                elif operation.casefold() == "random_source":
+                    from .numerical_constructor_defaults import random_tensor_request
+
+                    _dtype, source_cells = random_tensor_request(graph, int(node_id))
                 elif operation.casefold() in {"zeros", "ones", "empty", "full"}:
                     from .numerical_constructor_defaults import constructor_default_dtype
 
@@ -33466,8 +33470,10 @@ def _tensor_descriptor_rule(
                 ),
                 **({} if static_shape else {"metadata_state": "dynamic"}),
             }
-        if operation in {"zeros", "ones", "empty", "full"}:
-            from .numerical_constructor_defaults import constructor_default_dtype
+        if operation in {"zeros", "ones", "empty", "full", "random_source"}:
+            from .numerical_constructor_defaults import (
+                constructor_default_dtype, random_tensor_request,
+            )
 
             named_dtype = next((
                 named
@@ -33477,7 +33483,12 @@ def _tensor_descriptor_rule(
                 for named in (_dtype_argument_name(graph, int(parent), seen),)
                 if named is not None
             ), None)
-            native_dtype, _native_cells = constructor_default_dtype(graph, int(node_id))
+            if operation == "random_source":
+                native_dtype, _native_cells = random_tensor_request(graph, int(node_id))
+                if native_dtype is None:
+                    return None
+            else:
+                native_dtype, _native_cells = constructor_default_dtype(graph, int(node_id))
             constructor_dtype = named_dtype or native_dtype
             shape_source = next((
                 int(parent)

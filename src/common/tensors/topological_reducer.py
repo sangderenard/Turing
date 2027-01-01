@@ -2665,6 +2665,14 @@ def _static_symbol_definition_cell(target: Any) -> Any:
     from ...compiler.identity_concordance import Novel
 
     def declared(obj: Any) -> tuple[str, str] | None:
+        from enum import Enum
+
+        # A member has a declaring class and a canonical name even though
+        # the instance has no __qualname__. Aliases share that declaration.
+        if isinstance(obj, Enum):
+            cls = type(obj)
+            if obj.name is not None and cls.__members__.get(obj.name) is obj:
+                return (cls.__module__, f"{cls.__qualname__}.{obj.name}")
         if isinstance(obj, types.ModuleType):
             return (str(obj.__name__), "")
         module = getattr(obj, "__module__", None)

@@ -4856,6 +4856,11 @@ SOURCE_CALLABLE_SIGNATURE = declare_page("source_callable_signature", (
 SOURCE_INTRINSIC_ADMISSION = declare_page("source_intrinsic_admission", (
     RowField("source_call", K.PAGE_REF),
 ), tuple)
+# A declared tensor request on one admitted source call. Scalar and like
+# generators also use random_source and have different result laws.
+SOURCE_RANDOM_TENSOR_REQUEST = declare_page("source_random_tensor_request", (
+    RowField("source_call", K.PAGE_REF),
+), tuple)
 #: A source call's proved omitted argument to an intrinsic.  The writer joins
 #: SOURCE_CALLABLE_SIGNATURE, SOURCE_PARAMETER_DEFAULT, the authored Call
 #: occurrence and complete activity/operand inventories; no backend value is

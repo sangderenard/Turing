@@ -1622,12 +1622,14 @@ from .output_publication import (
 )
 from .ssa_aggregate_abi import is_storage_view
 from .native_faults import INT_OVERFLOW as _INT_OVERFLOW_CODE
+from .ssa_features import PRNG_KERNELS as _PRNG_KERNELS, PRNG_SEED as _PRNG_SEED
 
 
 # Target intrinsics reached by the scalar tables, plus the block-copy the
 # arena/aggregate paths emit directly. This is the one home for intrinsic
 # declarations; both module emitters seed from it.
 _LLVM_INTRINSIC_DECLARATIONS: dict[str, str] = {
+    _PRNG_SEED: f"declare i32 @{_PRNG_SEED}(ptr)",
     **_intrinsic_declarations_from_templates(
         _BINARY, _UNARY,
         *({key: _float32_llvm_spelling(spelling) for key, spelling in table.items()}
@@ -1765,7 +1767,7 @@ def _kernel_signature(symbol: str) -> tuple[str, tuple[str, ...]]:
     # A symbol the active tensor-kernel lane defines outside the module has
     # only its declaration; its signature is read from that.
     lane = lane_declaration(symbol)
-    text = lane if lane is not None else extract_llvm_function(symbol)
+    text = lane or _PRNG_KERNELS.get(symbol) or extract_llvm_function(symbol)
     match = _re.search(
         r"(?:define|declare)\s+([\w<>\s\*]+?)\s*@" + _re.escape(symbol) + r"\((.*?)\)",
         text, _re.DOTALL,
@@ -7868,7 +7870,7 @@ def _emit_repository_call_module(
             lane_objects.append(eigen_object())
             continue
         try:
-            definition = extract_llvm_function(symbol)
+            definition = _PRNG_KERNELS.get(symbol) or extract_llvm_function(symbol)
         except KeyError:
             try:
                 declarations[symbol] = _target_declaration(
@@ -7938,6 +7940,8 @@ def _emit_repository_call_module(
                     origin=(
                         (__name__, "_LLVM_INTRINSIC_DECLARATIONS")
                         if origin[0] == "intrinsic"
+                        else (f"{__package__}.ssa_features", "PRNG_KERNELS")
+                        if symbol in _PRNG_KERNELS
                         else (extract_llvm_function.__module__, "LLVM_SSA_MODULE")
                     ),
                 )
@@ -8077,7 +8081,9 @@ def _emit_repository_call_module(
               for obj in piece.get("linked_objects", ())),
             *lane_objects,
         ))),
-        needs_validation_runtime=exception_runtime_used or any(
+        needs_prng_runtime=_PRNG_SEED in declarations or any(
+            piece.get("needs_prng_runtime", False) for piece in piece_records.values()),
+        needs_validation_runtime=exception_runtime_used or "turing_validation_error" in declarations or any(
             piece.get("needs_validation_runtime", False)
             for piece in piece_records.values()),
         external_slots=external_slot_rows(module, slot_functions),
@@ -8136,6 +8142,7 @@ class LLVMFunctionArtifact:
     linked_llvm: tuple[tuple[str, str], ...] = ()
     object_path: _Path | None = None
     needs_validation_runtime: bool = False
+    needs_prng_runtime: bool = False
     needs_text_sink: bool = False
     output_publications: tuple[_Mapping[str, _Any], ...] = ()
     output_surfaces: _Mapping[str, _Any] | None = None
@@ -8327,8 +8334,22 @@ class LLVMExecution:
     def run(self) -> "LLVMExecution":
         self.buffers.update(self._capacity_buffers)
         self.buffers.update(self._owned_result_cells)
+        seed_binding = None
         try:
             self.artifact.reset_validation_error()
+            if self.artifact.needs_prng_runtime:
+                from ..common.tensors.abstraction_methods.random import _MODULE_SEED
+
+                # This is a host input, like a feed. Draws and expansion are
+                # native and the artifact retains no Python callback.
+                if _MODULE_SEED is not None:
+                    base = ((_MODULE_SEED & ((1 << 64) - 1)).to_bytes(8, "little")
+                            if isinstance(_MODULE_SEED, int) else bytes(_MODULE_SEED))
+                    self.artifact.entry()
+                    seed_binding = self.artifact._library.turing_prng_bind
+                    seed_binding.argtypes = [_ctypes.c_char_p, _ctypes.c_size_t]
+                    seed_binding.restype = None
+                    seed_binding(base, len(base))
             self.artifact.entry()(self.pointers, self.extents)
             if self.artifact._uses_validation_runtime():
                 from .native_faults import check_native_validation
@@ -8354,6 +8375,8 @@ class LLVMExecution:
                 self.buffers.update(copy_owned_sequence_results(
                     self.buffers, self.artifact.output_heap_sequences))
         finally:
+            if seed_binding is not None:
+                seed_binding(None, 0)
             if self.artifact.output_heap_sequences:
                 self.artifact.release_owned_results(self.pointers)
         return self
@@ -9267,6 +9290,7 @@ def emit_ssa_function_to_llvm(
             extent_order=tuple(piece["extent_order"]), shortfalls=(),
             build_target=artifact_build_target,
             linked_objects=tuple(piece["linked_objects"]),
+            needs_prng_runtime=bool(piece.get("needs_prng_runtime")),
             needs_validation_runtime=bool(piece.get("needs_validation_runtime")))
 
     from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import (
@@ -10437,7 +10461,7 @@ def emit_ssa_function_to_llvm(
             external_declarations[symbol] = lane
             lane_objects.append(eigen_object())
         else:
-            definitions[symbol] = extract_llvm_function(symbol)
+            definitions[symbol] = _PRNG_KERNELS.get(symbol) or extract_llvm_function(symbol)
     unresolved_symbols: set[str] = set()
     while True:
         dependency_text = "\n".join((*definitions.values(), *lines))
@@ -10460,7 +10484,7 @@ def emit_ssa_function_to_llvm(
                 lane_objects.append(eigen_object())
                 continue
             try:
-                definitions[symbol] = extract_llvm_function(symbol)
+                definitions[symbol] = _PRNG_KERNELS.get(symbol) or extract_llvm_function(symbol)
                 continue
             except KeyError:
                 pass
@@ -10525,6 +10549,8 @@ def emit_ssa_function_to_llvm(
                 if symbol in bounded_definitions
                 else (__name__, "turing_stream_publish_double")
                 if symbol == "turing_stream_publish_double"
+                else (f"{__package__}.ssa_features", "PRNG_KERNELS")
+                if symbol in _PRNG_KERNELS
                 else (extract_llvm_function.__module__, "LLVM_SSA_MODULE")
             )
             pulled_origins[symbol] = kernel_source_cell(
@@ -10567,6 +10593,8 @@ def emit_ssa_function_to_llvm(
         ),
         build_target=artifact_build_target,
         needs_text_sink=publishes_text,
+        needs_prng_runtime=_PRNG_SEED in external_declarations,
+        needs_validation_runtime="turing_validation_error" in external_declarations,
         output_publications=publications,
         output_surfaces=publication_surface_plan(publications, target="llvm"),
         watched=tuple(
@@ -10697,6 +10725,7 @@ def _emit_bounded_llvm_parts(
         ),
         build_target=artifact_build_target,
         needs_text_sink=any(part.needs_text_sink for part in emitted),
+        needs_prng_runtime=any(part.needs_prng_runtime for part in emitted),
         needs_validation_runtime=any(
             part.needs_validation_runtime for part in emitted
         ),
@@ -10927,6 +10956,8 @@ def compile_artifact(
             if actual != digest:
                 raise ValueError(f"native tile object digest changed: {path}")
             command.append(str(path))
+    if not _object_only and artifact.needs_prng_runtime:
+        command.append(str(_Path(__file__).parent / "runtime" / "prng_seed.c"))
     if artifact.needs_text_sink and not _object_only:
         command.append(str(
             _Path(__file__).resolve().parents[1]

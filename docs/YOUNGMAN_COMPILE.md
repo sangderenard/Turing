@@ -666,7 +666,7 @@ unrelated vector and a mismatched scalar dtype. It passed with
 two controls execute LLVM. The next check is the full
 constructor. The whole sorted pair remains unverified in this path.
 
-### Stop 18, the random branch of force_direction (open)
+### Stop 18, the random branch of force_direction (native repro passed)
 
 In `ctor-d6dca0ee` (938.4 s), `_build_triangle_map` fork 2 has
 scalar float64 on 330 and 333 and float64[3] on 331, 332 and 334
@@ -714,7 +714,54 @@ The authored default PRNG draw requests a fresh seed at each invocation
 uses Xoroshiro128**. The repository SSA feature
 `xoroshiro128ss_fill_double` takes **two initialized words**. The
 precompile mapping alone does not supply the seed or establish execution
-through this source entry. No seed or state policy was substituted.
+through this source entry.
+
+Fix commit `Lower concorded uniform PRNG tensor requests through LLVM`
+on `codex/youngman-prng-paths` from `c5e35fd54`. The reducer now records
+declared enum members, including aliases, by canonical definition. The
+exact admitted creation callable, PRNG member and size operand supply
+the constructor descriptor. The SSA kernel reader follows the result's
+own canonical cause to this source request. The observer in
+`$s/prng-d1.log` reports float64[3] on 6, 8 and 9.
+
+The LLVM request draws 48 OS bytes or expands the configured module
+seed, uses OpenSSL SHA256 and ChaCha20 block zero, then SplitMix64
+twice and the repository Xoroshiro128** fill. The host passes an optional
+module seed into native execution. There are no Python callouts. This
+provision covers the default uniform PRNG, positive fixed counts fitting
+i32 and float64. No claim for randn, other algorithms or dynamic shapes.
+The existing fill had truncated `s0*5` before rotating. At s0 = 2**63
+the authored right shift contributes 320, giving mantissa 1 instead of
+0. Keeping the high part of the product fixes that difference.
+
+Run `py -3.11 -m pytest -q tests/test_uniform_prng_constructor.py`.
+The baseline stopped at Phi 8. The fixed LLVM join returns [6,-14,22]
+on the non-random arm. Fresh draws differ and two calls each at module
+seeds 0 and 42 match independent OpenSSL / NumPy exact integer vectors.
+This test and the two random feature tests in
+`tests/test_llvm_repository_ssa.py` passed in 48.12 s together.
+
+To compare the boundaries, use a fresh output directory for each command.
+
+    py -3.11 -u tools/youngman_prng_attempt.py native OUT_NATIVE
+    py -3.11 -u tools/youngman_prng_attempt.py authored OUT_AUTHORED
+
+On this shared Windows host, `$s/prng-n1/metrics.json` records 24.698 s
+lowering, 0.946 s auditing and emitting, 1.516 s building. Native LLVM
+ran the three-element draw with zero audit findings. The first prepared
+call took 4514.3 us. After 50 warmups, the median and p95 of 21 means
+of 250 prepared calls were 62.656 and 68.502 us per draw, including the
+host invocation. Import time, queueing and SSA snapshot time are excluded.
+
+The authored seed producer in `$s/prng-a1` reached 39 functions and
+stopped in lowering after 49.368 s (58.056 s in the original probe).
+The exact With 2851620541232 in phases.log owns
+`tempfile.NamedTemporaryFile` in `_disk_timing_entropy`. Source pursuit
+includes every arm of get_entropy before the PRNG_SYS.OS_URANDOM
+binding is specialized. Resource admission requires enter, exit and
+cleanup edges. The producer did not reach a native fill or emit a binary.
+There is no runtime ratio. This is the same open resource problem as
+evaluate. The full constructor is the next integration check.
 
 ## Other lanes
 
