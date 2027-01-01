@@ -6,8 +6,9 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-compiler-continuation`, from the
-native regex review `ba3114d2` at `c36ef3e5` (main base `ebc6629a7`).
+Continued 2027-01-01 on `codex/youngman-sorted-rows` from main `dc3497281`
+(review `44aa2250`, `codex/youngman-compiler-continuation`).
+The native regex review `ba3114d2` was at `c36ef3e5` (main base `ebc6629a7`).
 Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
 Review `66b9d502` landed as `edbc1f371`.
 
@@ -461,9 +462,8 @@ continues through regional ABI checks. On `2dfa64a70` it reached
 line 19, `ordered = [pair for _, pair in ranked]`). See `phases.log`,
 `traceback.txt` and `sorted_pair_rows.20261231T221330.failed.log.xz`.
 It ended before the first 60 s stack sample. No SSA or artifact.
-The owner decision is how whole immutable tuple rows cross the sort and
-the next aggregate construction. The current literal-column-only rule
-cannot transport either whole edge. No new representation was selected.
+At this point the apparent question was how to transport a whole edge.
+Inspection of the operand history then exposed an earlier loss, below.
 
 The same compiler revision ran `geometry float64` in `geo-2dfa64a7`.
 `py -3.11 -u $s/check_geometry.py $s/geo-2dfa64a7` re-emitted LLVM from
@@ -471,6 +471,53 @@ the saved SSA, ran it and compared the tetrahedron offsets, scalar count,
 six endpoint pairs, six lengths and tile size against NumPy. All five
 matched exactly including shapes and dtypes. No external references.
 This does not exercise the cache codecs, constructor, or sphere mesh.
+
+#### Stop 16a, a loop over a list after writes
+
+The source always built a list of (angle, edge) pairs, sorted it and
+selected whole edges. See `e1e6adb02`. The temporary key conversion
+in `96c88cc53` disappeared in `32f3f4d9d` with the backend comparison
+repair. The November 13 column experiment in
+`docs/hazards/20261113T235413Z_claude-tuple-row-handles.md` led to the
+region frontier fix `ad7acc395`. It did not install a tuple conversion.
+The existing native sorter moves all dense scalar columns of each row
+together. A fixed ordinal read must still use the current row index.
+
+In the failed constructor's `process_graph_operands` history, fork 2
+of `_build_triangle_map` first has (element 3, generator 312) on 313
+and (element 113, generator 322) on 323. Revision 2 of **both** rows
+is empty. The generator inputs are list 117 (append 346 and sort 194)
+and list 103 (append 287). The small case loses the same two pairs
+of operands on 53 and 63. The tuple classes survived this loss.
+
+The static domain proof in `LoopComposer.describe` retried the bound
+expression behind a name, a rule introduced for genuinely empty
+iteration in `62ef40356`. Both names led to their original `[]`.
+Zero trips allowed the loop materializer to retire the element and
+generator before the regional ABI looked for them. The planner now
+checks the iterable's canonical identity against the structural fold's
+mutation and escape inventory before accepting a static domain. A write
+can change length, values or order. An untouched empty list still folds.
+
+Run `py -3.11 -m pytest -q tests/test_mutated_iterable_trip_count.py`.
+On the tree of `dc3497281` (identical tree in `f09ebd681`) both failed
+in 100.63 s. The pair generator had trip count 0. With one append the
+LLVM artifact silently returned 0 for 1 despite a clean audit. Both
+passed in 84.38 s with the repair. The plan check covers a populated
+pair list, ranked rows, a nonempty display reordered by sort, and an
+untouched empty list. Native LLVM on the digit loop gave 0, 1 and 1234
+for counts 0, 1 and 4 with zero gated findings and no external calls.
+The plan check ends at discovery. Sorted whole-row transport remains
+open pending the next attempt.
+
+The static tuple control passed. The following two earlier tests failed
+identically on this branch and that same clean base, before discovery.
+The next investigation is which row proofs are missing at publication.
+
+- `tests/test_loop_composer.py::test_authored_zip_pair_layout_requires_every_live_use[pair]`
+  has no committed pair layout.
+- `tests/test_youngman_comprehension_pair_selectors.py::test_row_pair_comprehension_selected_indices_keep_vertex_width[comp-then-zip]`
+  reads `int` where the selected endpoint must be `int64`.
 
 ## Other lanes
 
