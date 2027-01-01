@@ -906,6 +906,23 @@ caller instead unpacks a tuple into a chain of indexed stores.
 Check computed tuple members against the call's actuals and check
 that later stores contribute their types to the same storage.
 
+Partial fix commit `Plan computed tuple members with concorded call arguments`
+on `codex/youngman-tuple-writers` after `ecc367791`. Changing only
+the helper return to `a + b, b` and unpacking it into the two slice
+elements reproduced the refusal at Add 2 in combine. The tuple
+planner received the argument types but only read them for a bare
+formal in the returned tuple. It now plans computed members using
+the same per-call trial types as scalar returns. Argument binding
+uses the existing expanded callsite edges.
+
+Run `py -3.11 -m pytest -q tests/test_slice_writer_call.py -k tuple`.
+It failed on `ecc367791` in 96.14 s and passed in 113.76 s on the
+repair under load. LLVM produced the same three hand-checked results
+and preserved the original. No audit findings or external slots.
+The next check is the authored seed producer, including the byte
+decodes that supply the initial state. The tuple regression alone
+does not establish a dtype for those decodes.
+
 ### Stop 19, the nested centroid row index (open)
 
 On `88988f7f0` the unmodified float64 constructor progressed through
