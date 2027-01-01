@@ -470,7 +470,7 @@ instance for `self`. The two receivers resolve to the same method.
 The context check looked for a descriptor on their alternatives
 container, so it produced no `source_resource_conversion`.
 
-Fix commit `Verify selected context methods on every pursued receiver`
+Fix commit `34d261fc3` on `codex/youngman-selected-context`
 checks the descriptor on each candidate's class. All must identify the
 held method. A missing or different descriptor leaves admission pending.
 The test in `tests/test_selected_context_ingestion.py` now also follows
