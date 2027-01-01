@@ -356,6 +356,32 @@ uses `with` on that name, then uses `with` on a direct
 both resource demand shapes match the full program in the
 `re-scopes` identity log. The probe stops during lowering.
 
+### External factory identity (2026-12-31, control still open)
+
+The later native sphere attempt below has the same factory gap. Its
+`source_resource_admission_demand` for `_disk_timing_entropy` retains
+the exact ingestion call `2477880887520` with `kw:delete` and no
+receiver. That call already owns the `source_extraction_identity` for
+`tempfile.NamedTemporaryFile`. The resolver looked only for a local
+callable with a function address and a receiver. It lost the proof when
+the external factory had neither.
+
+In fix `a25c2adfd` on `codex/youngman-tempfile-resource`,
+`require_callable` follows the demand's exact source to its extraction
+cell for receiverless calls.
+The control gap cites that cell directly. Local bound methods still
+require their address and receiver.
+
+Run `py -3.11 -m pytest -q tests/test_external_resource_evidence.py`.
+The aliased import failed on `c36ef3e5` in 28.46 s with the extra
+`missing_callable_identity`. It passed in 25.53 s after the repair.
+The remaining refusal is exactly `resource_enter`, `resource_exit`,
+`cleanup`. The existing broker opens a supplied path and flushes the
+stream. It has no declared temporary creation, delete-on-close or
+descriptor sync operation. The probe stops before emission. It ran no
+file operation from the source program, callout or sphere computation.
+The full sphere has not been rerun for this repair.
+
 ## Native regex and the next sphere stop (2026-12-31)
 
 The owner selected vendored PCRE2 and a native import boundary. The
