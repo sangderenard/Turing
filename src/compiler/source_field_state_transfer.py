@@ -45,6 +45,21 @@ def _canonical_row(row: Any) -> bool:
     return isinstance(scope, tuple) and len(scope) == 2 and isinstance(scope[1], int)
 
 
+def reaching_source_calls(book: Any, callee: tuple) -> tuple:
+    """All calls into a closed definition. A pursuit root also has a host caller."""
+    from .concordance_declarations import (
+        CONTRACT_DEMAND_PAGE, DemandKind, SOURCE_FUNCTION_REACHABILITY, SOURCE_PURSUIT_ACTIVATION,
+    )
+
+    activation = book.latest_ref(SOURCE_PURSUIT_ACTIVATION, callee)
+    if activation is not None and any(
+        source.page == CONTRACT_DEMAND_PAGE and source.row[0] == DemandKind.PURSUIT_ROOT
+        for source, _stage in book.edges_into(activation)
+    ):
+        return ()
+    return tuple(row for row in book.page(SOURCE_FUNCTION_REACHABILITY).rows() if tuple(row[2]) == callee)
+
+
 def _written_literal(
     book: Any, value: Any, _seen: frozenset = frozenset(), *, omitted_default=None,
 ) -> tuple[Any, tuple]:
@@ -59,8 +74,8 @@ def _written_literal(
     """
 
     from .concordance_declarations import (
-        CANONICAL_VALUE, CONTRACT_DEMAND_PAGE, DemandKind, SOURCE_ACTIVITY_SCOPE,
-        SOURCE_CALL_ACTUAL_FORMAL, SOURCE_FUNCTION_REACHABILITY, SOURCE_PURSUIT_ACTIVATION,
+        CANONICAL_VALUE, SOURCE_ACTIVITY_SCOPE,
+        SOURCE_CALL_ACTUAL_FORMAL, SOURCE_FUNCTION_REACHABILITY,
     )
     from .concorded_literals import MISSING, literal_from_identity
 
@@ -76,14 +91,7 @@ def _written_literal(
     if scope_cell is None:
         return None, ()
     callee = tuple(book.page(SOURCE_ACTIVITY_SCOPE).cell(scope_cell.row, scope_cell.column))
-    activation = book.latest_ref(SOURCE_PURSUIT_ACTIVATION, callee)
-    if activation is not None and any(
-        source.page == CONTRACT_DEMAND_PAGE and source.row[0] == DemandKind.PURSUIT_ROOT
-        for source, _stage in book.edges_into(activation)
-    ):
-        # Internal calls do not describe the host's invocation of an entry.
-        return None, ()
-    reaching = tuple(row for row in book.page(SOURCE_FUNCTION_REACHABILITY).rows() if tuple(row[2]) == callee)
+    reaching = reaching_source_calls(book, callee)
     if not reaching:
         return None, ()
     bindings = {
@@ -345,4 +353,4 @@ def post_receiver_field_transfers(book: Any = None, *, omitted_default=None) -> 
     return posted
 
 
-__all__ = ["TAG", "post_receiver_field_transfers"]
+__all__ = ["TAG", "post_receiver_field_transfers", "reaching_source_calls"]

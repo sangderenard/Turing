@@ -53,7 +53,7 @@ tensor operations never reach the repository kernels (Codex's first attempt,
 | Entry | State |
 |---|---|
 | `geometry`: `CompositeGeometry(...).configure_geometry("tetrahedron", 1.0, False)` | **Compiled and ran on LLVM** on `f26b076a` in `geo-f26b076a` (151.7 s). All five outputs match exactly. No Python callouts. |
-| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Cleared stops 8, 9 and 10. On `dfbbbbea`, `ctor-dfbbbbea` reached stop 11 in 700.8 s. No accepted SSA or native result. |
+| `constructor`: `YoungManAlgorithm(geometry="tetrahedron", ...)` | Through stop 11. On `265a4639`, `ctor-265a4639` reached stop 12 (X11) in 516.4 s. No accepted SSA or native result. |
 | Constructor plus `evaluate` on the unit sphere | **Open.** With the native regex declarations the standard sheet extracts 144/144 graphs and reaches the two unresolved resource scopes in `Autograd.grad` and `_disk_timing_entropy`. No mesh. |
 | Trainer-card reverse (graph VJP through `backward_registry.index_adjoint`, YoungMan's `p[:, k]` form) | The one-column form compiles and runs (`tests/test_graph_reverse_of_a_column_view.py`).  The full sphere reverse has not been rerun since R11. |
 
@@ -79,7 +79,8 @@ Neither operation ran in these attempts.
 | 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
 | 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `f26b076a`, `tests/test_specialized_field_merge.py`. |
 | 10 | Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | `dfbbbbea`, `tests/test_held_receiver_class_proof.py`. |
-| 11 | **open**. `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | Call 128 binds triangle 10 to formal 2. The first missing class is the whole zip row 2 in `_build_triangle_map`. Class propagation fixed in “Carry immutable appended tuple classes through iteration and called inventories”. Full retry pending. | `tests/test_appended_tuple_iteration.py` |
+| 11 | `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | `eaaa59031` carries whole appended tuple classes from zip row 2 through call 128, triangle 10 and the callee's enumerated formal. Confirmed in the full retry on `265a4639`. | `tests/test_appended_tuple_iteration.py`, `tests/test_tuple_projection_boundaries.py` |
+| 12 | **open**. X11 in the full constructor. Indexed value 23 was consumed as a host scalar. | The base of `edge_tensor[::-1]` has an AbstractTensor class. The numeric fixed point only checks Indexed for a bytes element class before skipping the operator rule. | `$s/edge_lookup.py` |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -136,7 +137,7 @@ The full retry (`ym_entry.20261231T151846.failed.log.xz`) has the alias
 on call 6 and the precision transfer through call 178. The source literal
 for 199 is `float64` in the original and all three recorded forks.
 
-Stop 11 is the next refusal. The missing caller proof and the callee's
+Stop 11 was the next refusal. The missing caller proof and the callee's
 retained `enumerate` are separate questions. See the earlier evidence in
 `docs/hazards/20261201T130200Z_claude-guarded-append-keeps-its-loop.md`.
 The scratch repro uses the verbatim method and two literal pairs. On
@@ -165,10 +166,25 @@ before the exact enumerate projection can class the callee's row.
 
 The focused test failed at the first zip row on `c36ef3e5` in 19.08 s.
 It passed through the compilation-unit plan in 20.29 s, including the
-mixed-alias and extend refusals. No artifact or callout ran. The next
-check is the physical row in the full constructor. X11 is still open.
+mixed-alias and extend refusals. No artifact or callout ran.
+
+The full retry `ctor-265a4639` at 516.4 s confirms the class chain in
+`ym_entry.20261231T200114.failed.log.xz`. Values 2, 3, 315, 318 and 10
+in the caller, then formal 2 and Input 0 in the callee, have tuple class.
+This settles the class obligation. No physical row has executed.
+The next refusal is the reversed slice (12). The same log records the
+tensor class of 22 and both the base 22 and Slice selector 10 of 23.
 
     py -3.11 -m pytest -q -p no:cacheprovider tests/test_appended_tuple_iteration.py
+
+In “Require closed call and read inventories for tuple projections”
+the same proof excludes indexed writes to a comprehension, permits
+direct unpacking loops, and requires an immutable actual from every
+reaching call. A second call omitting the argument contributes no
+actual binding. Its output must be live to exercise this case.
+`tests/test_tuple_projection_boundaries.py` failed at the defaulted
+formal on `d079956c2` in 30.39 s and passed in 20.19 s with the guard.
+The next refusal remains 12.
 
 ## Trainer-card reverse stops
 
@@ -204,9 +220,9 @@ The trainer card's BACKWARD slot is the graph backward of its forward
   Region 0 captures (4, 2, 18), records only (2, 4) and refuses output 23.
   The missing element dtype in the payload load receipt is a separate
   boundary concern. The cause of this store refusal is still open.
-- X11 (literal-pair slice only). The canonical identity for Indexed 23
+- X11 (literal-pair slice, now also stop 12). The canonical identity for Indexed 23
   is `edge_tensor[::-1]`, with base 22 and index 10. The host scalar
-  check reports `missing_source_value_class`. The cause is open.
+  check reports `missing_source_value_class`. See stop 12.
 - A class tuple `(int, np.integer, slice)` folds to `()` when `isinstance`
   cannot be decided.  It is harmless so far, but it is a wrong fact.
 - X2, X3 (literal constant views read wrong natively) were reported by the
