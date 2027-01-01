@@ -6,7 +6,8 @@ the next attempt, and which stops are open.  It replaces the scattered
 session notes. Branch `claude/youngman-compile` brought it in, and every
 YoungMan compile fix lands through this record.
 
-Updated 2026-12-31 on `codex/youngman-native-regex`, from main `ebc6629a7`.
+Updated 2026-12-31 on `codex/youngman-compiler-continuation`, from the
+native regex review `ba3114d2` at `c36ef3e5` (main base `ebc6629a7`).
 Review `0a9b1b89` landed as `7462713ad` and `b1b02162` as `c5e557e5`.
 Review `66b9d502` landed as `edbc1f371`.
 
@@ -78,7 +79,7 @@ Neither operation ran in these attempts.
 | 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
 | 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `f26b076a`, `tests/test_specialized_field_merge.py`. |
 | 10 | Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | `dfbbbbea`, `tests/test_held_receiver_class_proof.py`. |
-| 11 | **open**. `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | In `_build_triangle_map`, call 128 binds loop value 10 (`triangle`) to formal 2 (`edges_to_lookup`). Neither has a class row. There is no inventory entry for the formal. | — |
+| 11 | **open**. `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | Call 128 binds triangle 10 to formal 2. The first missing class is the whole zip row 2 in `_build_triangle_map`. Class propagation fixed in “Carry immutable appended tuple classes through iteration and called inventories”. Full retry pending. | `tests/test_appended_tuple_iteration.py` |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -146,6 +147,28 @@ at `triangles.append((e1, e2))` through `enumerate(triangles)` to value
 requested output dtype cannot prove the class of its input.
 
     py -3.11 -u $s/edge_lookup.py
+
+### Stop 11, whole tuple class
+
+The failed constructor book has an empty list 103, two int values 281
+and 282, tuple 286 and append 287. Whole zip row 2 loses the class before
+tuple 345, append 346, sort 194 and comprehension input 3. Indexed reads
+315 and 318 feed tuple 319, then append 320 and enumerated triangle 10.
+The callee sees no class for either the actual or its members.
+
+The fix in `eaaa59031` uses the existing aggregate, mutation, sort and
+operand cells. A complete inventory of appended tuples can prove the
+class of a whole row or a column. Sorting retains the classes. The list
+comprehension's element and an integer index prove the class of each
+read. At the call, the existing inventory must agree on every actual
+before the exact enumerate projection can class the callee's row.
+
+The focused test failed at the first zip row on `c36ef3e5` in 19.08 s.
+It passed through the compilation-unit plan in 20.29 s, including the
+mixed-alias and extend refusals. No artifact or callout ran. The next
+check is the physical row in the full constructor. X11 is still open.
+
+    py -3.11 -m pytest -q -p no:cacheprovider tests/test_appended_tuple_iteration.py
 
 ## Trainer-card reverse stops
 
@@ -334,6 +357,32 @@ uses `with` on that name, then uses `with` on a direct
 both resource demand shapes match the full program in the
 `re-scopes` identity log. The probe stops during lowering.
 
+### External factory identity (2026-12-31, control still open)
+
+The later native sphere attempt below has the same factory gap. Its
+`source_resource_admission_demand` for `_disk_timing_entropy` retains
+the exact ingestion call `2477880887520` with `kw:delete` and no
+receiver. That call already owns the `source_extraction_identity` for
+`tempfile.NamedTemporaryFile`. The resolver looked only for a local
+callable with a function address and a receiver. It lost the proof when
+the external factory had neither.
+
+In fix `a25c2adfd` on `codex/youngman-tempfile-resource`,
+`require_callable` follows the demand's exact source to its extraction
+cell for receiverless calls.
+The control gap cites that cell directly. Local bound methods still
+require their address and receiver.
+
+Run `py -3.11 -m pytest -q tests/test_external_resource_evidence.py`.
+The aliased import failed on `c36ef3e5` in 28.46 s with the extra
+`missing_callable_identity`. It passed in 25.53 s after the repair.
+The remaining refusal is exactly `resource_enter`, `resource_exit`,
+`cleanup`. The existing broker opens a supplied path and flushes the
+stream. It has no declared temporary creation, delete-on-close or
+descriptor sync operation. The probe stops before emission. It ran no
+file operation from the source program, callout or sphere computation.
+The full sphere has not been rerun for this repair.
+
 ## Native regex and the next sphere stop (2026-12-31)
 
 The owner selected vendored PCRE2 and a native import boundary. The
@@ -401,6 +450,28 @@ the algorithm receipt.
    refuses it. Preserve the native result's text class and its UTF-8
    storage proof through formatted string composition. A glyph id and
    a UTF-8 byte are different representations.
+
+   **Fixed for the joined probe** in `c51384477`
+   on `codex/youngman-native-text-glyphs` (base `c36ef3e5`). The native
+   result class publisher had only admitted float64. The declared
+   `utf8_sequence` result now supplies `builtins.str` and the default
+   interpolation keeps the actual result sequence. Canonical literal
+   cells travel with the recipe across graph forks. The resident
+   materializer checks the literals against their glyphs before writing
+   bytes, then the native consumer reads the joined column and live length.
+   Mixed token and byte recipes remain unsupported.
+
+   `tests/test_native_regex.py::test_joined_native_text_keeps_its_utf8_producer`
+   failed on the base at component 5 in 34.07 s. It passed in 62.82 s
+   with five Fortran/C shell runs using native PCRE2 and no Python callout,
+   including a literal dot, a Unicode parameter and refusal of `foo.shape`
+   alone. The separate `glyph-02` probe returned 17 for `foo.shape + foo`.
+   `test_native_regex_search_executes` passed in 52.66 s with the literal
+   argument's book-backed token proof. The existing
+   `test_string_slice_and_len_formatting_have_exact_resident_producers`
+   passed its planning check in 18.65 s. The next independent regex stop
+   is the compiled-pattern method below.
+   This probe does not exercise the sphere's resource scopes.
 2. `py -3.11 -u $s/pc_exec.py <tag> default method` in
    `pc-method-fresh` (17.5 s). The entry takes `p: str, subject: str`,
    assigns `rx = re.compile(p)`, then tests `if rx.search(subject)`.
@@ -411,8 +482,9 @@ the algorithm receipt.
    is insufficient. The current shell releases handles after a launch.
    A pattern saved on a tape across launches needs an ownership contract.
 
-Neither probe ran a binary. Neither replaces the earlier full-program
-stop at the two resource scopes.
+The original probes stopped before execution. The joined probe now runs
+natively. The bound pattern method and cross-launch ownership are open.
+The full program's last measured stops are the two resource scopes.
 
 Full sphere, `$s/native-evaluate-first` under
 `F:/scratch/codex-youngman-map-loop`. Run
@@ -436,6 +508,33 @@ The two causes reproduced by `scope_probe.py` above are still open.
 Recover the factories from their concorded bindings and preserve entry,
 exit and cleanup. The full attempt ran with the new declarations before
 the emission work, so it verifies source pursuit only.
+
+### Selected generator context in Autograd.grad
+
+Fix commit `323151ccf` on `codex/youngman-selected-context`
+(base `c36ef3e50`). The sphere's
+`2477901749488` is an authored `With` on a local name. Its two calls
+were known after pursuit. The earlier context inliner only saw a name,
+and later resource admission asked that name for a single call identity.
+The repro under `F:/scratch/codex-selected-context/base` records the same
+missing canonical call at `2420953837344`.
+
+The post-pursuit pass now joins the adjacent, single-use assignment and
+scope. It accepts the actual `contextlib.nullcontext` and simple
+`@contextmanager` generators held by `source_definition_concordance`.
+The `source_resource_conversion` row derives from the original scope,
+binding, predicate, use, factory calls and generator source. A saved truth
+value selects entry and cleanup around one body. The generator's depth
+increment and finally decrement go through ordinary exception ingestion.
+Escaping bindings, unproved calls and suppressing managers keep their scope.
+
+Run `py -3.11 -m pytest -q tests/test_selected_context_ingestion.py`.
+The test aliases the imports and changes the original predicate in the
+body. On the base it stopped at `MissingResourceControlTopology`
+(31.88 s). The fixed source reached a unit plan (22.40 s). No backend
+artifact or callout ran. Next, repeat the full sphere after integrating the
+independent `NamedTemporaryFile` work. The full attempt has not yet
+verified either scope with this change.
 
 ## Test receipts
 

@@ -5920,6 +5920,210 @@ def _builtin_scalar_operator_class(expression: Any, operand_classes: tuple) -> s
     return None
 
 
+def _project_appended_tuple_classes(graph: Any, scope: Any) -> bool:
+    """Classify rows by the complete set of writes to a private list.
+
+    A zip can pass a whole tuple on to another append. The appended tuple
+    is a *producer*, never the identity of the row read on another iteration.
+    Retain each projection and its causes even across a sort, which changes
+    the order but neither the row class nor any immutable column's class.
+    """
+    from ...compiler.concordance_declarations import (
+        SOURCE_PYTHON_IDENTITY, SOURCE_SEQUENCE_MUTATION, SOURCE_SORT_CONTRACT,
+        SourceSortContract,
+    )
+    from ...compiler.loop_composer import (
+        exact_enumerate_row_binding, exact_zip_projected_iterable_bindings,
+    )
+    from ...compiler.process_graph_facts import operands
+    from ...compiler.resident_sequence_materialization import _live_process_uses
+
+    G = getattr(graph, "G", graph)
+    if G.graph.get("authored_function_identity") != scope:
+        return False
+    book = current_identity_book()
+    mutations = book.page(SOURCE_SEQUENCE_MUTATION)
+    writes = {}
+    for row in mutations.scope_rows(scope):
+        if row[1] not in G:
+            continue
+        fact = mutations.latest(row)
+        if fact and fact[-1] == "sequence" and fact[0] in G:
+            writes.setdefault(fact[0], {})[row[1]] = fact
+    if not writes:
+        return False
+    classes = book.page(_SOURCE_VALUE_CLASS)
+    changed = False
+
+    def layout(value, kind, causes):
+        cell = book.latest_ref(_SOURCE_AGGREGATE_LAYOUT, node_identity_cell(graph, value).row)
+        if cell is None:
+            return None
+        fact = book.page(cell.page).cell(cell.row, cell.column)
+        links, edge = operands(graph, value)
+        if (not isinstance(fact, _SourceAggregateLayout) or fact.aggregate_kind != kind
+                or fact.conditional_cell is not None
+                or tuple(links) != tuple((m.value_cell, "elts") for m in fact.members)):
+            return None
+        causes.extend((cell, edge))
+        return fact
+
+    def prove_uses(value, calls, causes):
+        uses = _live_process_uses(graph, value)
+        if uses is None or not all((call, "operand") in uses for call in calls):
+            return False
+        for child, role in uses:
+            data = G.nodes[child]
+            expr = data.get("expr_obj")
+            edges, edge = operands(graph, child)
+            if (node_identity_cell(graph, value), role) not in edges:
+                return False
+            causes.append(edge)
+            if role == "operand" and child in calls:
+                continue
+            # Reduction leaves the two callee attribute reads disconnected
+            # after replacing the call by its intrinsic. A live method value
+            # could escape, in which case this is not a closed set of writes.
+            if (role == "value" and data.get("type") == "GetAttr"
+                    and _live_process_uses(graph, child) == ()):
+                continue
+            if isinstance(expr, ast.comprehension) and role == "iter":
+                continue
+            if not calls and isinstance(expr, ast.Subscript) and role == "base":
+                continue
+            identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (scope, child))
+            if identity is None or not role.startswith("arg:"):
+                return False
+            name = book.page(identity.page).cell(identity.row, identity.column)[0]
+            if name not in {"builtins.len", "builtins.zip", "builtins.enumerate"}:
+                return False
+            causes.append(identity)
+        return True
+
+    def publish(target, values, causes, members=()):
+        nonlocal changed
+        if target not in G or classes.latest((scope, target)) is not None:
+            return
+        cells = tuple(book.latest_ref(_SOURCE_VALUE_CLASS, (scope, v)) for v in values)
+        if not cells or None in cells:
+            return
+        facts = {classes.cell(c.row, c.column)[:2] for c in cells}
+        if len(facts) != 1:
+            return
+        identity, limbs = facts.pop()
+        if identity == "unknown":
+            return
+        member_cells = tuple(book.latest_ref(_SOURCE_VALUE_CLASS, (scope, m)) for m in members)
+        if None in member_cells:
+            return
+        _concord_source_value_class(
+            scope, target, identity, precision_limbs=limbs,
+            source="iterated tuple row projection",
+            provenance=_Derived(tuple(dict.fromkeys((
+                node_identity_cell(graph, target), *causes, *cells, *member_cells,
+            )))),
+        )
+        attrs = G.nodes[target].setdefault("attributes", {})
+        attrs["result_class_ref"] = identity
+        elements = {classes.cell(c.row, c.column)[:2] for c in member_cells}
+        if len(elements) == 1:
+            element, width = elements.pop()
+            if element != "unknown" and width == 1:
+                attrs["sequence_element_class_ref"] = element
+                attrs["sequence_element_annotation_cell"] = book.latest_ref(
+                    _SOURCE_VALUE_CLASS, (scope, target),
+                )
+        changed = True
+
+    projected = set()
+    for source, calls in writes.items():
+        if not isinstance(G.nodes[source].get("expr_obj"), ast.List):
+            continue
+        causes = [node_identity_cell(graph, source)]
+        birth = layout(source, "list", causes)
+        if birth is None or birth.members:
+            continue
+        rows = []
+        columns = []
+        for call, (_, operator, policy, args, _) in calls.items():
+            edges, edge = operands(graph, call)
+            causes.extend((edge, book.latest_ref(SOURCE_SEQUENCE_MUTATION, (scope, call))))
+            if policy != "duplicates" or (causes[0], "operand") not in edges:
+                break
+            if operator == "sort":
+                contract = book.page(SOURCE_SORT_CONTRACT).latest((scope, call))
+                if (not isinstance(contract, SourceSortContract)
+                        or contract.destination_value_id != source or contract.operation != operator):
+                    break
+                causes.append(book.latest_ref(SOURCE_SORT_CONTRACT, (scope, call)))
+                continue
+            if (operator != "append" or len(args) != 1 or args[0] not in G
+                    or tuple(edges) != ((node_identity_cell(graph, args[0]), "arg:0"),
+                                        (causes[0], "operand"))):
+                break
+            row = layout(args[0], "tuple", causes)
+            if row is None or not row.members or (columns and len(row.members) != len(columns[0])):
+                break
+            rows.append(args[0])
+            columns.append(tuple(m.value_id for m in row.members))
+        else:
+            if not rows or not prove_uses(source, calls, causes):
+                continue
+            for loop, data in G.nodes(data=True):
+                expr = data.get("expr_obj")
+                if not isinstance(expr, (ast.For, ast.comprehension)):
+                    continue
+                bindings = (data.get("attributes") or {}).get("loop_target_bindings") or {}
+                links, loop_cell = operands(graph, loop)
+                iters = [ref for ref, role in links if role in {"iter", "iterable"}]
+                if len(iters) != 1:
+                    continue
+                iterator = iters[0].row[-1]
+                proof = (*causes, loop_cell, iters[0])
+                if iterator == source and isinstance(expr.target, (ast.Tuple, ast.List)):
+                    names = [item.id for item in expr.target.elts if isinstance(item, ast.Name)]
+                    if (len(names) != len(expr.target.elts) or len(names) != len(columns[0])
+                            or len(set(names)) != len(names) or set(names) != set(bindings)):
+                        continue
+                    for index, name in enumerate(names):
+                        projected.add(bindings[name])
+                        publish(bindings[name], [row[index] for row in columns], proof)
+                elif iterator in G and isinstance(G.nodes[iterator].get("expr_obj"), ast.Call):
+                    edges, call_cell = operands(graph, iterator)
+                    if not any(ref == causes[0] for ref, role in edges if role.startswith("arg:")):
+                        continue
+                    args = graph, loop, iterator, bindings.items(), ""
+                    targets = exact_zip_projected_iterable_bindings(*args) or exact_enumerate_row_binding(*args)
+                    for origin, target, _, column in targets:
+                        if origin == source and column is None:
+                            publish(target, rows, (*proof, call_cell),
+                                    tuple(v for row in columns for v in row))
+
+    if projected:
+        for node, data in G.nodes(data=True):
+            expr = data.get("expr_obj")
+            if not isinstance(expr, ast.ListComp):
+                continue
+            edges, comprehension = operands(graph, node)
+            elements = [ref.row[-1] for ref, role in edges if role == "elt"]
+            if len(elements) != 1 or elements[0] not in projected:
+                continue
+            proof = [comprehension, node_identity_cell(graph, node)]
+            if not prove_uses(node, {}, proof):
+                continue
+            for child, role in G.nodes[node].get("children") or ():
+                if role != "base":
+                    continue
+                links, indexed = operands(graph, child)
+                indices = [ref.row[-1] for ref, r in links if r == "index"]
+                if len(indices) != 1:
+                    continue
+                index = book.latest_ref(_SOURCE_VALUE_CLASS, (scope, indices[0]))
+                if index is not None and classes.cell(index.row, index.column)[0] == "builtins.int":
+                    publish(child, elements, (*proof, indexed, index))
+    return changed
+
+
 def _project_iterated_display_class(
     graph: Any, loop_id: int, expression: ast.For, scope: Any,
 ) -> bool:
@@ -6219,7 +6423,7 @@ def _propagate_builtin_scalar_operator_classes(graph: Any) -> bool:
     target = getattr(graph, "G", graph)
     scope = _source_numeric_scope(graph)
     page = book.page(SOURCE_VALUE_CLASS)
-    changed = False
+    changed = _project_appended_tuple_classes(graph, scope)
     for node_id, data in tuple(target.nodes(data=True)):
         expression = data.get("expr_obj")
         conditional_phi = (
@@ -16478,12 +16682,11 @@ def _normalize_lexical_values(
                     dict(native_contract)
                     if isinstance(native_contract, Mapping) else {}
                 )
+                native_dtype = (native_contract.get("parameters") or {}).get("result_dtype")
                 if (
                     call_attributes.get("extraction_action") == "use_native"
                     and native_contract.get("action") == "use_native"
-                    and dict(native_contract.get("parameters") or {}).get(
-                        "result_dtype"
-                    ) == "float64"
+                    and native_dtype in {"float64", "utf8_sequence"}
                 ):
                     # Program: ``t = time.time(); return t + 1.0`` (ticket
                     # b043a7c9, case 6b7d429f; also ``time.perf_counter()``
@@ -16498,8 +16701,8 @@ def _normalize_lexical_values(
                     # supplies the return dtype itself.  Rule: the contract
                     # is the authority for a native boundary's result; a
                     # float64 result is a Python float, published here like
-                    # the ``builtins.len`` intrinsic above.  Only float64 is
-                    # read as a class: the contract's int64 also transports
+                    # the ``builtins.len`` intrinsic above. A declared UTF-8
+                    # result is text. The contract's int64 also transports
                     # handles (``lzma.open``), which are not Python ints.
                     call_sources = tuple(filter(None, (
                         node_identity_cell(graph, int(node_id)),
@@ -16507,8 +16710,8 @@ def _normalize_lexical_values(
                     _concord_source_value_class(
                         value_class_scope,
                         int(node_id),
-                        "builtins.float",
-                        source="use_native float64 result",
+                        "builtins.str" if native_dtype == "utf8_sequence" else "builtins.float",
+                        source=f"use_native {native_dtype} result",
                         provenance=(
                             _Derived(call_sources) if call_sources else None
                         ),
@@ -18504,8 +18707,26 @@ def _normalize_lexical_values(
                 annotated_string = str(parameter_annotation) in {
                     "str", "builtins.str", "<class 'str'>",
                 }
+                # Interpolating a text result with the default conversion
+                # preserves the existing sequence. An arbitrary str class
+                # alone only proves the semantic type, not the storage.
+                boundary = operand_attributes.get("extraction_contract") or {}
+                native_text = (
+                    declared_identity == "builtins.str"
+                    and value_class_cell is not None
+                    and isinstance(boundary, Mapping)
+                    and boundary.get("action") == "use_native"
+                    and (boundary.get("parameters") or {}).get("result_dtype")
+                    == "utf8_sequence"
+                    and isinstance(component, ast.FormattedValue)
+                    and component.conversion in {-1, ord("s")}
+                    and component.format_spec is None
+                )
+                if native_text:
+                    component_sources.append(value_class_cell)
                 projection_kind = (
-                    "enum_name" if enum_name_cell is not None
+                    "utf8_sequence" if native_text
+                    else "enum_name" if enum_name_cell is not None
                     else "record" if record_identity is not None
                     else "string_token" if annotated_string or declared_identity in {
                         "str", "builtins.str",
@@ -19118,6 +19339,7 @@ def _normalize_lexical_values(
                     projection_value_ids=projection_value_ids,
                     projection_components=projection_components,
                     enum_table_cell=enum_name_cell,
+                    formatted_sequence_value_id=operand_value_id if native_text else None,
                     projection_source_value_id=projection_source_value_id,
                     projection_transform=projection_transform,
                     projection_operation_cell=projection_operation_cell,
@@ -25098,6 +25320,27 @@ def _normalize_lexical_values(
             )))),
             mode=_Mode.CONCORD,
         )
+    from ...compiler.concordance_declarations import (
+        SOURCE_LITERAL_VALUE, SOURCE_SEQUENCE_MUTATION,
+        SOURCE_SORT_CONTRACT, SourceSortContract,
+    )
+    # Relabel literal facts first. A glyph recipe can then name its exact
+    # literal cell even when a fork changes the recipe's lexical scope.
+    literal_page = book.page(SOURCE_LITERAL_VALUE)
+    for row in tuple(literal_page.scope_rows(value_class_scope)):
+        if int(row[1]) not in mapping:
+            continue
+        book.post(
+            SOURCE_LITERAL_VALUE,
+            (value_class_scope, int(mapping[int(row[1])])),
+            literal_page.latest(row),
+            stage=_CANONICAL_RELABEL_STAGE,
+            provenance=_Derived((
+                book.latest_ref(SOURCE_LITERAL_VALUE, row),
+                canonical_cells[int(row[1])],
+            )),
+            mode=_Mode.CONCORD,
+        )
     # Dynamic-string recipes are source facts over graph identities.  Carry
     # both their owner row and every component/operand identity through the
     # same canonical relabel.  The source row remains historical evidence;
@@ -25207,6 +25450,13 @@ def _normalize_lexical_values(
                 ),
                 projection_transform=component.projection_transform,
                 projection_operation_cell=component.projection_operation_cell,
+                literal_value_cell=(
+                    book.latest_ref(SOURCE_LITERAL_VALUE, (
+                        value_class_scope, int(mapping[int(component.component_value_id)]),
+                    ))
+                    if component.kind == "literal" and source_fact.is_utf8_composition
+                    else None
+                ),
             )
         canonical_components = tuple(
             canonical_glyph_component(component)
@@ -25245,6 +25495,10 @@ def _normalize_lexical_values(
             for component in glyph_component_tree(component)
             if component.projection_operation_cell is not None
         )
+        provenance.extend(
+            component.literal_value_cell for component in canonical_components
+            if component.literal_value_cell is not None
+        )
         book.post(
             _SOURCE_GLYPH_SEQUENCE,
             target_row,
@@ -25282,25 +25536,6 @@ def _normalize_lexical_values(
                 formatted_attributes[
                     "source_glyph_component"
                 ] = canonical_component
-    from ...compiler.concordance_declarations import (
-        SOURCE_LITERAL_VALUE, SOURCE_SEQUENCE_MUTATION,
-        SOURCE_SORT_CONTRACT, SourceSortContract,
-    )
-    literal_page = book.page(SOURCE_LITERAL_VALUE)
-    for row in tuple(literal_page.scope_rows(value_class_scope)):
-        if int(row[1]) not in mapping:
-            continue
-        book.post(
-            SOURCE_LITERAL_VALUE,
-            (value_class_scope, int(mapping[int(row[1])])),
-            literal_page.latest(row),
-            stage=_CANONICAL_RELABEL_STAGE,
-            provenance=_Derived((
-                book.latest_ref(SOURCE_LITERAL_VALUE, row),
-                canonical_cells[int(row[1])],
-            )),
-            mode=_Mode.CONCORD,
-        )
     sort_page = book.page(SOURCE_SORT_CONTRACT)
     canonical_sort_contract_cells = {}
     mutation_page = book.page(SOURCE_SEQUENCE_MUTATION)
@@ -34139,6 +34374,7 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                     formal_key = (callee_scope, formal_id)
                     evidence = formal_evidence.setdefault(formal_key, {
                         "graph": callee,
+                        "wrapper": callee_entry.graph,
                         "facts": [],
                     })
                     # What this call record says of the actual's elements
@@ -34149,6 +34385,7 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                     evidence.setdefault("elements", []).append((
                         actual_sequence.get("sequence_element_class_ref"),
                         actual_sequence.get("sequence_element_annotation_cell"),
+                        actual_formal_receipt,
                     ))
                     class_page = current_identity_book().page(
                         "source_value_class_concordance"
@@ -34394,6 +34631,50 @@ def _reduce_abstract_tensor_topology(graph: Any) -> Any:
                     "sequence_element_class_ref": element_class,
                     "sequence_element_annotation_cell": records[0][1],
                 })
+                # enumerate(formal) projects the same element as formal[i].
+                # The annotation pass precedes actual/formal binding. Reuse
+                # the exact counter/row projection after the inventory closes.
+                from ...compiler.loop_composer import exact_enumerate_row_binding
+                from ...compiler.process_graph_facts import operands
+                from ...compiler.concordance_declarations import SOURCE_PYTHON_IDENTITY
+                book = current_identity_book()
+                wrapper = evidence["wrapper"]
+                for iterator in callee_graph.successors(int(formal_id)):
+                    identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (callee_scope, int(iterator)))
+                    if (identity is None or any(record[2] is None for record in records)
+                            or book.page(identity.page).cell(identity.row, identity.column)[0]
+                            != "builtins.enumerate"):
+                        continue
+                    args, call_operands = operands(wrapper, iterator)
+                    if (node_identity_cell(callee_graph, int(formal_id)), "arg:0") not in args:
+                        continue
+                    for loop in callee_graph.successors(iterator):
+                        attrs = callee_graph.nodes[loop].get("attributes") or {}
+                        bindings = (attrs.get("loop_target_bindings") or {}).items()
+                        targets = exact_enumerate_row_binding(
+                            callee_graph, loop, iterator, bindings, "",
+                        )
+                        if not targets:
+                            continue
+                        links, loop_operands = operands(wrapper, loop)
+                        if (node_identity_cell(callee_graph, iterator), "iterable") not in links:
+                            continue
+                        for origin, target, _, projection in targets:
+                            if (origin != formal_id or projection is not None or
+                                    book.latest_ref(_SOURCE_VALUE_CLASS, (callee_scope, target)) is not None):
+                                continue
+                            _concord_source_value_class(
+                                callee_scope, target, element_class,
+                                source="enumerated called inventory element class",
+                                provenance=_Derived(tuple(dict.fromkeys((
+                                    *(cell for record in records for cell in record[1:]),
+                                    identity, call_operands, loop_operands,
+                                    node_identity_cell(callee_graph, target),
+                                )))),
+                            )
+                            callee_graph.nodes[target].setdefault("attributes", {})[
+                                "result_class_ref"
+                            ] = element_class
                 for index_id in tuple(callee_graph.successors(int(formal_id))):
                     index_data = callee_graph.nodes[index_id]
                     index_parents = {
