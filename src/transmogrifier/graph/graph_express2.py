@@ -397,6 +397,21 @@ def _merge_ast_reference(left, right):
     return values[0] if len(values) == 1 else _ASTReferenceAlternatives(tuple(values))
 
 
+def _receiver_binds_method(owner, attribute, target):
+    """Prove implicit receiver binding on every admitted source alternative."""
+    # A watched instance and the class declaring its method can both be
+    # present. The resolver unifies their bound and unbound callables, but
+    # the alternatives container is not itself the receiver. Inspect each
+    # type so a staticmethod or a missing descriptor cannot supply self.
+    owners = owner.values if isinstance(owner, _ASTReferenceAlternatives) else (owner,)
+    return bool(owners) and all(
+        inspect.getattr_static(
+            candidate if inspect.isclass(candidate) else type(candidate), attribute, None,
+        ) is target
+        for candidate in owners
+    )
+
+
 def _merge_ast_bindings(bindings, additions):
     merged = dict(bindings)
     changed = False
@@ -5876,11 +5891,7 @@ def _expand_unresolved_ast_parents(
                     and method_receiver_formal(definition) is not None
                     and len(definition.args.args) == len(call.args) + 1):
                 owner = _resolve_ast_parent_reference(call.func.value, bindings)
-                # Discovery can carry the instance or its receiver schema.
-                # Look on the type, since a module or instance attribute
-                # containing a free function does not bind a receiver.
-                schema = owner if inspect.isclass(owner) else type(owner)
-                if inspect.getattr_static(schema, call.func.attr, None) is not target:
+                if not _receiver_binds_method(owner, call.func.attr, target):
                     return None
                 # A normal method's descriptor binds the receiver. Do not
                 # supply it to a staticmethod or an arbitrary attribute.
