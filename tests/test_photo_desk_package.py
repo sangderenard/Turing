@@ -24,15 +24,19 @@ def test_the_cameras_spools_settings_and_lasers():
         "photo_settings": {"cameras": ["studio/camera", "studio/handheld"], "units": [{
             "board": "rack/light", "selector": "camera_identity", "controls": [
                 {"field": "light_bake_style", "name": "light_bake.style", "start": 0, "whole": False,
-                 "positions": ["bench", "diagram"]},
-                {"field": "max_bounces", "name": "max_bounces", "start": 4, "whole": True, "positions": []}]}]},
+                 "positions": ["bench", "diagram"], "range": [0, 1]},
+                {"field": "max_bounces", "name": "max_bounces", "start": 4, "whole": True, "positions": [], "range": [1, 200]}],
+            "knobs": [{"identity": "rack/light.knob_style", "field": "light_bake_style", "step": 2, "kind": "switch"},
+                      {"identity": "rack/light.knob_bounces", "field": "max_bounces", "step": 1., "kind": "add"}]}]},
         "studio_lasers": [{"group": "dark/laser", "room": "dark", "profile": "laser_532nm_green", "gain": 1.,
                            "face_m": [1, 2, 3], "direction": [0, 0, 1], "diameter_m": .0035}],
     }, lambda *v: lines.append(v), lambda s: f'"{s}"')
     assert ("map_camera_wifi", '"studio/handheld"', '"studio/handheld/wifi"', 1) in lines
     assert ("map_photo_settings", '"rack/light"', '"camera_identity"') in lines
-    assert ("photo_setting", '"rack/light"', '"max_bounces"', '"max_bounces"', 4, 1, 0) in lines
+    assert ("photo_setting", '"rack/light"', '"max_bounces"', '"max_bounces"', 4, 1, 200, 1, 0) in lines
+    assert ("map_bench_scalar", '"rack/light"', '"rack/light.knob_style"', '"light_bake_style"', 2, "switch") in lines
+    assert ("map_bench_scalar", '"rack/light"', '"rack/light.knob_bounces"', '"max_bounces"', 1., "add") in lines
     style, = (line for line in lines if line[:3] == ("photo_setting", '"rack/light"', '"light_bake_style"'))
-    assert style[6:] == (2, r'"\"bench\""', r'"\"diagram\""')
+    assert style[8:] == (2, r'"\"bench\""', r'"\"diagram\""')
     assert [line[1] for line in lines if line[0] == "photo_setting_camera"] == ['"studio/camera"', '"studio/handheld"']
     assert ("photo_laser", '"dark/laser"', '"dark"', '"laser_532nm_green"', 1., 1, 2, 3, 0, 0, 1, .0035) in lines
