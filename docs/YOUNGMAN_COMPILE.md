@@ -78,7 +78,7 @@ Neither operation ran in these attempts.
 | 8 | `map_name` in `_load_geometry_maps` has no settled dtype | List 18 had eleven string class rows (7–17). No rule projected them onto loop Input 2, so the specialized copy inherited no class. | `69f01e0d`, `tests/test_iterated_display_class.py` |
 | 9 | Region value 20 in `configure_geometry` has no dtype (`clone`). | Aliasing field merge 233 to specialized formal 1 erased the identity observed by read 234. Comparison 235 stayed live and kept the network arm. | `f26b076a`, `tests/test_specialized_field_merge.py`. |
 | 10 | Region value 199 in `define_offsets` has no dtype. | The tensor at 200 takes `self.precision` as `kw:dtype`. The wrapper call binds its held object to the callee's receiver but lacks a `SOURCE_CALL_OBJECT_ALIAS`. | `dfbbbbea`, `tests/test_held_receiver_class_proof.py`. |
-| 11 | **open**. `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | In `_build_triangle_map`, call 128 binds loop value 10 (`triangle`) to formal 2 (`edges_to_lookup`). Neither has a class row. There is no inventory entry for the formal. | — |
+| 11 | **open**. `CompilationSubdivisionRequired` for loop input 0 (`edge`) in `_edge_lookup`. | Call 128 binds triangle 10 to formal 2. The first missing class is the whole zip row 2 in `_build_triangle_map`. Class propagation fixed in “Carry immutable appended tuple classes through iteration and called inventories”. Full retry pending. | `tests/test_appended_tuple_iteration.py` |
 
 The compiler's existing scalar class propagation in `topological_reducer`
 now uses the loop's operand cell, the exact display layout and all member
@@ -146,6 +146,28 @@ at `triangles.append((e1, e2))` through `enumerate(triangles)` to value
 requested output dtype cannot prove the class of its input.
 
     py -3.11 -u $s/edge_lookup.py
+
+### Stop 11, whole tuple class
+
+The failed constructor book has an empty list 103, two int values 281
+and 282, tuple 286 and append 287. Whole zip row 2 loses the class before
+tuple 345, append 346, sort 194 and comprehension input 3. Indexed reads
+315 and 318 feed tuple 319, then append 320 and enumerated triangle 10.
+The callee sees no class for either the actual or its members.
+
+The fix in this commit uses the existing aggregate, mutation, sort and
+operand cells. A complete inventory of appended tuples can prove the
+class of a whole row or a column. Sorting retains the classes. The list
+comprehension's element and an integer index prove the class of each
+read. At the call, the existing inventory must agree on every actual
+before the exact enumerate projection can class the callee's row.
+
+The focused test failed at the first zip row on `c36ef3e5` in 19.08 s.
+It passed through the compilation-unit plan in 20.29 s, including the
+mixed-alias and extend refusals. No artifact or callout ran. The next
+check is the physical row in the full constructor. X11 is still open.
+
+    py -3.11 -m pytest -q -p no:cacheprovider tests/test_appended_tuple_iteration.py
 
 ## Trainer-card reverse stops
 
