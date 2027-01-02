@@ -613,7 +613,113 @@ def method_receiver_formal(definition: Any) -> str | None:
     return positional[0].arg if positional else None
 
 
-def lower_selected_context_managers(tree: ast.AST, resolver) -> set[ast.Call]:
+def _class_scope_statements(function, scope, resolver):
+    """Project a private, non-suppressing class manager from its held methods.
+
+    The receiver is constructed once outside the protected body. Only slot
+    reads, writes and guards on that receiver can move to the caller. The
+    authored exit must ignore all three exception arguments on every path.
+    """
+    from ...compiler.ast_control_normalization import _normalize_top_level_guard_returns
+    from ...compiler.concordance_declarations import (
+        INGESTION, SOURCE_DEFINITION, SOURCE_RESOURCE_CONVERSION,
+    )
+    from ...compiler.identity_concordance import Derived, Mode, current_identity_book
+    from .graph_express2 import _source_definition_identity, post_source_span
+
+    if len(scope.items) != 1 or scope.items[0].optional_vars is not None:
+        return None
+    call = scope.items[0].context_expr
+    if not isinstance(call, ast.Call):
+        return None
+    resolved = resolver(call)
+    if resolved is None:
+        return None
+    owner, enter, exit_method = resolved
+    receiver = method_receiver_formal(enter)
+    if receiver is None or receiver != method_receiver_formal(exit_method):
+        return None
+    for method, count in ((enter, 1), (exit_method, 4)):
+        args = method.args
+        if (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg
+                or len(args.args) != count):
+            return None
+        for statement in method.body:
+            for node in ast.walk(statement):
+                if (isinstance(node, ast.Name)
+                        and (node.id != receiver or not isinstance(node.ctx, ast.Load))):
+                    return None
+                if (isinstance(node, ast.stmt)
+                        and not isinstance(node, (ast.If, ast.Assign, ast.Return, ast.Pass))):
+                    return None
+                if (isinstance(node, ast.expr)
+                        and not isinstance(node, (ast.Name, ast.Attribute, ast.Constant, ast.Compare))):
+                    return None
+                if isinstance(node, ast.Compare) and any(
+                        not isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
+                    return None
+                if (isinstance(node, ast.Attribute) and node.attr.startswith("__")
+                        and not node.attr.endswith("__")):
+                    return None  # moving a class-private, mangled name changes its binding
+    cleanup = list(exit_method.body)
+    if cleanup and isinstance(cleanup[-1], ast.Return):
+        result = cleanup.pop().value
+        if result is not None and not (
+                isinstance(result, ast.Constant) and (result.value is None or result.value is False)):
+            return None
+    if any(isinstance(node, ast.Return) for stmt in cleanup for node in ast.walk(stmt)):
+        return None
+    if any(isinstance(node, (ast.Break, ast.Continue, ast.Yield, ast.YieldFrom, ast.Await))
+           for stmt in scope.body for node in ast.walk(stmt)):
+        return None
+
+    # Normalize early enter returns before handing setup and cleanup to the
+    # same hygienic binding as a generator context. Never change the method.
+    template = copy.copy(enter)
+    _normalize_top_level_guard_returns(
+        ast.Module(body=[template], type_ignores=[]), (template.name,),
+    )
+    setup = list(template.body)
+    yielded = setup.pop().value if setup and isinstance(setup[-1], ast.Return) else None
+    if any(isinstance(node, ast.Return) for stmt in setup for node in ast.walk(stmt)):
+        return None
+    from ...compiler.ast_control_normalization import _rebound_names
+    occupied = {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+    occupied.update(_rebound_names(function))
+    inliner = _ContextInliner(resolver, occupied)
+    setup, value, _, cleanup, _ = inliner._bind(
+        template, call, setup, yielded, [], cleanup, [], capture_receiver=True,
+    )
+    if yielded is not None and not isinstance(yielded, (ast.Constant, ast.Name)):
+        setup.append(ast.Expr(value=value))
+
+    book = current_identity_book()
+    source = post_source_span(function, scope)
+    held = tuple(book.latest_ref(SOURCE_DEFINITION, _source_definition_identity(item))
+                 for item in (owner, enter, exit_method))
+    entries = (post_source_span(function, call), *held[:2],
+               *(post_source_span(enter, stmt) for stmt in enter.body))
+    exits = (held[2], *(post_source_span(exit_method, stmt) for stmt in exit_method.body))
+    if None in (source, *entries, *exits):
+        return None
+    conversion = book.post(
+        SOURCE_RESOURCE_CONVERSION, (source, 0), ("contextmanager", (entries,), (exits,)),
+        stage=INGESTION, provenance=Derived((source, *entries, *exits)), mode=Mode.CONCORD,
+    )
+    body = context_scope_statements(setup, scope.body, cleanup=cleanup)
+    original_call = set(ast.walk(call))
+    for statement in (*setup, *cleanup):
+        ast.copy_location(statement, scope)
+        for node in ast.walk(statement):
+            if node not in original_call and isinstance(node, (ast.expr, ast.stmt)):
+                node._turing_resource_conversion = conversion
+    if cleanup:
+        body[-1]._turing_resource_conversion = conversion
+        ast.copy_location(body[-1], scope)
+    return body
+
+
+def lower_selected_context_managers(tree: ast.AST, resolver, *, class_resolver=None) -> set[ast.Call]:
     """Inline non-escaping, conditionally selected managers after pursuit.
 
     Resolve both calls before consuming either. The saved truth value selects
@@ -627,6 +733,7 @@ def lower_selected_context_managers(tree: ast.AST, resolver) -> set[ast.Call]:
     from .graph_express2 import _source_definition_identity, post_source_span
 
     converted = set()
+    converted_class = False
 
     def template(call, inliner):
         if (not isinstance(call, ast.Call) or call.keywords
@@ -686,6 +793,15 @@ def lower_selected_context_managers(tree: ast.AST, resolver) -> set[ast.Call]:
         if not isinstance(function, ast.FunctionDef):
             continue
         statements = function.body
+        if class_resolver is not None:
+            for index in reversed(range(len(statements))):
+                if not isinstance(statements[index], ast.With):
+                    continue
+                projection = _class_scope_statements(function, statements[index], class_resolver)
+                if projection is not None:
+                    statements[index:index + 1] = projection
+                    # The original constructor is still a live pursued Call.
+                    converted_class = True
         for index in reversed(range(len(statements) - 1)):
             binding, scope = statements[index:index + 2]
             if (not isinstance(scope, ast.With) or len(scope.items) != 1
@@ -762,7 +878,7 @@ def lower_selected_context_managers(tree: ast.AST, resolver) -> set[ast.Call]:
                     ast.copy_location(statement, binding)
                 statements[index:index + 2] = body
                 converted.update(calls)
-    if converted:
+    if converted or converted_class:
         ast.fix_missing_locations(tree)
     return converted
 

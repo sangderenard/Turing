@@ -1002,6 +1002,11 @@ SOURCE_ENUM_MATCH_ARM = declare_page("source_enum_match_arm", (
 SOURCE_KEYWORD_MEMBERSHIP_ARM = declare_page("source_keyword_membership_arm", (
     RowField("guard", K.PAGE_REF), RowField("call", K.PAGE_REF),
 ), tuple)
+# A proved absent dict.pop on the private keyword pack. Fact: the literal
+# key, ordered residual keyword names, default span and optional bool symbol.
+SOURCE_KEYWORD_POP_DEFAULT = declare_page("source_keyword_pop_default", (
+    RowField("assignment", K.PAGE_REF), RowField("call", K.PAGE_REF),
+), tuple)
 SOURCE_BOUND_FIELD_METHOD = declare_page("source_bound_field_method", (
     RowField("owner", K.NAME), RowField("field", K.NAME),
 ), tuple)

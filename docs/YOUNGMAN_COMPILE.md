@@ -1149,7 +1149,7 @@ with a conditional write to a small dictionary in 31.77 s. The next
 step is to specialize the map when the exact signature and call prove
 its full keyword pack. Unresolved packs still go through runtime lowering.
 
-Fix commit `Specialize proven keyword membership during source pursuit`.
+Fix commit `19d8e4466`, `Specialize proven keyword membership during source pursuit`.
 The source pursuit worklist ties the membership guard to its own call
 and variadic formal and records every preserving operation on the map.
 A copy, a pop of another literal key, and a default for another literal
@@ -1176,7 +1176,89 @@ The read had a resident octet column but lacked its semantic class
 before the formal and slice were specialized. A scratch repair
 restores the four-byte recipe in the reduced case, then finds
 two competing length and capacity bindings on the one call frame.
-That experiment is retained separately and requires a native test.
+Fix commit `78dcdfe4`, `Carry linked byte columns and extents through native frames`.
+Publish the exact bytes field class from its declaration at the GetAttr
+that already has the bytes layout. The caller class supplies the exact
+formal class, and the existing slice rule gives that formal a read-only
+bytes column. Bind the sequence's extent cells in the late frame pass
+once their data identity is agreed. Allocate LLVM root frame slots before
+initializing those public extents.
+
+Run `py -3.11 -m pytest -q tests/test_linked_word.py`. The baseline
+refused the decode. The repair passed in 37.17 s on two hand-computed
+inputs with zero audit findings and no external slots. The repeat on
+the integrated seed uses `$s/prng-a11`. The final linked test and
+direct from_bytes slice test passed together in 37.52 s.
+
+The integrated seed retry a11 passed the w32 failures. After 210.405 s
+it refused a structural disagreement in ChaCha20.nonce. Both views have
+one int64 octet column. One has a fixed capacity and the other carries
+a dynamic heap owner. Read phases.log, stacks.log and traceback.txt.
+No artifact ran. The next seed repro isolates the sliced digest field.
+
+#### Full authored draw, defaults for absent keyword pops
+
+Fix commit `e273c960a`, `Project literal defaults from proven absent keyword pops`
+after `78dcdfe4`. A proved-absent key permits using the original pop's
+literal default when the intervening operations preserve that key.
+The assignment still owns the value and carries both the call proof
+and the authored default span. The builtin bool around a boolean
+default preserves the literal. A shadowed callable, a prior write or
+a supplied extra keyword keeps the authored pop.
+
+Run `py -3.11 -m pytest -q tests/test_keyword_pop.py`. The same focused
+assertion failed on the base with no literal for the enabled actual.
+All three checks passed after the repair in 28.25 s at the
+compilation-unit plan. False and None reach the ordinary call binding
+with their exact identities. The next full-draw stop remains resource
+entry, exit and cleanup for the class context.
+
+#### Full authored draw, implicit class context methods
+
+Fix commit `d74615f5d`, `Concord exact class contexts through existing protected cleanup`.
+The focused fixture imports the same _CreationTapeCtx under an alias.
+On the base it refuses its With with missing native resource topology.
+Source discovery reached the constructor but found no ordinary Call
+for the implicit entry and exit methods.
+
+Admit the exact class and method declarations and use the existing
+context inliner and exception control. The constructor is evaluated
+once before protected execution. The exit may not observe the exception
+parameters or suppress an exception in this path. Both those cases
+retain the general resource demand.
+
+Run `py -3.11 -m pytest -q tests/test_class_context_ingestion.py`.
+All three tests passed in 71.53 s at the compilation-unit plan.
+This does not establish a native timing. The next attempt of the full
+draw is `$s/prng-full-context1`.
+
+#### Full authored draw, value-pattern routing (open)
+
+The context retry cleared resource admission and stopped after 336.425 s
+partitioning make_csprng. In the instrumented repeat
+`$s/prng-full-partition1/partition.log`, node 22 is the MatchValue for
+`case CSPRNG_ALGO.CHACHA20`. Its GetAttr operand and case owner survive,
+but the pattern itself entered the executable list and has no activity
+binding. The no-artifact refusal is recorded in both attempts. Removing
+the pattern from numerical scheduling cannot replace an unresolved
+match's branch semantics.
+
+#### Authored seed, nested digest slice ownership (open)
+
+`$s/test_linked_nonce_slice.py::test_bound_nonce_slice` reproduces the
+integrated nonce ownership disagreement with one exact projected
+bound-method capture. The observer in `$s/bound-nonce-base2.log` identifies
+the constructor formal as dynamic and the reader's same field as fixed.
+The field aliases need to settle after the outer capture is bound.
+
+The uncommitted experiment is saved at
+`$s/bound-nonce-owner-experiment.patch` and was removed from the checkout.
+Joining the aliases moved past the capacity disagreement. Subsequent
+frame settlement tried to use the same stored value as opaque_ref and
+int64 at separate calls. The schema observer sees the original callable
+contract and a later record projection. The late merge alone did not
+repair the call binding. No reduced native result or integrated timing
+has been verified for this stop.
 
 ### Stop 19, the nested centroid row index (open)
 

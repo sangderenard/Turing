@@ -7686,24 +7686,6 @@ def _emit_repository_call_module(
         entry_span.take(UnitKind.STATEMENT, args=(int(member_id), int(data_id)),
                         spelling=public_pointer[int(member_id)], extra_cells=causes)
 
-    published_extent_members = set()
-    for ports in sequence_input_ports:
-        for member_id in (ports.length_id, ports.capacity_id):
-            if member_id in published_extent_members:
-                continue
-            publish_sequence_extent(member_id, ports.data_id, (
-                ports.descriptor_cell, ports.contract_cell,
-                ports.source_identity_cell, ports.source_class_cell,
-            ))
-            published_extent_members.add(member_id)
-    for relation in sequence_capacity_relations:
-        if relation.output_capacity_id in published_extent_members:
-            continue
-        publish_sequence_extent(relation.output_capacity_id, relation.input_data_id, (
-            relation.bound_cell, relation.output_descriptor_cell,
-            relation.input_descriptor_cell,
-        ))
-        published_extent_members.add(relation.output_capacity_id)
     wrapper_frees: list[str] = []
     allocated_counts: dict[int, int] = {}
     for storage_index, value in enumerate(root_internal_storage):
@@ -7730,6 +7712,24 @@ def _emit_repository_call_module(
         entry_span.take(UnitKind.STATEMENT, args=(value,), spelling=local)
         public_pointer[int(value.id)] = local
         allocated_counts[int(value.id)] = count
+    published_extent_members = set()
+    for ports in sequence_input_ports:
+        for member_id in (ports.length_id, ports.capacity_id):
+            if member_id in published_extent_members:
+                continue
+            publish_sequence_extent(member_id, ports.data_id, (
+                ports.descriptor_cell, ports.contract_cell,
+                ports.source_identity_cell, ports.source_class_cell,
+            ))
+            published_extent_members.add(member_id)
+    for relation in sequence_capacity_relations:
+        if relation.output_capacity_id in published_extent_members:
+            continue
+        publish_sequence_extent(relation.output_capacity_id, relation.input_data_id, (
+            relation.bound_cell, relation.output_descriptor_cell,
+            relation.input_descriptor_cell,
+        ))
+        published_extent_members.add(relation.output_capacity_id)
     # [10,20].append(30) emitted all three row writes correctly, but LLVM's
     # root frame left the private capacity cell uninitialized. In the repro
     # append read zero and reported full. Publish the ACTUAL bound, as the C
@@ -7754,6 +7754,9 @@ def _emit_repository_call_module(
     if published_sequences:
         for sequence in published_sequences:
             capacity_id = int(sequence.capacity_value_id)
+            if (sequence.capacity_policy == SSASequenceCapacityPolicy.FIXED
+                    and capacity_id in published_extent_members):
+                continue  # The public extent proof already initialized this member.
             owner_id = sequence.heap_owner_value_id
             if (sequence.capacity_policy == SSASequenceCapacityPolicy.DYNAMIC
                     and owner_id is not None and int(owner_id) in allocated_counts

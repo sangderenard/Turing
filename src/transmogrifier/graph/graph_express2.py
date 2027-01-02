@@ -4690,6 +4690,7 @@ def _expand_unresolved_ast_parents(
                         self.visit(statement)
 
             visit_If = visit_Match
+            visit_Assign = visit_Match
 
             def visit_Call(self, node):
                 calls.append(node)
@@ -5982,10 +5983,82 @@ def _expand_unresolved_ast_parents(
             return definition, call
         return None
 
+    def class_manager_template(call):
+        """Resolve ordinary special-method descriptors on the exact pursued class."""
+        from ...compiler.ast_control_normalization import _rebound_names
+
+        if not isinstance(call.func, ast.Name):
+            return None
+        owner = call_owners.get(id(call))
+        if owner is None or call.func.id in _rebound_names(owner):
+            return None
+        target = _resolve_ast_parent_reference(call.func, node_bindings.get(id(call), root_bindings))
+        if (type(target) is not type or target.__bases__ != (object,)
+                or target.__new__ is not object.__new__
+                or target.__getattribute__ is not object.__getattribute__
+                or target.__setattr__ is not object.__setattr__
+                or "__del__" in vars(target) or "__getattr__" in vars(target)):
+            return None
+        definition = pursued_definition(target)
+        if not isinstance(definition, ast.ClassDef) or definition.decorator_list:
+            return None
+        # Construction can change the receiver's class before the implicit
+        # method lookup. Only ordinary field initialization is admitted.
+        init = inspect.getattr_static(target, "__init__")
+        if init is not object.__init__:
+            constructor = pursued_definition(init)
+            if (not isinstance(constructor, ast.FunctionDef)
+                    or constructor not in definition.body or constructor.decorator_list):
+                return None
+            receiver = method_receiver_formal(constructor)
+            for statement in constructor.body:
+                if isinstance(statement, (ast.Import, ast.ImportFrom, ast.Pass)):
+                    continue
+                if (not isinstance(statement, ast.Assign)
+                        or len(statement.targets) != 1
+                        or not isinstance(statement.targets[0], ast.Attribute)
+                        or not isinstance(statement.targets[0].value, ast.Name)
+                        or statement.targets[0].value.id != receiver
+                        or statement.targets[0].attr.startswith("__")
+                        or any(isinstance(node, (ast.Call, ast.NamedExpr))
+                               for node in ast.walk(statement.value))):
+                    return None
+        methods = []
+        for name in ("__enter__", "__exit__"):
+            descriptor = inspect.getattr_static(target, name, None)
+            if not inspect.isfunction(descriptor):
+                return None
+            identity = (descriptor.__module__, descriptor.__qualname__)
+            if identity != (target.__module__, target.__qualname__ + "." + name):
+                return None
+            method = pursued_definition(descriptor)
+            if method is None:
+                # These special calls are implicit in With, so ordinary
+                # lexical pursuit has never demanded their definitions.
+                if include is not None and not include(descriptor):
+                    return None
+                method = _source_ast_definition(descriptor)
+                if not isinstance(method, ast.FunctionDef) or method.decorator_list:
+                    return None
+                from ...common.tensors.topological_reducer import _static_symbol_definition_cell
+                method._python_source_identity = identity
+                symbol = _static_symbol_definition_cell(descriptor)
+                if symbol is None:
+                    return None
+                post_source_span(method, method, stage=PURSUIT, source_cells=(symbol,))
+                target_definitions[identity] = method
+            if (not isinstance(method, ast.FunctionDef) or method.decorator_list
+                    or _source_definition_identity(method) != identity):
+                return None
+            methods.append(method)
+        return definition, *methods
+
     # A selected manager needs both factory identities. They are known
     # only after pursuit, and must be consumed before publishing remaining
     # callee edges and extraction boundaries.
-    converted = lower_selected_context_managers(module, manager_template)
+    converted = lower_selected_context_managers(
+        module, manager_template, class_resolver=class_manager_template,
+    )
     from ...compiler.native_openssl import project_direct_digests
     native_methods, consumed_receivers = project_direct_digests(
         all_calls, call_owners, lexical_parents, module, node_bindings, include,
