@@ -1215,7 +1215,7 @@ entry, exit and cleanup for the class context.
 
 #### Full authored draw, implicit class context methods
 
-Fix commit `Concord exact class contexts through existing protected cleanup`.
+Fix commit `d74615f5d`, `Concord exact class contexts through existing protected cleanup`.
 The focused fixture imports the same _CreationTapeCtx under an alias.
 On the base it refuses its With with missing native resource topology.
 Source discovery reached the constructor but found no ordinary Call
@@ -1231,6 +1231,34 @@ Run `py -3.11 -m pytest -q tests/test_class_context_ingestion.py`.
 All three tests passed in 71.53 s at the compilation-unit plan.
 This does not establish a native timing. The next attempt of the full
 draw is `$s/prng-full-context1`.
+
+#### Full authored draw, value-pattern routing (open)
+
+The context retry cleared resource admission and stopped after 336.425 s
+partitioning make_csprng. In the instrumented repeat
+`$s/prng-full-partition1/partition.log`, node 22 is the MatchValue for
+`case CSPRNG_ALGO.CHACHA20`. Its GetAttr operand and case owner survive,
+but the pattern itself entered the executable list and has no activity
+binding. The no-artifact refusal is recorded in both attempts. Removing
+the pattern from numerical scheduling cannot replace an unresolved
+match's branch semantics.
+
+#### Authored seed, nested digest slice ownership (open)
+
+`$s/test_linked_nonce_slice.py::test_bound_nonce_slice` reproduces the
+integrated nonce ownership disagreement with one exact projected
+bound-method capture. The observer in `$s/bound-nonce-base2.log` identifies
+the constructor formal as dynamic and the reader's same field as fixed.
+The field aliases need to settle after the outer capture is bound.
+
+The uncommitted experiment is saved at
+`$s/bound-nonce-owner-experiment.patch` and was removed from the checkout.
+Joining the aliases moved past the capacity disagreement. Subsequent
+frame settlement tried to use the same stored value as opaque_ref and
+int64 at separate calls. The schema observer sees the original callable
+contract and a later record projection. The late merge alone did not
+repair the call binding. No reduced native result or integrated timing
+has been verified for this stop.
 
 ### Stop 19, the nested centroid row index (open)
 
