@@ -18689,6 +18689,7 @@ class CorrelationTable:
             CANONICAL_VALUE, INGESTION_VALUE, PROCESS_GRAPH_OPERANDS,
             RETURN_SITE_SLOT, SOURCE_OWNED_SEQUENCE_RETURN,
             SOURCE_EXTRACTION_IDENTITY, SOURCE_INTEGER_OCTETS, IntegerOctetCall,
+            SOURCE_SEQUENCE_MUTATION,
             SOURCE_NUMERIC_SPECIALIZATION_PAGE,
             SOURCE_VALUE_CLASS, SourceOwnedSequenceReturn,
         )
@@ -18751,6 +18752,18 @@ class CorrelationTable:
                     )
                     operations = {}
                     for operand_cell in fact.operand_cells:
+                        if operand_cell.page == SOURCE_SEQUENCE_MUTATION:
+                            from .source_bytes_join import is_byte_join_effect
+
+                            valid = (
+                                valid and len(fact.operand_cells) == len(fact.class_cells) == 1
+                                and is_byte_join_effect(
+                                    book, operand_cell, fact.result_cell.row[1],
+                                    origin=origin_cell(book, fact.result_cell),
+                                )
+                                and conversion_class_matches(operand_cell, fact.class_cells[0])
+                            )
+                            break
                         if operand_cell.page == SOURCE_INTEGER_OCTETS:
                             # A direct conversion owns its result. Check the
                             # exact ingestion, operands and class on the same

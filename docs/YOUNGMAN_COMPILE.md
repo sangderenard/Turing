@@ -1052,7 +1052,7 @@ Zero audit findings or external slots. The next integrated check is
 
 #### Authored seed A8, directly consumed SHA-256 handle
 
-Fix commit `Concord direct SHA-256 receivers and lower their binary results to OpenSSL`
+Fix commit `17aeab9eb`, `Concord direct SHA-256 receivers and lower their binary results to OpenSSL`
 after `d7338c52d`. The reduced digest in `$s/digest-red.log` had no
 settled dtype for its first returned byte. The descriptor alone does
 not identify the constructor. The extraction policy now qualifies
@@ -1076,6 +1076,60 @@ Per draw the median of batch means was 70.5988 us, mean 76.9240 us
 and p95 89.3668 us. Zero concordance findings and no Python callouts.
 This is the native takeover. See the separate retry `$s/prng-a9`
 for the authored seed producer.
+
+#### Authored seed A9, relative bounds for the key word slice
+
+The prior retry `$s/prng-a9` passed _qr settlement and reached
+whole-object SSA. In all eight w32 specializations, the incoming slice
+to int.from_bytes lacked the required column contract. See phases.log,
+stacks.log, traceback.txt and metrics.json. Lowering stopped in 622.752 s.
+The benchmark had no native execution result.
+
+The reduced test `test_word_interval_in_copied_list` uses the same
+`data[4*i:4*i+4]` with a runtime index. On `58036675d` the decoder
+uses its full eight-byte guard as a width and sends uint64 to the
+int64 list append. The guard does not prove the slice length.
+
+Fix commit `e38e5718`, `Prove relative byte slice bounds through concorded expressions`. Settle the decoder recipe after the
+numeric formal classes. Prove the two occurrences of 4*i using the
+existing pure expression comparison with exact operator, parameter
+and operand cells. Use the proven four-byte limit for both the slice
+and the decoded range [0, 4294967295]. Keep the actual clipped
+length at runtime. The next integrated checks are the seed producer
+and the full draw with source pursuit enabled for random_tensor.
+
+Run `py -3.11 -m pytest -q tests/test_word_interval.py
+tests/test_integer_octets.py`. All four passed in 162.38 s.
+LLVM ran the runtime-indexed list case for full, high-bit, clipped
+and empty slices, with the hand-computed sums, zero findings and
+no Python callouts.
+
+#### Authored seed A10, ordered generator bytes join
+
+Fix commit `Lower generator byte joins through ordered resident extension` after `e38e5718`.
+The baseline fixture with a two-item range refused Indexed 25 after
+the generator join. Its independent bytearray.extend of returned bytes
+already passed. In join-obs-1.log the join has its exact builtin
+extraction and generator operands, but the yielded to_bytes on an
+int constructor expression lacks a class. Resolve the declared builtin
+descriptor on that receiver and admit each yield as ordered extend
+on the join's own buffer.
+
+The first corrected graph reached final audit. A replayed loop-body
+Load lost rank 0 when it was freshened. Reuse the shared predicate for
+present physical fields. The next artifact ran but the nonzero range
+exposed the latch advancing from the element instead of the position.
+An indexed result now takes a separate SSA version when it aliases
+its own selector.
+
+Run `py -3.11 -m pytest -q tests/test_bytes_gen_join.py`.
+The final ordered test in join-ordered-4.log passed in 44.89 s and
+checked two native inputs and octets across both chunks. Zero audit
+findings and no external slots. The ordinary extend case passed in
+join-ordered-1.log. The next integrated check enables pursuit of
+the actual creation.random_tensor definition with the canonical
+random_source key. Its first policy-only attempt `$s/prng-full-1`
+stopped in 28.819 s with an untyped tensor primitive at value 2.
 
 ### Stop 19, the nested centroid row index (open)
 

@@ -5586,6 +5586,9 @@ class IntegerOctetCall:
     byte_order: str
     signed: bool
     integer_dtype: str
+    # Only an actual slice proof bounds storage. The decoder's eight-byte
+    # run-time guard does not constrain the length of its input.
+    slice_row_limit: int | None = None
 
 
 SOURCE_INTEGER_OCTETS = declare_page("source_integer_octets", (

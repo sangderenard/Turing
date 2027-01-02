@@ -7335,6 +7335,7 @@ class _ControlSSABuilder(TiledObject):
         dtype: str | None = None,
         claim_provisional_definition: bool = False,
         cause: tuple = (),
+        separate_from: tuple[SSAValue, ...] = (),
     ) -> SSAValue:
         """The SSA value a definition of graph id ``value_id`` writes.
 
@@ -7397,7 +7398,10 @@ class _ControlSSABuilder(TiledObject):
                     value_id, value, BindingKind.VERSIONED_WRITE, *producer,
                 )
                 return value
-            if self._defines(value) and self.__dict__.get("_latch_test_generation"):
+            aliases_operand = any(int(value.id) == int(other.id) for other in separate_from)
+            if aliases_operand or (
+                self._defines(value) and self.__dict__.get("_latch_test_generation")
+            ):
                 # Program: ``while index < count and everything[index] ==
                 # position:`` (c37_while_in_for).  Wrong record: the latch
                 # re-evaluates the test, re-emitting the row load of 11 with
@@ -7434,7 +7438,8 @@ class _ControlSSABuilder(TiledObject):
                 )
                 previous = value
                 value = self.fresh_value(
-                    dtype=recorded_dtype or value.dtype or dtype,
+                    dtype=(dtype if aliases_operand and dtype is not None
+                           else recorded_dtype or value.dtype or dtype),
                     shape=tuple(value.shape),
                     transform=VERSIONED_WRITE,
                     operands=(self._binding_cell(value_id), previous),
@@ -7713,6 +7718,9 @@ class _ControlSSABuilder(TiledObject):
             dtype=dtype,
             claim_provisional_definition=claim_provisional_definition,
             cause=(address,),
+            # The iterable element can be bound under the same source name
+            # as its position. The address and latch still use the counter.
+            separate_from=indices,
         )
         if element_dtype_cell is not None:
             canonical = self._canonical_cell(int(result_id))
@@ -18757,6 +18765,7 @@ class _ControlSSABuilder(TiledObject):
                 SOURCE_GLYPH_SEQUENCE,
                 SOURCE_INTEGER_OCTETS,
                 SOURCE_OPTIONAL_GLYPH_CARRY,
+                SOURCE_SEQUENCE_MUTATION,
                 SOURCE_SORT_CONTRACT,
                 IntegerOctetCall,
                 SourceGlyphSequence,
@@ -18775,8 +18784,9 @@ class _ControlSSABuilder(TiledObject):
                 SOURCE_SORT_CONTRACT.name
             )
             octet_page = self._book().registry.pages.get(SOURCE_INTEGER_OCTETS.name)
+            mutation_page = self._book().registry.pages.get(SOURCE_SEQUENCE_MUTATION.name)
             if getattr(cell, "page", None) not in {
-                glyph_page, optional_page, sort_page, octet_page,
+                glyph_page, optional_page, sort_page, octet_page, mutation_page,
             }:
                 raise ValueError(
                     f"{location}: sequence source cell is not a resident "
@@ -18794,6 +18804,26 @@ class _ControlSSABuilder(TiledObject):
                     and mutation.policy == "duplicates"
                 )
                 integer_octets = fact
+            elif cell.page == mutation_page:
+                from .source_bytes_join import is_byte_join_effect
+
+                admitted = (
+                    operation == "extend" and mutation.policy == "duplicates"
+                    and mutation.argument_kind == "sequence"
+                    and mutation.sequence_value_id == mutation.effect_node_id
+                    and is_byte_join_effect(self._book(), cell, mutation.sequence_value_id,
+                                            mutation.argument_value_ids)
+                )
+            elif operation == "slice" and isinstance(fact, IntegerOctetCall):
+                admitted = (
+                    cell.page == octet_page
+                    and self._book().latest_ref(SOURCE_INTEGER_OCTETS, cell.row) == cell
+                    and fact.operation == "int_from_bytes"
+                    and fact.operand_id == mutation.sequence_value_id
+                    and fact.slice_row_limit is not None
+                    and fact.slice_row_limit == mutation.slice_row_limit
+                    and mutation.policy == "duplicates"
+                )
             elif isinstance(fact, SourceSortContract):
                 expected_arguments = tuple(map(int, fact.argument_value_ids))
                 expected_kind = str(fact.argument_kind)
@@ -21504,7 +21534,9 @@ class _ControlSSABuilder(TiledObject):
             dtype="int", transform=REGION_CALL_RESULT,
             operands=(*call_arguments, *borrowed_span_sources, *self._sequence_mutation_call_sources(mutation),
                       *self._sequence_helper_call_sources(lowering.entry),
-                      *((mutation.source_contract_cell,) if operation == "int_to_bytes" else ()),
+                      *((mutation.source_contract_cell,)
+                        if operation in {"int_to_bytes", "slice", "extend"}
+                        and mutation.source_contract_cell is not None else ()),
                       *((mutation.snapshot_cell,)
                         if mutation.snapshot_cell is not None else ())),
         )

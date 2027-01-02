@@ -239,6 +239,11 @@ PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
         object_type="int_to_bytes",
         description="resident octet sequence materialized from an integer",
     ),
+    PythonIdentityProgram(
+        identities=("builtins.bytes.join",), kind="object",
+        object_type="bytes_join",
+        description="join resident byte sequences in iteration order",
+    ),
     _operator("builtins.bool", operator="bool", description="truth-value cast"),
     *(_operator(identity, operator="to_dtype", attributes={"target_dtype": dtype},
                 description=f"explicit conversion to {dtype}")

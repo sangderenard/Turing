@@ -1680,7 +1680,7 @@ def post_control_program(
         )
         integer_octet_sources = tuple(
             mutation.source_contract_cell for mutation in mutations
-            if mutation.operator == "int_to_bytes"
+            if mutation.operator in {"int_to_bytes", "slice", "extend"}
             and isinstance(mutation.source_contract_cell, Ref)
         )
         if isinstance(block, SequenceQueryBlock) and block.source_contract_cell is not None:

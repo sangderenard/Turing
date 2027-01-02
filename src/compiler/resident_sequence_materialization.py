@@ -1785,6 +1785,22 @@ def _source_integer_byte_materializations(graph_obj: Any):
         yield int(node_id), int(data.get("value_id", node_id)), fact, cell
 
 
+def integer_byte_mutation(graph_obj, node_id, value_id, fact, cell, **control):
+    """One existing conversion writer, scheduled at its lexical or loop use."""
+    from .control_source import ControlSequenceMutation
+
+    return ControlSequenceMutation(
+        sequence_value_id=value_id,
+        operator=fact.operation,
+        argument_value_ids=(int(fact.operand_id),),
+        effect_node_id=node_id,
+        policy="duplicates",
+        extraction_identity=_source_extraction_identity(graph_obj, node_id),
+        source_contract_cell=cell,
+        **control,
+    )
+
+
 def _source_sequence_slices(graph_obj: Any):
     """A unit-stride list slice is a new sequence filled from its source.
 
@@ -1903,11 +1919,27 @@ def _source_sequence_slices(graph_obj: Any):
         if ("lower" in static_bounds and type(high) is int and high >= 0
                 and (low is None or type(low) is int and low >= 0)):
             row_limit = max(0, high - (low or 0))
+        width_cell = None
+        if row_limit is None and attrs.get("aggregate_kind") == "bytes":
+            # The decoder already proved the interval of this exact slice.
+            # Its eight-byte guard alone says nothing about the slice arena.
+            from .source_integer_octets import integer_octet_call
+
+            for reader in graph_obj.successors(node_id):
+                conversion = integer_octet_call(graph_obj, int(reader))
+                if conversion is None:
+                    continue
+                recipe, proof = conversion
+                if (recipe.operation == "int_from_bytes"
+                        and recipe.operand_id == value_id(node_id)
+                        and recipe.slice_row_limit is not None):
+                    row_limit, width_cell = recipe.slice_row_limit, proof
+                    break
         mutations.append(ControlSequenceMutation(
             value_id(node_id), "slice", tuple(arguments),
             int(node_id), policy="duplicates",
             argument_kind="slice:" + ":".join(spellings),
-            slice_row_limit=row_limit,
+            slice_row_limit=row_limit, source_contract_cell=width_cell,
         ))
     return tuple(mutations)
 
@@ -4268,15 +4300,7 @@ def _sequence_append_call_mutations(
     mutations.extend(_source_sequence_snapshots(graph_obj))
     mutations.extend(_source_sequence_slices(graph_obj))
     for node_id, value_id, fact, cell in _source_integer_byte_materializations(graph_obj):
-        mutations.append(ControlSequenceMutation(
-            sequence_value_id=value_id,
-            operator=fact.operation,
-            argument_value_ids=(int(fact.operand_id),),
-            effect_node_id=node_id,
-            policy="duplicates",
-            extraction_identity=_source_extraction_identity(graph_obj, node_id),
-            source_contract_cell=cell,
-        ))
+        mutations.append(integer_byte_mutation(graph_obj, node_id, value_id, fact, cell))
     recorded_effect_ids = {
         int(mutation.effect_node_id) for mutation in mutations
     }
