@@ -36,12 +36,14 @@ from .python_special_cases import (
     extraction_receipt,
     interpret_python_special_case,
     is_python_static_literal,
+    lower_selected_context_managers,
     lower_python_shell_file_contexts,
     lower_python_threading,
     method_receiver_formal,
     python_dispatch_entry_expressions,
 )
 from .python_identity_programs import resolve_python_identity
+from ...compiler.concordance_declarations import static_symbol_module
 from .closure_values import lower_returned_closures
 from ...common.tensors.operator_catalog import (
     include_ast_parent_outside_abstract_tensor,
@@ -53,7 +55,7 @@ import time
 from src.compiled_regions import compiled_region
 import threading
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 
@@ -394,6 +396,21 @@ def _merge_ast_reference(left, right):
         if not any(_same_ast_reference(value, existing) for existing in values):
             values.append(value)
     return values[0] if len(values) == 1 else _ASTReferenceAlternatives(tuple(values))
+
+
+def _receiver_binds_method(owner, attribute, target):
+    """Prove implicit receiver binding on every admitted source alternative."""
+    # A watched instance and the class declaring its method can both be
+    # present. The resolver unifies their bound and unbound callables, but
+    # the alternatives container is not itself the receiver. Inspect each
+    # type so a staticmethod or a missing descriptor cannot supply self.
+    owners = owner.values if isinstance(owner, _ASTReferenceAlternatives) else (owner,)
+    return bool(owners) and all(
+        inspect.getattr_static(
+            candidate if inspect.isclass(candidate) else type(candidate), attribute, None,
+        ) is target
+        for candidate in owners
+    )
 
 
 def _merge_ast_bindings(bindings, additions):
@@ -1091,7 +1108,7 @@ def _attach_external_methods(retained_class, definition):
     return definition
 
 
-def _filter_discovered_definition(definition, module):
+def _filter_discovered_definition(definition, module, *, captures=()):
     """Discard unreferenced class surface before recursive discovery."""
 
     if not isinstance(definition, ast.ClassDef):
@@ -1112,6 +1129,7 @@ def _filter_discovered_definition(definition, module):
     # ``bitor``; later numerical lowering then had no right to project this
     # structural set operation into scalar arithmetic.
     retained_methods = set(requested_attributes)
+    retained_methods.update(captures)
     retained_methods.add("__new__")
     retained_methods.add("__init__")
     pending = list(retained_methods)
@@ -4411,6 +4429,26 @@ def _expand_unresolved_ast_parents(
             return referenced
 
         lexical_target = _resolve_ast_parent_reference(call.func, call_bindings)
+        if lexical_target is None and isinstance(call.func, ast.Attribute):
+            # Literals and exact builtin constructions have no receiver name.
+            # Read the descriptor without evaluating the receiver.
+            syntax = call.func.value
+            receiver_type = None
+            if isinstance(syntax, ast.Constant):
+                receiver_type = type(syntax.value)
+            elif isinstance(syntax, ast.Call):
+                constructor = _resolve_ast_parent_reference(syntax.func, call_bindings)
+                if inspect.isclass(constructor) and static_symbol_module(constructor) == "builtins":
+                    receiver_type = constructor
+            descriptor = None if receiver_type is None else inspect.getattr_static(
+                receiver_type, call.func.attr, None,
+            )
+            if inspect.ismethoddescriptor(descriptor):
+                identity = ".".join(filter(None, (
+                    static_symbol_module(descriptor), descriptor.__qualname__,
+                )))
+                if resolve_python_identity(identity) is not None:
+                    lexical_target = descriptor
         if lexical_target is np.frombuffer and len(call.args) <= 4:
             # The source binding identifies the real NumPy callable, even
             # under an import alias. The dtype is representation metadata;
@@ -4623,6 +4661,14 @@ def _expand_unresolved_ast_parents(
             )
 
     started = time.perf_counter()
+    from ...compiler.source_enum_match import (
+        arm_demands, finish_matches, selected_statements, selection_key,
+    )
+
+    # Only functions newly reached through a direct call qualify. Public
+    # roots and methods that can be activated independently stay general.
+    enum_choices = {}
+
     def lexical_calls(definition):
         """Calls executed by one definition, excluding nested definitions.
 
@@ -4635,6 +4681,17 @@ def _expand_unresolved_ast_parents(
         calls = []
 
         class Visitor(ast.NodeVisitor):
+            def visit_Match(self, node):
+                selection = enum_choices.get(definition, {}).get(node)
+                if selection is None:
+                    self.generic_visit(node)
+                else:
+                    for statement in selected_statements(node, selection):
+                        self.visit(statement)
+
+            visit_If = visit_Match
+            visit_Assign = visit_Match
+
             def visit_Call(self, node):
                 calls.append(node)
                 self.generic_visit(node)
@@ -5172,7 +5229,16 @@ def _expand_unresolved_ast_parents(
                 ),
             )
 
-    while pending_calls:
+    from ...compiler.source_bound_callable import captured_methods, project_bound_fields
+    while True:
+        if not pending_calls:
+            for method, capture in project_bound_fields(
+                    module, all_calls, call_owners, node_bindings, target_definitions,
+                    enum_choices=enum_choices):
+                if id(method) not in activated_definitions:
+                    requeue_definition(method, demand=call_demand(capture))
+            if not pending_calls:
+                break
         if max_work_items and work_items >= max_work_items:
             raise RuntimeError(
                 "extraction contract python max_work_items exceeded: "
@@ -5247,7 +5313,7 @@ def _expand_unresolved_ast_parents(
         if extraction_decision is not None:
             node._extraction_contract = extraction_decision.receipt()
         identity_text = ".".join(filter(None, (
-            str(getattr(identity_target, "__module__", "")),
+            str(static_symbol_module(identity_target) or ""),
             str(getattr(
                 identity_target,
                 "__qualname__",
@@ -5295,7 +5361,7 @@ def _expand_unresolved_ast_parents(
             if resolve_host_code_identity(identity_target) is None:
                 continue
         identity = (
-            str(getattr(identity_target, "__module__", "")),
+            str(static_symbol_module(identity_target) or ""),
             str(getattr(
                 identity_target,
                 "__qualname__",
@@ -5310,10 +5376,23 @@ def _expand_unresolved_ast_parents(
         )
         if identity in target_definitions:
             definition = target_definitions[identity]
+            widened = False
+            choices = enum_choices.get(definition)
+            if choices:
+                observed = arm_demands(
+                    definition, target_bindings[identity], node, owner_definition, call_bindings, target,
+                )
+                for match, cells in tuple(choices.items()):
+                    proof = observed.get(match)
+                    if proof is None or selection_key(proof) != selection_key(cells[0]):
+                        del choices[match]
+                        widened = True
+                    elif proof not in cells:
+                        cells.append(proof)
             combined, bindings_changed = _merge_ast_bindings(
                 target_bindings.get(identity, {}), argument_bindings,
             )
-            if bindings_changed or id(definition) not in activated_definitions:
+            if widened or bindings_changed or id(definition) not in activated_definitions:
                 # Class admission registers method identities without executing
                 # their bodies. The first reachable call must activate a method
                 # even when its receiver/arguments equal those registration
@@ -5500,7 +5579,11 @@ def _expand_unresolved_ast_parents(
                 source_definition._process_graph_boundary_callable = (
                     source_target
                 )
-        source_definition = _filter_discovered_definition(source_definition, module)
+        source_definition = _filter_discovered_definition(
+            source_definition, module,
+            captures=captured_methods(source_target, all_calls, node_bindings)
+            if isinstance(source_definition, ast.ClassDef) else (),
+        )
         # The source normalizers read declaration markers by what the
         # defining module binds their names to (``_read_compiled_region_
         # markers``); a discovered definition carries no imports of its own,
@@ -5811,6 +5894,17 @@ def _expand_unresolved_ast_parents(
                         ),
                     )
         if id(node) not in latent_call_ids:
+            if isinstance(source_definition, ast.FunctionDef) and (
+                source_definition.args.kwarg is not None
+                or any(isinstance(stmt, ast.Match) for stmt in source_definition.body)
+            ):
+                proofs = arm_demands(
+                    source_definition, definition_bindings, node, owner_definition, call_bindings, target,
+                )
+                if proofs:
+                    enum_choices[source_definition] = {
+                        match: [proof] for match, proof in proofs.items()
+                    }
             requeue_definition(source_definition, demand=call_demand(node))
         if profile_verbose:
                 print(
@@ -5821,6 +5915,10 @@ def _expand_unresolved_ast_parents(
                     f"work_items={work_items} elapsed={time.perf_counter() - started:.3f}s",
                     flush=True,
                 )
+
+    for definition, choices in enum_choices.items():
+        finish_matches(definition, choices)
+    project_bound_fields(module, all_calls, call_owners, node_bindings, target_definitions)
 
     parent_links = []
     unresolved_calls = []
@@ -5837,9 +5935,139 @@ def _expand_unresolved_ast_parents(
             and len(source_identity) == 2
         )
     }
+
+    def pursued_definition(target):
+        if not callable(target):
+            return None
+        identity = (
+            str(static_symbol_module(target) or ""),
+            str(getattr(target, "__qualname__", getattr(target, "__name__", ""))),
+        )
+        definition = target_definitions.get(identity)
+        if definition is None:
+            # Binding refinements may have changed the worklist key. The
+            # admitted definition still bears the original source identity.
+            definition = definitions_by_source_identity.get(identity)
+        return definition
+
+    def manager_template(call):
+        bindings = node_bindings.get(id(call), root_bindings)
+        target = call_target(call, bindings)
+        if target is nullcontext:
+            return nullcontext, call
+        if inspect.ismethod(target):
+            target = target.__func__
+        definition = pursued_definition(target)
+        if not isinstance(definition, ast.FunctionDef) or len(definition.decorator_list) != 1:
+            return None
+        decorator, = definition.decorator_list
+        # The decorator was evaluated outside the generator code. The
+        # wrapper's closure is contextlib's, not the defining module's.
+        original = inspect.unwrap(target)
+        if not inspect.isgeneratorfunction(original):
+            return None
+        if _resolve_ast_parent_reference(
+            decorator, original.__globals__,
+        ) is contextmanager:
+            if (isinstance(call.func, ast.Attribute)
+                    and method_receiver_formal(definition) is not None
+                    and len(definition.args.args) == len(call.args) + 1):
+                owner = _resolve_ast_parent_reference(call.func.value, bindings)
+                if not _receiver_binds_method(owner, call.func.attr, target):
+                    return None
+                # A normal method's descriptor binds the receiver. Do not
+                # supply it to a staticmethod or an arbitrary attribute.
+                bound = copy.copy(call)
+                bound.args = [call.func.value, *call.args]
+                return definition, bound
+            return definition, call
+        return None
+
+    def class_manager_template(call):
+        """Resolve ordinary special-method descriptors on the exact pursued class."""
+        from ...compiler.ast_control_normalization import _rebound_names
+
+        if not isinstance(call.func, ast.Name):
+            return None
+        owner = call_owners.get(id(call))
+        if owner is None or call.func.id in _rebound_names(owner):
+            return None
+        target = _resolve_ast_parent_reference(call.func, node_bindings.get(id(call), root_bindings))
+        if (type(target) is not type or target.__bases__ != (object,)
+                or target.__new__ is not object.__new__
+                or target.__getattribute__ is not object.__getattribute__
+                or target.__setattr__ is not object.__setattr__
+                or "__del__" in vars(target) or "__getattr__" in vars(target)):
+            return None
+        definition = pursued_definition(target)
+        if not isinstance(definition, ast.ClassDef) or definition.decorator_list:
+            return None
+        # Construction can change the receiver's class before the implicit
+        # method lookup. Only ordinary field initialization is admitted.
+        init = inspect.getattr_static(target, "__init__")
+        if init is not object.__init__:
+            constructor = pursued_definition(init)
+            if (not isinstance(constructor, ast.FunctionDef)
+                    or constructor not in definition.body or constructor.decorator_list):
+                return None
+            receiver = method_receiver_formal(constructor)
+            for statement in constructor.body:
+                if isinstance(statement, (ast.Import, ast.ImportFrom, ast.Pass)):
+                    continue
+                if (not isinstance(statement, ast.Assign)
+                        or len(statement.targets) != 1
+                        or not isinstance(statement.targets[0], ast.Attribute)
+                        or not isinstance(statement.targets[0].value, ast.Name)
+                        or statement.targets[0].value.id != receiver
+                        or statement.targets[0].attr.startswith("__")
+                        or any(isinstance(node, (ast.Call, ast.NamedExpr))
+                               for node in ast.walk(statement.value))):
+                    return None
+        methods = []
+        for name in ("__enter__", "__exit__"):
+            descriptor = inspect.getattr_static(target, name, None)
+            if not inspect.isfunction(descriptor):
+                return None
+            identity = (descriptor.__module__, descriptor.__qualname__)
+            if identity != (target.__module__, target.__qualname__ + "." + name):
+                return None
+            method = pursued_definition(descriptor)
+            if method is None:
+                # These special calls are implicit in With, so ordinary
+                # lexical pursuit has never demanded their definitions.
+                if include is not None and not include(descriptor):
+                    return None
+                method = _source_ast_definition(descriptor)
+                if not isinstance(method, ast.FunctionDef) or method.decorator_list:
+                    return None
+                from ...common.tensors.topological_reducer import _static_symbol_definition_cell
+                method._python_source_identity = identity
+                symbol = _static_symbol_definition_cell(descriptor)
+                if symbol is None:
+                    return None
+                post_source_span(method, method, stage=PURSUIT, source_cells=(symbol,))
+                target_definitions[identity] = method
+            if (not isinstance(method, ast.FunctionDef) or method.decorator_list
+                    or _source_definition_identity(method) != identity):
+                return None
+            methods.append(method)
+        return definition, *methods
+
+    # A selected manager needs both factory identities. They are known
+    # only after pursuit, and must be consumed before publishing remaining
+    # callee edges and extraction boundaries.
+    converted = lower_selected_context_managers(
+        module, manager_template, class_resolver=class_manager_template,
+    )
+    from ...compiler.native_openssl import project_direct_digests
+    native_methods, consumed_receivers = project_direct_digests(
+        all_calls, call_owners, lexical_parents, module, node_bindings, include,
+    )
     for call in tuple(dict.fromkeys(all_calls)):
+        if call in converted or call in consumed_receivers:
+            continue
         call_bindings = node_bindings.get(id(call), root_bindings)
-        target = call_target(call, call_bindings)
+        target = native_methods.get(call) or call_target(call, call_bindings)
         if inspect.ismethod(target):
             target = target.__func__
         if isinstance(target, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -5847,7 +6075,7 @@ def _expand_unresolved_ast_parents(
             # this definition: class-table dispatch remains authoritative.
             continue
         target_identity = ".".join(filter(None, (
-            str(getattr(target, "__module__", "")),
+            str(static_symbol_module(target) or ""),
             str(getattr(
                 target,
                 "__qualname__",
@@ -5858,26 +6086,7 @@ def _expand_unresolved_ast_parents(
             # The call node itself carries the declarative operator/program
             # replacement.  It must not acquire a FunctionTable callee edge.
             continue
-        definition = None
-        if callable(target):
-            identity = (
-                str(getattr(target, "__module__", "")),
-                str(
-                    getattr(
-                        target,
-                        "__qualname__",
-                        getattr(target, "__name__", ""),
-                    )
-                ),
-            )
-            definition = target_definitions.get(identity)
-            if definition is None:
-                # Binding revisions can refine a call's receiver after its
-                # source body was admitted under an earlier worklist cache
-                # key.  The submitted AST carries the exact module/qualname
-                # identity on every discovered definition; use that durable
-                # source record before considering any spelling fallback.
-                definition = definitions_by_source_identity.get(identity)
+        definition = pursued_definition(target)
         # Program: Token Orchard's _byte_values calls builtins.bytes(payload),
         # but the lexical fallback linked it to String.bytes. An already
         # resolved callable owns this edge even when its source is unavailable.
@@ -5902,12 +6111,14 @@ def _expand_unresolved_ast_parents(
             unresolved_name = call.func.attr
         else:
             unresolved_name = type(call.func).__name__
-        target = call_target(call, call_bindings)
+        target = native_methods.get(call) or call_target(call, call_bindings)
         identity_target = (
             target.__func__ if inspect.ismethod(target) else target
         )
         if not callable(identity_target):
             reason = "dynamic_or_primitive"
+        elif call in native_methods:
+            reason = "declared_boundary"
         elif include is not None and not include(identity_target):
             reason = "declared_boundary"
         elif _source_ast_definition(identity_target) is None:
@@ -5924,7 +6135,7 @@ def _expand_unresolved_ast_parents(
                 "column": getattr(call, "col_offset", None),
                 "reason": reason,
                 "target_module": (
-                    str(getattr(identity_target, "__module__", ""))
+                    str(static_symbol_module(identity_target) or "")
                     if callable(identity_target) else None
                 ),
                 "target_qualname": (

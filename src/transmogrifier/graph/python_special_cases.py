@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import ast
 import copy
+from contextlib import nullcontext
 from typing import Any, Mapping
 
-from .node_special_cases import SpecialCase, context_scope_statements
+from .node_special_cases import SpecialCase, _ContextInliner, context_scope_statements
 from .python_identity_programs import resolve_python_identity
 from ...common.tensors.operator_catalog import canonical_operator_name
 
@@ -610,6 +611,276 @@ def method_receiver_formal(definition: Any) -> str | None:
         return None
     positional = (*definition.args.posonlyargs, *definition.args.args)
     return positional[0].arg if positional else None
+
+
+def _class_scope_statements(function, scope, resolver):
+    """Project a private, non-suppressing class manager from its held methods.
+
+    The receiver is constructed once outside the protected body. Only slot
+    reads, writes and guards on that receiver can move to the caller. The
+    authored exit must ignore all three exception arguments on every path.
+    """
+    from ...compiler.ast_control_normalization import _normalize_top_level_guard_returns
+    from ...compiler.concordance_declarations import (
+        INGESTION, SOURCE_DEFINITION, SOURCE_RESOURCE_CONVERSION,
+    )
+    from ...compiler.identity_concordance import Derived, Mode, current_identity_book
+    from .graph_express2 import _source_definition_identity, post_source_span
+
+    if len(scope.items) != 1 or scope.items[0].optional_vars is not None:
+        return None
+    call = scope.items[0].context_expr
+    if not isinstance(call, ast.Call):
+        return None
+    resolved = resolver(call)
+    if resolved is None:
+        return None
+    owner, enter, exit_method = resolved
+    receiver = method_receiver_formal(enter)
+    if receiver is None or receiver != method_receiver_formal(exit_method):
+        return None
+    for method, count in ((enter, 1), (exit_method, 4)):
+        args = method.args
+        if (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg
+                or len(args.args) != count):
+            return None
+        for statement in method.body:
+            for node in ast.walk(statement):
+                if (isinstance(node, ast.Name)
+                        and (node.id != receiver or not isinstance(node.ctx, ast.Load))):
+                    return None
+                if (isinstance(node, ast.stmt)
+                        and not isinstance(node, (ast.If, ast.Assign, ast.Return, ast.Pass))):
+                    return None
+                if (isinstance(node, ast.expr)
+                        and not isinstance(node, (ast.Name, ast.Attribute, ast.Constant, ast.Compare))):
+                    return None
+                if isinstance(node, ast.Compare) and any(
+                        not isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
+                    return None
+                if (isinstance(node, ast.Attribute) and node.attr.startswith("__")
+                        and not node.attr.endswith("__")):
+                    return None  # moving a class-private, mangled name changes its binding
+    cleanup = list(exit_method.body)
+    if cleanup and isinstance(cleanup[-1], ast.Return):
+        result = cleanup.pop().value
+        if result is not None and not (
+                isinstance(result, ast.Constant) and (result.value is None or result.value is False)):
+            return None
+    if any(isinstance(node, ast.Return) for stmt in cleanup for node in ast.walk(stmt)):
+        return None
+    if any(isinstance(node, (ast.Break, ast.Continue, ast.Yield, ast.YieldFrom, ast.Await))
+           for stmt in scope.body for node in ast.walk(stmt)):
+        return None
+
+    # Normalize early enter returns before handing setup and cleanup to the
+    # same hygienic binding as a generator context. Never change the method.
+    template = copy.copy(enter)
+    _normalize_top_level_guard_returns(
+        ast.Module(body=[template], type_ignores=[]), (template.name,),
+    )
+    setup = list(template.body)
+    yielded = setup.pop().value if setup and isinstance(setup[-1], ast.Return) else None
+    if any(isinstance(node, ast.Return) for stmt in setup for node in ast.walk(stmt)):
+        return None
+    from ...compiler.ast_control_normalization import _rebound_names
+    occupied = {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+    occupied.update(_rebound_names(function))
+    inliner = _ContextInliner(resolver, occupied)
+    setup, value, _, cleanup, _ = inliner._bind(
+        template, call, setup, yielded, [], cleanup, [], capture_receiver=True,
+    )
+    if yielded is not None and not isinstance(yielded, (ast.Constant, ast.Name)):
+        setup.append(ast.Expr(value=value))
+
+    book = current_identity_book()
+    source = post_source_span(function, scope)
+    held = tuple(book.latest_ref(SOURCE_DEFINITION, _source_definition_identity(item))
+                 for item in (owner, enter, exit_method))
+    entries = (post_source_span(function, call), *held[:2],
+               *(post_source_span(enter, stmt) for stmt in enter.body))
+    exits = (held[2], *(post_source_span(exit_method, stmt) for stmt in exit_method.body))
+    if None in (source, *entries, *exits):
+        return None
+    conversion = book.post(
+        SOURCE_RESOURCE_CONVERSION, (source, 0), ("contextmanager", (entries,), (exits,)),
+        stage=INGESTION, provenance=Derived((source, *entries, *exits)), mode=Mode.CONCORD,
+    )
+    body = context_scope_statements(setup, scope.body, cleanup=cleanup)
+    original_call = set(ast.walk(call))
+    for statement in (*setup, *cleanup):
+        ast.copy_location(statement, scope)
+        for node in ast.walk(statement):
+            if node not in original_call and isinstance(node, (ast.expr, ast.stmt)):
+                node._turing_resource_conversion = conversion
+    if cleanup:
+        body[-1]._turing_resource_conversion = conversion
+        ast.copy_location(body[-1], scope)
+    return body
+
+
+def lower_selected_context_managers(tree: ast.AST, resolver, *, class_resolver=None) -> set[ast.Call]:
+    """Inline non-escaping, conditionally selected managers after pursuit.
+
+    Resolve both calls before consuming either. The saved truth value selects
+    both entry and exit, even if the protected body changes the predicate.
+    Keep the body once, with ordinary exception ingestion owning its finally.
+    """
+    from ...compiler.concordance_declarations import (
+        INGESTION, SOURCE_DEFINITION, SOURCE_RESOURCE_CONVERSION,
+    )
+    from ...compiler.identity_concordance import Derived, Mode, current_identity_book
+    from .graph_express2 import _source_definition_identity, post_source_span
+
+    converted = set()
+    converted_class = False
+
+    def template(call, inliner):
+        if (not isinstance(call, ast.Call) or call.keywords
+                or any(isinstance(arg, ast.Starred) for arg in call.args)):
+            return None
+        resolved = resolver(call)
+        if resolved is None:
+            return None
+        definition, bound = resolved
+        if definition is nullcontext:
+            # Even an unused enter result has an evaluated argument.
+            if len(call.args) > 1:
+                return None
+            return [ast.Expr(value=arg) for arg in call.args], [], (), ()
+        args = definition.args
+        if (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg
+                or len(args.args) != len(bound.args)):
+            return None
+        # The context inliner splits a generator at yield. Only a bare
+        # yield protected by an unconditional finally can be duplicated
+        # into guarded entry/exit without additional control semantics.
+        if not definition.body or not isinstance(definition.body[-1], ast.Try):
+            return None
+        protected = definition.body[-1]
+        if (len(protected.body) != 1 or not protected.finalbody
+                or not isinstance(protected.body[0], ast.Expr)
+                or not isinstance(protected.body[0].value, ast.Yield)
+                or protected.body[0].value.value is not None):
+            return None
+        halves = inliner._halves(definition)
+        if halves is None:
+            return None
+        setup, _, success, cleanup, epilogue = halves
+        if success or epilogue:
+            return None
+        # A free name in the defining module cannot be rebound against the
+        # caller's globals. Leave those factories to source admission.
+        parameters = {arg.arg for arg in args.args}
+        for statement in (*setup, *cleanup):
+            for node in ast.walk(statement):
+                if (isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom))
+                        or isinstance(node, ast.Name) and node.id not in parameters):
+                    return None
+        held = current_identity_book().latest_ref(
+            SOURCE_DEFINITION, _source_definition_identity(definition),
+        )
+        if held is None:
+            return None
+        entry, _, _, exit_body, _ = inliner._bind(definition, bound, *halves)
+        return (
+            entry, exit_body,
+            (held, *(post_source_span(definition, node) for node in setup)),
+            tuple(post_source_span(definition, node) for node in cleanup),
+        )
+
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        statements = function.body
+        if class_resolver is not None:
+            for index in reversed(range(len(statements))):
+                if not isinstance(statements[index], ast.With):
+                    continue
+                projection = _class_scope_statements(function, statements[index], class_resolver)
+                if projection is not None:
+                    statements[index:index + 1] = projection
+                    # The original constructor is still a live pursued Call.
+                    converted_class = True
+        for index in reversed(range(len(statements) - 1)):
+            binding, scope = statements[index:index + 2]
+            if (not isinstance(scope, ast.With) or len(scope.items) != 1
+                    or scope.items[0].optional_vars is not None
+                    or not isinstance(binding, ast.Assign) or len(binding.targets) != 1
+                    or not isinstance(binding.targets[0], ast.Name)
+                    or not isinstance(binding.value, ast.IfExp)):
+                continue
+            use = scope.items[0].context_expr
+            name = binding.targets[0].id
+            if not isinstance(use, ast.Name) or use.id != name:
+                continue
+            occupied = set()
+            for node in ast.walk(function):
+                if isinstance(node, ast.Name):
+                    if node.id == name and node not in (binding.targets[0], use):
+                        break
+                    occupied.add(node.id)
+                elif isinstance(node, ast.arg):
+                    occupied.add(node.arg)
+                elif isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+                    break
+            else:
+                inliner = _ContextInliner(resolver, occupied)
+                selection = binding.value
+                calls = (selection.body, selection.orelse)
+                choices = [template(call, inliner) for call in calls]
+                if None in choices:
+                    continue
+                source = post_source_span(None, scope)
+                entries = tuple((post_source_span(None, call), *choice[2])
+                                for call, choice in zip(calls, choices))
+                exits = tuple(choice[3] for choice in choices)
+                causes = (
+                    post_source_span(None, binding), post_source_span(None, selection.test),
+                    post_source_span(None, use),
+                    *(ref for arm in (*entries, *exits) for ref in arm),
+                )
+                if source is None or None in causes:
+                    continue
+                conversion = current_identity_book().post(
+                    SOURCE_RESOURCE_CONVERSION, (source, 0),
+                    ("contextmanager", entries, exits),
+                    stage=INGESTION, provenance=Derived((source, *causes)), mode=Mode.CONCORD,
+                )
+                predicate = inliner.fresh_prefix() + "selected"
+                decision = ast.Assign(
+                    targets=[ast.Name(id=predicate, ctx=ast.Store())],
+                    value=ast.IfExp(test=selection.test, body=ast.Constant(True),
+                                    orelse=ast.Constant(False)),
+                )
+
+                def guarded(left, right):
+                    if not left and not right:
+                        return []
+                    test = ast.Name(id=predicate, ctx=ast.Load())
+                    if not left:
+                        test = ast.UnaryOp(op=ast.Not(), operand=test)
+                        left, right = right, []
+                    return [ast.If(test=test, body=left, orelse=right)]
+
+                (on, on_exit, *_), (off, off_exit, *_) = choices
+                entry = [decision, *guarded(on, off)]
+                cleanup = guarded(on_exit, off_exit)
+                body = context_scope_statements(entry, scope.body, cleanup=cleanup)
+                for root in (*entry, *cleanup):
+                    for generated in ast.walk(root):
+                        if isinstance(generated, (ast.expr, ast.stmt)):
+                            generated._turing_resource_conversion = conversion
+                if cleanup:
+                    body[-1]._turing_resource_conversion = conversion
+                    ast.copy_location(body[-1], scope)
+                for statement in entry:
+                    ast.copy_location(statement, binding)
+                statements[index:index + 2] = body
+                converted.update(calls)
+    if converted or converted_class:
+        ast.fix_missing_locations(tree)
+    return converted
 
 
 def lower_python_shell_file_contexts(tree: ast.AST) -> ast.AST:

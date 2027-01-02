@@ -390,10 +390,140 @@ def _effect_runs_every_iteration(
     )
 
 
+def _local_insert_seed(graph, loop, effect):
+    """Prove the immutable source and positions of a private list insert loop.
+
+    In a reduction VJP, the initial shape and the reduced axes are already
+    concorded tuples. The list is a fresh copy. Preserve the mutation and
+    activity proofs when publishing the final members to the tuple reader.
+    """
+    from ..common.tensors.topological_reducer import (
+        _source_numeric_scope, node_identity_cell,
+    )
+    from .concordance_declarations import (
+        SOURCE_ACTIVITY_NODE, SOURCE_PYTHON_IDENTITY, SOURCE_SEQUENCE_MUTATION,
+        SOURCE_THREAD_CAPTURE_USE,
+    )
+    from .concorded_literals import literal
+    from .control_activity import ActivitySchedule, binding
+    from .identity_concordance import (
+        _canonical_identity_base, _identity_bases_of, current_identity_book,
+    )
+    from .process_graph_facts import local_operands
+    from .ssa_record_return_state import live_return_slot_values
+
+    if (
+        len(effect.argument_value_ids) != 2
+        or len(loop.target_bindings) != 1
+        or loop.target_bindings[0][1] != effect.argument_value_ids[0]
+        or loop.iterable_node is None or loop.iterable_constant is None
+        or loop.break_nodes or loop.continue_nodes or loop.return_nodes
+        or loop.return_controls or loop.control_sites
+    ):
+        return None
+    book = current_identity_book()
+    scope = graph.G.graph.get("authored_function_identity") or _source_numeric_scope(graph)
+    owner = int(effect.state_input_id)
+    call = int(effect.effect_node_id)
+    if (
+        owner in graph.roots or owner in live_return_slot_values(graph)
+        or any(value not in graph.G for value in (
+            call, loop.iterable_node, *effect.argument_value_ids,
+        ))
+    ):
+        return None
+    captured = book.page(SOURCE_THREAD_CAPTURE_USE)
+    owner_base = _canonical_identity_base(book, node_identity_cell(graph, owner))
+    if any(_canonical_identity_base(book, captured.latest(row)[0]) == owner_base
+           for row in captured.rows()):
+        return None
+
+    def proves(cell, value):
+        return _identity_bases_of(book, cell, value) == {
+            _canonical_identity_base(book, node_identity_cell(graph, value))
+        }
+
+    mutation = book.latest_ref(SOURCE_SEQUENCE_MUTATION, (scope, call))
+    if mutation is None or book.page(mutation.page).cell(mutation.row, mutation.column) != (
+        owner, "insert", "duplicates", effect.argument_value_ids, "sequence",
+    ) or not all(proves(mutation, i) for i in (call, owner, *effect.argument_value_ids)):
+        return None
+
+    def materialization(node, kind):
+        if (graph.G.nodes[node].get("attributes") or {}).get(
+            "producer_kind"
+        ) != "aggregate_materialization":
+            return None
+        cell = book.latest_ref(SOURCE_PYTHON_IDENTITY, (scope, node))
+        if cell is None or not proves(cell, node):
+            return None
+        identity = book.page(cell.page).cell(cell.row, cell.column)
+        if identity[0] != kind:
+            return None
+        edges, edge_cell = local_operands(graph, node)
+        roles = {role: value for value, role in edges}
+        if len(edges) != 2 or roles.keys() != {"callee", "arg:0"}:
+            return None
+        return roles["arg:0"], cell, edge_cell
+
+    constructor = materialization(owner, "builtins.list")
+    if constructor is None:
+        return None
+    source, constructor_cell, edge_cell = constructor
+    initial, initial_cells = literal(graph, source)
+    indices, index_cells = literal(graph, loop.iterable_node)
+    if (
+        type(initial) is not tuple or any(type(n) is not int for n in initial)
+        or type(indices) is not tuple or indices != loop.iterable_constant
+        or len(indices) != loop.trip_count or not initial_cells or not index_cells
+        or any(type(i) is not int or not -sys.maxsize - 1 <= i <= sys.maxsize
+               for i in indices)
+    ):
+        return None
+    # Before the loop the same list still denotes the original members.
+    # A read there, an escape, or a second writer keeps the loop resident.
+    reads = []
+    causes = [mutation, constructor_cell, edge_cell, *initial_cells, *index_cells]
+
+    def guards(node):
+        points, cell = binding(graph, int(node), book=book)
+        if not points:
+            raise ValueError("list publication has no activity binding")
+        causes.append(cell)
+        enter = points[0]
+        return book.page(SOURCE_ACTIVITY_NODE).cell(enter.row, enter.column)[1]
+
+    try:
+        schedule = ActivitySchedule(graph, book=book)
+        entry_guards = guards(loop.node_id)
+        if guards(owner) != entry_guards or (
+            schedule.position(owner, "exit") >= schedule.position(loop.node_id, "enter")
+        ):
+            return None
+        end = schedule.position(loop.node_id, "exit")
+        for child in graph.G.successors(owner):
+            if child == call:
+                continue
+            reader = materialization(child, "builtins.tuple")
+            if (
+                reader is None or reader[0] != owner
+                or guards(child) != entry_guards
+                or schedule.position(child, "enter") <= end
+            ):
+                return None
+            reads.append((int(child), None))
+            causes.extend(reader[1:])
+    except ValueError:
+        return None
+    if not reads:
+        return None
+    return owner, tuple(reads), initial, (*causes, schedule.cell)
+
+
 def local_append_publication(
     graph: Any, loop: LoopDescriptor, effect: LoopStateEffect,
-) -> tuple[int, tuple[tuple[int, int], ...]] | None:
-    """``(list node, ((Indexed node, literal k), ...))`` for an unrollable append.
+) -> tuple[int, tuple[tuple[int, int | None], ...], tuple, tuple] | None:
+    """List, reads, initial members and proof cells for an unrollable list writer.
 
     Program: ``pooled = []`` then, in ``for q in (Q1, Q2)``,
     ``pooled.append(f(q))``, then ``pooled[0]`` / ``pooled[1]``.  Wrong
@@ -411,9 +541,8 @@ def local_append_publication(
     if (
         graph is None
         or effect.mode is not LoopStateEffectMode.SEQUENCE_MUTATION
-        or effect.operator != "append"
+        or effect.operator not in {"append", "insert"}
         or effect.argument_kind != "value"
-        or len(effect.argument_value_ids) != 1
         or loop.trip_count is None
         or int(effect.state_input_id) not in graph.G
     ):
@@ -425,8 +554,13 @@ def local_append_publication(
         return None
     list_id = int(effect.state_input_id)
     attributes = graph.G.nodes[list_id].get("attributes") or {}
+    if effect.operator == "insert":
+        if not _effect_runs_every_iteration(graph, loop, effect):
+            return None
+        return _local_insert_seed(graph, loop, effect)
     if (
-        attributes.get("aggregate_kind") != "list"
+        len(effect.argument_value_ids) != 1
+        or attributes.get("aggregate_kind") != "list"
         or attributes.get("producer_kind") != "aggregate"
         or tuple(attributes.get("aggregate_leaf_value_ids") or ())
     ):
@@ -491,7 +625,7 @@ def local_append_publication(
         ):
             return None
         reads.append((child, int(literal)))
-    return list_id, tuple(reads)
+    return list_id, tuple(reads), (), ()
 
 
 def planned_collection_bindings(
@@ -2092,7 +2226,7 @@ def evaporate_unrolled_loops(
         _set_operands(graph, clone_id, list(parents), cause=_LOOP_BODY_CLONE)
         return clone_id
 
-    def add_constant(value: object, loop_id: int) -> int:
+    def add_constant(value: object, loop_id: int, *, sources=()) -> int:
         constant_id = next_process_value_id(graph)
         expression = ast.Constant(value=value)
         graph.G.add_node(
@@ -2107,7 +2241,7 @@ def evaporate_unrolled_loops(
             children=[],
             attributes={
                 "value": value,
-                "unrolled_induction_of": int(loop_id),
+                **({} if sources else {"unrolled_induction_of": int(loop_id)}),
             },
         )
         # The constant is a planner-made node: its ``canonical_value`` row
@@ -2126,7 +2260,7 @@ def evaporate_unrolled_loops(
                 SOURCE_LITERAL_VALUE,
                 (tuple(graph.G.graph["lexical_read_scope"]), constant_id),
                 value, stage=LOOP_COMPOSER,
-                provenance=Derived((constant_cell, node_identity_cell(graph, loop_id))),
+                provenance=Derived((constant_cell, node_identity_cell(graph, loop_id), *sources)),
                 mode=Mode.CONCORD,
             )
         return constant_id
@@ -2780,12 +2914,15 @@ def evaporate_unrolled_loops(
             for effect in state_effects
             if effect.mode is LoopStateEffectMode.INDEXED_PUBLICATION
         }
-        local_appends: dict[int, tuple[Any, list[int]]] = {}
+        local_appends: dict[int, tuple[Any, list[int], str]] = {}
         for effect in state_effects:
             published = local_append_publication(graph, loop, effect)
             if published is not None:
+                owner, reads, initial, causes = published
                 local_appends[int(effect.effect_node_id)] = (
-                    published, [],
+                    (owner, reads),
+                    [add_constant(item, loop.node_id, sources=causes) for item in initial],
+                    effect.operator,
                 )
         materializations: dict[int, list[int]] = {
             int(output.materializer_node_id): []
@@ -3016,12 +3153,15 @@ def evaporate_unrolled_loops(
                     )
             for effect in state_effects:
                 if int(effect.effect_node_id) in local_appends:
-                    local_appends[int(effect.effect_node_id)][1].append(
-                        int(mapping.get(
-                            int(effect.argument_value_ids[0]),
-                            int(effect.argument_value_ids[0]),
-                        ))
-                    )
+                    members = local_appends[int(effect.effect_node_id)][1]
+                    argument = int(effect.argument_value_ids[-1])
+                    member = int(mapping.get(argument, argument))
+                    if effect.operator == "insert":
+                        # The first operand is the proved iteration value.
+                        # Each insertion indexes the list as it stands now.
+                        members.insert(iteration, member)
+                    else:
+                        members.append(member)
                     continue
                 if (
                     effect.mode
@@ -3158,7 +3298,7 @@ def evaporate_unrolled_loops(
                 ):
                     _replace_parent_value(graph, int(body_id), (int(final_id),))
         retired_local_lists: set[int] = set()
-        for (list_id, reads), values in local_appends.values():
+        for (list_id, reads), values, operator in local_appends.values():
             # Member k of the display is iteration k's value: each literal
             # read of it is redirected to that value through the incumbent
             # operand writer, then the read and the display are retired.
@@ -3188,6 +3328,12 @@ def evaporate_unrolled_loops(
                 list_attributes["aggregate_leaf_value_ids"] = tuple(
                     int(value) for value in values
                 )
+                if operator == "insert":
+                    # A list copied from a tuple is now the final display.
+                    # Its old copy operand was retired by _set_operands.
+                    list_attributes["producer_kind"] = "aggregate"
+                    list_attributes.pop("materialized_source_value_ids", None)
+                    graph.G.nodes[int(list_id)].update(type="List", op=None)
                 # ``tuple(L)`` / ``list(L)`` materializes the same members in
                 # the same order: its member ledger is the display's.
                 for read_id, literal in reads:
@@ -3197,8 +3343,8 @@ def evaporate_unrolled_loops(
                         "attributes", {},
                     )
                     if (
-                        consumer.get("extraction_identity")
-                        in {"builtins.tuple", "builtins.list"}
+                        (operator == "insert" or consumer.get("extraction_identity")
+                         in {"builtins.tuple", "builtins.list"})
                         and consumer.get("producer_kind")
                         == "aggregate_materialization"
                     ):
@@ -3209,7 +3355,7 @@ def evaporate_unrolled_loops(
                         # incumbent writer.
                         kind = (
                             "tuple"
-                            if consumer.get("extraction_identity")
+                            if operator == "insert" or consumer.get("extraction_identity")
                             == "builtins.tuple" else "list"
                         )
                         consumer.update({
@@ -5870,6 +6016,22 @@ class LoopComposer:
                 count = len(iterable)
                 iterable_constant = tuple(iterable)
 
+        if (
+            count is not None
+            and iterator_kind != "arithmetic_sequence"
+            and iterable_node is not None
+        ):
+            # Program: rows = []; rows.append(pair); out = [x for x in rows].
+            # The bound display proved zero trips and evaporation retired
+            # both operands of the comprehension. A static domain needs the
+            # contents at iteration, including order. Use the same collection
+            # identities as structural folding for every source of a bound.
+            from .glsl_deployment_strategy import _mutated_sequence_node_ids
+
+            if int(iterable_node) in _mutated_sequence_node_ids(graph.G):
+                count = None
+                iterable_constant = None
+
         yield_nodes = tuple(
             sorted(
                 expression_nodes[id(member)]
@@ -5923,6 +6085,8 @@ class LoopComposer:
             for output in attributes.get("loop_iteration_outputs", ())
         ))
         if not iteration_outputs and isinstance(expression, ast.comprehension):
+            from .source_bytes_join import byte_join_cell
+
             # A generator expression is itself the materializer when its
             # consumer is a reduction such as any/all/sum or receives it via
             # starred arguments.  Collection comprehensions and tuple/list
@@ -5951,7 +6115,17 @@ class LoopComposer:
                     )
                     if str(role) == "elt"
                 ), None)
-                if element_id is not None:
+                # A declared byte join consumes this yield in place. There
+                # is no intermediate scalar arena for the generator itself.
+                consumed = any(
+                    effect.source_contract_cell is not None
+                    and effect.argument_value_ids == (element_id,)
+                    and effect.source_contract_cell == byte_join_cell(
+                        graph, effect.state_input_id,
+                    )
+                    for effect in state_effects
+                )
+                if element_id is not None and not consumed:
                     iteration_outputs = (LoopIterationOutput(
                         value_id=element_id,
                         result_value_id=generator_owner,
@@ -8018,6 +8192,18 @@ def analyze_shader_loop_reductions(
                 result = ControlExpression("and", (result, predicate))
             return result
 
+        output_predicate = None
+        for condition_id in loop.condition_nodes:
+            predicate = (
+                structured_control_expression(int(condition_id))
+                or ControlExpression("value", value_id=int(condition_id))
+            )
+            output_predicate = (
+                predicate
+                if output_predicate is None
+                else ControlExpression("and", (output_predicate, predicate))
+            )
+
         for effect in loop.state_effects:
             if effect.mode not in {
                 LoopStateEffectMode.SEQUENCE_MUTATION,
@@ -8049,14 +8235,34 @@ def analyze_shader_loop_reductions(
             ):
                 policy = "unique"
             argument_kind = effect.argument_kind
+            join_cell = None
             if effect.operator == "extend" and len(effect.argument_value_ids) == 1:
                 from .resident_sequence_materialization import unrolled_generator_rows
+                from .source_bytes_join import byte_join_cell
 
                 argument_id = int(effect.argument_value_ids[0])
                 argument_node = graph.G.nodes.get(
                     argument_id, {}
                 )
                 argument_expression = argument_node.get("expr_obj")
+                join_cell = byte_join_cell(graph, effect.state_input_id)
+                if join_cell is not None:
+                    if join_cell != effect.source_contract_cell:
+                        raise ValueError("generator byte join changed its source effect")
+                    # Fresh conversions must run once per accepted yield,
+                    # before the span is copied and the next yield reuses it.
+                    from .source_integer_octets import integer_octet_call
+                    from .resident_sequence_materialization import integer_byte_mutation
+                    record = integer_octet_call(graph, argument_id)
+                    if record is not None and record[0].operation == "int_to_bytes":
+                        fact, cell = record
+                        sequence_mutations.append(integer_byte_mutation(
+                            graph.G, argument_id, argument_id, fact, cell,
+                            predicate_expression=output_predicate,
+                            argument_expressions=(structured_control_expression(
+                                int(fact.operand_id), aggregate_truth=False,
+                            ),),
+                        ))
                 if unrolled_generator_rows(graph.G, argument_id) is not None:
                     argument_kind = "sequence"
                 elif argument_kind == "value":
@@ -8068,8 +8274,9 @@ def analyze_shader_loop_reductions(
                         argument_kind = "filtered_sequence"
                     else:
                         argument_kind = "sequence"
-            mutation_arguments = expanded_row_arguments(
-                effect.argument_value_ids
+            mutation_arguments = (
+                effect.argument_value_ids if join_cell is not None else
+                expanded_row_arguments(effect.argument_value_ids)
             )
             sort_key_column = None
             sort_reverse = False
@@ -8156,10 +8363,10 @@ def analyze_shader_loop_reductions(
                 effect_node_id=int(effect.effect_node_id),
                 policy=policy,
                 argument_kind=(mapping_argument_kind or argument_kind),
-                predicate_expression=mutation_predicate(
+                predicate_expression=output_predicate if join_cell is not None else mutation_predicate(
                     int(effect.effect_node_id)
                 ),
-                argument_expressions=tuple(
+                argument_expressions=() if join_cell is not None else tuple(
                     structured_control_expression(int(value_id), aggregate_truth=False)
                     for value_id in mutation_arguments
                 ),
@@ -8169,7 +8376,7 @@ def analyze_shader_loop_reductions(
                     ) or {}).get("extraction_identity")
                     if int(effect.effect_node_id) in graph.G else None
                 ),
-                source_contract_cell=sort_contract_cell,
+                source_contract_cell=join_cell or sort_contract_cell,
                 sort_key_column=sort_key_column,
                 sort_reverse=sort_reverse,
             ))
@@ -8181,17 +8388,6 @@ def analyze_shader_loop_reductions(
         # must advance its output length only for accepted elements.  Publish
         # every iteration output through the same append ABI used by authored
         # lists, with the comprehension predicates attached to the effect.
-        output_predicate = None
-        for condition_id in loop.condition_nodes:
-            predicate = (
-                structured_control_expression(int(condition_id))
-                or ControlExpression("value", value_id=int(condition_id))
-            )
-            output_predicate = (
-                predicate
-                if output_predicate is None
-                else ControlExpression("and", (output_predicate, predicate))
-            )
         def publication(output, kind):
             # tuple((key,item) for key,item in value.items()): composer used
             # to keep only flattened1/0, losing the actual yielded producer3

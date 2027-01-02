@@ -1,7 +1,9 @@
 const byId = id => document.getElementById(id);
 const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
 let selected = null, nextOffset = null, listGeneration = 0, detailGeneration = 0;
-let pendingSubmission = null, sending = false, submissionGeneration = 0;
+// A lost reply can still mean the ticket was created. Keep each retry key until confirmation.
+const pendingSubmissions = new Map();
+let sending = false, submissionGeneration = 0;
 const params = new URLSearchParams(location.search);
 const source = params.get("source");
 const sourcePath = source && source.startsWith("/") && !/[?#\r\n]/.test(source) ? source.slice(0, 2000) : location.pathname;
@@ -511,8 +513,8 @@ byId("create-form").onsubmit = async event => {
     return;
   }
   const fingerprint = JSON.stringify(content);
-  if (!pendingSubmission || pendingSubmission.fingerprint !== fingerprint) {
-    try { pendingSubmission = { fingerprint, key: submissionKey() }; }
+  if (!pendingSubmissions.has(fingerprint)) {
+    try { pendingSubmissions.set(fingerprint, submissionKey()); }
     catch {
       byId("create-status").textContent = "Your browser could not create a secure submission key. Nothing was sent. Copy your draft before trying another browser.";
       return;
@@ -531,12 +533,12 @@ byId("create-form").onsubmit = async event => {
   for (const control of lockedControls) control.disabled = true;
   byId("create-status").textContent = "Sending…";
   try {
-    result = await request("/api/issues", { ...content, client_key: pendingSubmission.key });
+    result = await request("/api/issues", { ...content, client_key: pendingSubmissions.get(fingerprint) });
     if (typeof result?.id !== "string" || !/^[a-f0-9]{32}$/.test(result.id)) {
       throw new Error("The server did not confirm a ticket ID");
     }
     focusReceipt = byId("create-panel").contains(document.activeElement);
-    pendingSubmission = null;
+    pendingSubmissions.delete(fingerprint);
     // Reset the report text without opting the visitor back into diagnostics.
     const attachment = byId("attach-details");
     const checked = attachment.checked;

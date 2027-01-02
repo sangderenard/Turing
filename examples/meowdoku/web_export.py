@@ -302,7 +302,7 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
         "metal_galvanized", "planned_blue_glass",
     }
     for name, material in MATERIAL_CATALOG.items():
-        if name in deferred_names:
+        if name in deferred_names or name == "tactical_olive":
             continue
         material_index[name] = db.register(name, material)
         if name == "calibration_gray20":
@@ -333,6 +333,7 @@ def register_material_catalog(db) -> tuple[dict[str, int], dict[str, int]]:
     index = profiles.register("studio_sodium_vapor_hps_s55", profile)
     material = dict(MATERIAL_CATALOG["rack_lamp_white"], emit_profile_idx=index)
     material_index["sodium_arc_envelope"] = db.register("sodium_arc_envelope", material)
+    material_index["tactical_olive"] = db.register("tactical_olive", MATERIAL_CATALOG["tactical_olive"])
     return material_index, material_extras
 
 

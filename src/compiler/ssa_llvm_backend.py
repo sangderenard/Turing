@@ -1622,12 +1622,14 @@ from .output_publication import (
 )
 from .ssa_aggregate_abi import is_storage_view
 from .native_faults import INT_OVERFLOW as _INT_OVERFLOW_CODE
+from .ssa_features import PRNG_KERNELS as _PRNG_KERNELS, PRNG_SEED as _PRNG_SEED
 
 
 # Target intrinsics reached by the scalar tables, plus the block-copy the
 # arena/aggregate paths emit directly. This is the one home for intrinsic
 # declarations; both module emitters seed from it.
 _LLVM_INTRINSIC_DECLARATIONS: dict[str, str] = {
+    _PRNG_SEED: f"declare i32 @{_PRNG_SEED}(ptr)",
     **_intrinsic_declarations_from_templates(
         _BINARY, _UNARY,
         *({key: _float32_llvm_spelling(spelling) for key, spelling in table.items()}
@@ -1765,7 +1767,7 @@ def _kernel_signature(symbol: str) -> tuple[str, tuple[str, ...]]:
     # A symbol the active tensor-kernel lane defines outside the module has
     # only its declaration; its signature is read from that.
     lane = lane_declaration(symbol)
-    text = lane if lane is not None else extract_llvm_function(symbol)
+    text = lane or _PRNG_KERNELS.get(symbol) or extract_llvm_function(symbol)
     match = _re.search(
         r"(?:define|declare)\s+([\w<>\s\*]+?)\s*@" + _re.escape(symbol) + r"\((.*?)\)",
         text, _re.DOTALL,
@@ -2258,6 +2260,17 @@ def _emit_repository_call_module(
 
     reachable, kernels_used = _internal_call_closure(module, function_name)
     piece_records = _piece_symbols(module)
+    from .shell_external_references import (
+        external_reference_thunk_symbol, llvm_binary_reference_plan, llvm_entropy_plan,
+    )
+
+    external_thunks = {}
+    for piece in piece_records.values():
+        for thunk in piece.get("external_reference_thunks", ()):
+            previous = external_thunks.setdefault(thunk["symbol"], thunk)
+            if previous != thunk:
+                raise ValueError("conflicting linked LLVM external reference thunks")
+    entropy_plan = None
     # Declared externals (``external_functions``): runtime-slot leaves called
     # through the slot table this module exports and the host fills at load.
     from .external_functions import (
@@ -4921,6 +4934,89 @@ def _emit_repository_call_module(
                 # call must not serve reads after it.
                 register_cache.clear()
                 symbol = str(callee)
+                if (instruction.attributes.get("external_reference")
+                        and instruction.attributes.get("external_result_sequence") == "bytes"):
+                    attrs = instruction.attributes
+                    plan = llvm_binary_reference_plan(
+                        module.metadata.get("shell_io", {}),
+                        frozenset((attrs["external_identity"],)),
+                    )
+                    sequences = tuple(attrs.get("external_argument_sequences") or ())
+                    encodings = tuple((int(item["position"]), str(item["encoding"]))
+                                      for item in sequences)
+                    if (attrs["external_identity"] != plan["identity"]
+                            or attrs["extraction_identity"] != plan["identity"]
+                            or "llvm" not in attrs["shell_profiles"]
+                            or any(attrs.get(key) != plan[key] for key in (
+                                "external_domain", "native_abi", "shell_abi", "runtime_owner"))
+                            or attrs.get("external_result_length") != plan["result_length"]
+                            or attrs.get("external_result_length_argument") != plan["result_length_argument"]
+                            or encodings != plan["argument_sequences"]
+                            or encodings not in {(), ((0, "octets"),)}
+                            or attrs.get("keyword_names")
+                            or len(instruction.args) != 1 or result is None
+                            or (not sequences and _value_llvm_type(instruction.args[0]) != "i64")
+                            or _value_llvm_type(result) != "ptr"):
+                        raise ValueError("LLVM binary call disagrees with its external reference plan")
+                    table = module.sequence_tables.get(name)
+                    descriptor = None if table is None else table.by_id(
+                        int(attrs["external_result_sequence_id"])
+                    )
+                    if (descriptor is None or len(descriptor.column_value_ids) != 1
+                            or tuple(descriptor.column_dtypes) != ("int64",)
+                            or descriptor.key_columns or descriptor.child_pools
+                            or descriptor.live_flags_value_id is not None or any(descriptor.column_shapes)
+                            or descriptor.status_address_id is None):
+                        raise ValueError("binary external result requires one resident int64 column and status")
+                    data, length, capacity, status = (
+                        values_by_function[name][int(member)] for member in (
+                            *descriptor.column_value_ids, descriptor.length_address_id,
+                            descriptor.capacity_value_id, descriptor.status_address_id,
+                        )
+                    )
+                    if tuple(map(_value_llvm_type, (length, capacity, status))) != ("i64", "i64", "i32"):
+                        raise ValueError("binary external result has incompatible sequence counters")
+                    callsite = int(attrs["external_callsite_id"])
+                    thunk = external_reference_thunk_symbol(name, callsite, plan["identity"])
+                    record = {
+                        **plan, "symbol": thunk, "function": name, "callsite_id": callsite,
+                        "argument_sequences": sequences,
+                        "argument_dtypes": ("int64",), "result_dtype": "bytes_sequence",
+                    }
+                    if external_thunks.setdefault(thunk, record) != record:
+                        raise ValueError("conflicting LLVM external reference occurrence")
+                    if plan["native_abi"] == "turing-system-v1":
+                        entropy_plan = llvm_entropy_plan(module.metadata["shell_io"])
+                    # Reserve can relocate the arena. Acquire the column from
+                    # its own cell here, after reserve, on the authored edge.
+                    column = pointer(data)
+                    if descriptor.heap_owner_value_id is not None:
+                        column = heap_arena(column, int(data.id))
+                    if sequences:
+                        source = table.by_id(int(sequences[0]["sequence_id"]))
+                        if (source is None or len(source.column_value_ids) != 1
+                                or tuple(source.column_dtypes) != ("int64",)
+                                or source.key_columns or source.child_pools
+                                or source.live_flags_value_id is not None or any(source.column_shapes)):
+                            raise ValueError("binary external argument requires a dense int64 octet column")
+                        source_data, source_length = (
+                            values_by_function[name][int(member)]
+                            for member in (*source.column_value_ids, source.length_address_id)
+                        )
+                        if _value_llvm_type(source_length) != "i64":
+                            raise ValueError("binary external argument requires int64 length")
+                        source_column = pointer(source_data)
+                        if source.heap_owner_value_id is not None:
+                            source_column = heap_arena(source_column, int(source_data.id))
+                        inputs = (source_column, pointer(source_length))
+                    else:
+                        inputs = (pointer(instruction.args[0]),)
+                    args = (*inputs, column, pointer(length),
+                            pointer(capacity), pointer(status))
+                    operands = ", ".join(f"ptr {arg}" for arg in args)
+                    body.append(f"  call void @{thunk}({operands})")
+                    body.append(f"  store ptr {column}, ptr {pointer(result)}, align 8")
+                    continue
                 if instruction.attributes.get("native_heap_abi") == "copy_elements":
                     from .ssa_heap_allocation import validate_heap_copy, HEAP_COPY_SYMBOL
                     try:
@@ -7590,24 +7686,6 @@ def _emit_repository_call_module(
         entry_span.take(UnitKind.STATEMENT, args=(int(member_id), int(data_id)),
                         spelling=public_pointer[int(member_id)], extra_cells=causes)
 
-    published_extent_members = set()
-    for ports in sequence_input_ports:
-        for member_id in (ports.length_id, ports.capacity_id):
-            if member_id in published_extent_members:
-                continue
-            publish_sequence_extent(member_id, ports.data_id, (
-                ports.descriptor_cell, ports.contract_cell,
-                ports.source_identity_cell, ports.source_class_cell,
-            ))
-            published_extent_members.add(member_id)
-    for relation in sequence_capacity_relations:
-        if relation.output_capacity_id in published_extent_members:
-            continue
-        publish_sequence_extent(relation.output_capacity_id, relation.input_data_id, (
-            relation.bound_cell, relation.output_descriptor_cell,
-            relation.input_descriptor_cell,
-        ))
-        published_extent_members.add(relation.output_capacity_id)
     wrapper_frees: list[str] = []
     allocated_counts: dict[int, int] = {}
     for storage_index, value in enumerate(root_internal_storage):
@@ -7634,6 +7712,24 @@ def _emit_repository_call_module(
         entry_span.take(UnitKind.STATEMENT, args=(value,), spelling=local)
         public_pointer[int(value.id)] = local
         allocated_counts[int(value.id)] = count
+    published_extent_members = set()
+    for ports in sequence_input_ports:
+        for member_id in (ports.length_id, ports.capacity_id):
+            if member_id in published_extent_members:
+                continue
+            publish_sequence_extent(member_id, ports.data_id, (
+                ports.descriptor_cell, ports.contract_cell,
+                ports.source_identity_cell, ports.source_class_cell,
+            ))
+            published_extent_members.add(member_id)
+    for relation in sequence_capacity_relations:
+        if relation.output_capacity_id in published_extent_members:
+            continue
+        publish_sequence_extent(relation.output_capacity_id, relation.input_data_id, (
+            relation.bound_cell, relation.output_descriptor_cell,
+            relation.input_descriptor_cell,
+        ))
+        published_extent_members.add(relation.output_capacity_id)
     # [10,20].append(30) emitted all three row writes correctly, but LLVM's
     # root frame left the private capacity cell uninitialized. In the repro
     # append read zero and reported full. Publish the ACTUAL bound, as the C
@@ -7658,6 +7754,9 @@ def _emit_repository_call_module(
     if published_sequences:
         for sequence in published_sequences:
             capacity_id = int(sequence.capacity_value_id)
+            if (sequence.capacity_policy == SSASequenceCapacityPolicy.FIXED
+                    and capacity_id in published_extent_members):
+                continue  # The public extent proof already initialized this member.
             owner_id = sequence.heap_owner_value_id
             if (sequence.capacity_policy == SSASequenceCapacityPolicy.DYNAMIC
                     and owner_id is not None and int(owner_id) in allocated_counts
@@ -7822,6 +7921,10 @@ def _emit_repository_call_module(
     # linked piece that carried it, the intrinsic table, or the authored
     # kernel library (``extract_llvm_function`` / ``_declaration``).
     symbol_origins: dict[str, tuple] = {}
+    for thunk, record in external_thunks.items():
+        arity = len(record["argument_dtypes"]) + len(record["argument_sequences"]) + 4
+        declarations[thunk] = f"declare void @{thunk}({', '.join(['ptr'] * arity)})"
+        symbol_origins[thunk] = ("external_reference",)
     if slot_functions:
         for symbol, text in llvm_slot_runtime(
                 entry_name, len(slot_functions)).items():
@@ -7868,7 +7971,7 @@ def _emit_repository_call_module(
             lane_objects.append(eigen_object())
             continue
         try:
-            definition = extract_llvm_function(symbol)
+            definition = _PRNG_KERNELS.get(symbol) or extract_llvm_function(symbol)
         except KeyError:
             try:
                 declarations[symbol] = _target_declaration(
@@ -7938,6 +8041,11 @@ def _emit_repository_call_module(
                     origin=(
                         (__name__, "_LLVM_INTRINSIC_DECLARATIONS")
                         if origin[0] == "intrinsic"
+                        else (f"{__package__}.shell_external_references",
+                              "emit_native_external_reference_adapter")
+                        if origin[0] == "external_reference"
+                        else (f"{__package__}.ssa_features", "PRNG_KERNELS")
+                        if symbol in _PRNG_KERNELS
                         else (extract_llvm_function.__module__, "LLVM_SSA_MODULE")
                     ),
                 )
@@ -8070,14 +8178,26 @@ def _emit_repository_call_module(
             )),
             stage=EMISSION_LLVM,
         )
+    for piece in piece_records.values():
+        if piece.get("needs_prng_runtime") or piece.get("entropy_plan"):
+            declared_plan = piece.get("entropy_plan")
+            if not declared_plan or (entropy_plan is not None and declared_plan != entropy_plan):
+                raise ValueError("missing or conflicting linked LLVM entropy broker plan")
+            entropy_plan = declared_plan
+    if _PRNG_SEED in declarations and entropy_plan is None:
+        entropy_plan = llvm_entropy_plan(module.metadata.get("shell_io", {}))
     return LLVMFunctionArtifact(
         name=entry_name,
+        entropy_plan=entropy_plan,
+        external_reference_thunks=tuple(external_thunks.values()),
         linked_objects=tuple(dict.fromkeys((
             *(tuple(obj) for piece in piece_records.values()
               for obj in piece.get("linked_objects", ())),
             *lane_objects,
         ))),
-        needs_validation_runtime=exception_runtime_used or any(
+        needs_prng_runtime=_PRNG_SEED in declarations or any(
+            piece.get("needs_prng_runtime", False) for piece in piece_records.values()),
+        needs_validation_runtime=exception_runtime_used or "turing_validation_error" in declarations or any(
             piece.get("needs_validation_runtime", False)
             for piece in piece_records.values()),
         external_slots=external_slot_rows(module, slot_functions),
@@ -8136,6 +8256,9 @@ class LLVMFunctionArtifact:
     linked_llvm: tuple[tuple[str, str], ...] = ()
     object_path: _Path | None = None
     needs_validation_runtime: bool = False
+    needs_prng_runtime: bool = False
+    entropy_plan: _Mapping[str, _Any] | None = None
+    external_reference_thunks: tuple[_Mapping[str, _Any], ...] = ()
     needs_text_sink: bool = False
     output_publications: tuple[_Mapping[str, _Any], ...] = ()
     output_surfaces: _Mapping[str, _Any] | None = None
@@ -8327,8 +8450,22 @@ class LLVMExecution:
     def run(self) -> "LLVMExecution":
         self.buffers.update(self._capacity_buffers)
         self.buffers.update(self._owned_result_cells)
+        seed_binding = None
         try:
             self.artifact.reset_validation_error()
+            if self.artifact.needs_prng_runtime:
+                from ..common.tensors.abstraction_methods.random import _MODULE_SEED
+
+                # This is a host input, like a feed. Draws and expansion are
+                # native and the artifact retains no Python callback.
+                if _MODULE_SEED is not None:
+                    base = ((_MODULE_SEED & ((1 << 64) - 1)).to_bytes(8, "little")
+                            if isinstance(_MODULE_SEED, int) else bytes(_MODULE_SEED))
+                    self.artifact.entry()
+                    seed_binding = self.artifact._library.turing_prng_bind
+                    seed_binding.argtypes = [_ctypes.c_char_p, _ctypes.c_size_t]
+                    seed_binding.restype = None
+                    seed_binding(base, len(base))
             self.artifact.entry()(self.pointers, self.extents)
             if self.artifact._uses_validation_runtime():
                 from .native_faults import check_native_validation
@@ -8354,6 +8491,8 @@ class LLVMExecution:
                 self.buffers.update(copy_owned_sequence_results(
                     self.buffers, self.artifact.output_heap_sequences))
         finally:
+            if seed_binding is not None:
+                seed_binding(None, 0)
             if self.artifact.output_heap_sequences:
                 self.artifact.release_owned_results(self.pointers)
         return self
@@ -9267,6 +9406,9 @@ def emit_ssa_function_to_llvm(
             extent_order=tuple(piece["extent_order"]), shortfalls=(),
             build_target=artifact_build_target,
             linked_objects=tuple(piece["linked_objects"]),
+            needs_prng_runtime=bool(piece.get("needs_prng_runtime")),
+            entropy_plan=piece.get("entropy_plan"),
+            external_reference_thunks=tuple(piece.get("external_reference_thunks", ())),
             needs_validation_runtime=bool(piece.get("needs_validation_runtime")))
 
     from ..common.tensors.accelerator_backends.c_backend_llvm_ssa import (
@@ -10437,7 +10579,7 @@ def emit_ssa_function_to_llvm(
             external_declarations[symbol] = lane
             lane_objects.append(eigen_object())
         else:
-            definitions[symbol] = extract_llvm_function(symbol)
+            definitions[symbol] = _PRNG_KERNELS.get(symbol) or extract_llvm_function(symbol)
     unresolved_symbols: set[str] = set()
     while True:
         dependency_text = "\n".join((*definitions.values(), *lines))
@@ -10460,7 +10602,7 @@ def emit_ssa_function_to_llvm(
                 lane_objects.append(eigen_object())
                 continue
             try:
-                definitions[symbol] = extract_llvm_function(symbol)
+                definitions[symbol] = _PRNG_KERNELS.get(symbol) or extract_llvm_function(symbol)
                 continue
             except KeyError:
                 pass
@@ -10525,6 +10667,8 @@ def emit_ssa_function_to_llvm(
                 if symbol in bounded_definitions
                 else (__name__, "turing_stream_publish_double")
                 if symbol == "turing_stream_publish_double"
+                else (f"{__package__}.ssa_features", "PRNG_KERNELS")
+                if symbol in _PRNG_KERNELS
                 else (extract_llvm_function.__module__, "LLVM_SSA_MODULE")
             )
             pulled_origins[symbol] = kernel_source_cell(
@@ -10554,9 +10698,13 @@ def emit_ssa_function_to_llvm(
         reason=VALUE_WITHOUT_IDENTITY_CELL, stage=EMISSION_LLVM,
     )
     publications = function_output_publications(function)
+    from .shell_external_references import llvm_entropy_plan
+
     return LLVMFunctionArtifact(
         name=name,
         llvm_ir=llvm_ir,
+        entropy_plan=(llvm_entropy_plan(module.metadata.get("shell_io", {}))
+                      if _PRNG_SEED in external_declarations else None),
         linked_objects=tuple(dict.fromkeys(lane_objects)),
         buffer_order=tuple(buffer_ids),
         buffer_shapes=tuple(value_shapes.get(value_id, ()) for value_id in buffer_ids),
@@ -10567,6 +10715,8 @@ def emit_ssa_function_to_llvm(
         ),
         build_target=artifact_build_target,
         needs_text_sink=publishes_text,
+        needs_prng_runtime=_PRNG_SEED in external_declarations,
+        needs_validation_runtime="turing_validation_error" in external_declarations,
         output_publications=publications,
         output_surfaces=publication_surface_plan(publications, target="llvm"),
         watched=tuple(
@@ -10697,6 +10847,11 @@ def _emit_bounded_llvm_parts(
         ),
         build_target=artifact_build_target,
         needs_text_sink=any(part.needs_text_sink for part in emitted),
+        needs_prng_runtime=any(part.needs_prng_runtime for part in emitted),
+        entropy_plan=next((part.entropy_plan for part in emitted if part.entropy_plan), None),
+        external_reference_thunks=tuple(
+            thunk for part in emitted for thunk in part.external_reference_thunks
+        ),
         needs_validation_runtime=any(
             part.needs_validation_runtime for part in emitted
         ),
@@ -10927,6 +11082,18 @@ def compile_artifact(
             if actual != digest:
                 raise ValueError(f"native tile object digest changed: {path}")
             command.append(str(path))
+    if not _object_only and (artifact.external_reference_thunks or artifact.needs_prng_runtime):
+        from .shell_external_references import emit_native_external_reference_adapter
+
+        if artifact.needs_prng_runtime and not artifact.entropy_plan:
+            raise ValueError("LLVM OS entropy requires the native-process shell broker")
+        adapter = build_dir / f"{artifact.name}.external_references.c"
+        adapter.write_text(emit_native_external_reference_adapter(
+            artifact.external_reference_thunks, entropy_plan=artifact.entropy_plan,
+        ), encoding="utf-8")
+        command.extend(("-I", str(_Path(__file__).parent / "runtime"), str(adapter)))
+    if not _object_only and artifact.needs_prng_runtime:
+        command.append(str(_Path(__file__).parent / "runtime" / "prng_seed.c"))
     if artifact.needs_text_sink and not _object_only:
         command.append(str(
             _Path(__file__).resolve().parents[1]

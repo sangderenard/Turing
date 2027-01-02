@@ -344,10 +344,18 @@ class _ContextInliner(ast.NodeTransformer):
     effects and dropping them silently is the failure this avoids.
     """
 
-    def __init__(self, resolver) -> None:
+    def __init__(self, resolver, occupied=()) -> None:
         self.resolver = resolver
         self.counter = 0
         self.inlined: list[str] = []
+        self.occupied = occupied
+
+    def fresh_prefix(self):
+        while True:
+            self.counter += 1
+            tag = f"__ctx{self.counter}_"
+            if not any(name.startswith(tag) for name in self.occupied):
+                return tag
 
     @staticmethod
     def _halves(definition: ast.FunctionDef):
@@ -397,7 +405,7 @@ class _ContextInliner(ast.NodeTransformer):
     def _bind(self, definition: ast.FunctionDef, call: ast.Call,
               setup: list[ast.stmt], yielded: ast.expr | None,
               success: list[ast.stmt], cleanup: list[ast.stmt],
-              epilogue: list[ast.stmt]):
+              epilogue: list[ast.stmt], *, capture_receiver=False):
         """Both halves, in ONE renaming scope, parameters bound by assignment.
 
         The halves must share a scope: the set-up's temporary is what the
@@ -411,8 +419,7 @@ class _ContextInliner(ast.NodeTransformer):
         is assigned once and the manager's own code proceeds normally.
         """
 
-        self.counter += 1
-        tag = f"__ctx{self.counter}_"
+        tag = self.fresh_prefix()
         parameters = [argument.arg for argument in definition.args.args]
         owned = set(parameters) | {
             node.id
@@ -441,10 +448,12 @@ class _ContextInliner(ast.NodeTransformer):
                 kept.append(Rebind().visit(copy.deepcopy(statement)))
             return kept
 
+        # A class manager moves its constructor into the receiver binding.
+        # Preserve the original Call and its pursued operand occurrences.
         binding = [
             ast.Assign(targets=[ast.Name(id=tag + name, ctx=ast.Store())],
-                       value=copy.deepcopy(value))
-            for name, value in zip(parameters, call.args)
+                       value=value if capture_receiver else copy.deepcopy(value))
+            for name, value in zip(parameters, (call,) if capture_receiver else call.args)
         ]
         rebound_yield = (
             ast.Constant(value=None)

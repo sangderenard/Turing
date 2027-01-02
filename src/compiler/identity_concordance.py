@@ -18683,11 +18683,14 @@ class CorrelationTable:
 
     @staticmethod
     def _source_owned_sequence_return_findings(module: Any) -> list[Finding]:
-        """Check a bytes concat's operand chain and authored return slot."""
+        """Check the fresh bytes producer, operand classes and return slot."""
 
         from .concordance_declarations import (
             CANONICAL_VALUE, INGESTION_VALUE, PROCESS_GRAPH_OPERANDS,
             RETURN_SITE_SLOT, SOURCE_OWNED_SEQUENCE_RETURN,
+            SOURCE_EXTRACTION_IDENTITY, SOURCE_INTEGER_OCTETS, IntegerOctetCall,
+            SOURCE_SEQUENCE_MUTATION,
+            SOURCE_NUMERIC_SPECIALIZATION_PAGE,
             SOURCE_VALUE_CLASS, SourceOwnedSequenceReturn,
         )
         from .concorded_literals import origin_cell
@@ -18695,6 +18698,28 @@ class CorrelationTable:
         book = dict(getattr(module, "metadata", {}) or {}).get("identity_book")
         if book is None:
             return []
+        def conversion_class_matches(recipe, result_class):
+            """Follow only the authored class and its declared specialization."""
+            classes = book.page(SOURCE_VALUE_CLASS)
+            authored = book.latest_ref(SOURCE_VALUE_CLASS, recipe.row)
+            if (authored is None or result_class.page != SOURCE_VALUE_CLASS
+                    or book.latest_ref(SOURCE_VALUE_CLASS, result_class.row) != result_class
+                    or recipe not in {ref for ref, _ in book.edges_into(authored)}):
+                return False
+            if authored == result_class:
+                return True
+            scope, value_id = result_class.row
+            if (not isinstance(scope, tuple) or len(scope) != 3
+                    or (scope[0], value_id) != authored.row):
+                return False
+            specialization = book.latest_ref(SOURCE_NUMERIC_SPECIALIZATION_PAGE, (scope[0], scope[2]))
+            return (
+                specialization is not None
+                and book.page(specialization.page).cell(specialization.row, specialization.column)[0] == scope
+                and {authored, specialization} <= {ref for ref, _ in book.edges_into(result_class)}
+                and classes.cell(authored.row, authored.column) == classes.cell(result_class.row, result_class.column)
+            )
+
         page = book.page(SOURCE_OWNED_SEQUENCE_RETURN)
         found = []
         for row in page.rows():
@@ -18727,6 +18752,54 @@ class CorrelationTable:
                     )
                     operations = {}
                     for operand_cell in fact.operand_cells:
+                        if operand_cell.page == SOURCE_SEQUENCE_MUTATION:
+                            from .source_bytes_join import is_byte_join_effect
+
+                            valid = (
+                                valid and len(fact.operand_cells) == len(fact.class_cells) == 1
+                                and is_byte_join_effect(
+                                    book, operand_cell, fact.result_cell.row[1],
+                                    origin=origin_cell(book, fact.result_cell),
+                                )
+                                and conversion_class_matches(operand_cell, fact.class_cells[0])
+                            )
+                            break
+                        if operand_cell.page == SOURCE_INTEGER_OCTETS:
+                            # A direct conversion owns its result. Check the
+                            # exact ingestion, operands and class on the same
+                            # call before treating it as a single bytes leaf.
+                            from ..transmogrifier.graph.python_identity_programs import resolve_python_identity
+
+                            recipe = book.page(SOURCE_INTEGER_OCTETS).cell(
+                                operand_cell.row, operand_cell.column,
+                            )
+                            origin = origin_cell(book, fact.result_cell)
+                            extracted = book.latest_ref(SOURCE_EXTRACTION_IDENTITY, (origin,))
+                            program = None if extracted is None else resolve_python_identity(
+                                book.page(extracted.page).cell(extracted.row, extracted.column)
+                            )
+                            parents = {ref for ref, _ in book.edges_into(operand_cell)}
+                            inputs = tuple(ref for ref in parents if ref.page == PROCESS_GRAPH_OPERANDS
+                                           and (call := book.latest_ref(CANONICAL_VALUE, ref.row)) is not None
+                                           and origin_cell(book, call) == origin)
+                            valid = (
+                                valid and len(fact.operand_cells) == len(fact.class_cells) == 1
+                                and isinstance(recipe, IntegerOctetCall)
+                                and recipe.operation == "int_to_bytes"
+                                and book.latest_ref(SOURCE_INTEGER_OCTETS, operand_cell.row) == operand_cell
+                                and program is not None and program.object_type == recipe.operation
+                                and {origin, extracted} <= parents and len(inputs) == 1
+                                and book.latest_ref(PROCESS_GRAPH_OPERANDS, inputs[0].row) == inputs[0]
+                                and conversion_class_matches(operand_cell, fact.class_cells[0])
+                            )
+                            if valid:
+                                operands = book.page(PROCESS_GRAPH_OPERANDS).cell(inputs[0].row, inputs[0].column)
+                                receiver = [value for value, role in operands if role == "operand"]
+                                if not receiver:
+                                    receiver = [value for value, role in operands if role == "arg:0"]
+                                valid = (len(receiver) == 1 and receiver[0] in parents
+                                         and receiver[0].row[1] == recipe.operand_id)
+                            break
                         if operand_cell.page != PROCESS_GRAPH_OPERANDS:
                             valid = False
                             break
@@ -18806,7 +18879,7 @@ class CorrelationTable:
             if not valid:
                 found.append(Finding(
                     "source-owned-sequence-return", str(row[0]), int(row[1]),
-                    "owned bytes return lacks exact Add, class or return-site proof",
+                    "owned bytes return lacks exact producer, class or return-site proof",
                 ))
         return found
 
@@ -23858,6 +23931,7 @@ PROVEN_SHAPE_PAGE = declare_page(
     tuple,
 )
 PROVEN_SHAPE_STAGE = declare_stage("proven_shape")
+PROJECTED_ITERABLE_TYPE_STAGE = declare_stage("projected_iterable_type")
 PROVEN_SHAPE_SOURCE_NOT_ON_BOOK = declare_reason(
     "proven_shape_source_not_on_book"
 )

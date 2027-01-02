@@ -8714,7 +8714,9 @@ def _authored_complete_record_schemas(
     authored state, so one unsupported declared field refuses the whole schema.
     """
 
+    from .source_bound_callable import bound_receiver_fields
     schemas: dict[str, Mapping[str, Any]] = {}
+    classes = {item.name: item for item in tree.body if isinstance(item, ast.ClassDef)}
     declared_record_identities = {
         statement.name: statement.name
         for statement in tree.body
@@ -8738,7 +8740,8 @@ def _authored_complete_record_schemas(
                 decorator.func if isinstance(decorator, ast.Call) else decorator,
             )
         }
-        if "dataclass" not in decorators:
+        captures = dict(bound_receiver_fields(statement, classes))
+        if "dataclass" not in decorators and not captures:
             continue
         declared = [
             field for field in statement.body
@@ -8750,8 +8753,11 @@ def _authored_complete_record_schemas(
         fields: dict[str, Mapping[str, Any]] = {}
         complete = True
         for field in declared:
+            receiver = captures.get(field.target.id)
+            storage = (field.annotation if receiver is None
+                       else ast.Name(id=receiver, ctx=ast.Load()))
             receipt = _authored_annotation_field_receipt(
-                field.annotation,
+                storage,
                 authored_record_identities=declared_record_identities,
                 authored_scalar_identities=authored_scalar_identities,
             )
@@ -8759,9 +8765,7 @@ def _authored_complete_record_schemas(
                 complete = False
                 break
             receipt = dict(receipt)
-            declared_types = _authored_annotation_python_types(
-                field.annotation
-            )
+            declared_types = _authored_annotation_python_types(storage)
             if len(declared_types) == 1:
                 receipt.setdefault("python_type", declared_types[0])
             elif declared_types:
@@ -10096,14 +10100,26 @@ def _authored_dataclass_record_views(
         if annotation is None:
             return None, ()
         return receipt, tuple(cell for cell in (annotation, import_cell) if cell is not None)
+    from .source_bound_callable import bound_receiver_fields
+    from .concordance_declarations import SOURCE_BOUND_FIELD_METHOD
+    receiver_proofs = {}
     for class_name, definition in classes.items():
         fields = {}
         methods = {}
+        receivers = dict(bound_receiver_fields(definition, classes))
+        if receivers:
+            receiver_proofs[class_name] = tuple(
+                current_identity_book().latest_ref(
+                    SOURCE_BOUND_FIELD_METHOD, (".".join(definition._python_source_identity), field),
+                ) for field in receivers
+            )
         for statement in definition.body:
             if isinstance(statement, ast.AnnAssign) and isinstance(
                 statement.target, ast.Name
             ):
-                receipt = field_receipt(statement.annotation)
+                receiver = receivers.get(statement.target.id)
+                receipt = field_receipt(statement.annotation if receiver is None
+                                        else ast.Name(id=receiver, ctx=ast.Load()))
                 if receipt is not None:
                     fields[statement.target.id] = receipt
             elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -10445,6 +10461,7 @@ def _authored_dataclass_record_views(
                 stage=REDUCTION if carried_declarations or reduced_cells else INGESTION,
                 provenance=Derived(tuple(dict.fromkeys((
                     class_cell, *field_cells,
+                    *receiver_proofs.get(class_name, ()),
                     *(cell for cells in helper_proofs.values() for cell in cells),
                     *reduced_cells,
                     *(cell for cell in nested_class_cells if cell is not None),
@@ -18784,6 +18801,8 @@ def _install_external_reference_calls(control: Any, graph: Any, dispatch_subgrap
             keyword_argument_value_ids=keywords,
             result_value_id=int(data.get("value_id", node_id)),
             result_dtype=str(result_dtype),
+            result_length_argument=parameters.get("result_length_argument"),
+            result_length=parameters.get("result_length"),
             argument_sequence_ids=tuple(argument_sequence_ids),
             shell_abi=str(parameters["shell_abi"]),
             external_domain=str(parameters["external_domain"]),
@@ -19189,8 +19208,23 @@ def _install_lexical_sequence_queries(
 
     queries = []
     unsupported = []
+    from .source_integer_octets import integer_octet_call
+
     for node_id, data in sorted(graph_obj.nodes(data=True)):
         expression = data.get("expr_obj")
+        conversion = integer_octet_call(graph, node_id) if isinstance(expression, ast.Call) else None
+        if conversion is not None:
+            fact, proof = conversion
+            if fact.operation == "int_from_bytes":
+                queries.append(SequenceQueryBlock(
+                    result_value_id=int(data.get("value_id", node_id)),
+                    sequence_value_id=fact.operand_id,
+                    operation=fact.operation,
+                    source_call_node_id=int(node_id),
+                    extraction_identity="builtins.int.from_bytes",
+                    source_contract_cell=proof,
+                ))
+            continue
         # Program: ``xs = [6, 6, 6, n]; xs.count(6) * 10 + xs.index(6)``
         # (fuzzer p3_7).  Wrong record: nothing lowered the two list
         # methods, so their results became public inputs (the native
@@ -25542,8 +25576,8 @@ def _native_row_dtype(dtype: Any) -> bool:
     )
 
 
-def _owned_concat_return_proof(graph_obj, value_id, is_concat, book):
-    """Prove the authored bytes Add tree and the exact slot returning it."""
+def _owned_bytes_return_proof(graph_obj, value_id, is_concat, book):
+    """Prove a fresh bytes producer and the exact slot returning it."""
     from .concordance_declarations import CANONICAL_VALUE, PROCESS_GRAPH_OPERANDS, RETURN_SITE_SLOT
     from .concorded_literals import origin_cell
     from .source_bytes_concat_class import _class_matches_operand
@@ -25612,6 +25646,17 @@ def _owned_concat_return_proof(graph_obj, value_id, is_concat, book):
     chain = visit(value_id)
     if chain is None:
         return None
+    if not chain[0]:
+        # A bytes class alone does not prove ownership. A direct
+        # int.to_bytes result or generator join is fresh by its own recipe.
+        from .source_bytes_join import byte_join_cell
+        from .source_integer_octets import integer_octet_call
+        conversion = integer_octet_call(graph_obj, value_id)
+        recipe = (conversion[1] if conversion and conversion[0].operation == "int_to_bytes"
+                  else byte_join_cell(graph_obj, value_id))
+        if recipe is None:
+            return None
+        chain = ((recipe,), chain[1])
     result_cell = book.latest_ref(CANONICAL_VALUE, (source_scope, int(value_id)))
     try:
         result_origin = origin_cell(book, result_cell)
@@ -26017,10 +26062,27 @@ def _settle_linked_dynamic_sequences(
             node = graph_obj.nodes.get(int(value_id), {})
             return (node.get("type") or node.get("op")) == "Add"
 
+        from .source_bytes_join import byte_join_cell
         for value_id in output_ids:
             key = (id(graph_obj), value_id)
-            if key in linked and value_id not in _bounds and is_add(value_id):
-                proof = _owned_concat_return_proof(graph_obj, value_id, is_add, book)
+            if key in linked and value_id not in _bounds:
+                boundary = _native_boundary_contract(graph_obj.nodes.get(value_id, {}))
+                parameters = boundary.get("parameters") or {}
+                if (boundary.get("action") == "use_native"
+                        and parameters.get("result_dtype") == "bytes_sequence"
+                        and (parameters.get("result_length_argument") is not None
+                             or parameters.get("result_length") is not None)):
+                    # A fresh binary result is sized inside its producer.
+                    # The exact linked return member must share that owner.
+                    seeds.add(key)
+            if key in linked and (
+                value_id not in _bounds and is_add(value_id)
+                or (graph_obj.nodes.get(value_id, {}).get("attributes") or {}).get(
+                    "producer_kind"
+                ) == "int_to_bytes"
+                or byte_join_cell(graph_obj, value_id) is not None
+            ):
+                proof = _owned_bytes_return_proof(graph_obj, value_id, is_add, book)
                 if proof is not None:
                     seeds.add(key)
         # ``r = [0] * 3; return r``: a replicated list is born here as a
@@ -29592,7 +29654,8 @@ def _class_surface_ssa_program(
         descriptor_state_cell = None
         if exact_descriptor is not None and process_owner is not None:
             from .identity_concordance import (
-                SHAPE_STATE_PAGE, shape_scope_of,
+                SHAPE_STATE_PAGE, concordant_shape_transformation_state,
+                shape_scope_of, shape_transformation_state,
             )
 
             descriptor_state_cell = shape_identity_book.latest_ref(
@@ -29908,6 +29971,26 @@ def _class_surface_ssa_program(
                 # class's generic dtype above, the class receipt's rank is no
                 # evidence against the value's own exact static extents.
                 rank = len(exact_shape)
+            row_shape = contract.get("sequence_row_shape")
+            if (
+                identity in {
+                    "AbstractTensor",
+                    "src.common.tensors.abstraction.AbstractTensor",
+                }
+                and storage == "span" and not shape and exact_dynamic
+                and descriptor_state_cell is not None
+                and exact_descriptor.get("sequence_row_shape") is not None
+                and exact_rank == 1 + len(exact_descriptor["sequence_row_shape"])
+                and row_shape is None
+                and concordant_shape_transformation_state(
+                    *descriptor_state_cell.row, book=shape_identity_book,
+                ) == shape_transformation_state(exact_descriptor)
+            ):
+                # A selected row sequence has a runtime count, but its
+                # own shape cell proves rank and row extents together.
+                # Do not substitute the tensor class's flat-span default.
+                rank = exact_rank
+                row_shape = exact_descriptor["sequence_row_shape"]
             if primitive_receipt is not None and rank and not shape:
                 # A primitive span has one dynamic extent.
                 shape = (-1,) * rank
@@ -29989,8 +30072,8 @@ def _class_surface_ssa_program(
                 ),
                 (
                     None
-                    if contract.get("sequence_row_shape") is None
-                    else tuple(map(int, contract["sequence_row_shape"]))
+                    if row_shape is None
+                    else tuple(map(int, row_shape))
                 ),
             ))
         # Program: ``self.find_existing(domain, hi, lo)`` with ``hi, lo``
@@ -30464,7 +30547,15 @@ def _class_surface_ssa_program(
                     note_shape(wrapper.G, value_id, ('native object graph producer', (), 'opaque_ref', 'reference'))
                     changed = True
             _fold_callsite_structural_values(wrapper)
-        round_list_elements: dict[int, dict[int, str]] = {}
+        round_scalar_types: dict[int, dict[int, str]] = {}
+
+        def round_plan(owner):
+            from .glsl_deployment_strategy import _planned_scalar_dtypes
+
+            if id(owner) not in round_scalar_types:
+                round_scalar_types[id(owner)] = _planned_scalar_dtypes(graph_wrappers[id(owner)])
+            return round_scalar_types[id(owner)]
+
         for caller_graph, caller_id, callee_graph, callee_id in compile_iter(
             linked_value_edges, "abi-edges", label="abi settlement: call edges",
         ):
@@ -30518,6 +30609,35 @@ def _class_surface_ssa_program(
                 descriptor = _tensor_descriptor(
                     graph_wrappers[id(caller_graph)], int(caller_id),
                 )
+                # A copied list populated from a record field can settle only
+                # after the field ABI arrives. The writer-checked plan then
+                # knows the scalar read, even though no tensor descriptor
+                # was available during the earlier callsite specialization.
+                # Carry that proof on this exact argument edge.
+                if (descriptor is None and not (source or {}).get("dtype")
+                        and (source or {}).get("storage") in {None, "scalar"}
+                        and caller_graph.nodes.get(int(caller_id), {}).get("type") == "Indexed"):
+                    edges = tuple(
+                        edge for owner, actual, edge in linked_formal_sources.get(
+                            (id(callee_graph), int(callee_id)), (),
+                        ) if owner is caller_graph and actual == int(caller_id) and edge is not None
+                    )
+                    if edges:
+                        from .glsl_deployment_strategy import (
+                            _dtype_producer_cells, _planned_scalar_actual_descriptor,
+                        )
+                        wrapper = graph_wrappers[id(caller_graph)]
+                        descriptor = _planned_scalar_actual_descriptor(
+                            wrapper, int(caller_id), planned=round_plan(caller_graph),
+                        )
+                        if descriptor is not None:
+                            cells = linked_value_type_source_cells_by_graph.setdefault(
+                                id(callee_graph), {},
+                            )
+                            cells[int(callee_id)] = tuple(dict.fromkeys((
+                                *cells.get(int(callee_id), ()),
+                                *_dtype_producer_cells(wrapper, int(caller_id), *edges),
+                            )))
                 if (
                     _descriptor_states_a_shape(descriptor)
                     and descriptor.get("metadata_state") != "dynamic"
@@ -30567,18 +30687,7 @@ def _class_surface_ssa_program(
                 # (``_planned_scalar_dtypes``: the join of its writers) is
                 # its span contract across the call edge, as an
                 # annotation's would be.
-                elements = round_list_elements.get(id(caller_graph))
-                if elements is None:
-                    from types import SimpleNamespace as _ElementGraph
-                    from .glsl_deployment_strategy import (
-                        _planned_scalar_dtypes as _list_element_dtypes,
-                    )
-
-                    elements = _list_element_dtypes(
-                        _ElementGraph(G=caller_graph)
-                    )
-                    round_list_elements[id(caller_graph)] = elements
-                element = elements.get(int(caller_id))
+                element = round_plan(caller_graph).get(int(caller_id))
                 if element in {"int64", "float64", "bool"}:
                     source = {
                         **dict(source or {}),
@@ -35563,18 +35672,21 @@ def _class_surface_ssa_program(
             graph,
             getattr(shell, "dispatch_subgraphs", ()),
         )
-        # An installed text result is born at its authored call, just like
+        # An installed sequence result is born at its authored call, just like
         # a sequence concat. Carry that exact graph identity into the
         # existing writable sequence declaration, including its status cell.
-        external_text_ids = set()
+        external_sequence_ids = set()
+        external_byte_ids = set()
         for callsite in external_reference_callsites:
             data = graph_obj.nodes[callsite]
             boundary = _native_boundary_contract(data)
             parameters = boundary.get("parameters") or {}
-            if parameters.get("result_dtype") != "utf8_sequence":
+            if parameters.get("result_dtype") not in {"utf8_sequence", "bytes_sequence"}:
                 continue
             value_id = int(data.get("value_id", callsite))
-            external_text_ids.add(value_id)
+            external_sequence_ids.add(value_id)
+            if parameters["result_dtype"] == "bytes_sequence":
+                external_byte_ids.add(value_id)
             if value_id not in declared_sequence_ids:
                 sequence_declarations = (*sequence_declarations, (
                     value_id, "duplicates", 1, True,
@@ -35585,6 +35697,13 @@ def _class_surface_ssa_program(
                     value_id, "duplicates", 1,
                 ))
                 initialized_sequence_ids.add(value_id)
+        if external_byte_ids:
+            # A byte read can declare the same column as a read-only view
+            # before its writer is installed. Its producer owns the status.
+            sequence_declarations = tuple(
+                (sequence_id, policy, columns, writable or sequence_id in external_byte_ids)
+                for sequence_id, policy, columns, writable in sequence_declarations
+            )
         _node_probe = os.environ.get("TURING_DEBUG_GRAPH_NODES")
         if _node_probe and _node_probe.split(":", 1)[0] in str(
             graph_obj.graph.get("function_name")
@@ -36426,6 +36545,9 @@ def _class_surface_ssa_program(
         # bindings (``_settle_linked_dynamic_sequences``); an output with no
         # caller binding is this function's public result.
         dynamic_sequence_ids = {
+            # Binary external results are sized by a runtime argument. A
+            # public result keeps the caller's supplied capacity contract.
+            *(external_byte_ids - output_history_ids),
             *(
                 int(value_id) for value_id in unbounded_local_sequences
                 if int(value_id) not in output_history_ids
@@ -36706,10 +36828,21 @@ def _class_surface_ssa_program(
         }
 
         if late_book is not None and late_type_scope is not None:
-            for result_id in sorted(output_history_ids & concat_by_result.keys()):
-                if result_id in sequence_capacity_bounds:
-                    continue
-                proof = _owned_concat_return_proof(
+            # A fixed number of octets bounds an internal arena but does
+            # not give a returned value a lifetime. Transfer this fresh
+            # result through the same owner, length and release ABI as a
+            # bytes concatenation, with its own exact source proof.
+            from .source_bytes_join import byte_join_cell
+            octet_results = {
+                int(mutation.sequence_value_id)
+                for mutation in _control_sequence_mutations(control.root)
+                if mutation.operator == "int_to_bytes"
+            }
+            octet_results.update(value_id for value_id in output_history_ids
+                                 if byte_join_cell(graph_obj, value_id) is not None)
+            candidates = (concat_by_result.keys() - sequence_capacity_bounds.keys()) | octet_results
+            for result_id in sorted(output_history_ids & candidates):
+                proof = _owned_bytes_return_proof(
                     graph_obj, result_id, concat_by_result.__contains__, late_book,
                 )
                 if proof is None:
@@ -36729,6 +36862,9 @@ def _class_surface_ssa_program(
                     mode=Mode.CONCORD,
                 )
                 owned_source_returns.append((result_id, receipt))
+                if result_id in octet_results:
+                    dynamic_sequence_ids.add(result_id)
+                    sequence_capacity_bounds.pop(result_id, None)
         dynamic_sequence_ids.update(
             int(result_id)
             for result_id, *_operands in sequence_concats
@@ -37037,7 +37173,7 @@ def _class_surface_ssa_program(
                 sequence_capacity_sources=sequence_capacity_sources,
                 dynamic_sequence_ids=dynamic_sequence_ids,
                 sequence_column_dtypes={
-                    **{value_id: ("int64",) for value_id in external_text_ids},
+                    **{value_id: ("int64",) for value_id in external_sequence_ids},
                     # Program: f"a@{n}" (the token list returned by
                     # ``decimal_integer_glyph_tokens``).  Wrong record: the
                     # caller's view of a returned list was declared with no
@@ -38009,7 +38145,7 @@ def _class_surface_ssa_program(
                 ),
                 *sequence_capacity_sources,
             )))
-            # The source return receipt admitted this fresh bytes concat to
+            # The source return receipt admitted this fresh bytes producer to
             # the existing owned-heap path. Complete that one identity with
             # its actual SSA descriptor and owner before any public reader
             # can expose it across the C boundary.
@@ -67137,6 +67273,36 @@ def _class_surface_ssa_program(
                             (int(value_id), caller_storage)
                             for value_id in callee_field.value_ids
                         )
+            # A sequence passed out of a record can acquire its complete
+            # resident descriptor after the first call-frame pass. Join
+            # its length and capacity through the same exact argument that
+            # carries its column. A borrowed sequence has one frame view.
+            caller_sequences = all_sequence_tables.get(str(caller_symbol))
+            callee_sequences = all_sequence_tables.get(callee_symbol)
+            if caller_sequences is not None and callee_sequences is not None:
+                frame_sources = {
+                    int(formal): int(source)
+                    for formal, kind, source in record.frame_bindings
+                    if kind in {"caller_value", "caller_storage", "caller_alias"}
+                }
+                for caller_value, callee_value in record.argument_bindings:
+                    resident = caller_sequences.by_id(resident_result_slot(int(caller_value)))
+                    formal = callee_sequences.by_id(int(callee_value))
+                    if (resident is None or formal is None
+                            or tuple(formal.column_dtypes) != tuple(resident.column_dtypes)
+                            or tuple(formal.column_shapes) != tuple(resident.column_shapes)
+                            or tuple(formal.key_columns) != tuple(resident.key_columns)
+                            or tuple(frame_sources.get(int(column))
+                                     for column in formal.column_value_ids)
+                            != tuple(resident.column_value_ids)):
+                        continue
+                    members = {}
+                    if _bind_sequence_storage_members(members, formal, resident):
+                        for member, bound in members.items():
+                            if member in frame_sources and member not in {
+                                formal.sequence_id, *formal.column_value_ids,
+                            } and bound != frame_sources[member]:
+                                rebound_storage.setdefault(member, bound)
             if rebound_storage:
                 record = replace(record, frame_bindings=tuple(
                     (
@@ -74440,7 +74606,20 @@ def _lower_ast_source_to_ssa_impl(
             native_nodes_by_location.setdefault(location, []).append((
                 int(native_node_id), native_node_data, native_expression,
             ))
-        for boundary in extraction_boundaries:
+        # A native random_tensor request may need OS bytes when the module
+        # seed is unset. Resolve its dependency through the very same active
+        # extraction policy as an authored call. It needs a shell plan, but
+        # is not another authored occurrence of os.urandom.
+        from .concordance_declarations import SOURCE_RANDOM_TENSOR_REQUEST
+        shell_boundaries = extraction_boundaries
+        if current_identity_book().page(SOURCE_RANDOM_TENSOR_REQUEST).rows():
+            dependency = extraction_policy.decide(os.urandom).receipt()
+            if dependency["action"] != "use_native":
+                raise ValueError("the native PRNG requires a declared OS entropy broker")
+            shell_boundaries = (*shell_boundaries, {
+                "extraction_contract": dependency, "runtime_dependency": True,
+            })
+        for boundary in shell_boundaries:
             contract = dict(boundary.get("extraction_contract") or {})
             parameters = dict(contract.get("parameters") or {})
             capability = parameters.get("shell_capability")
@@ -74482,6 +74661,16 @@ def _lower_ast_source_to_ssa_impl(
                     "runtime_owner": parameters.get("runtime_owner"),
                     "shell_profiles": tuple(parameters.get("shell_profiles") or ()),
                 }
+                if parameters.get("result_dtype") == "bytes_sequence":
+                    plan.update(
+                        result_dtype="bytes_sequence",
+                        result_length=parameters.get("result_length"),
+                        result_length_argument=parameters.get("result_length_argument"),
+                        argument_sequences=tuple(
+                            (int(item["position"]), str(item["encoding"]))
+                            for item in parameters.get("argument_sequences") or ()
+                        ),
+                    )
                 previous_plan = native_reference_plans.setdefault(
                     identity, plan
                 )
@@ -74490,6 +74679,8 @@ def _lower_ast_source_to_ssa_impl(
                         "conflicting native boundary ABI declarations for "
                         f"{identity!r}"
                     )
+                if boundary.get("runtime_dependency"):
+                    continue
                 location = (
                     identity,
                     int(boundary.get("line", -1)),

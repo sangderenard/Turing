@@ -2312,6 +2312,9 @@ def _attach_native_interface_piece(product, name, deployed):
         buffer_ranks=tuple(root.metadata.get("native_interface", {}).get("buffer_ranks", ())),
         buffer_roles=tuple(root.metadata.get("native_interface", {}).get("buffer_roles", ())),
         linked_objects=linked_objects,
+        needs_prng_runtime=bool(piece.get("needs_prng_runtime")),
+        entropy_plan=piece.get("entropy_plan"),
+        external_reference_thunks=tuple(piece.get("external_reference_thunks", ())),
         needs_validation_runtime=bool(piece.get("needs_validation_runtime")),
     )
     deployed.artifact = artifact
@@ -6704,6 +6707,9 @@ def _publish_native_unit_interface(module, outputs, exports, root, unit_index):
             "buffer_ranks": artifact.buffer_ranks,
             "buffer_roles": artifact.buffer_roles,
             "linked_objects": objects,
+            "needs_prng_runtime": artifact.needs_prng_runtime,
+            "entropy_plan": artifact.entropy_plan,
+            "external_reference_thunks": artifact.external_reference_thunks,
             "needs_validation_runtime": artifact.needs_validation_runtime or
                                         "@turing_validation_error(" in artifact.llvm_ir,
         }

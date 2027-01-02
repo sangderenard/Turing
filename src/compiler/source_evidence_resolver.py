@@ -17,7 +17,7 @@ from .concordance_declarations import (
     SOURCE_FORMAL_CLOSED_CLASS_ALTERNATIVES,
     SOURCE_FORMAL_CLOSED_TUPLE_LENGTHS,
     SEQUENCE_CONTRACT_CONCORDANCE, SOURCE_GUARDED_MAPPING_PAYLOAD, SOURCE_MAPPING_GET_READ,
-    SOURCE_INT_RANGE, SOURCE_PYTHON_IDENTITY,
+    SOURCE_EXTRACTION_IDENTITY, SOURCE_INT_RANGE, SOURCE_PYTHON_IDENTITY,
     SOURCE_RESOURCE_ADMISSION_DEMAND, SOURCE_VALUE_CLASS, SSA_VALUE,
     VALUE_TYPE_ABI, SSAValueFact, ValueTypeABIFact,
     SEQUENCE_STORAGE_LIFETIME, SequenceStorageLifetime,
@@ -41,12 +41,18 @@ class UnresolvedSourceDemand:
 
 @dataclass(frozen=True)
 class CallableEvidence:
+    """A callable proved by a local address or an exact extraction cell.
+
+    External factories have no local function-table address. Their
+    callable_cell is the SOURCE_EXTRACTION_IDENTITY of the ingested call.
+    """
+
     scope: Any
     value_id: int
-    address: int
+    address: int | None
     subject_cell: Ref
     callable_cell: Ref
-    address_cell: Ref
+    address_cell: Ref | None
     proof_cells: tuple[Ref, ...]
     ordered_inputs: tuple[tuple[str, Ref], ...]
     control_scope: Ref | UnresolvedSourceDemand
@@ -886,8 +892,9 @@ def require_callable(
 
     ``scope`` and ``value_id`` are the canonical query key.  For a bound
     resource call, the demand or admitted identity supplies exact ordered
-    input cells.  This first slice requires one receiver operand.  A later
-    query cannot create a class, callable, or control proof here.
+    input cells. A local bound method requires one receiver. An external
+    factory can instead have a source extraction identity with no receiver.
+    A later query cannot create a class, callable, or control proof here.
     """
 
     from ..common.tensors.topological_reducer import (
@@ -970,6 +977,28 @@ def require_callable(
     else:
         return unresolved("missing_call_value")
     callable_cell = book.latest_ref(CALLABLE_IDENTITY, (scope, value_id))
+    if callable_cell is None and demand is not None and not admitted_call:
+        # A module factory such as tempfile.NamedTemporaryFile has no local
+        # method slot. The demand retains the original ingestion call even
+        # after canonical relabel. Read only that occurrence's classification.
+        from .concorded_literals import origin_cell
+
+        call, activity, inputs = demand
+        try:
+            origin = origin_cell(book, call)
+        except ValueError:
+            return unresolved("missing_callable_proof", subject)
+        extracted = book.latest_ref(SOURCE_EXTRACTION_IDENTITY, (origin,))
+        if extracted is not None and not any(role == "operand" for role, _ in inputs):
+            proofs = _source_cells(book, extracted)
+            if origin not in proofs or origin.page != INGESTION_VALUE:
+                return unresolved("missing_callable_proof", subject)
+            if any(not isinstance(cell, Ref) for _role, cell in inputs):
+                return unresolved("missing_input_identity", subject)
+            return CallableEvidence(
+                scope, value_id, None, subject, extracted, None,
+                proofs, inputs, activity,
+            )
     if callable_cell is None:
         return unresolved("missing_callable_identity", subject)
     address = book.page(CALLABLE_IDENTITY).cell(

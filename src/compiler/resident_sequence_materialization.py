@@ -65,6 +65,7 @@ def _source_glyph_sequence_materializations(
         CONTROL_PROGRAM_BUILD,
         GLYPH_SEQUENCE_STEP,
         SOURCE_GLYPH_SEQUENCE,
+        SOURCE_LITERAL_VALUE,
         SourceGlyphSequence,
     )
     from .control_source import ControlSequenceMutation
@@ -159,6 +160,37 @@ def _source_glyph_sequence_materializations(
     for source_row in candidate_rows:
         if len(source_row) == 2:
             rows_by_value.setdefault(int(source_row[1]), source_row)
+    # Each literal also has its own glyph recipe. Use the declared physical
+    # representation of the encompassing composition when initializing its
+    # component. Literal text comes from the source page, never by decoding
+    # a StringTable token as a character.
+    utf8_literals = {}
+    for row in rows_by_value.values():
+        recipe = page.latest(row)
+        if not isinstance(recipe, SourceGlyphSequence) or not recipe.is_utf8_composition:
+            continue
+        from .string_table import string_token
+
+        for component in recipe.components:
+            if component.kind != "literal":
+                continue
+            value_id = int(component.component_value_id)
+            literal_cell = component.literal_value_cell
+            text = (book.page(SOURCE_LITERAL_VALUE).cell(literal_cell.row, literal_cell.column)
+                    if literal_cell is not None and literal_cell.page == SOURCE_LITERAL_VALUE else None)
+            if not isinstance(text, str) or tuple(map(string_token, text)) != component.glyph_tokens:
+                raise ValueError(f"UTF-8 composition has no exact source literal at {row!r}: {value_id}")
+            utf8_literals[value_id] = text.encode("utf-8")
+            declaration_cells.setdefault(value_id, []).extend((
+                literal_cell, book.latest_ref(SOURCE_GLYPH_SEQUENCE, row),
+            ))
+
+    def literal_policy(component):
+        value_id = int(component.component_value_id)
+        if value_id in utf8_literals:
+            return f"literal_bytes={utf8_literals[value_id].hex()}"
+        return f"literal_glyphs={tuple(map(int, component.glyph_tokens))!r}"
+
     for row in rows_by_value.values():
         if len(row) != 2 or int(row[1]) not in nodes_by_value:
             continue
@@ -177,6 +209,10 @@ def _source_glyph_sequence_materializations(
         joined_id = int(row[1])
         if joined_id in compiled_validation_diagnostic_ids:
             continue
+        if (not fact.is_utf8_composition and any(
+                component.projection_kind == "utf8_sequence"
+                for component in fact.components)):
+            raise ValueError(f"mixed UTF-8 and token projections in source recipe {row!r}")
         literal_alternate = (
             len(fact.components) == 1
             and str(fact.components[0].kind) == "literal"
@@ -201,8 +237,7 @@ def _source_glyph_sequence_materializations(
             declare(cell, (joined_id, "duplicates", 1, False))
             initializations.append((
                 joined_id,
-                "literal_glyphs="
-                f"{tuple(map(int, fact.components[0].glyph_tokens))!r}",
+                literal_policy(fact.components[0]),
                 1,
             ))
             continue
@@ -279,12 +314,7 @@ def _source_glyph_sequence_materializations(
                 str(component.kind) != "literal",
             ))
             if str(component.kind) == "literal":
-                rows = tuple((int(token),) for token in component.glyph_tokens)
-                initializations.append((
-                    component_id,
-                    f"literal_glyphs={tuple(row[0] for row in rows)!r}",
-                    1,
-                ))
+                initializations.append((component_id, literal_policy(component), 1))
             return component_id
 
         for component in fact.components:
@@ -820,9 +850,12 @@ def _loop_carried_storage_aliases(graph_obj) -> dict[int, int]:
                  if str(role) == "base" and parent in graph_obj),
                 None,
             )
-            if base is not None and node_kind(base) == "indexed":
+            if (base is not None and node_kind(base) == "indexed"
+                    and (graph_obj.nodes[base].get("attributes") or {}).get(
+                        "producer_kind") != "sequence_slice"):
                 # ``g[i][1] = v`` writes a row of the list ``g``: its version
-                # is the outer list's storage, not the row view's.
+                # is the outer list's storage. A slice already owns a new
+                # sequence. Its stores version the slice itself.
                 outer = next(
                     (parent for parent, role in graph_obj.nodes[base].get("parents") or ()
                      if str(role) == "base" and parent in graph_obj
@@ -1733,6 +1766,41 @@ def _source_sequence_snapshots(graph_obj: Any):
     return tuple(mutations)
 
 
+def _source_integer_byte_materializations(graph_obj: Any):
+    """The call's exact source receipt owns both its extent and its writer.
+
+    For ``n.to_bytes(4, "little")`` the result is a fresh bytes value.
+    Declaring an arena alone leaves it empty. The receiver must be read
+    and the rows written at the call's own control activity, on every visit.
+    """
+    from .source_integer_octets import integer_octet_call
+
+    for node_id, data in graph_obj.nodes(data=True):
+        if (data.get("attributes") or {}).get("producer_kind") != "int_to_bytes":
+            continue
+        record = integer_octet_call(graph_obj, int(node_id))
+        if record is None or record[0].operation != "int_to_bytes":
+            raise ValueError(f"resident bytes producer {node_id} has no integer octet contract")
+        fact, cell = record
+        yield int(node_id), int(data.get("value_id", node_id)), fact, cell
+
+
+def integer_byte_mutation(graph_obj, node_id, value_id, fact, cell, **control):
+    """One existing conversion writer, scheduled at its lexical or loop use."""
+    from .control_source import ControlSequenceMutation
+
+    return ControlSequenceMutation(
+        sequence_value_id=value_id,
+        operator=fact.operation,
+        argument_value_ids=(int(fact.operand_id),),
+        effect_node_id=node_id,
+        policy="duplicates",
+        extraction_identity=_source_extraction_identity(graph_obj, node_id),
+        source_contract_cell=cell,
+        **control,
+    )
+
+
 def _source_sequence_slices(graph_obj: Any):
     """A unit-stride list slice is a new sequence filled from its source.
 
@@ -1810,6 +1878,7 @@ def _source_sequence_slices(graph_obj: Any):
         # for the slice operation so its row type and storage come from the
         # same existing sequence contract.
         arguments, spellings = [storage_value_id], []
+        static_bounds = {}
         if folded:
             if not (isinstance(selector_literal, slice) and selector_literal.step is None
                     and integer_or_none(selector_literal.start)
@@ -1817,6 +1886,7 @@ def _source_sequence_slices(graph_obj: Any):
                 continue
             spellings = ["" if bound is None else f"c{int(bound)}"
                          for bound in (selector_literal.start, selector_literal.stop)]
+            static_bounds = {"lower": selector_literal.start, "upper": selector_literal.stop}
         else:
             if str(selector_data.get("type") or selector_data.get("op")) != "Slice":
                 continue
@@ -1834,6 +1904,7 @@ def _source_sequence_slices(graph_obj: Any):
                     break
                 if is_literal:
                     spellings.append("" if literal is None else f"c{int(literal)}")
+                    static_bounds[role] = literal
                 else:
                     arguments.append(value_id(bounds[role]))
                     spellings.append(f"v{value_id(bounds[role])}")
@@ -1841,10 +1912,34 @@ def _source_sequence_slices(graph_obj: Any):
                 pass
             if len(spellings) != 2:
                 continue
+            if "lower" not in bounds:
+                static_bounds["lower"] = None
+        low, high = static_bounds.get("lower"), static_bounds.get("upper")
+        row_limit = None
+        if ("lower" in static_bounds and type(high) is int and high >= 0
+                and (low is None or type(low) is int and low >= 0)):
+            row_limit = max(0, high - (low or 0))
+        width_cell = None
+        if row_limit is None and attrs.get("aggregate_kind") == "bytes":
+            # The decoder already proved the interval of this exact slice.
+            # Its eight-byte guard alone says nothing about the slice arena.
+            from .source_integer_octets import integer_octet_call
+
+            for reader in graph_obj.successors(node_id):
+                conversion = integer_octet_call(graph_obj, int(reader))
+                if conversion is None:
+                    continue
+                recipe, proof = conversion
+                if (recipe.operation == "int_from_bytes"
+                        and recipe.operand_id == value_id(node_id)
+                        and recipe.slice_row_limit is not None):
+                    row_limit, width_cell = recipe.slice_row_limit, proof
+                    break
         mutations.append(ControlSequenceMutation(
             value_id(node_id), "slice", tuple(arguments),
             int(node_id), policy="duplicates",
             argument_kind="slice:" + ":".join(spellings),
+            slice_row_limit=row_limit, source_contract_cell=width_cell,
         ))
     return tuple(mutations)
 
@@ -2631,7 +2726,7 @@ _NONESCAPING_COLLECTION_CALLS = frozenset({
     "builtins.frozenset", "builtins.dict", "builtins.sorted", "builtins.sum",
     "builtins.min", "builtins.max", "builtins.any", "builtins.all",
     "builtins.zip", "builtins.reversed", "builtins.isinstance",
-    "builtins.id", "builtins.str", "builtins.repr",
+    "builtins.id", "builtins.str", "builtins.repr", "builtins.int.from_bytes",
 })
 
 
@@ -2859,6 +2954,8 @@ def _static_sequence_capacity_survey(
         nonmutating_call_ids=nonmutating_call_ids,
         linked_bounded_ids=linked_bounded_ids,
     )
+    for _, value_id, fact, _ in _source_integer_byte_materializations(graph_obj):
+        bounds[value_id] = int(fact.octet_limit)
     local_lists = {int(node_id): len(data["expr_obj"].elts)
                    for node_id, data in graph_obj.nodes(data=True)
                    if isinstance(data.get("expr_obj"), ast.List)}
@@ -3017,7 +3114,12 @@ def _static_sequence_capacity_survey(
         if destination in unbounded_snapshots or destination in escaped_snapshots:
             bounds.pop(destination, None)
             continue
-        if source in bounds:
+        if mutation.slice_row_limit is not None:
+            # Even a caller-owned span of unknown length supplies at most
+            # stop - start rows. The copy still uses its actual clipped length.
+            limit = mutation.slice_row_limit
+            bounds[destination] = min(limit, bounds.get(source, limit)) + snapshot_growth[destination]
+        elif source in bounds:
             bounds[destination] = bounds[source] + snapshot_growth[destination]
         elif str(
             (graph_obj.nodes.get(source) or {}).get("type") or ""
@@ -3728,15 +3830,18 @@ def appended_pair_member_reads(graph: Any, sequence: int, target: int, loop: int
 
 
 def tensor_row_iteration_targets(graph: Any, loop: int):
-    """Exact flat row destructuring of a tensor iteration, before lowering.
+    """Exact destructuring of a tensor row, directly or under enumerate.
 
     This establishes the source/target relationship only. The caller must
     additionally prove that the source tensor's second extent is the tuple
     width; a name match or a collection's scalar dtype is insufficient.
     """
-    from ..common.tensors.topological_reducer import _occurrence_cell, node_identity_cell
+    from ..common.tensors.topological_reducer import (
+        _occurrence_cell, _source_numeric_scope, node_identity_cell,
+    )
     from .concordance_declarations import (
         CANONICAL_RELABEL, INGESTION_VALUE, NAME_BINDING, REDUCTION, BindingFact,
+        SOURCE_PYTHON_IDENTITY,
     )
     from .identity_concordance import (
         _canonical_identity_base, _identity_bases_of, current_identity_book,
@@ -3749,20 +3854,53 @@ def tensor_row_iteration_targets(graph: Any, loop: int):
     if not isinstance(expression,(ast.For,ast.comprehension)):
         return ()
     target=expression.target
-    if (not isinstance(target,(ast.Tuple,ast.List)) or not target.elts or
-            not all(isinstance(item,ast.Name) and isinstance(item.ctx,ast.Store) for item in target.elts) or
-            len({item.id for item in target.elts})!=len(target.elts)):
+    if not isinstance(target, (ast.Tuple, ast.List)) or not target.elts:
         return ()
     sources=tuple(int(parent) for parent,role in data.get("parents") or ()
                   if role in {"iter","iterable"} and parent in G)
     declared=(data.get("attributes") or {}).get("loop_target_bindings") or {}
-    if len(sources)!=1 or set(declared)!={item.id for item in target.elts}:
+    if len(sources)!=1:
         return ()
     source,=sources
     book=current_identity_book()
     loop_edges,loop_cell=operands(graph,loop)
     source_cell=node_identity_cell(graph,source)
     if tuple(parent for parent,role in loop_edges if role in {"iter","iterable"})!=(source_cell,):
+        return ()
+    enumeration = ()
+    targets = target.elts
+    if len(targets) == 2 and isinstance(targets[1], (ast.Tuple, ast.List)):
+        # for i, (u, v) in enumerate(pairs): the counter has its own
+        # induction identity. Only a proven builtin projects the inner
+        # target from the tensor at its first operand.
+        if not isinstance(targets[0], ast.Name) or not targets[1].elts:
+            return ()
+        source_scope = G.graph.get("authored_function_identity") or _source_numeric_scope(G)
+        identity = book.latest_ref(SOURCE_PYTHON_IDENTITY, (source_scope, source))
+        if identity is None:
+            return ()
+        fact = book.page(SOURCE_PYTHON_IDENTITY).cell(identity.row, identity.column)
+        if (not isinstance(fact, tuple) or fact[:1] != ("builtins.enumerate",)
+                or _identity_bases_of(book, identity, source) != {
+                    _canonical_identity_base(book, source_cell)
+                }):
+            return ()
+        edges, call_cell = operands(graph, source)
+        actuals = tuple(cell for cell, role in edges if role == "arg:0")
+        if len(actuals) != 1 or call_cell is None:
+            return ()
+        actual, = actuals
+        if actual.row[1] not in G or node_identity_cell(graph, actual.row[1]) != actual:
+            return ()
+        enumeration = (source_cell, identity, call_cell)
+        source, source_cell = actual.row[1], actual
+        target = targets[1]
+        targets = (targets[0], *target.elts)
+    if (not all(isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                for item in targets)
+            or len({item.id for item in targets}) != len(targets)
+            or set(declared) != {item.id for item in targets}
+            or len(set(declared.values())) != len(targets)):
         return ()
     scope=G.graph.get("lexical_read_scope")
     histories=G.graph.get("identity_table") or {}
@@ -3789,7 +3927,7 @@ def tensor_row_iteration_targets(graph: Any, loop: int):
         if (binding is None or not isinstance(fact,BindingFact) or fact.value_id!=value or
                 fact.authored or _identity_bases_of(book,binding,value)!={canonical}):
             return ()
-        members.append((value,(source_cell,loop_cell,member,binding,occurrence)))
+        members.append((value,(source_cell,loop_cell,member,binding,occurrence,*enumeration)))
     if len({value for value,_ in members})!=len(members):
         return ()
     return source,tuple(members)
@@ -4161,6 +4299,8 @@ def _sequence_append_call_mutations(
     ))
     mutations.extend(_source_sequence_snapshots(graph_obj))
     mutations.extend(_source_sequence_slices(graph_obj))
+    for node_id, value_id, fact, cell in _source_integer_byte_materializations(graph_obj):
+        mutations.append(integer_byte_mutation(graph_obj, node_id, value_id, fact, cell))
     recorded_effect_ids = {
         int(mutation.effect_node_id) for mutation in mutations
     }

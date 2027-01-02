@@ -1391,7 +1391,7 @@ class ExtractionContract:
         self.fingerprint = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
         self._lock = threading.Lock()
         self._decisions: dict[
-            tuple[str, str, str, str], ExtractionDecision
+            tuple[str, ...], ExtractionDecision
         ] = {}
         self._source_origins: set[Path] = set()
         self._source_bytes = 0
@@ -1670,12 +1670,9 @@ class ExtractionContract:
         )
         definition_target = type(target) if occurrence == "instance" else target
 
-        owner = getattr(definition_target, "__objclass__", None)
+        from .concordance_declarations import static_symbol_module
 
-        module = str(
-            getattr(definition_target, "__module__", None)
-            or getattr(owner, "__module__", "")
-        )
+        module = str(static_symbol_module(definition_target) or "")
         qualname = str(getattr(
             definition_target,
             "__qualname__",
@@ -1789,7 +1786,8 @@ class ExtractionContract:
         )
 
     @staticmethod
-    def _matches(subject: ExtractionSubject, match: Mapping[str, Any]) -> bool:
+    def _matches(subject: ExtractionSubject, match: Mapping[str, Any], *,
+                 receiver_factory: str = "") -> bool:
         values = {
             "module": subject.module,
             "qualname": subject.qualname,
@@ -1798,6 +1796,7 @@ class ExtractionContract:
             "occurrence": subject.occurrence,
             "origin": subject.origin.replace("\\", "/"),
             "classification": subject.classification,
+            "receiver_factory": receiver_factory,
         }
         for key, expected in match.items():
             if key == "source_available":
@@ -1811,16 +1810,20 @@ class ExtractionContract:
                 return False
         return True
 
-    def decide(self, value: Any) -> ExtractionDecision:
+    def decide(self, value: Any, *, receiver_factory: Any = None) -> ExtractionDecision:
         piece = llvm_piece_of(value)
         if piece is not None:
             return self._decide_llvm_piece(piece)
         subject = self.subject(value)
+        # A method on a freshly constructed receiver can have a different
+        # native ABI from the same method on a stored, mutable object.
+        factory = self.subject(receiver_factory).identity if receiver_factory is not None else ""
         key = (
             subject.module,
             subject.qualname,
             subject.occurrence,
             subject.origin,
+            factory,
         )
         with self._lock:
             cached = self._decisions.get(key)
@@ -1829,7 +1832,7 @@ class ExtractionContract:
         rule_id = f"default:{subject.classification}"
         action, parameters = self.defaults[subject.classification]
         for candidate_id, match, choice in self.rules:
-            if self._matches(subject, match):
+            if self._matches(subject, match, receiver_factory=factory):
                 rule_id = candidate_id
                 action, parameters = choice
                 break

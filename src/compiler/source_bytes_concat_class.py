@@ -11,7 +11,9 @@ from .source_evidence_resolver import ClassEvidence, require_class
 def _class_matches_operand(book, class_cell, operand):
     """Follow only class relabels to this operand's one ingestion origin."""
 
-    from .concordance_declarations import INGESTION_VALUE
+    from .concordance_declarations import (
+        INGESTION_VALUE, READ_SCOPE_FORK, SCOPE_ORIGIN, SOURCE_LITERAL_VALUE,
+    )
     from .concorded_literals import origin_cell
 
     try:
@@ -31,6 +33,40 @@ def _class_matches_operand(book, class_cell, operand):
         for cause, _stage in book.edges_into(current):
             if cause.page == SOURCE_VALUE_CLASS:
                 pending.append(cause)
+            elif cause.page == SOURCE_LITERAL_VALUE:
+                # The class writer cites the exact literal, which in turn
+                # cites its ingestion value. Equal payloads in two scopes
+                # are not interchangeable operands.
+                literal = book.page(SOURCE_LITERAL_VALUE).cell(cause.row, cause.column)
+                if (cause.row != current.row or not isinstance(literal, bytes)
+                        or book.page(SOURCE_VALUE_CLASS).cell(
+                            current.row, current.column)[:2] != ("builtins.bytes", 1)):
+                    return False
+                sources = tuple(ref for ref, _ in book.edges_into(cause)
+                                if ref.page in {CANONICAL_VALUE, INGESTION_VALUE})
+                if len(sources) != 1:
+                    return False
+                try:
+                    source = origin_cell(book, sources[0])
+                except ValueError:
+                    return False
+                # node_identity_cell can name the copy-on-read operand
+                # scope. Follow its recorded fork to the canonical node's
+                # actual ingestion cell, never a same-numbered sibling.
+                while source != expected and source.page == INGESTION_VALUE:
+                    fork = book.page(SCOPE_ORIGIN).latest((source.row[0],))
+                    if fork is None or not fork.copy_on_read or source.column != 0:
+                        return False
+                    parents = tuple(
+                        ref for ref, stage in book.edges_into(source)
+                        if stage == READ_SCOPE_FORK and ref.page == INGESTION_VALUE
+                        and ref.row == (fork.source_scope, *source.row[1:])
+                    )
+                    if len(parents) != 1 or parents[0] in seen:
+                        return False
+                    seen.add(source)
+                    source = parents[0]
+                origins.add(source)
             elif cause.page == SOURCE_CALL_RESULT_IDENTITY:
                 # In _header(...) + dictionary the class comes through the
                 # call receipt. Its callee's return proves the type, but the

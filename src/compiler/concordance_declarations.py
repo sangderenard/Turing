@@ -19,6 +19,7 @@ its own section.
 from __future__ import annotations
 
 import ast
+import types
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, NamedTuple
@@ -154,6 +155,9 @@ class SourceGlyphComponent:
     projection_source_value_id: int | None = None
     projection_transform: str | None = None
     projection_operation_cell: Ref | None = None
+    #: The canonical fact for the authored literal. When a consumer
+    #: needs UTF-8 the bytes are projected from this fact, never from IDs.
+    literal_value_cell: Ref | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +165,14 @@ class SourceGlyphSequence:
     """The exact ordered source recipe for one dynamic string value."""
 
     components: tuple
+
+    @property
+    def is_utf8_composition(self) -> bool:
+        """A join of existing UTF-8 spans and their literal separators."""
+        return any(c.projection_kind == "utf8_sequence" for c in self.components) and all(
+            c.kind == "literal" or c.projection_kind == "utf8_sequence"
+            for c in self.components
+        )
 
 
 @dataclass(frozen=True)
@@ -981,6 +993,28 @@ SOURCE_DEFINITION = declare_page("source_definition_concordance", (
 SOURCE_PURSUIT_ACTIVATION = declare_page("source_pursuit_activation_concordance", (
     RowField("module", K.SCOPE), RowField("qualname", K.NAME),
 ), bool)
+# Exact match and calling occurrence, with selected case and canonical member.
+SOURCE_ENUM_MATCH_ARM = declare_page("source_enum_match_arm", (
+    RowField("match", K.PAGE_REF), RowField("call", K.PAGE_REF),
+), tuple)
+# A private **kwargs membership predicate at one source call. Fact:
+# (selected arm, ordered keyword names bound to the variadic formal).
+SOURCE_KEYWORD_MEMBERSHIP_ARM = declare_page("source_keyword_membership_arm", (
+    RowField("guard", K.PAGE_REF), RowField("call", K.PAGE_REF),
+), tuple)
+# A proved absent dict.pop on the private keyword pack. Fact: the literal
+# key, ordered residual keyword names, default span and optional bool symbol.
+SOURCE_KEYWORD_POP_DEFAULT = declare_page("source_keyword_pop_default", (
+    RowField("assignment", K.PAGE_REF), RowField("call", K.PAGE_REF),
+), tuple)
+SOURCE_BOUND_FIELD_METHOD = declare_page("source_bound_field_method", (
+    RowField("owner", K.NAME), RowField("field", K.NAME),
+), tuple)
+# An immediately consumed native receiver. The method's authored span owns
+# its constructor span, both static symbol definitions and the buffer span.
+SOURCE_DIRECT_NATIVE_RECEIVER = declare_page("source_direct_native_receiver", (
+    RowField("method_call", K.PAGE_REF),
+), tuple)
 CALLABLE_IDENTITY = declare_page("callable_identity_concordance", (
     RowField("numeric_scope", K.SCOPE), RowField("node_id", K.VALUE_ID),
 ), int)
@@ -1804,7 +1838,7 @@ RECORD_OWNED_RETURN_PROJECTION = declare_page(
 
 @dataclass(frozen=True)
 class SourceOwnedSequenceReturn:
-    """An authored bytes concat returned from its exact source slot."""
+    """A fresh bytes result, its producer evidence and exact return slot."""
 
     result_cell: Ref
     return_slot_cell: Ref
@@ -3850,6 +3884,11 @@ class SSABlockKind(Enum):
     SEQUENCE_MAXIMUM_LATCH = "sequence_maximum_latch"
     SEQUENCE_MAXIMUM_EXIT = "sequence_maximum_exit"
     SEQUENCE_SUM_HEADER = "sequence_sum_header"
+    INT_FROM_BYTES_HEADER = "int_from_bytes_header"
+    INT_FROM_BYTES_BODY = "int_from_bytes_body"
+    INT_FROM_BYTES_DONE = "int_from_bytes_done"
+    INT_FROM_BYTES_INVALID_EXTENT = "int_from_bytes_invalid_extent"
+    INT_FROM_BYTES_FAULT_EXIT = "int_from_bytes_fault_exit"
     SEQUENCE_SUM_BODY = "sequence_sum_body"
     SEQUENCE_SUM_EXIT = "sequence_sum_exit"
     SEQUENCE_COUNT_HEADER = "sequence_count_header"
@@ -4813,6 +4852,27 @@ class StaticSymbolFact:
     digest: str | None
 
 
+def static_symbol_module(obj: Any) -> str | None:
+    """Declaring module for both extraction and STATIC_SYMBOL_DEFINITION.
+
+    A bound builtin such as int.from_bytes has no module or __objclass__.
+    Its receiver is the class itself. For an instance method such as
+    "".join the receiver's class owns the declaration. A native module
+    function must retain its module identity.
+    """
+    module = getattr(obj, "__module__", None)
+    if module is not None:
+        return module
+    owner = getattr(obj, "__objclass__", None)
+    if owner is None:
+        receiver = getattr(obj, "__self__", None)
+        if isinstance(receiver, type):
+            owner = receiver
+        elif receiver is not None and not isinstance(receiver, types.ModuleType):
+            owner = type(receiver)
+    return getattr(owner, "__module__", None)
+
+
 @dataclass(frozen=True)
 class StaticReferenceUseFact:
     #: the compiler path the occurrence resolved to (``np.sum``,
@@ -4843,6 +4903,11 @@ SOURCE_CALLABLE_SIGNATURE = declare_page("source_callable_signature", (
 #: ExtractionDecision receipt, SOURCE_CALLABLE_SIGNATURE cell).  The authored
 #: Call's SOURCE_SPAN and SOURCE_EXTRACTION_IDENTITY are checked separately.
 SOURCE_INTRINSIC_ADMISSION = declare_page("source_intrinsic_admission", (
+    RowField("source_call", K.PAGE_REF),
+), tuple)
+# A declared tensor request on one admitted source call. Scalar and like
+# generators also use random_source and have different result laws.
+SOURCE_RANDOM_TENSOR_REQUEST = declare_page("source_random_tensor_request", (
     RowField("source_call", K.PAGE_REF),
 ), tuple)
 #: A source call's proved omitted argument to an intrinsic.  The writer joins
@@ -5519,6 +5584,27 @@ SOURCE_NUMERIC_SPECIALIZATION = declare_transform(
 SOURCE_PYTHON_IDENTITY = declare_page("source_python_identity_concordance", (
     RowField("numeric_scope", K.SCOPE), RowField("node", K.VALUE_ID),
 ), tuple)
+
+
+@dataclass(frozen=True)
+class IntegerOctetCall:
+    """One exact builtin conversion of a resident byte column or integer."""
+
+    operation: str
+    operand_id: int
+    octet_limit: int
+    byte_order: str
+    signed: bool
+    integer_dtype: str
+    # Only an actual slice proof bounds storage. The decoder's eight-byte
+    # run-time guard does not constrain the length of its input.
+    slice_row_limit: int | None = None
+
+
+SOURCE_INTEGER_OCTETS = declare_page("source_integer_octets", (
+    RowField("numeric_scope", K.SCOPE), RowField("node", K.VALUE_ID),
+), IntegerOctetCall)
+
 #: The inert builtin iterable row contract ingested from
 #: ``python_identity_programs.BUILTIN_ITERABLE_ELEMENTS``. Row is the exact
 #: builtin class identity, fact is (element class, native scalar dtype).

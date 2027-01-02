@@ -433,8 +433,66 @@ class PythonShellExternalReferenceResolver:
         return self.host.values.decode(result)
 
 
+_ENTROPY_IDENTITIES = frozenset({"nt.urandom", "posix.urandom"})
+
+
+def llvm_entropy_plan(shell_io: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Resolve the host entropy gate from the active module's declared plan."""
+    return llvm_binary_reference_plan(shell_io, _ENTROPY_IDENTITIES)
+
+
+def llvm_binary_reference_plan(
+    shell_io: Mapping[str, Any], identities: frozenset[str],
+) -> Mapping[str, Any]:
+    """Require a unique active shell plan and its native host capability."""
+    from .shell_io import (
+        NATIVE_PROCESS_SHELL, ShellIOManifest, ShellIORequest, plan_shell_stack,
+    )
+
+    plans = [
+        plan for plan in shell_io.get("external_reference_plans", ())
+        if plan.get("identity") in identities
+    ]
+    if len(plans) != 1:
+        raise ValueError(f"LLVM binary call requires one exact plan for {sorted(identities)}")
+    plan, = plans
+    required = {
+        "callbacks": "reject", "execution": "shell_io.external_references",
+        "shell_capability": "host_references",
+        "shell_abi": "turing-shell-io-abi.external_references",
+        "external_domain": "host_system", "runtime_owner": "shell",
+        "result_dtype": "bytes_sequence",
+    }
+    if plan["identity"] in _ENTROPY_IDENTITIES:
+        required.update(
+            loader="operating_system", symbol_resolution="broker",
+            native_abi="turing-system-v1", result_length_argument=0,
+            result_length=None, argument_sequences=(),
+        )
+    else:
+        required.update(loader="existing_module", symbol_resolution="in_place")
+    if (not plan.get("native_abi") or plan["native_abi"] == "cpython-c-api"
+            or "llvm" not in plan.get("shell_profiles", ())
+            or any(plan.get(key) != value for key, value in required.items())):
+        raise ValueError(f"{plan['identity']} is not authorized for the native LLVM shell")
+    requests = tuple(
+        ShellIORequest.create(**request)
+        for request in (shell_io.get("requirements") or {}).get("requests", ())
+        if request["capability"] == plan["shell_capability"]
+        and not request.get("optional")
+        and all(request["attributes"].get(key) == plan[key]
+                for key in ("execution", "shell_abi"))
+    )
+    if not requests:
+        raise ValueError("missing required host reference capability for native binary call")
+    plan_shell_stack("llvm", ShellIOManifest(requests=requests), (NATIVE_PROCESS_SHELL,))
+    return plan
+
+
 def emit_native_external_reference_adapter(
     thunks: Sequence[Mapping[str, Any]],
+    *,
+    entropy_plan: Mapping[str, Any] | None = None,
 ) -> str:
     """Emit typed C thunks for compiler-owned non-Python native ABIs.
 
@@ -446,7 +504,7 @@ def emit_native_external_reference_adapter(
     records = tuple(dict(thunk) for thunk in thunks)
     supported = {
         "turing-file-broker-v1", "turing-system-v1",
-        "turing-liblzma-v1", "turing-pcre2-v1",
+        "turing-liblzma-v1", "turing-pcre2-v1", "turing-openssl-v1",
     }
     unknown = sorted({
         str(record.get("native_abi") or "")
@@ -463,6 +521,9 @@ def emit_native_external_reference_adapter(
         for record in records
     )
     lines = [
+        "#if defined(__linux__) && !defined(_DEFAULT_SOURCE)",
+        "#define _DEFAULT_SOURCE",
+        "#endif",
         f"#define TURING_NATIVE_HAS_LIBLZMA {int(needs_liblzma)}",
         r'''
 #include <stdint.h>
@@ -577,10 +638,55 @@ static int turing_xz_emit(turing_xz_writer *writer, lzma_action action) {
 }
 #endif
 ''']
+    if entropy_plan is not None:
+        if (entropy_plan["identity"] not in _ENTROPY_IDENTITIES
+                or entropy_plan["native_abi"] != "turing-system-v1"
+                or entropy_plan["runtime_owner"] != "shell"):
+            raise ValueError("invalid native shell entropy plan")
+        lines.append(r'''
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
+#elif defined(__APPLE__)
+#include <sys/random.h>
+#endif
+
+/* The PRNG and authored byte calls use the same native-process broker.
+   No Python runtime or fallback generator is involved. */
+int turing_shell_urandom(unsigned char *out, size_t count) {
+    if (!count) return 0;
+    if (!out) return -1;
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return -1;
+    typedef NTSTATUS (WINAPI *generate_fn)(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG);
+    generate_fn generate = (generate_fn)GetProcAddress(lib, "BCryptGenRandom");
+    while (generate && count) {
+        ULONG chunk = count > UINT32_MAX ? UINT32_MAX : (ULONG)count;
+        if (generate(NULL, out, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) break;
+        out += chunk;
+        count -= chunk;
+    }
+    FreeLibrary(lib);
+    return count ? -1 : 0;
+#else
+    while (count) {
+        size_t chunk = count > 256 ? 256 : count;
+        if (getentropy(out, chunk) != 0) return -1;
+        out += chunk;
+        count -= chunk;
+    }
+    return 0;
+#endif
+}
+''')
     if any(record["native_abi"] == "turing-pcre2-v1" for record in records):
         from .native_faults import SOURCE_RAISE
 
         lines.extend((f"#define TURING_RE_RAISE {SOURCE_RAISE}u", '#include "runtime.h"'))
+    if any(record["native_abi"] == "turing-openssl-v1" for record in records):
+        lines.append('#include "turing_openssl.h"')
     for record in records:
         symbol = str(record["symbol"])
         identity = str(record["identity"])
@@ -599,7 +705,7 @@ static int turing_xz_emit(turing_xz_writer *writer, lzma_action action) {
             else:
                 arguments.append(f"const int64_t *a{position}")
         result_dtype = str(record.get("result_dtype") or "")
-        if result_dtype == "utf8_sequence":
+        if result_dtype in {"utf8_sequence", "bytes_sequence"}:
             arguments.extend((
                 "int64_t *result_data", "int64_t *result_length",
                 "const int64_t *result_capacity", "int32_t *result_status",
@@ -609,6 +715,10 @@ static int turing_xz_emit(turing_xz_writer *writer, lzma_action action) {
         lines.append(f"void {symbol}({', '.join(arguments)}) {{")
         if record["native_abi"] == "turing-pcre2-v1":
             from .native_regex import emit_call
+
+            lines.append(emit_call(record, sequences, dtypes, result_dtype))
+        elif record["native_abi"] == "turing-openssl-v1":
+            from .native_openssl import emit_call
 
             lines.append(emit_call(record, sequences, dtypes, result_dtype))
         elif identity == "turing.native.files.remove" and sequences == {0: "unicode-codepoints"}:
@@ -627,6 +737,23 @@ static int turing_xz_emit(turing_xz_writer *writer, lzma_action action) {
                 "    free(source);",
                 "    free(destination);",
             ))
+        elif (entropy_plan is not None and identity == entropy_plan["identity"]
+              and record["native_abi"] == entropy_plan["native_abi"]
+              and dtypes == ("int64",) and not sequences
+              and result_dtype == "bytes_sequence"):
+            lines.append(r'''
+    *result_status = 0;
+    *result_length = 0;
+    if (!a0 || !result_capacity || *a0 < 0 || *a0 > *result_capacity
+            || (uint64_t)*a0 > SIZE_MAX / sizeof(*result_data)) return;
+    size_t count = (size_t)*a0;
+    unsigned char *bytes = (unsigned char *)result_data;
+    if (turing_shell_urandom(bytes, count) != 0) return;
+    /* Expand in place from the end. Never interpret octets as UTF-8. */
+    for (size_t i = count; i; --i) result_data[i - 1] = bytes[i - 1];
+    *result_length = (int64_t)count;
+    *result_status = 1;
+''')
         elif identity in {"nt.getpid", "posix.getpid"} and not dtypes:
             lines.extend((
                 "#if defined(_WIN32)",
@@ -722,5 +849,6 @@ __all__ = [
     "PythonShellExternalReferenceResolver",
     "PythonModuleExternalReferenceHost",
     "external_reference_thunk_symbol",
+    "llvm_binary_reference_plan", "llvm_entropy_plan",
     "emit_native_external_reference_adapter",
 ]

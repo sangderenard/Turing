@@ -200,6 +200,7 @@ export function renderStudioPhongFrame({gl,assets,shaders,lighting,prepared,came
     const project=p=>{const v=[0,0,0,0];for(let r=0;r<4;r++)v[r]=PV[r]*p[0]+PV[4+r]*p[1]+PV[8+r]*p[2]+PV[12+r];
       return [(v[0]/v[3]+1)/2*width,(1-v[1]/v[3])/2*height];};
     page={...machinePageLayout({project,scene:importedScene,page:machinePage.page,width,height}),
+      product_triangles:importedSet.opaque.length+importedSet.transparent.length,
       camera:{resolved:camera,eye_m:camera.eye_m,distance_m:solved.distance_m,shift:solved.shift,fov_degrees:camera.fov_degrees,
         focal_length_m:camera.focal_length_m,camera_back:camera.camera_back??null}};
   }

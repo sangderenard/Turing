@@ -333,10 +333,33 @@ rules:
     match: {module: [nt, posix], qualname: getpid, occurrence: definition}
     action: use_native
     parameters: {loader: operating_system, symbol_resolution: broker, callbacks: reject, execution: shell_io.external_references, shell_capability: host_references, shell_abi: turing-shell-io-abi.external_references, external_domain: host_system, native_abi: turing-system-v1, runtime_owner: shell, shell_profiles: [c, fortran], result_dtype: int64}
+  - id: native-os-urandom-bytes-result
+    match: {module: [nt, posix], qualname: urandom, occurrence: definition}
+    action: use_native
+    parameters: {loader: operating_system, symbol_resolution: broker, callbacks: reject, execution: shell_io.external_references, shell_capability: host_references, shell_abi: turing-shell-io-abi.external_references, external_domain: host_system, native_abi: turing-system-v1, runtime_owner: shell, shell_profiles: [llvm], result_dtype: bytes_sequence, result_length_argument: 0}
   - id: native-os-environ-get-text-result
     match: {module: os, qualname: _Environ.get, occurrence: definition}
     action: use_native
     parameters: {loader: operating_system, symbol_resolution: broker, callbacks: reject, execution: shell_io.external_references, shell_capability: host_references, shell_abi: turing-shell-io-abi.external_references, external_domain: host_system, native_abi: turing-system-v1, runtime_owner: shell, shell_profiles: [c, fortran], result_dtype: utf8_sequence, argument_sequences: [{position: 0, encoding: unicode-codepoints}, {position: 1, encoding: unicode-codepoints}]}
+  # Only a directly consumed hash object can be reduced to a one-shot digest.
+  # A free descriptor, a saved state or a different constructor is not this ABI.
+  - id: native-openssl-sha256-digest
+    match: {module: _hashlib, qualname: HASH.digest, occurrence: definition, receiver_factory: _hashlib.openssl_sha256}
+    action: use_native
+    parameters:
+      loader: existing_module
+      symbol_resolution: in_place
+      callbacks: reject
+      execution: shell_io.external_references
+      shell_capability: host_references
+      shell_abi: turing-shell-io-abi.external_references
+      external_domain: host_system
+      native_abi: turing-openssl-v1
+      runtime_owner: shell
+      shell_profiles: [llvm]
+      argument_sequences: [{position: 0, encoding: octets}]
+      result_dtype: bytes_sequence
+      result_length: 32
   - id: native-lzma-text-writer
     match: {module: lzma, qualname: open, occurrence: definition}
     action: use_native

@@ -1524,7 +1524,9 @@ def _returned_aggregate_call_cell(
     )
 
 
-def _planned_scalar_actual_descriptor(caller: Any, argument_id: int) -> Any:
+def _planned_scalar_actual_descriptor(
+    caller: Any, argument_id: int, *, planned: dict[int, str] | None = None,
+) -> Any:
     """A scalar actual's rank-0 descriptor from the caller's proven dtype.
 
     Program: ``hist = [1, 2]; pick(hist[seed % 2], n)`` with ``def
@@ -1535,8 +1537,9 @@ def _planned_scalar_actual_descriptor(caller: Any, argument_id: int) -> Any:
     the caller's own planner proves the read is int64 (the list's element
     type, joined from its writers).  Rule: a non-aggregate actual whose
     dtype ``_planned_scalar_dtypes`` proves is that rank-0 scalar.  The
-    plan is memoized on the graph by its node/edge stamp, exactly as the
-    host-scalar query does.
+    early plan is memoized like the host-scalar query. Linked ABI
+    settlement passes its current round's plan, since field and writer
+    proofs can arrive without changing any nodes or edges.
     """
 
     G = caller.G
@@ -1547,12 +1550,14 @@ def _planned_scalar_actual_descriptor(caller: Any, argument_id: int) -> Any:
         "program_abi_record_identity"
     ):
         return None
-    stamp = (G.number_of_nodes(), G.number_of_edges())
-    memo = G.graph.get("_host_scalar_planned")
-    if memo is None or memo[0] != stamp:
-        memo = (stamp, _planned_scalar_dtypes(caller))
-        G.graph["_host_scalar_planned"] = memo
-    dtype = memo[1].get(int(argument_id))
+    if planned is None:
+        stamp = (G.number_of_nodes(), G.number_of_edges())
+        memo = G.graph.get("_host_scalar_planned")
+        if memo is None or memo[0] != stamp:
+            memo = (stamp, _planned_scalar_dtypes(caller))
+            G.graph["_host_scalar_planned"] = memo
+        planned = memo[1]
+    dtype = planned.get(int(argument_id))
     if dtype not in {"int64", "float64", "bool"}:
         return None
     return {"shape": (), "dtype": str(dtype), "rank": 0}
@@ -3141,6 +3146,15 @@ def _planned_scalar_dtypes(graph: Any) -> dict[int, str]:
             continue
         if attributes.get("aggregate_kind") not in {"list", "set", "dict"}:
             continue
+        if attributes.get("producer_kind") == "sequence_slice":
+            # An independent slice starts with the base's element class.
+            # Its writes can invalidate it, so this is only a candidate
+            # for the same all-writers check used by list displays.
+            bases = [int(parent) for parent, role in data.get("parents") or ()
+                     if role == "base"]
+            if len(bases) == 1 and proven.get(bases[0]) in {"int64", "float64", "bool"}:
+                hypotheses[node_id] = proven[bases[0]]
+            continue
         if str(data.get("op") or data.get("type") or "").casefold().startswith(
             "indexed"
         ):
@@ -3274,10 +3288,10 @@ def _accepted_element_hypotheses(
 
 
 _CALLEE_RETURN_ACTIVE: set[int] = set()
-_CALLEE_PLAN_MEMO: dict[tuple[int, frozenset[int]], dict[int, str]] | None = None
+_CALLEE_PLAN_MEMO: dict[tuple[int, frozenset[int], tuple], dict[int, str]] | None = None
 
 
-def _callee_planned_dtypes(callee: Any) -> dict[int, str] | None:
+def _callee_planned_dtypes(callee: Any, actual_classes=None) -> dict[int, str] | None:
     """A callee's planned scalar dtypes, or ``None`` inside its own plan.
 
     Program: the Token Orchard core, whose methods read other methods'
@@ -3293,12 +3307,18 @@ def _callee_planned_dtypes(callee: Any) -> dict[int, str] | None:
     if id(callee) in _CALLEE_RETURN_ACTIVE:
         return None
     memo = _CALLEE_PLAN_MEMO
-    key = (id(callee), frozenset(_CALLEE_RETURN_ACTIVE))
+    # A trial in the caller must never seed a different call or publish
+    # assumed types to the callee's graph.
+    formals = tuple(sorted(
+        (name, dtype) for name, (dtype, _) in (actual_classes or {}).items()
+        if dtype is not None
+    ))
+    key = (id(callee), frozenset(_CALLEE_RETURN_ACTIVE), formals)
     if memo is not None and key in memo:
         return memo[key]
     _CALLEE_RETURN_ACTIVE.add(id(callee))
     try:
-        planned = _planned_scalar_dtypes_from(callee)
+        planned = _planned_scalar_dtypes_from(callee, trial_formals=dict(formals))
     finally:
         _CALLEE_RETURN_ACTIVE.discard(id(callee))
     if memo is not None:
@@ -3307,7 +3327,7 @@ def _callee_planned_dtypes(callee: Any) -> dict[int, str] | None:
 
 
 def _callee_return_scalar_dtype(
-    graph: Any, reference: int,
+    graph: Any, reference: int, actual_classes=None,
 ) -> tuple[str, str] | None:
     """The one class a callee's return sites state, or ``None``.
 
@@ -3331,7 +3351,7 @@ def _callee_return_scalar_dtype(
         return None
     if not site_values:
         return None
-    dtypes = _callee_planned_dtypes(callee)
+    dtypes = _callee_planned_dtypes(callee, actual_classes)
     if dtypes is None:
         return None
     found: list[str | None] = []
@@ -3526,7 +3546,7 @@ def _call_actual_classes(
         return {}
     receiver, positional, _all = _method_parameter_layout(callee)
     classes: dict[str, tuple[str | None, tuple[int, int] | None]] = {}
-    for parent, role in data.get("parents") or ():
+    for parent, role in _expanded_callsite_argument_edges(caller, call_id):
         name = _callsite_parameter_name(str(role), receiver, positional)
         if name is None or name == receiver:
             continue
@@ -3574,7 +3594,10 @@ def _callee_return_member_dtype(
         return None
     if not site_values:
         return None
-    dtypes = _callee_planned_dtypes(callee)
+    # A computed member (return a + b, b) needs this call's argument
+    # bindings while planning the expression. Looking up a bare formal
+    # at the return leaf cannot recover them after the Add was planned.
+    dtypes = _callee_planned_dtypes(callee, actual_classes)
     if dtypes is None:
         return None
     book = current_identity_book()
@@ -3698,6 +3721,7 @@ def _callee_return_member_dtype(
 def _planned_scalar_dtypes_from(
     graph: Any,
     *,
+    trial_formals: dict[str, str] | None = None,
     assumed_elements: dict[int, str] | None = None,
     observed_writers: dict[int, str | None] | None = None,
 ) -> dict[int, str]:
@@ -3715,6 +3739,7 @@ def _planned_scalar_dtypes_from(
     try:
         return _planned_scalar_dtypes_from_graph(
             graph,
+            trial_formals=trial_formals,
             assumed_elements=assumed_elements,
             observed_writers=observed_writers,
         )
@@ -3802,6 +3827,7 @@ def _declared_mapping_closure_contract(graph: Any, node_id: int):
 def _planned_scalar_dtypes_from_graph(
     graph: Any,
     *,
+    trial_formals: dict[str, str] | None = None,
     assumed_elements: dict[int, str] | None = None,
     observed_writers: dict[int, str | None] | None = None,
 ) -> dict[int, str]:
@@ -4223,6 +4249,14 @@ def _planned_scalar_dtypes_from_graph(
             if process_dtype is not None and process_dtype != "none":
                 settle(scalar, node_id, process_dtype)
             expression = data.get("expr_obj")
+            if attributes.get("integer_octet_call"):
+                from .source_integer_octets import integer_octet_call
+
+                conversion = integer_octet_call(graph, node_id)
+                if conversion is not None and conversion[0].operation == "int_from_bytes":
+                    # A four-byte word's int64 is also evidence. The range
+                    # widening below only corrects an already seeded width.
+                    settle(scalar, node_id, conversion[0].integer_dtype)
             proven_width = range_dtype(node_id)
             if (
                 proven_width not in {None, "int64"}
@@ -4445,6 +4479,7 @@ def _planned_scalar_dtypes_from_graph(
             ):
                 callee_dtype = _callee_return_scalar_dtype(
                     graph, int(method_reference),
+                    _call_actual_classes(graph, node_id, scalar) if assumed_elements else None,
                 )
                 if callee_dtype is not None:
                     settle(
@@ -4459,6 +4494,7 @@ def _planned_scalar_dtypes_from_graph(
             ):
                 callee_dtype = _callee_return_scalar_dtype(
                     graph, int(callee_reference),
+                    _call_actual_classes(graph, node_id, scalar) if assumed_elements else None,
                 )
                 if callee_dtype is not None:
                     settle(
@@ -4552,6 +4588,10 @@ def _planned_scalar_dtypes_from_graph(
                             or linked_class or ""
                         ).removeprefix("builtins.")
                     ))
+                    if (kind == "parameter" and trial_formals and not linked_class
+                            and not attributes.get("result_class_ref")
+                            and not attributes.get("aggregate_kind")):
+                        settle(scalar, node_id, trial_formals.get(attributes.get("binding_name")))
                     # Program: ``span_total(atoms, ...)`` with ``atoms``
                     # unannotated, called as ``span_total([n + 1, 4], 0,
                     # 2)`` (corpus c690).  Wrong record: the callsite
@@ -5474,7 +5514,9 @@ def _planned_scalar_dtypes_from_graph(
                 # ``g`` (corpus c740): it keeps ``g``'s row class.
                 outer = (
                     parents(G.nodes[base[0]], "base")
-                    if base and operation(G.nodes[base[0]]) == "indexed" else ()
+                    if base and operation(G.nodes[base[0]]) == "indexed"
+                    and (G.nodes[base[0]].get("attributes") or {}).get(
+                        "producer_kind") != "sequence_slice" else ()
                 )
                 if outer and outer[0] in row_element:
                     settle(row_element, node_id, row_element[outer[0]])
@@ -9251,6 +9293,20 @@ def _build_shell_hierarchy_plan(
             _fixed_width_row_width(int(value_id))
             record = _value_shape_dtype(value_id)
             node = graph.G.nodes.get(int(value_id), {})
+            if (node.get("type") in {"Const", "const", "Constant"}
+                    and isinstance(_constant_value(node), bytes)):
+                from .concorded_literals import literal as source_literal
+                from .source_evidence_resolver import ClassEvidence, require_class
+                from ..common.tensors.topological_reducer import _source_numeric_scope
+
+                payload, proof = source_literal(graph, int(value_id))
+                evidence = require_class(_source_numeric_scope(graph.G), int(value_id))
+                if (isinstance(payload, bytes) and proof and isinstance(evidence, ClassEvidence)
+                        and evidence.class_identity == "builtins.bytes"):
+                    # Resident bytes use one native integer column per octet.
+                    return (record[0], (len(payload),), "int64"), _dtype_producer_cells(
+                        graph, int(value_id), evidence.class_cell, *proof,
+                    )
             if node.get("type") == "Input" and (
                 node.get("attributes") or {}
             ).get("binding_kind") == "loop":
@@ -13559,6 +13615,19 @@ def _dispatch_metadata_rule(graph: Any, node_id: int) -> Any:
             in {"list", "bytes", "bytearray"}
         ):
             continue
+        if node_type == "Add" and isinstance(contract_value, bytes):
+            # A literal's resident sequence is materialized later. The
+            # byte concatenation already has a class proof for both exact
+            # operands. Dropping it here left an unwritten result arena.
+            from ..common.tensors.topological_reducer import _source_numeric_scope
+            from .identity_concordance import current_identity_book
+            from .source_evidence_resolver import ClassEvidence, require_class
+            evidence = require_class(
+                _source_numeric_scope(graph.G), int(data.get("value_id", node_id)),
+                book=current_identity_book(),
+            )
+            if isinstance(evidence, ClassEvidence) and evidence.class_identity == "builtins.bytes":
+                continue
         try:
             flatten_tensor_constant(parent_data.get("constant"))
         except (TypeError, ValueError):
@@ -26064,11 +26133,13 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
 
     from .concordance_declarations import CALLSITE_RETURN_MEMBER, SEQUENCE_ROW_LAYOUT
     from .identity_concordance import (
+        PROJECTED_ITERABLE_TYPE_STAGE,
         SHAPE_STATE_PAGE, committed_sequence_row_layout, concordant_shape_transformation_state,
         current_identity_book, invalidate_sequence_row_layout,
         record_shape_transformation, shape_scope_of,
     )
     from .loop_composer import exact_zip_projected_iterable_bindings, exact_enumerate_row_binding
+    from .dependency_cone import iter_dependency_cone, parent_record_dependents
     from .resident_sequence_materialization import (
         appended_pair_comprehension_targets, appended_pair_member_reads, commit_appended_pair_layout,
         committed_appended_pair_sequences, tensor_row_iteration_targets,
@@ -26086,6 +26157,8 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
     layout_page = book.page(SEQUENCE_ROW_LAYOUT)
     shape_page = book.page(SHAPE_STATE_PAGE)
     posted = 0
+    changed_targets = []
+    descriptor_dependents = None
     # A resident rank-two tensor already declares each row's scalar storage.
     # Preserve that exact width through authored ``for a,b,c in faces`` and
     # comprehension targets; no provisional Python-int/float widening.
@@ -26110,13 +26183,30 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
         for ordinal,(target,sources) in enumerate(members):
             causes=(source_state,*sources)
             if concordant_shape_transformation_state(scope,target)!=((),dtype,0,"static",None):
+                if descriptor_dependents is None:
+                    descriptor_dependents = parent_record_dependents(
+                        G, excluded_roles={"callee", "func", "definition"},
+                    )
                 _invalidate_tensor_descriptor_dependents(
-                    graph,(target,),"tensor_row_iteration_target",source_cells=causes)
+                    graph, (target,), "tensor_row_iteration_target",
+                    _dependents=descriptor_dependents, source_cells=causes,
+                )
+                changed_targets.append(target)
             record_shape_transformation(
-                scope,source_value,scope,target,stage="projected_iterable_type",
+                scope,source_value,scope,target,stage=PROJECTED_ITERABLE_TYPE_STAGE.name,
                 operation="tensor_row_member",source_state=descriptor,target_state=state,
                 role=f"column:{ordinal}",source_cells=causes)
             posted+=1
+    # In enumerate(rows), appending (int(u), int(v)) needs both cast
+    # proofs. Installing the column identities withdrew those readers.
+    # Reuse the withdrawal relation after all columns are installed, before
+    # consumers survey the append inventory for the resident row layout.
+    if changed_targets:
+        for dependent in iter_dependency_cone(
+            changed_targets, lambda source: descriptor_dependents.get(source, ()),
+            include_roots=False, order=G,
+        ):
+            _tensor_descriptor(graph, int(dependent))
     for node, data in G.nodes(data=True):
         if not isinstance(data.get("expr_obj"), ast.ListComp):
             continue
@@ -26147,7 +26237,7 @@ def _publish_exact_zip_loop_target_descriptors(graph: Any) -> int:
                 changed.append(target)
             record_shape_transformation(
                 scope, ("yield_row", source, ordinal), scope, target,
-                stage="projected_iterable_type", operation="projected_iterable_member",
+                stage=PROJECTED_ITERABLE_TYPE_STAGE.name, operation="projected_iterable_member",
                 source_state=state, target_state=state, role=f"column:{ordinal}", source_cells=sources,
             )
             posted += 1
@@ -26431,6 +26521,33 @@ def _structural_literal_value(value):
     return False
 
 
+def _authored_if_controls(graph):
+    controls = {}
+    for control_id, record in _source_control_records(graph.G).items():
+        if isinstance(record["expression"], ast.If):
+            controls.setdefault(_ast_source_signature(record["expression"]), []).append(control_id)
+    return controls
+
+
+def _selected_structural_arm(book, scope, controls, statement):
+    """Read one authored If's proven arm in this exact callsite copy."""
+    from .concordance_declarations import SOURCE_CONTROL_SPECIALIZATION
+
+    matches = controls.get(_ast_source_signature(statement), ())
+    if len(matches) != 1:
+        return None
+    cell = book.latest_ref(SOURCE_CONTROL_SPECIALIZATION, (scope, matches[0]))
+    if cell is None:
+        return None
+    decision = book.page(SOURCE_CONTROL_SPECIALIZATION).cell(cell.row, cell.column)
+    if not isinstance(decision, dict) or decision.get("proof") != "structural_constant_predicate":
+        return None
+    arm = decision.get("selected_role")
+    if arm not in {"body", "orelse"}:
+        return None
+    return cell, getattr(statement, arm)
+
+
 def _normal_integer_return(graph, parameters, parameter_cells):
     """Read a pure literal return on one proved path through a source copy.
 
@@ -26448,7 +26565,7 @@ def _normal_integer_return(graph, parameters, parameter_cells):
     """
     from ..common.tensors.topological_reducer import node_identity_cell
     from .concordance_declarations import (
-        PROVEN_LITERAL, RETURN_SITE_SLOT, SOURCE_CONTROL_SPECIALIZATION,
+        PROVEN_LITERAL, RETURN_SITE_SLOT,
         SOURCE_EXCEPTION_INGESTION,
     )
     from .identity_concordance import current_identity_book
@@ -26478,10 +26595,7 @@ def _normal_integer_return(graph, parameters, parameter_cells):
     )
     book = current_identity_book()
     scope = _control_specialization_scope(graph)
-    controls = {}
-    for control_id, record in _source_control_records(graph.G).items():
-        if isinstance(record["expression"], ast.If):
-            controls.setdefault(_ast_source_signature(record["expression"]), []).append(control_id)
+    controls = _authored_if_controls(graph)
     causes = [cell for name in sorted(names) for cell in parameter_cells[name]]
     inactive_packets = set()
 
@@ -26537,20 +26651,12 @@ def _normal_integer_return(graph, parameters, parameter_cells):
                 inactive_packets.update(targets)
             continue
         if isinstance(statement, ast.If) and pure(statement.test):
-            matches = controls.get(_ast_source_signature(statement), ())
-            if len(matches) != 1:
+            selected = _selected_structural_arm(book, scope, controls, statement)
+            if selected is None:
                 return None
-            cell = book.latest_ref(SOURCE_CONTROL_SPECIALIZATION, (scope, matches[0]))
-            if cell is None:
-                return None
-            decision = book.page(SOURCE_CONTROL_SPECIALIZATION).cell(cell.row, cell.column)
-            if not isinstance(decision, dict) or decision.get("proof") != "structural_constant_predicate":
-                return None
-            arm = decision.get("selected_role")
-            if arm not in {"body", "orelse"}:
-                return None
+            cell, statements = selected
             causes.append(cell)
-            remaining[:0] = getattr(statement, arm)
+            remaining[:0] = statements
             continue
         if not isinstance(statement, ast.Return) or not pure(statement.value):
             return None
@@ -30058,6 +30164,26 @@ def _tensor_descriptor(
         concorded_descriptor = descriptor_from_shape_transformation_state(
             concorded_state
         )
+        if (
+            concorded_descriptor is not None
+            and data.get("type") == "Input"
+            and (data.get("attributes") or {}).get("binding_kind") == "loop"
+        ):
+            # Re-querying a comprehension for zip used the loop input's
+            # provisional local tensor ("int") to overwrite its projected
+            # int64 column. A primitive class supplies no competing width.
+            # Consult only the edge that resolved the current state cell.
+            from .identity_concordance import (
+                PROJECTED_ITERABLE_TYPE_STAGE, SHAPE_EDGE_PAGE, SHAPE_STATE_PAGE,
+            )
+
+            book = current_identity_book()
+            state_cell = book.latest_ref(SHAPE_STATE_PAGE, row)
+            if state_cell is not None and any(
+                edge.page == SHAPE_EDGE_PAGE and stage == PROJECTED_ITERABLE_TYPE_STAGE
+                for edge, stage in book.edges_into(state_cell)
+            ):
+                return concorded_descriptor
         settled = proven_shape_of(row[0], row[1])
         descriptor_operation = str(
             (data.get("attributes") or {}).get("tensor_operation")
@@ -30289,6 +30415,10 @@ def _tensor_descriptor(
                 scalar_answer, scalar_cells = _source_primitive_scalar_descriptor(graph, int(node_id))
                 if scalar_answer is not None:
                     source_cells = scalar_cells
+                elif operation.casefold() == "random_source":
+                    from .numerical_constructor_defaults import random_tensor_request
+
+                    _dtype, source_cells = random_tensor_request(graph, int(node_id))
                 elif operation.casefold() in {"zeros", "ones", "empty", "full"}:
                     from .numerical_constructor_defaults import constructor_default_dtype
 
@@ -30870,8 +31000,14 @@ def _tensor_descriptor_rule(
                 dynamic = [side.get("metadata_state") == "dynamic" for side in sides]
                 equation = None if is_cross else graph.G.nodes[roles["arg:0"]].get("constant")
                 if not any(dynamic):
-                    result_shape = (static_trailing_cross_shape(*shapes) if is_cross
-                                    else static_trailing_einsum_shape(equation, *shapes))
+                    if is_cross:
+                        result_shape = static_trailing_cross_shape(
+                            *shapes, component_axis_from_left=attributes.get(
+                                "component_axis_from_left", False,
+                            ),
+                        )
+                    else:
+                        result_shape = static_trailing_einsum_shape(equation, *shapes)
                     if result_shape is not None:
                         return {"shape": result_shape, "dtype": "float64",
                                 "rank": len(result_shape)}
@@ -30884,7 +31020,14 @@ def _tensor_descriptor_rule(
                         tails = [tuple(side.get("sequence_row_shape") or ())
                                  if runtime else shape
                                  for side, runtime, shape in zip(sides, dynamic, shapes, strict=True)]
-                        if any(tail and tail[-1] == 3 for tail in tails):
+                        if attributes.get("component_axis_from_left"):
+                            # The authored operation auto-selects a different
+                            # axis when a trailing dimension is not three.
+                            if ranks[0] >= ranks[1] and all(
+                                tail and tail[-1] == 3 for tail in tails
+                            ):
+                                rank = max(ranks)
+                        elif any(tail and tail[-1] == 3 for tail in tails):
                             rank = max(ranks)
                     if rank is not None:
                         return {"shape": (), "dtype": "float64", "rank": rank,
@@ -33076,6 +33219,11 @@ def _tensor_descriptor_rule(
                         continue
                     node = graph.G.nodes[operand]
                     attributes = node.get("attributes") or {}
+                    if _settled_scalar_call_result(graph, operand, side):
+                        # A selected scalar return can broadcast even when
+                        # its source class is a tensor. An empty placeholder
+                        # has no live return transformation and cannot.
+                        continue
                     if (
                         attributes.get("program_abi_storage") == "scalar"
                         and int(attributes.get("program_abi_rank", 0)) == 0
@@ -33428,8 +33576,10 @@ def _tensor_descriptor_rule(
                 ),
                 **({} if static_shape else {"metadata_state": "dynamic"}),
             }
-        if operation in {"zeros", "ones", "empty", "full"}:
-            from .numerical_constructor_defaults import constructor_default_dtype
+        if operation in {"zeros", "ones", "empty", "full", "random_source"}:
+            from .numerical_constructor_defaults import (
+                constructor_default_dtype, random_tensor_request,
+            )
 
             named_dtype = next((
                 named
@@ -33439,7 +33589,12 @@ def _tensor_descriptor_rule(
                 for named in (_dtype_argument_name(graph, int(parent), seen),)
                 if named is not None
             ), None)
-            native_dtype, _native_cells = constructor_default_dtype(graph, int(node_id))
+            if operation == "random_source":
+                native_dtype, _native_cells = random_tensor_request(graph, int(node_id))
+                if native_dtype is None:
+                    return None
+            else:
+                native_dtype, _native_cells = constructor_default_dtype(graph, int(node_id))
             constructor_dtype = named_dtype or native_dtype
             shape_source = next((
                 int(parent)
@@ -34475,6 +34630,38 @@ def _tensor_descriptor_rule(
                     index_shape = tuple(
                         map(int, index_descriptor.get("shape") or ())
                     )
+                    if index_dtype == "bool":
+                        # points[mask] consumes the mask's entire prefix.
+                        # Even a constant mask *shape* says nothing about
+                        # the number of true entries. Only that leading
+                        # count is new. Preserve the unindexed row axes for
+                        # reductions such as points[mask].mean(axis=0).
+                        mask_rank = int(index_descriptor["rank"])
+                        base_rank = int(base_descriptor["rank"])
+                        if mask_rank > base_rank or (
+                            index_shape and base_shape
+                            and index_shape != base_shape[:mask_rank]
+                        ):
+                            return None
+                        suffix = None
+                        if len(base_shape) == base_rank:
+                            suffix = base_shape[mask_rank:]
+                        elif mask_rank == base_rank:
+                            suffix = ()
+                        elif base_descriptor.get("sequence_row_shape") is not None:
+                            row = tuple(map(int, base_descriptor["sequence_row_shape"]))
+                            if len(row) == base_rank - 1:
+                                suffix = row[mask_rank - 1:]
+                        return {
+                            "shape": (),
+                            "dtype": _recorded_dtype(
+                                base_descriptor.get("dtype"),
+                                "boolean-index base tensor", base,
+                            ),
+                            "rank": 1 + base_rank - mask_rank,
+                            "metadata_state": "dynamic",
+                            **({"sequence_row_shape": suffix} if suffix is not None else {}),
+                        }
                     result_rank = int(index_descriptor["rank"]) + max(
                         int(base_descriptor["rank"]) - 1, 0,
                     )
@@ -37106,6 +37293,20 @@ def _fold_callsite_structural_values(
                     ):
                         source_rank = max(int(base_fact.rank or 0), 1)
                         result_rank = int(selector_fact.rank) + source_rank - 1
+                    elif (
+                        isinstance(selector_fact, _ProgramABIValueFact)
+                        and selector_fact.storage == "span"
+                        and selector_fact.dtype == "bool"
+                        and isinstance(selector_fact.rank, int)
+                        and selector_fact.rank >= 1
+                    ):
+                        # The basic-index syntax above treats a bare name as
+                        # a scalar. Read the same indexed value as the shape
+                        # transformation instead of publishing that guess.
+                        selection = _tensor_descriptor(graph, int(node_id))
+                        if selection is None:
+                            return unresolved
+                        result_rank = int(selection["rank"])
                 if base is not None and int(base) in graph.G:
                     base_data = graph.G.nodes[int(base)]
                     base_attributes = dict(base_data.get("attributes") or {})
@@ -40529,30 +40730,46 @@ def _fold_callsite_structural_values(
             function_body, source_index = containing_statement_list(
                 list(graph.G.graph.get("function_body") or ())
             ) or ((), None)
-            # Only a terminal arm of a TOP-LEVEL ``if`` is the function's one
-            # exit (every path through it returns there): its slots become
-            # the roots and the other return sites are retired below.  A
-            # nested terminal arm leaves its own statement list; return sites
-            # after that list (``return`` after the retry loop) stay
-            # reachable and keep the function's exit merge.
+            # A top-level terminal arm supplies the fallthrough result.
+            # Earlier exits retain their own sites in the function's merge.
             top_level_terminal = (
                 source_index is not None
                 and tuple(function_body)
                 == tuple(graph.G.graph.get("function_body") or ())
             )
-            selected_statements = (
-                tuple(expression.body)
-                if selected_role == "body"
-                else tuple(expression.orelse)
-            )
-            if (
-                source_index is not None
-                and selected_statements
-                and isinstance(selected_statements[-1], (ast.Return, ast.Raise))
-            ):
+            # Program: norm(x) selects "dim is None" and, inside it, the
+            # already folded order guard returning sqrt(sum(x*x)) (17).
+            # The authored arm ends in exception packet statements. Reading
+            # only its last statement left the axis reduction (41) live.
+            # Follow the copy's proven If decisions to the first exit,
+            # without leaving a loop, with, or try through an inner return.
+            from .planner_concordance_posts import _control_specialization_scope
+            from .ssa_record_return_state import return_site_cell_for, return_site_span
+            remaining = list(getattr(expression, selected_role))
+            terminal = None
+            nested_decisions = []
+            controls = None
+            while remaining:
+                statement = remaining.pop(0)
+                if isinstance(statement, (ast.Return, ast.Raise)):
+                    terminal = statement
+                    break
+                if isinstance(statement, ast.If):
+                    if controls is None:
+                        controls = _authored_if_controls(graph)
+                    selected = _selected_structural_arm(
+                        fold_book, _control_specialization_scope(graph), controls, statement,
+                    )
+                    if selected is not None:
+                        decision, statements = selected
+                        nested_decisions.append(decision)
+                        remaining[:0] = statements
+            if source_index is not None and terminal is not None:
+                tail = function_body[source_index + 1:]
+                rejected_statements = (*rejected_statements, *tail)
                 rejected_signatures.update(
                     _ast_source_signature(member)
-                    for statement in function_body[source_index + 1:]
+                    for statement in tail
                     for member in ast.walk(statement)
                 )
             # Program: ``if domain == DOMAIN_TEXT: return TEXT_EMPTY_TOKEN``
@@ -40568,18 +40785,8 @@ def _fold_callsite_structural_values(
             # hold is refused by name.
             selected_span = None
             selected_slot_values = ()
-            if (
-                selected_statements
-                and isinstance(selected_statements[-1], ast.Return)
-                and selected_statements[-1].value is not None
-            ):
-                returned_expression = selected_statements[-1].value
-                selected_span = (
-                    int(returned_expression.lineno),
-                    int(getattr(returned_expression, "col_offset", -1)),
-                    int(getattr(returned_expression, "end_lineno", -1)),
-                    int(getattr(returned_expression, "end_col_offset", -1)),
-                )
+            if isinstance(terminal, ast.Return) and terminal.value is not None:
+                selected_span = return_site_span(terminal.value)
                 selected_slot_values = tuple(map(int, dict(
                     graph.G.graph.get("return_slot_values") or {}
                 ).get(selected_span, ())))
@@ -40731,6 +40938,18 @@ def _fold_callsite_structural_values(
             )
             ingestion_scope = graph.G.graph.get("ingestion_value_scope")
             rejected_return_site_cells = set()
+            # A returned name can alias a resident value outside the arm.
+            # Its occurrence was consumed at reduction, but its exact
+            # return-site cell still belongs to the rejected statement.
+            if source_index is not None and (
+                control_data.get("attributes") or {}
+            ).get("unrolled_from") is None:
+                for statement in rejected_statements:
+                    for member in ast.walk(statement):
+                        if isinstance(member, ast.Return) and member.value is not None:
+                            site = return_site_cell_for(graph, member.value)
+                            if site is not None:
+                                rejected_return_site_cells.add(site)
             for node_id in rejected_nodes:
                 if node_id not in graph.G:
                     continue
@@ -40764,7 +40983,7 @@ def _fold_callsite_structural_values(
             graph.G.graph[
                 "structurally_specialized_conditional_node_ids"
             ] = tuple(dict.fromkeys(map(int, specialized)))
-            round_cells.extend(_post_control_specialization(
+            decisions = _post_control_specialization(
                 graph, int(retained_control_id),
                 {
                     "graph_control_id": int(control_id),
@@ -40775,7 +40994,17 @@ def _fold_callsite_structural_values(
                     "proof": "structural_constant_predicate",
                 },
                 int(predicate_id), predicate_known=True,
-            ))
+            )
+            round_cells.extend(decisions)
+            # Program: if x > 0: return x*x; if order == 2: return x+9.
+            # Folding the second guard retired the first return as well,
+            # giving 13 for x=4 instead of 16. A terminal guard rejects
+            # only the other arm and its lexical tail. Post exactly those
+            # return-site identities with the decisions that removed them.
+            if rejected_return_site_cells:
+                _post_pruned_return_sites(
+                    graph, rejected_return_site_cells, (*decisions, *nested_decisions),
+                )
             for node_id in sorted(rejected_nodes, reverse=True):
                 remove_node(node_id)
             # Program: ``raise ValueError(f"(0..{SERIAL_BITS})")`` with a
@@ -40824,9 +41053,13 @@ def _fold_callsite_structural_values(
                     }
             remove_node(int(control_id))
             identities = graph.G.graph.get("identity_table") or {}
-            return_sites_pruned_for_selected_arm = False
             if selected_slot_values and top_level_terminal:
                 graph.roots = list(selected_slot_values)
+            from .source_call_return_class import has_multiple_live_return_sites
+            if (selected_slot_values and top_level_terminal
+                    and not has_multiple_live_return_sites(
+                        fold_book, _control_specialization_scope(graph),
+                    )):
                 # The roots are the selected site's slots, not the return
                 # STATEMENT's value (for ``return a, b, c`` the Tuple node).
                 # The per-slot values of every return site are recorded by
@@ -40843,7 +41076,6 @@ def _fold_callsite_structural_values(
                 # name-history repair then feeds the tuple to
                 # ``_propose_dt_pen(metrics, ...)`` and refuses the call with
                 # ``aggregate call binding for 'metrics' ... 3 != 0``.
-                return_slots = dict(graph.G.graph.get("return_slot_values") or {})
                 output_names = tuple(
                     graph.G.graph.get("function_outputs") or ()
                 )
@@ -40860,38 +41092,7 @@ def _fold_callsite_structural_values(
                     )
                     if slot_value is not None and int(slot_value) in graph.G:
                         identities[str(output_name)] = (int(slot_value),)
-                if top_level_terminal:
-                    # The source return ledger is also an output authority.
-                    # A proven top-level terminal arm makes later return
-                    # sites unreachable; retaining their slots can otherwise
-                    # restore the rejected fallback during SSA publication.
-                    # The selected site is identified by its span (the
-                    # ledger's own key); comparing slot tuples against the
-                    # statement's value id only ever matched single-slot
-                    # returns.
-                    selected_sites = {
-                        site: slots for site, slots in return_slots.items()
-                        if site == selected_span
-                    }
-                    if selected_sites:
-                        graph.G.graph["return_slot_values"] = selected_sites
-                        _post_pruned_return_sites(
-                            graph, selected_sites, int(retained_control_id),
-                        )
-                        return_sites_pruned_for_selected_arm = True
-            if (
-                rejected_return_site_cells
-                and not return_sites_pruned_for_selected_arm
-            ):
-                # A structural fold inside a loop can reject a Return arm
-                # while its retained arm continues the loop and has no
-                # terminal Return of its own. Keep every other site, including
-                # accepted returns elsewhere in the loop, and retire only the
-                # exact return-site Refs attached to rejected source nodes.
-                _post_pruned_return_sites(
-                    graph, {}, int(retained_control_id),
-                    rejected_sites=rejected_return_site_cells,
-                )
+                graph.G.graph["return_slot_values"] = {selected_span: selected_slot_values}
             # Versions whose nodes the arm removal took revise to
             # ``Unresolved(BINDING_VERSION_REMOVED)`` (plan 80, A2.7).
             _post_identity_table_mutation(graph, removed=(
@@ -40934,35 +41135,7 @@ def _fold_callsite_structural_values(
             if str(role) == "test" and int(parent) in graph.G
         ), None)
 
-    def same_value(left: int, right: int, depth: int = 0) -> bool:
-        if int(left) == int(right):
-            return True
-        if depth > 6 or left not in graph.G or right not in graph.G:
-            return False
-        left_data, right_data = graph.G.nodes[left], graph.G.nodes[right]
-        left_kind = str(left_data.get("op") or left_data.get("type") or "")
-        right_kind = str(right_data.get("op") or right_data.get("type") or "")
-        if left_kind != right_kind or left_kind.casefold() in {
-            "input", "call", "phi", "loopresult", "getattr", "getitem",
-        }:
-            # Only pure value expressions over identical operands compare
-            # equal; a read, a call or a merge is its own value.
-            return False
-        if left_kind.casefold() in {"constant", "const"}:
-            left_value = left_data.get("constant", (left_data.get("attributes") or {}).get("value"))
-            right_value = right_data.get("constant", (right_data.get("attributes") or {}).get("value"))
-            return type(left_value) is type(right_value) and left_value == right_value
-        left_parents = tuple((str(role), int(parent)) for parent, role in left_data.get("parents") or ())
-        right_parents = tuple((str(role), int(parent)) for parent, role in right_data.get("parents") or ())
-        if not left_parents or len(left_parents) != len(right_parents):
-            return False
-        if (left_data.get("attributes") or {}).get("operator") != (right_data.get("attributes") or {}).get("operator"):
-            return False
-        return all(
-            left_role == right_role and same_value(left_id, right_id, depth + 1)
-            for (left_role, left_id), (right_role, right_id)
-            in zip(left_parents, right_parents)
-        )
+    from .process_graph_facts import same_pure_value
 
     def guards_imply(reader_guards, producer_guards) -> bool:
         for owner, arm in producer_guards:
@@ -40973,7 +41146,7 @@ def _fold_callsite_structural_values(
                     or (
                         producer_test is not None
                         and control_test(int(reader_owner)) is not None
-                        and same_value(producer_test, control_test(int(reader_owner)))
+                        and same_pure_value(graph, producer_test, control_test(int(reader_owner)))
                     )
                 )
                 for reader_owner, reader_arm in reader_guards
@@ -43041,7 +43214,10 @@ def _concorded_single_call_result_descriptor(
     if int(node_id) not in graph.G:
         return None, None
     data = graph.G.nodes[int(node_id)]
-    if str(data.get("op") or data.get("type") or "").casefold() != "call":
+    # A canonical operator can still be an authored call with a callee
+    # edge. Its opcode alone does not decide whether that edge exists.
+    if (str(data.get("op") or data.get("type") or "").casefold() != "call"
+            and not isinstance(data.get("expr_obj"), ast.Call)):
         return None, None
     attributes = data.get("attributes") or {}
     reference = attributes.get("callee_ref", attributes.get("method_ref"))
@@ -43064,6 +43240,26 @@ def _concorded_single_call_result_descriptor(
         return None, None
     descriptor = _descriptor_from_callsite_receipt(decision[0])
     return descriptor, book.latest_ref(CALLSITE_RETURN_SPECIALIZATION_PAGE, row)
+
+
+def _settled_scalar_call_result(graph, operand, descriptor):
+    """Require the current shape edge and this call's single return to agree."""
+    from .identity_concordance import (
+        SHAPE_STATE_PAGE, current_identity_book, shape_transformation_state,
+    )
+
+    if not descriptor_states_a_shape(descriptor) or descriptor.get("rank") != 0:
+        return False
+    decision, cell = _concorded_single_call_result_descriptor(graph, operand)
+    expected = shape_transformation_state(descriptor)
+    if cell is None or shape_transformation_state(decision) != expected:
+        return False
+    caller, callee, value = cell.row
+    state = current_identity_book().page(SHAPE_STATE_PAGE).latest((caller, value))
+    return state == ("resolved", expected, (
+        caller, value, callee, ("return",),
+        "callsite_return_specialization", "call_result", "return",
+    ))
 
 
 def _publish_source_record_constructor_views(graph: Any) -> int:
@@ -44139,6 +44335,34 @@ def _callsite_literal_shell_type(
             return
         extents = tuple(descriptor.get("shape") or ())
         if not extents:
+            # A retained comprehension rewired to its LoopResult withdraws
+            # the first norm in cross(v / norm(v), w). Its selected return
+            # now proves a scalar again. A scalar has no extents to publish
+            # on PROVEN_SHAPE, but it does have a shape transformation.
+            from .identity_concordance import (
+                SHAPE_STATE_PAGE, current_identity_book, record_shape_transformation,
+                shape_scope_of, shape_transformation_state,
+            )
+
+            target = int(data.get("value_id", node_id))
+            scope = shape_scope_of(caller)
+            book = current_identity_book()
+            state = book.page(SHAPE_STATE_PAGE).latest((scope, target))
+            if not isinstance(state, tuple) or state[:1] != ("invalidated",):
+                return
+            decision, cell = _concorded_single_call_result_descriptor(caller, node_id)
+            if (cell is None or cell.row[1] != shape_scope_of(original)
+                    or shape_transformation_state(decision) != shape_transformation_state(descriptor)):
+                return
+            sources = _callsite_return_shape_sources(
+                caller, original, specialized_graph, int(node_id), int(candidate), descriptor,
+            )
+            record_shape_transformation(
+                shape_scope_of(original), ("return",), scope, target,
+                stage="callsite_return_specialization", operation="call_result",
+                role="return", source_state=descriptor, target_state=descriptor,
+                source_cells=(cell, *sources),
+            )
             return
         from .identity_concordance import record_proven_shape, shape_scope_of
 

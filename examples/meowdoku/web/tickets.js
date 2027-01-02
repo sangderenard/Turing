@@ -12,13 +12,25 @@ const pendingSaves = new Map();
 // Keep unsaved edits across in-page refreshes and ticket switches.
 const drafts = new Map();
 let renderedForm;
-function updateForm({ id, status, note, save, discard }) {
+function updateForm({ id, status, note, save, discard, warning }) {
+  warning.textContent = drafts.get(id)?.failure || "";
   save.disabled = status.disabled = note.readOnly = !canEdit || pendingSaves.has(id);
   discard.hidden = !canEdit || !drafts.has(id);
 }
 const detailMessage = el("span", "");
 detailMessage.setAttribute("role", "status");
-message.after(detailMessage);
+const saveMessage = el("span", "");
+saveMessage.setAttribute("role", "status");
+message.after(detailMessage, saveMessage);
+// A save can fail while the next detail is loading. Keep failures visible
+// outside their own forms regardless of which response arrives first.
+function updateSaveMessage() {
+  const failures = [];
+  for (const [id, draft] of drafts) {
+    if (id !== rendered && draft.failure) failures.push(draft.failure);
+  }
+  saveMessage.textContent = failures.join(" ");
+}
 async function request(url, options) {
   const response = await fetch(url, { cache: "no-store", ...options });
   // A proxy error page (502/504 from Apache) or a login redirect is HTML, not JSON.
@@ -28,27 +40,40 @@ async function request(url, options) {
   if (body === null) throw new Error(`HTTP ${response.status}: the server did not answer with JSON`);
   return body;
 }
+function setEditPermission(editable) {
+  if (canEdit === editable) return;
+  canEdit = editable;
+  if (!canEdit) {
+    drafts.clear();
+    saveMessage.textContent = "";
+    // Forget submitted values, but keep each ticket locked until its POST settles.
+    for (const id of pendingSaves.keys()) pendingSaves.set(id, null);
+  }
+  // A failed detail reload must never leave controls from the previous permission.
+  clearRenderedForm();
+}
+function clearRenderedForm() {
+  if (renderedForm) {
+    renderedForm = null;
+    rendered = null;
+    detail.replaceChildren();
+    markCurrent();
+  }
+}
 let loadGeneration = 0;
 async function load() {
   // Refresh and post-save reloads can overlap. Only the latest may rebuild the list.
   const generation = ++loadGeneration;
   try {
-    const [who, result] = await Promise.all([request("/api/whoami"), request("/api/tickets")]);
+    // A failed list must not hide a revocation, even when whoami arrives last.
+    // Keep grants behind the successful paired refresh below.
+    const identity = request("/api/whoami").then(who => {
+      if (generation === loadGeneration && !who.edit) setEditPermission(false);
+      return who;
+    });
+    const [who, result] = await Promise.all([identity, request("/api/tickets")]);
     if (generation !== loadGeneration) return;
-    if (canEdit !== !!who.edit) {
-      canEdit = !!who.edit;
-      if (!canEdit) {
-        drafts.clear();
-        // Forget submitted values, but keep each ticket locked until its POST settles.
-        for (const id of pendingSaves.keys()) pendingSaves.set(id, null);
-      }
-      // A failed detail reload must never leave controls from the previous permission.
-      if (renderedForm) {
-        renderedForm = null;
-        rendered = null;
-        detail.replaceChildren();
-      }
-    }
+    setEditPermission(!!who.edit);
     if (renderedForm) updateForm(renderedForm);
     list.replaceChildren();
     for (const ticket of result.tickets) {
@@ -85,12 +110,14 @@ async function show(id) {
     const save = el("button", "Save status and note"); save.type = "button";
     const discard = el("button", "Discard unsaved changes");
     discard.type = "button";
+    const warning = el("div", "");
+    warning.setAttribute("role", "status");
     discard.onclick = () => {
       if (renderedForm?.discard !== discard || discard.hidden) return;
       drafts.delete(id);
       status.value = ticket.status;
       note.value = ticket.handling_note || "";
-      discard.hidden = true;
+      updateForm(renderedForm);
     };
     const draft = canEdit && (pendingSaves.get(id) || drafts.get(id));
     if (draft) { status.value = draft.status; note.value = draft.note; }
@@ -100,8 +127,9 @@ async function show(id) {
       if (note.value === (ticket.handling_note || "") && status.value === ticket.status) {
         drafts.delete(id);
       } else {
-        drafts.set(id, { note: note.value, status: status.value });
+        drafts.set(id, { note: note.value, status: status.value, failure: drafts.get(id)?.failure });
       }
+      if (!drafts.has(id)) warning.textContent = "";
       discard.hidden = !drafts.has(id);
     }
     note.oninput = status.onchange = reviseDraft;
@@ -115,6 +143,9 @@ async function show(id) {
       updateForm(renderedForm);
       try {
         await request("/api/tickets/status", { method: "POST", headers: { "Content-Type": "application/json", "X-Meowdoku-Ticket": "1" }, body: JSON.stringify(payload) });
+        // A permission change forgot this payload. A form loaded during the
+        // POST still has the old values. Require fresh detail before reuse.
+        if (rendered === id && pendingSaves.get(id) !== payload) clearRenderedForm();
         // The list may have been rebuilt or another ticket selected during POST.
         if (pendingSaves.get(id) === payload) {
           for (const row of list.querySelectorAll(".row")) {
@@ -142,8 +173,13 @@ async function show(id) {
         // canceled the return to this one. Never supersede a newer show().
         if (invalidatedGeneration === showGeneration && rendered !== id) await show(id);
       } catch (error) {
-        if (canEdit && pendingSaves.get(id) === payload) drafts.set(id, payload);
-        message.textContent = error.message;
+        const failure = `Could not save ticket ${id}. ${error.message}`;
+        if (canEdit && pendingSaves.get(id) === payload) {
+          drafts.set(id, { ...payload, failure });
+          updateSaveMessage();
+        } else {
+          message.textContent = failure;
+        }
       } finally {
         pendingSaves.delete(id);
         if (rendered === id) updateForm(renderedForm);
@@ -164,10 +200,10 @@ async function show(id) {
     ]) { const box = el("div", ""); box.append(el("strong", name), el("span", value)); facts.append(box); }
     const raw = el("pre", JSON.stringify({ report: ticket.report, server_state: ticket.server_state, server_log: ticket.server_log }, null, 2));
     const rawDetails = document.createElement("details"); rawDetails.append(el("summary", "Full state and logs"), raw);
-    detail.replaceChildren(heading, meta, facts, logLink, actions, note, discard, rawDetails);
-    renderedForm = { id, ticket, meta, status, note, save, discard };
+    detail.replaceChildren(heading, meta, facts, logLink, actions, note, discard, warning, rawDetails);
+    renderedForm = { id, ticket, meta, status, note, save, discard, warning };
     updateForm(renderedForm);
-    rendered = id; markCurrent();
+    rendered = id; markCurrent(); updateSaveMessage();
     detailMessage.textContent = "";
     // On failure the detail and the mark stay on the ticket already on screen; only the latest request reports.
   } catch (error) { if (generation === showGeneration) detailMessage.textContent = `Could not load ticket ${id}. ${error.message}`; }

@@ -510,7 +510,14 @@ class StudioPhongSettingsHost:
         path = self.modules / name if len(parts) == 1 else self.shaders / parts[1]
         return path.read_bytes() if path.is_file() else None
 
+    def render_product(self, request):
+        """Trusted local machine photography. The network renderer stays on MAX_BYTES."""
+        return self._render(request, local_product=True)
+
     def render(self, request):
+        return self._render(request, local_product=False)
+
+    def _render(self, request, *, local_product):
         if not isinstance(request, dict) or request.get("operation") != "phong":
             raise StudioAgentError("A phong request is required")
         phong = request.get("phong")
@@ -546,7 +553,8 @@ class StudioPhongSettingsHost:
         if set(request) - {"schema", "operation", "settings", "objAssets", "phong"}:
             raise StudioAgentError("Unknown Studio phong request field")
         raw = json.dumps(request, allow_nan=False, separators=(",", ":")).encode()
-        if len(raw) > MAX_BYTES:
+        budget = 384 * 1024**2 if local_product and "machine_page" in phong else MAX_BYTES
+        if len(raw) > budget:
             raise StudioAgentError("Studio request exceeds byte budget")
         if not self.lock.acquire(blocking=False):
             raise StudioAgentError("Studio Phong host is busy")
@@ -582,6 +590,8 @@ class StudioPhongSettingsHost:
             full = (phong["width"], phong["height"]) if tile is not None else size
             product["machine_page"] = {"width": full[0], "height": full[1], "crop": page["crop"],
                                        "camera": page["camera"], "regions": page["regions"]}
+            if "product_triangles" in page:
+                product["machine_page"]["product_triangles"] = page["product_triangles"]
         return product
 
 
@@ -604,13 +614,14 @@ def render_tiled(host, request, *, tile=1024, guard=32, scale=1):
     if tile + 2 * guard > MAX_RASTER:
         raise StudioAgentError(f"A tile and its guard must fit {MAX_RASTER}")
     joined = Image.new("RGB", (width, height))
+    render = getattr(host, "render_product", host.render) if "machine_page" in phong else host.render
     page = None
     for y in range(0, height, tile):
         for x in range(0, width, tile):
             w, h = min(tile, width - x), min(tile, height - y)
             gx, gy = max(0, x - guard), max(0, y - guard)
             gw, gh = min(width, x + w + guard) - gx, min(height, y + h + guard) - gy
-            product = host.render({**request, "phong": {**phong, "tile": {"x": gx, "y": gy, "width": gw, "height": gh}}})
+            product = render({**request, "phong": {**phong, "tile": {"x": gx, "y": gy, "width": gw, "height": gh}}})
             with Image.open(io.BytesIO(base64.b64decode(product["blob"]))) as drawn:
                 joined.paste(drawn.convert("RGB").crop((x - gx, y - gy, x - gx + w, y - gy + h)), (x, y))
             if page is None and product.get("machine_page") is not None:

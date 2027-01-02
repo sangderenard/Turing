@@ -18027,6 +18027,16 @@ def lower_tensor_calls_to_repository_ssa(
                 # basis instead of becoming a new runtime intrinsic.
                 if emitted:
                     pass
+                elif operation == "random_source":
+                    from .numerical_constructor_defaults import uniform_prng_kernel
+
+                    kernel = uniform_prng_kernel(function, result, book=identity_book(module))
+                    count = booked_element_count(result)
+                    if kernel is not None and count is not None and 0 < count < 2**31:
+                        emitted.append(call(
+                            kernel, [result, need_count(result, count)], result,
+                            instruction, output_argument=0,
+                        ))
                 elif operation in {
                     "fill", "full", "full_like", "zeros", "zeros_like",
                     "empty", "empty_like", "ones", "ones_like",

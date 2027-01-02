@@ -151,6 +151,51 @@ def local_operands(graph, node):
     return tuple((local_value(graph, identity), role) for identity, role in edges), cell
 
 
+def same_pure_value(graph, left, right, *, describe=None):
+    """The same SSA value or pure expression over the same ordered values.
+
+    The structural guard fold owns the ordinary description. A consumer
+    needing an integer proof can supply a stricter, cell-backed description.
+    The comparison and its depth bound are shared by both.
+    """
+    def structural(node):
+        data = graph.G.nodes[node]
+        kind = str(data.get("op") or data.get("type") or "")
+        if kind.casefold() in {
+            "input", "call", "phi", "loopresult", "getattr", "getitem",
+        }:
+            return None
+        if kind.casefold() in {"constant", "const"}:
+            value = data.get("constant", (data.get("attributes") or {}).get("value"))
+            return (kind, type(value), value), ()
+        edges = tuple((str(role), int(parent)) for parent, role in data.get("parents") or ())
+        if not edges:
+            return None
+        return (kind, (data.get("attributes") or {}).get("operator")), edges
+
+    read = structural if describe is None else describe
+
+    def compare(a, b, depth):
+        if int(a) == int(b):
+            return describe is None or read(a) is not None
+        if depth > 6 or a not in graph.G or b not in graph.G:
+            return False
+        lhs, rhs = read(a), read(b)
+        if lhs is None or rhs is None:
+            return False
+        left_key, left_parents = lhs
+        right_key, right_parents = rhs
+        if left_key != right_key or len(left_parents) != len(right_parents):
+            return False
+        return all(
+            left_role == right_role and compare(left_id, right_id, depth + 1)
+            for (left_role, left_id), (right_role, right_id)
+            in zip(left_parents, right_parents)
+        )
+
+    return compare(left, right, 0)
+
+
 def captured_input_contract(graph, node):
     """Find a capture's type proof through its exact formal binding."""
     from .concordance_declarations import SOURCE_CLOSURE_CAPTURE, NAME_BINDING, THREAD_CAPTURE_CONTRACT, CANONICAL_VALUE

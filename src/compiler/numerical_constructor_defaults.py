@@ -24,6 +24,53 @@ from .concordance_declarations import INGEST_SOURCE
 _CONSTRUCTORS = frozenset({"zeros", "ones", "empty", "full"})
 
 
+def random_tensor_request(graph, node_id):
+    """Resolve the default uniform PRNG request from its admitted identities."""
+
+    from ..common.tensors.topological_reducer import node_identity_cell
+    from .concordance_declarations import (
+        SOURCE_RANDOM_TENSOR_REQUEST, STATIC_SYMBOL_DEFINITION,
+    )
+    from .concorded_literals import origin_cell
+    from .process_graph_facts import operands
+    from .ssa_features import UNIFORM_PRNG
+
+    book = current_identity_book()
+    attrs = graph.G.nodes[node_id].get("attributes") or {}
+    kinds = attrs.get("static_call_definition_cells") or {}
+    kind = kinds.get("kw:kind")
+    if (not isinstance(kind, Ref) or kind.page != STATIC_SYMBOL_DEFINITION
+            or kind.row != ("src.common.tensors.abstraction_methods.random",
+                             "RANDOM_KIND.PRNG", "")
+            or set(attrs.get("static_call_arguments") or {}) != {"kw:kind"}):
+        return None, ()
+    call = node_identity_cell(graph, node_id)
+    origin = origin_cell(book, call)
+    admission = book.latest_ref(SOURCE_INTRINSIC_ADMISSION, (origin,))
+    if admission is None:
+        return None, ()
+    operation, decision, signature = book.page(admission.page).cell(
+        admission.row, admission.column,
+    )
+    if (operation != "random_source" or decision.get("action") != "intrinsic"
+            or (decision.get("parameters") or {}).get("lowering_namespace")
+            != "abstract_tensor"
+            or not isinstance(signature, Ref) or signature != attrs.get("source_signature_cell")
+            or signature.row[0].row != (
+                "src.common.tensors.abstraction_methods.creation", "random_tensor", "",
+            )):
+        return None, ()
+    edges, operand_cell = operands(graph, node_id)
+    if tuple(role for _, role in edges) != ("arg:0",):
+        return None, ()
+    request = book.post(
+        SOURCE_RANDOM_TENSOR_REQUEST, (origin,), (UNIFORM_PRNG, "float64"),
+        stage=PLANNER_HIERARCHY, provenance=Derived((origin, admission, signature, kind)),
+        mode=Mode.CONCORD,
+    )
+    return "float64", (request, operand_cell)
+
+
 def selected_literal_constructor_source(reference):
     """Ingest the selected reference's literal constructor before source planning."""
 
@@ -365,6 +412,23 @@ def _ssa_canonical_origin(book, scope, value_id):
     # The deepest direct source is the booked SSA birth. Later revisions may
     # repeat that same canonical cause without becoming a new birth.
     return origins[-1] if len(canonical) == 1 else (None, None)
+
+
+def uniform_prng_kernel(function, result, *, book):
+    """Read the admitted request through the actual SSA result's birth."""
+
+    from .concordance_declarations import SOURCE_RANDOM_TENSOR_REQUEST
+    from .concorded_literals import origin_cell
+    from .ssa_record_return_state import function_scope_of
+
+    _, call = _ssa_canonical_origin(book, function_scope_of(function), result.id)
+    if call is None:
+        return None
+    request = book.latest_ref(SOURCE_RANDOM_TENSOR_REQUEST, (origin_cell(book, call),))
+    if request is None:
+        return None
+    kernel, dtype = book.page(request.page).cell(request.row, request.column)
+    return kernel if result.dtype == dtype else None
 
 
 def literal_constructor_default(function, instruction, constant, reference, *, book):

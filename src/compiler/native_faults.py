@@ -118,6 +118,9 @@ FROMBUFFER_INVALID_EXTENT = 103
 #: Min and max have no identity for a zero-size reduction axis.
 EMPTY_EXTREMUM = 104
 
+# A native entropy provider could not produce the requested PRNG state.
+PRNG_SEED_UNAVAILABLE = 105
+
 
 class NativeIndexError(RuntimeError, IndexError):
     """``IndexError`` raised from a native validation code."""
@@ -263,4 +266,6 @@ def validation_fault(code: int, runtime_message: str) -> RuntimeError:
         return NativeValueError(f"invalid frombuffer offset or count ({runtime_message})")
     if int(code) == EMPTY_EXTREMUM:
         return NativeValueError(f"zero-size reduction has no identity ({runtime_message})")
+    if int(code) == PRNG_SEED_UNAVAILABLE:
+        return RuntimeError(f"native PRNG seed acquisition failed ({runtime_message})")
     return RuntimeError(runtime_message)

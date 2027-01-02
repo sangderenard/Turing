@@ -17,9 +17,13 @@ from ..transmogrifier.dtype_layout import python_float_result_dtype
 from ..transmogrifier.ssa import Instr, SSAValue
 
 
-def static_trailing_cross_shape(left, right):
+def static_trailing_cross_shape(left, right, *, component_axis_from_left=False):
     """Three-vector cross geometry for settled trailing-axis shapes."""
     if not left or not right or left[-1] != 3 or right[-1] != 3:
+        return None
+    # AbstractTensor stacks at the original left axis. A leading batch
+    # added by the right operand would move that axis off the end.
+    if component_axis_from_left and len(left) < len(right):
         return None
     from ..common.tensors.abstraction import AbstractTensor
     return (*AbstractTensor.broadcast_shapes(left[:-1], right[:-1]), 3)
@@ -518,7 +522,9 @@ def plan_region_to_ssa_instrs(
             for operand, shape in zip(operands, shapes, strict=True)
         ):
             return None
-        return static_trailing_cross_shape(*shapes)
+        return static_trailing_cross_shape(
+            *shapes, component_axis_from_left=attributes.get("component_axis_from_left", False),
+        )
 
     def planned_contraction_shape(item: PlanLine) -> tuple[int, ...] | None:
         attributes = dict(item.attributes)

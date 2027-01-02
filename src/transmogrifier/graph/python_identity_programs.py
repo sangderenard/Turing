@@ -128,6 +128,14 @@ def _operator(
 
 PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
     _operator(
+        "src.common.tensors.abstraction.AbstractTensor.cross",
+        "src.common.tensors.linalg.cross",
+        operator="cross", inputs=("$arg0", "$arg1"),
+        attributes={"tensor_geometry": "trailing_vector_cross",
+                    "component_axis_from_left": True},
+        description="three-vector cross retaining the first tensor's component axis",
+    ),
+    _operator(
         "numpy.cross", operator="cross", inputs=("$arg0", "$arg1"),
         attributes={"tensor_geometry": "trailing_vector_cross"},
         description="trailing vector cross product in AbstractTensor operations",
@@ -221,6 +229,21 @@ PYTHON_IDENTITY_PROGRAMS: tuple[PythonIdentityProgram, ...] = (
     ),
     _operator("builtins.float", operator="float", description="scalar extraction/cast"),
     _operator("builtins.int", operator="int", description="integer cast"),
+    PythonIdentityProgram(
+        identities=("builtins.int.from_bytes",), kind="object",
+        object_type="int_from_bytes",
+        description="integer read from a resident octet sequence",
+    ),
+    PythonIdentityProgram(
+        identities=("builtins.int.to_bytes",), kind="object",
+        object_type="int_to_bytes",
+        description="resident octet sequence materialized from an integer",
+    ),
+    PythonIdentityProgram(
+        identities=("builtins.bytes.join",), kind="object",
+        object_type="bytes_join",
+        description="join resident byte sequences in iteration order",
+    ),
     _operator("builtins.bool", operator="bool", description="truth-value cast"),
     *(_operator(identity, operator="to_dtype", attributes={"target_dtype": dtype},
                 description=f"explicit conversion to {dtype}")
