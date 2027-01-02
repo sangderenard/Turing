@@ -120,7 +120,8 @@
       const refresh = detail(id);
       const refreshVersion = detailVersion;
       await refresh;
-      if (!sameView(refreshVersion)) return;
+      // A failed detail reload clears current, but the verified save still changed the list.
+      if (detailVersion !== refreshVersion || selectedId !== id) return;
       await listing();
       if (sameView(refreshVersion)) sharingResult('Sharing saved and read back.');
     } catch (error) {
