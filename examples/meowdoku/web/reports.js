@@ -26,8 +26,14 @@
     $('signoff-label').hidden = $('visibility').value !== 'public';
     if ($('visibility').value !== 'public') $('signoff').checked = false;
   }
+  function detailError(message) {
+    const note = $('detail-error');
+    if (note) note.textContent = message;
+    else if (message) status(message);
+  }
   async function detail(id) {
     const version = ++detailVersion;
+    detailError('');
     current = null; $('detail').hidden = true;
     // Keep the selection retryable even if fetching its content fails.
     selectedId = /^[0-9a-f]{32}$/.test(id) ? id : null;
@@ -60,7 +66,7 @@
         if (version === detailVersion)
           note.textContent = 'Sharing options unavailable. Select Refresh to try again.';
       }
-    } catch (error) { if (version === detailVersion) status(error.message); }
+    } catch (error) { if (version === detailVersion) detailError('Could not load report: ' + error.message + ' Select Refresh to retry.'); }
   }
   async function listing(offset = 0) {
     const version = ++listVersion, scope = $('scope').value;
@@ -82,6 +88,7 @@
   $('scope').addEventListener('change', () => {
     // An unchanged fragment would prevent the same report link from firing hashchange.
     if (location.hash) history.replaceState(history.state, '', location.href.split('#')[0]);
+    detailError('');
     ++detailVersion; selectedId = null; current = null; $('detail').hidden = true; listing();
   });
   $('refresh').addEventListener('click', () => { listing(); if (selectedId) detail(selectedId); });
