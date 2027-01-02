@@ -2712,19 +2712,26 @@ class SSACallRecord:
             raise ValueError(f"unknown SSA call resolution {self.resolution!r}")
 
 
+def _record_row_cell(page: Any, row: Any) -> Any:
+    """The newest cell of a caller's ``call_record`` row."""
+
+    book = page.book
+    return (
+        None if book is None
+        else book.latest_ref(book.registry.page(page.name), row)
+    )
+
+
+def _record_with_cell(record: SSACallRecord, cell: Any) -> SSACallRecord:
+    return record if record.cell == cell else replace(record, cell=cell)
+
+
 def _records_with_cell(page: Any, row: Any) -> tuple:
     """A caller's records as stored, each carrying the row's cell."""
 
     records = tuple(page.latest(row) or ())
-    book = page.book
-    cell = (
-        None if book is None
-        else book.latest_ref(book.registry.page(page.name), row)
-    )
-    return tuple(
-        record if record.cell == cell else replace(record, cell=cell)
-        for record in records
-    )
+    cell = _record_row_cell(page, row)
+    return tuple(_record_with_cell(record, cell) for record in records)
 
 
 class _BookCallList(__import__("collections.abc").abc.MutableSequence):
@@ -2754,8 +2761,18 @@ class _BookCallList(__import__("collections.abc").abc.MutableSequence):
         return None
 
     def __getitem__(self, index: Any) -> Any:
-        records = self._records()
-        return list(records[index]) if isinstance(index, slice) else records[index]
+        # Program: the call-frame linker's ``for record in records``, whose
+        # body publishes the record it has just linked back into this row.
+        # Wrong cost: ``Sequence`` iterates, searches and reverses through
+        # this method, and each read attached the row's cell to all n records
+        # to hand out one.  Rule: a read attaches the cell to the records it
+        # returns.  Iterating one tuple taken at the start is not equivalent:
+        # a record read after such a publication must carry the row's new
+        # cell, which is what decisions about that call derive from.
+        if isinstance(index, slice):
+            return list(self._records()[index])
+        record = (self._page.latest(self._row) or ())[index]
+        return _record_with_cell(record, _record_row_cell(self._page, self._row))
 
     def __setitem__(self, index: Any, value: Any) -> None:
         self.replace(index, value)
@@ -2764,7 +2781,7 @@ class _BookCallList(__import__("collections.abc").abc.MutableSequence):
         self.remove_at(index)
 
     def __len__(self) -> int:
-        return len(self._records())
+        return len(self._page.latest(self._row) or ())
 
     def insert(self, index: int, value: Any) -> None:
         records = list(self._records())

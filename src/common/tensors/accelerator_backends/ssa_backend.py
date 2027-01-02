@@ -1183,6 +1183,14 @@ class SSATensorOperations(AbstractTensor):
         return self.data.program.broadcast(self.data, target)
 
     def sum_(self, dim=None, keepdim=False) -> SSATensorValue:
+        if isinstance(dim, (tuple, list)):
+            # Several axes are one reduction after another, the last first so
+            # the axes still to go keep their places.
+            rank = len(self.data.shape)
+            reduced = self.data
+            for axis in sorted({int(axis) % rank for axis in dim}, reverse=True):
+                reduced = reduced.program.reduce_dim(reduced, axis, 0, keepdim=keepdim)
+            return reduced
         if dim is not None:
             return self.data.program.reduce_dim(self.data, int(dim), 0, keepdim=keepdim)
         shape = (1,) * len(self.data.shape) if keepdim else ()
