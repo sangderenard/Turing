@@ -328,8 +328,8 @@ int main(int argc, char** argv) {
     // the nested canvases, which is done at a quiescent boundary.
     Port input{nodus_shell_input}, display_info{nodus_shell_display_info}, display{nodus_shell_display},
         clock{nodus_shell_clock}, gpu{nodus_shell_gpu}, timing{nodus_shell_timing}, audio{nodus_shell_audio},
-        pointer{nodus_shell_pointer},wheel{nodus_shell_wheel},input_v2{nodus_shell_input_v2},link{nodus_shell_link};
-    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio, &pointer,&wheel,&input_v2,&link})
+        focus{nodus_shell_keyboard_focus},pointer{nodus_shell_pointer},wheel{nodus_shell_wheel},input_v2{nodus_shell_input_v2},link{nodus_shell_link};
+    for (Port* p : {&input, &display_info, &display, &clock, &gpu, &timing, &audio, &pointer,&wheel,&input_v2,&link,&focus})
         p->canvas = nodus::shell::find_port(house, p->name);
 
     // ---- the window ----------------------------------------------------------------------------------------------
@@ -382,7 +382,31 @@ int main(int argc, char** argv) {
     const auto title = [&] { SDL_SetWindowTitle(window, connected ? "Studio" : was_connected ? "Studio - the house is restarting" : "Studio - waiting for the house"); };
     if (!connected) title();
     const auto start = std::chrono::steady_clock::now();
+    bool application_focus=false;
+    const auto input_trace=[] { return SDL_getenv("NODUS_HOUSE_PHOTO_TRACE")!=nullptr; }();
+    const auto pointer_state=[&](const char* cause) {
+        if(input_trace) SDL_Log("[pointer] %s focus=%d captured=%d relative=%d grab=%d visible=%d",cause,
+            int(application_focus),int(captured),int(SDL_GetWindowRelativeMouseMode(window)),
+            int(SDL_GetWindowMouseGrab(window)),int(SDL_CursorVisible()));
+    };
+    const auto release_pointer=[&] {
+        if (captured) SDL_SetWindowRelativeMouseMode(window,false);
+        captured=false;
+        mouse_dx=mouse_dy=wheel_y=0.;
+        std::fill(std::begin(mouse_presses),std::end(mouse_presses),0);
+        std::fill(std::begin(key_downs),std::end(key_downs),0);
+    };
     while (!quit) {
+        if (focus.canvas) {
+            std::int32_t owned{};
+            std::size_t bytes{};
+            while (nodus_headless_canvas_port_consume(focus.canvas,focus.name,&owned,sizeof(owned),&bytes)) {
+                if (bytes!=sizeof(owned)) continue;
+                if (application_focus && !owned) release_pointer();
+                application_focus=owned!=0;
+                pointer_state(owned ? "terminal" : "room");
+            }
+        }
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_KEY_DOWN && int(e.key.scancode) < 512) key_downs[e.key.scancode >> 6] |= std::uint64_t(1) << (e.key.scancode & 63);
@@ -391,15 +415,24 @@ int main(int argc, char** argv) {
             else if (e.type == SDL_EVENT_MOUSE_WHEEL && captured)
                 wheel_y+=(e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED?-1.:1.)*e.wheel.y;
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !captured) {
-                captured = SDL_SetWindowRelativeMouseMode(window, true);   // a click takes the pointer ...
+                captured = SDL_SetWindowRelativeMouseMode(window, true);
+                pointer_state("click");
             } else if (captured && e.type==SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button>=1 && e.button.button<=5) {
                 ++mouse_presses[e.button.button-1];
-            } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && captured) {
-                SDL_SetWindowRelativeMouseMode(window, false);             // ... Escape gives it back
-                captured = false;
-            } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && captured) {
-                SDL_SetWindowRelativeMouseMode(window, false);
-                captured = false;
+            } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE && captured && !application_focus) {
+                release_pointer();
+            } else if (application_focus && captured && e.type==SDL_EVENT_KEY_DOWN &&
+                       e.key.scancode==SDL_SCANCODE_Q && (e.key.mod&SDL_KMOD_CTRL)) {
+                // The peer still gets the full key sample. Return the pointer
+                // immediately, even when the peer is waiting for a full cable.
+                const auto ctrl=(e.key.mod&SDL_KMOD_LCTRL) ? SDL_SCANCODE_LCTRL : SDL_SCANCODE_RCTRL;
+                key_downs[ctrl>>6]|=std::uint64_t(1)<<(ctrl&63);
+                SDL_SetWindowRelativeMouseMode(window,false);
+                captured=false;
+                pointer_state("Ctrl+Q");
+            } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                release_pointer();
+                pointer_state("blur");
             } else if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) pads.refresh();
         }
         if (link.canvas) {
@@ -407,6 +440,7 @@ int main(int argc, char** argv) {
             std::size_t written = 0;
             while (nodus_headless_canvas_port_consume(link.canvas, link.name, &now, sizeof(now), &written)) {
                 if (written != sizeof(now) || now == connected) continue;
+                if (!now) { release_pointer(); application_focus=false; }
                 connected = now;
                 was_connected = was_connected || connected;
                 title();
@@ -434,7 +468,8 @@ int main(int argc, char** argv) {
             for (int word = 0; word < 8; ++word) record.keys[word] |= key_downs[word];
             record.mouse_dx = mouse_dx;
             record.mouse_dy = mouse_dy;
-            record.mouse_captured = captured ? 1.0 : 0.0;
+            record.mouse_captured = !captured ? 0.0 : (SDL_GetMouseState(nullptr,nullptr)&SDL_BUTTON_LMASK)
+                                     ? nodus::shell::captured_with_primary : 1.0;
             for (int slot = 0; slot < 2; ++slot) {
                 SDL_Gamepad* pad = pads.open[slot];
                 if (!pad) continue;

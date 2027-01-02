@@ -2991,10 +2991,19 @@ void main() {""")
                     pose = owners[pointer] = next_pose
                     next_pose += 1
                 add("light_panel_pose",pose,quoted(control["action"]),*control["center"],*control["normal"])
-    for layer in data.get("work_photo_selectors", ()):
+    layers = list(data.get("work_photo_selectors", ()))
+    if data.get("compute_rack") and data.get("faceplates"):
+        engine = Path(os.environ.get("ENGINE_TOY_ROOT", Path(__file__).resolve().parents[3] / "engine_toy"))
+        sys.path.insert(0, str(engine))
+        try:
+            from rack_photo_regions import panel_layers
+            layers.extend(panel_layers(data, {layer["layer"] for layer in layers}))
+        finally:
+            sys.path.pop(0)
+    for layer in layers:
         name, pose = quoted(layer["layer"]), owners[layer["pointer"]]
         add("map_photo_state", quoted(layer["board"]), name, quoted(layer["field"]),
-            "switch", 1, len(layer["poses"]), 0)
+            layer.get("kind", "switch"), layer.get("step", 1), len(layer["poses"]), layer.get("initial", 0))
         for key, matrix in enumerate(layer["poses"]):
             add("map_photo_key", name, key, *layer["center"], *layer["half"], 1, pose, *matrix)
     if tone_table:
@@ -3547,6 +3556,8 @@ void main() {""")
                 values = [card["title"], card["identity"], card["room"], card["drawing"], *details]
                 stream.write(" ".join(quoted(value) for value in values) + "\n")
     _package_face_controls(data.get("faceplates", {}), shifted_controls, retrofit_controls, add, quoted)
+    from .abstract_ui_terminal import package_terminals
+    package_terminals(data, add, quoted)
     write_faceplate_cache(data,out/"faceplates.json")
     if monitor := data.get("map_display"):
         add("monitor", material_ids["display_screen"], *monitor["pixels"], *monitor["center"],
