@@ -67273,6 +67273,36 @@ def _class_surface_ssa_program(
                             (int(value_id), caller_storage)
                             for value_id in callee_field.value_ids
                         )
+            # A sequence passed out of a record can acquire its complete
+            # resident descriptor after the first call-frame pass. Join
+            # its length and capacity through the same exact argument that
+            # carries its column. A borrowed sequence has one frame view.
+            caller_sequences = all_sequence_tables.get(str(caller_symbol))
+            callee_sequences = all_sequence_tables.get(callee_symbol)
+            if caller_sequences is not None and callee_sequences is not None:
+                frame_sources = {
+                    int(formal): int(source)
+                    for formal, kind, source in record.frame_bindings
+                    if kind in {"caller_value", "caller_storage", "caller_alias"}
+                }
+                for caller_value, callee_value in record.argument_bindings:
+                    resident = caller_sequences.by_id(resident_result_slot(int(caller_value)))
+                    formal = callee_sequences.by_id(int(callee_value))
+                    if (resident is None or formal is None
+                            or tuple(formal.column_dtypes) != tuple(resident.column_dtypes)
+                            or tuple(formal.column_shapes) != tuple(resident.column_shapes)
+                            or tuple(formal.key_columns) != tuple(resident.key_columns)
+                            or tuple(frame_sources.get(int(column))
+                                     for column in formal.column_value_ids)
+                            != tuple(resident.column_value_ids)):
+                        continue
+                    members = {}
+                    if _bind_sequence_storage_members(members, formal, resident):
+                        for member, bound in members.items():
+                            if member in frame_sources and member not in {
+                                formal.sequence_id, *formal.column_value_ids,
+                            } and bound != frame_sources[member]:
+                                rebound_storage.setdefault(member, bound)
             if rebound_storage:
                 record = replace(record, frame_bindings=tuple(
                     (

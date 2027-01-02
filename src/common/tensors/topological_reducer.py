@@ -6237,11 +6237,11 @@ def _project_enumerated_tuple_formal(graph, scope, formal, records, element_clas
                 G.nodes[target].setdefault("attributes", {})["result_class_ref"] = element_class
 
 
-def _declare_bytes_result_layout(attributes):
+def _declare_bytes_result_layout(attributes, *, writable=True):
     """A fresh bytes result has one octet column, writable during construction."""
     attributes.update(
         aggregate_kind="bytes", sequence_column_count=1,
-        sequence_key_columns=(), sequence_writable=True,
+        sequence_key_columns=(), sequence_writable=writable,
         sequence_column_dtypes=("int64",),
     )
 
@@ -6280,10 +6280,14 @@ def _post_basic_slice_class(graph, node, data, expression, scope, page):
             return False
         attributes = target.nodes[base_node].setdefault("attributes", {})
         if attributes.get("aggregate_kind") is None:
-            result = book.page(_SOURCE_CALL_RESULT_IDENTITY).latest(source.row)
-            if result is None or _canonical_source_class_identity(result[1]) != "builtins.bytes":
-                return False
-            _declare_bytes_result_layout(attributes)
+            if (target.nodes[base_node].get("type") == "Input"
+                    and attributes.get("binding_kind") == "parameter"):
+                _declare_bytes_result_layout(attributes, writable=False)
+            else:
+                result = book.page(_SOURCE_CALL_RESULT_IDENTITY).latest(source.row)
+                if result is None or _canonical_source_class_identity(result[1]) != "builtins.bytes":
+                    return False
+                _declare_bytes_result_layout(attributes)
         if attributes.get("aggregate_kind") != "bytes":
             return False
         projected = data.setdefault("attributes", {})
@@ -15642,6 +15646,13 @@ def _normalize_lexical_values(
                 # Not ``class_ref``: that marks a construction, and the
                 # deployment side reads its presence as one.
                 field_class = semantic_field_class
+                # The declared field layout already selects a resident bytes
+                # column, including a constructor field initialized from its
+                # bytes formal. Publish the Python class at this same read
+                # so a helper called with the field can specialize its slice.
+                if (field_class is None and field_kind == "bytes"
+                        and refined_field_cell is not None):
+                    field_class = "builtins.bytes"
                 if field_class is not None:
                     # YoungMan's self.geometry_wrapper.configure_geometry:
                     # the read's class named CompositeGeometry, but its
@@ -15666,6 +15677,7 @@ def _normalize_lexical_values(
                     class_sources = field_state_sources(
                         receiver, expression.attr,
                         node_identity_cell(graph, int(attribute_id)),
+                        refined_field_cell,
                         held_declaration,
                     )
                     _concord_source_value_class(

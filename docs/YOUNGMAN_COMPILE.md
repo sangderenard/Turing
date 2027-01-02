@@ -1149,7 +1149,7 @@ with a conditional write to a small dictionary in 31.77 s. The next
 step is to specialize the map when the exact signature and call prove
 its full keyword pack. Unresolved packs still go through runtime lowering.
 
-Fix commit `Specialize proven keyword membership during source pursuit`.
+Fix commit `19d8e4466`, `Specialize proven keyword membership during source pursuit`.
 The source pursuit worklist ties the membership guard to its own call
 and variadic formal and records every preserving operation on the map.
 A copy, a pop of another literal key, and a default for another literal
@@ -1176,7 +1176,19 @@ The read had a resident octet column but lacked its semantic class
 before the formal and slice were specialized. A scratch repair
 restores the four-byte recipe in the reduced case, then finds
 two competing length and capacity bindings on the one call frame.
-That experiment is retained separately and requires a native test.
+Fix commit `Carry linked byte columns and extents through native frames`.
+Publish the exact bytes field class from its declaration at the GetAttr
+that already has the bytes layout. The caller class supplies the exact
+formal class, and the existing slice rule gives that formal a read-only
+bytes column. Bind the sequence's extent cells in the late frame pass
+once their data identity is agreed. Allocate LLVM root frame slots before
+initializing those public extents.
+
+Run `py -3.11 -m pytest -q tests/test_linked_word.py`. The baseline
+refused the decode. The repair passed in 37.17 s on two hand-computed
+inputs with zero audit findings and no external slots. The repeat on
+the integrated seed uses `$s/prng-a11`. The final linked test and
+direct from_bytes slice test passed together in 37.52 s.
 
 ### Stop 19, the nested centroid row index (open)
 
