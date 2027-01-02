@@ -4662,7 +4662,7 @@ def _expand_unresolved_ast_parents(
 
     started = time.perf_counter()
     from ...compiler.source_enum_match import (
-        finish_matches, match_demands, selected_position,
+        arm_demands, finish_matches, selected_statements, selection_key,
     )
 
     # Only functions newly reached through a direct call qualify. Public
@@ -4686,8 +4686,10 @@ def _expand_unresolved_ast_parents(
                 if selection is None:
                     self.generic_visit(node)
                 else:
-                    for statement in node.cases[selected_position(selection)].body:
+                    for statement in selected_statements(node, selection):
                         self.visit(statement)
+
+            visit_If = visit_Match
 
             def visit_Call(self, node):
                 calls.append(node)
@@ -5376,12 +5378,12 @@ def _expand_unresolved_ast_parents(
             widened = False
             choices = enum_choices.get(definition)
             if choices:
-                observed = match_demands(
-                    definition, target_bindings[identity], node, owner_definition, call_bindings,
+                observed = arm_demands(
+                    definition, target_bindings[identity], node, owner_definition, call_bindings, target,
                 )
                 for match, cells in tuple(choices.items()):
                     proof = observed.get(match)
-                    if proof is None or selected_position((proof,)) != selected_position(cells):
+                    if proof is None or selection_key(proof) != selection_key(cells[0]):
                         del choices[match]
                         widened = True
                     elif proof not in cells:
@@ -5891,11 +5893,12 @@ def _expand_unresolved_ast_parents(
                         ),
                     )
         if id(node) not in latent_call_ids:
-            if isinstance(source_definition, ast.FunctionDef) and any(
-                isinstance(stmt, ast.Match) for stmt in source_definition.body
+            if isinstance(source_definition, ast.FunctionDef) and (
+                source_definition.args.kwarg is not None
+                or any(isinstance(stmt, ast.Match) for stmt in source_definition.body)
             ):
-                proofs = match_demands(
-                    source_definition, definition_bindings, node, owner_definition, call_bindings,
+                proofs = arm_demands(
+                    source_definition, definition_bindings, node, owner_definition, call_bindings, target,
                 )
                 if proofs:
                     enum_choices[source_definition] = {

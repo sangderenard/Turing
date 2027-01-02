@@ -1106,7 +1106,7 @@ no Python callouts.
 
 #### Authored seed A10, ordered generator bytes join
 
-Fix commit `Lower generator byte joins through ordered resident extension` after `e38e5718`.
+Fix commit `1af067b02`, `Lower generator byte joins through ordered resident extension` after `e38e5718`.
 The baseline fixture with a two-item range refused Indexed 25 after
 the generator join. Its independent bytearray.extend of returned bytes
 already passed. In join-obs-1.log the join has its exact builtin
@@ -1130,6 +1130,53 @@ join-ordered-1.log. The next integrated check enables pursuit of
 the actual creation.random_tensor definition with the canonical
 random_source key. Its first policy-only attempt `$s/prng-full-1`
 stopped in 28.819 s with an untyped tensor primitive at value 2.
+
+#### Full authored draw, enum member in the keyword mapping (open)
+
+Run `py -3.11 -u tools/youngman_prng_attempt.py authored_full OUT`.
+The benchmark uses the public tensor call and an explicit source reference
+for the exact creation.random_tensor implementation. It requires a
+three-element native float64 result and refuses the native seed takeover.
+The original seed-only case is still available as authored.
+
+The reference probe `$s/prng-full-ref` linked the actual creation function
+and discovered random_generator. It stopped in the reducer after 34.273 s
+at the assignment to kwargs['kind']. The enum member is a static Python
+reference, which the existing indexed writer cannot store. See phases.log
+and traceback.txt. The stop preceded the first watchdog stack sample.
+The scratch regression `test_enum_mapping.py` reproduces that refusal
+with a conditional write to a small dictionary in 31.77 s. The next
+step is to specialize the map when the exact signature and call prove
+its full keyword pack. Unresolved packs still go through runtime lowering.
+
+Fix commit `Specialize proven keyword membership during source pursuit`.
+The source pursuit worklist ties the membership guard to its own call
+and variadic formal and records every preserving operation on the map.
+A copy, a pop of another literal key, and a default for another literal
+key leave the tested key unchanged. Disagreeing call packs keep the
+general function. Values are still passed as authored.
+
+Run `py -3.11 -m pytest -q tests/test_keyword_presence.py`. The first
+test failed by reducing the dead static enum store before the fix.
+Both tests passed in 66.03 s after it. They check the source reduction
+and the fallback pursuit at the compilation-unit plan. They do not emit
+a backend artifact.
+
+The integrated retry `$s/prng-full-closed1` cleared the enum store
+and extracted the 86 function graphs. It stopped at 167.477 s at the
+`with _CreationTapeCtx` in the actual tensor constructor. The
+With node 2993229070288 lacks a concorded resource entry, exit and
+cleanup topology. See phases.log, stacks.log and traceback.txt.
+No LLVM artifact ran and keyword forwarding remains unverified.
+
+The separate seed retry `$s/prng-a10` still refused all eight w32
+specializations. The reduced `$s/test_linked_word.py` reproduces
+the refusal with a bytes field passed to a nested word helper.
+The read had a resident octet column but lacked its semantic class
+before the formal and slice were specialized. A scratch repair
+restores the four-byte recipe in the reduced case, then finds
+two competing length and capacity bindings on the one call frame.
+That experiment is retained separately and requires a native test.
 
 ### Stop 19, the nested centroid row index (open)
 

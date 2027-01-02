@@ -1,7 +1,8 @@
-"""Time the two YoungMan PRNG boundaries through the public source entry.
+"""Exercise the YoungMan PRNG paths through the public source entry.
 
 Run one case at a time, for example from the Turing root with
 py -3.11 -u tools/youngman_prng_attempt.py native F:/scratch/me/prng-native
+py -3.11 -u tools/youngman_prng_attempt.py authored_full F:/scratch/me/prng-draw
 py -3.11 -u tools/youngman_prng_attempt.py authored F:/scratch/me/prng-authored
 
 The authored case isolates the seed producer. A refusal here precludes
@@ -39,6 +40,30 @@ def root():
     return sm.next_u64(), sm.next_u64()
 """,
 }
+SOURCES["authored_full"] = SOURCES["native"]
+
+
+def authored_draw_policy(sheet, directory):
+    """Use the exact creation definition for the public tensor operation."""
+    import yaml
+
+    from src.common.tensors.abstraction_methods.creation import random_tensor
+    from src.common.tensors.operator_catalog import canonical_operator_name
+
+    policy = yaml.safe_load(sheet.read_text(encoding="utf8"))
+    policy["roots"] = {
+        key: [str((sheet.parent / path).resolve()) for path in paths]
+        for key, paths in policy["roots"].items()
+    }
+    policy["rules"].insert(0, {
+        "id": "authored-draw-source",
+        "match": {"identity": "src.common.tensors.abstraction_methods.creation.random_tensor"},
+        "action": "ingest_python",
+        "parameters": {"follow_reachable_calls": True},
+    })
+    authored_sheet = directory / "authored_extraction.yaml"
+    authored_sheet.write_text(yaml.safe_dump(policy), encoding="utf8")
+    return authored_sheet, {canonical_operator_name("random_tensor"): random_tensor}
 
 
 def main():
@@ -63,6 +88,11 @@ def main():
         compile_artifact, emit_ssa_function_to_llvm, prepare_artifact_execution,
     )
 
+    sheet = ROOT / "extraction_contracts/program_extraction.yaml"
+    source_references = {}
+    if args.case == "authored_full":
+        sheet, source_references = authored_draw_policy(sheet, out)
+
     start = time.perf_counter()
     record = {"case": args.case, "stage": "lower", "runtime_us": None}
     with (out / "phases.log").open("w", encoding="utf8") as phases:
@@ -72,8 +102,9 @@ def main():
         try:
             module, outputs, exports = lower_ast_source_to_ssa(
                 SOURCES[args.case], "root", name="youngman_prng_" + args.case,
-                extraction_contract=ExtractionContract("extraction_contracts/program_extraction.yaml"),
+                extraction_contract=ExtractionContract(sheet),
                 tensor_ssa_reference=c_backend_repository_ssa_reference(),
+                tensor_code_references=source_references,
                 progress=report, progress_bars=False, identity_log_level="summary",
             )
             lowered = time.perf_counter()
@@ -100,6 +131,11 @@ def main():
                 raise ValueError(artifact.shortfalls)
             if artifact.external_slots:
                 raise ValueError("unexpected external-function slots")
+            if args.case == "authored_full" and artifact.needs_prng_runtime:
+                raise ValueError("the authored draw selected the native PRNG takeover")
+            record["native_calls"] = [
+                plan["identity"] for plan in artifact.external_reference_thunks
+            ]
             emitted = time.perf_counter()
             record.update(stage="build", emit_s=emitted - emit_start)
             native = compile_artifact(artifact, directory=out / "llvm")
@@ -118,7 +154,7 @@ def main():
             a = read()
             prepared.run()
             b = read()
-            if args.case == "native":
+            if args.case in {"native", "authored_full"}:
                 for sample, in (a, b):
                     if sample.shape != (3,) or sample.dtype != np.float64 or not np.all(
                             (0 <= sample) & (sample < 1)):
