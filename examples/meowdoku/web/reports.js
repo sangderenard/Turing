@@ -31,9 +31,15 @@
     if (note) note.textContent = message;
     else if (message) status(message);
   }
+  function sharingResult(message) {
+    const result = $('sharing-result');
+    if (result) result.textContent = message;
+    else if (message) status(message);
+  }
   async function detail(id) {
     const version = ++detailVersion;
     detailError('');
+    sharingResult('');
     current = null; $('detail').hidden = true;
     // Keep the selection retryable even if fetching its content fails.
     selectedId = /^[0-9a-f]{32}$/.test(id) ? id : null;
@@ -97,10 +103,11 @@
   $('cancel').addEventListener('click', restoreSharing);
   $('sharing').addEventListener('submit', async event => {
     event.preventDefault(); if ($('sharing').hidden || !current || busy || !current.can_share) return;
+    sharingResult('');
     const id = current.id, visibility = $('visibility').value, viewVersion = detailVersion, expected = current.access.revision;
     const sameView = version => detailVersion === version && current && current.id === id;
-    if (visibility === 'public' && !$('signoff').checked) return status('Check the owner sign-off before publishing.');
-    if (visibility === 'group' && !$('group').value) return status('Choose a group you belong to.');
+    if (visibility === 'public' && !$('signoff').checked) return sharingResult('Check the owner sign-off before publishing.');
+    if (visibility === 'group' && !$('group').value) return sharingResult('Choose a group you belong to.');
     busy = true; $('save').disabled = true; $('cancel').disabled = true;
     try {
       await call(`/api/reports/${id}/sharing`, {visibility, group_id: visibility === 'group' ? $('group').value : null,
@@ -115,9 +122,9 @@
       await refresh;
       if (!sameView(refreshVersion)) return;
       await listing();
-      if (sameView(refreshVersion)) status('Sharing saved and read back.');
+      if (sameView(refreshVersion)) sharingResult('Sharing saved and read back.');
     } catch (error) {
-      if (sameView(viewVersion)) status(error.message + ' Refresh before retrying; no automatic write retry.');
+      if (sameView(viewVersion)) sharingResult(error.message + ' Refresh before retrying; no automatic write retry.');
     } finally { busy = false; $('save').disabled = false; $('cancel').disabled = false; }
   });
   window.addEventListener('hashchange', () => detail(location.hash.slice(1)));
