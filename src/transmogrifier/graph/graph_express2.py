@@ -4690,6 +4690,7 @@ def _expand_unresolved_ast_parents(
                         self.visit(statement)
 
             visit_If = visit_Match
+            visit_Assign = visit_Match
 
             def visit_Call(self, node):
                 calls.append(node)

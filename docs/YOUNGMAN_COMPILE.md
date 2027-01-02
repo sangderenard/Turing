@@ -1176,7 +1176,7 @@ The read had a resident octet column but lacked its semantic class
 before the formal and slice were specialized. A scratch repair
 restores the four-byte recipe in the reduced case, then finds
 two competing length and capacity bindings on the one call frame.
-Fix commit `Carry linked byte columns and extents through native frames`.
+Fix commit `78dcdfe4`, `Carry linked byte columns and extents through native frames`.
 Publish the exact bytes field class from its declaration at the GetAttr
 that already has the bytes layout. The caller class supplies the exact
 formal class, and the existing slice rule gives that formal a read-only
@@ -1189,6 +1189,29 @@ refused the decode. The repair passed in 37.17 s on two hand-computed
 inputs with zero audit findings and no external slots. The repeat on
 the integrated seed uses `$s/prng-a11`. The final linked test and
 direct from_bytes slice test passed together in 37.52 s.
+
+The integrated seed retry a11 passed the w32 failures. After 210.405 s
+it refused a structural disagreement in ChaCha20.nonce. Both views have
+one int64 octet column. One has a fixed capacity and the other carries
+a dynamic heap owner. Read phases.log, stacks.log and traceback.txt.
+No artifact ran. The next seed repro isolates the sliced digest field.
+
+#### Full authored draw, defaults for absent keyword pops
+
+Fix commit `Project literal defaults from proven absent keyword pops`
+after `78dcdfe4`. A proved-absent key permits using the original pop's
+literal default when the intervening operations preserve that key.
+The assignment still owns the value and carries both the call proof
+and the authored default span. The builtin bool around a boolean
+default preserves the literal. A shadowed callable, a prior write or
+a supplied extra keyword keeps the authored pop.
+
+Run `py -3.11 -m pytest -q tests/test_keyword_pop.py`. The same focused
+assertion failed on the base with no literal for the enabled actual.
+All three checks passed after the repair in 28.25 s at the
+compilation-unit plan. False and None reach the ordinary call binding
+with their exact identities. The next full-draw stop remains resource
+entry, exit and cleanup for the class context.
 
 ### Stop 19, the nested centroid row index (open)
 

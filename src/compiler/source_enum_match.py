@@ -6,11 +6,14 @@ before the worklist closes. No Python equality or match guard is executed.
 """
 
 import ast
+import copy
 import inspect
 from enum import Enum
 
 from .ast_control_normalization import _rebound_names
-from .concordance_declarations import PURSUIT, SOURCE_ENUM_MATCH_ARM, SOURCE_KEYWORD_MEMBERSHIP_ARM
+from .concordance_declarations import (
+    PURSUIT, SOURCE_ENUM_MATCH_ARM, SOURCE_KEYWORD_MEMBERSHIP_ARM, SOURCE_KEYWORD_POP_DEFAULT,
+)
 from .identity_concordance import Derived, Mode, current_identity_book
 
 
@@ -152,8 +155,35 @@ def _preserved_key(definition, guard, name, key, bindings):
     return None
 
 
+def _literal_pop(statement, name, bindings, rebound):
+    """Recognize only a direct private dict.pop, optionally under builtin bool."""
+    if (len(statement.targets) != 1 or not isinstance(statement.targets[0], ast.Name)
+            or statement.targets[0].id == name or not isinstance(statement.value, ast.Call)):
+        return None
+    pop = statement.value
+    if isinstance(pop.func, ast.Name):
+        # random_tensor applies bool to the default False. Only an exact
+        # bool input makes this projection the identity. A rebound name
+        # or another default leaves the authored call in place.
+        if (pop.func.id in rebound or bindings.get(pop.func.id) is not bool
+                or len(pop.args) != 1 or pop.keywords or not isinstance(pop.args[0], ast.Call)):
+            return None
+        pop = pop.args[0]
+    if not (isinstance(pop.func, ast.Attribute) and isinstance(pop.func.value, ast.Name)
+            and pop.func.value.id == name
+            and inspect.getattr_static(dict, pop.func.attr, None) is dict.pop
+            and len(pop.args) == 2 and not pop.keywords
+            and isinstance(pop.args[0], ast.Constant) and type(pop.args[0].value) is str
+            and isinstance(pop.args[1], ast.Constant)):
+        return None
+    if pop is not statement.value and type(pop.args[1].value) is not bool:
+        return None
+    return pop
+
+
 def arm_demands(definition, callee_bindings, call, owner, bindings, target):
     """Only explicit calls can prove the complete set of keyword names."""
+    from ..common.tensors.topological_reducer import _static_symbol_definition_cell
     from ..transmogrifier.graph.graph_express2 import (
         ingest_callable_signature_by_reference, post_source_span,
     )
@@ -169,38 +199,70 @@ def arm_demands(definition, callee_bindings, call, owner, bindings, target):
     names = {item.arg: item.value for item in call.keywords}
     if len(names) != len(call.keywords):
         return proofs
+    signature = None
+    rebound = _rebound_names(definition)
+    # Source lookup may still hold a global with the spelling of a local
+    # parameter or assignment. It does not prove a call through that local.
+    shadowed = any(isinstance(item, ast.Name) and item.id in _rebound_names(owner)
+                   for item in ast.walk(call.func))
     for guard in definition.body:
-        if not isinstance(guard, ast.If):
+        pop = None
+        if isinstance(guard, ast.If):
+            test = guard.test
+            if not (isinstance(test, ast.Compare) and len(test.ops) == 1
+                    and isinstance(test.ops[0], (ast.In, ast.NotIn))
+                    and isinstance(test.left, ast.Constant) and type(test.left.value) is str
+                    and isinstance(test.comparators[0], ast.Name)
+                    and test.comparators[0].id == formal.arg):
+                continue
+            key = test.left.value
+        elif isinstance(guard, ast.Assign) and not shadowed:
+            pop = _literal_pop(guard, formal.arg, callee_bindings, rebound)
+            if pop is None:
+                continue
+            key = pop.args[0].value
+        else:
             continue
-        test = guard.test
-        if not (isinstance(test, ast.Compare) and len(test.ops) == 1
-                and isinstance(test.ops[0], (ast.In, ast.NotIn))
-                and isinstance(test.left, ast.Constant) and type(test.left.value) is str
-                and isinstance(test.comparators[0], ast.Name)
-                and test.comparators[0].id == formal.arg):
-            continue
-        key = test.left.value
         path = _preserved_key(definition, guard, formal.arg, key, callee_bindings)
         if path is None:
             continue
-        signature = ingest_callable_signature_by_reference(target)
         if signature is None:
-            continue
-        try:
-            actuals = inspect.signature(target).bind(*call.args, **names)
-        except (TypeError, ValueError):
-            continue
-        keys = tuple(actuals.arguments.get(formal.arg, ()))
+            signature = ingest_callable_signature_by_reference(target)
+            if signature is None:
+                break
+            try:
+                actuals = inspect.signature(target).bind(*call.args, **names)
+            except (TypeError, ValueError):
+                break
+            keys = tuple(actuals.arguments.get(formal.arg, ()))
         present = key in keys
-        take_body = present if isinstance(test.ops[0], ast.In) else not present
+        if pop is not None and present:
+            continue
         original = post_source_span(definition, guard, stage=PURSUIT)
         demand = post_source_span(owner, call, stage=PURSUIT)
         cells = (original, demand, signature, post_source_span(definition, formal, stage=PURSUIT),
                  *(post_source_span(owner, kw, stage=PURSUIT) for kw in call.keywords), *path)
+        if pop is None:
+            take_body = present if isinstance(test.ops[0], ast.In) else not present
+            page = SOURCE_KEYWORD_MEMBERSHIP_ARM
+            fact = (0 if take_body else 1, keys)
+        else:
+            # An absent key makes the pop a non-mutating lookup of its
+            # authored default. Keep a separate proof for each occurrence.
+            default = post_source_span(definition, pop.args[1], stage=PURSUIT)
+            cells += (post_source_span(definition, pop, stage=PURSUIT),
+                      post_source_span(definition, pop.args[0], stage=PURSUIT),
+                      default, _static_symbol_definition_cell(dict.pop))
+            wrapper = None
+            if pop is not guard.value:
+                wrapper = _static_symbol_definition_cell(bool)
+                cells += (wrapper, post_source_span(definition, guard.value, stage=PURSUIT))
+            page = SOURCE_KEYWORD_POP_DEFAULT
+            fact = (key, keys, default, wrapper)
         if None in cells:
             continue
         proofs[guard] = current_identity_book().post(
-            SOURCE_KEYWORD_MEMBERSHIP_ARM, (original, demand), (0 if take_body else 1, keys),
+            page, (original, demand), fact,
             stage=PURSUIT, mode=Mode.CONCORD, provenance=Derived(tuple(dict.fromkeys(cells))),
         )
     return proofs
@@ -210,14 +272,22 @@ def selection_key(ref):
     fact = current_identity_book().page(ref.page).cell(ref.row, ref.column)
     # Enum aliases may select the same arm. A keyword proof requires all
     # callers to agree on the complete pack of names, including their order.
-    return fact if ref.page == SOURCE_KEYWORD_MEMBERSHIP_ARM else fact[:1]
+    return fact[:1] if ref.page == SOURCE_ENUM_MATCH_ARM else fact
 
 
 def selected_statements(statement, proofs):
     selections = {selection_key(ref) for ref in proofs}
     if len(selections) != 1:
         raise ValueError("conflicting arm selections in a single pursued body")
-    position = selections.pop()[0]
+    selection = selections.pop()
+    if isinstance(statement, ast.Assign):
+        # Keep the original tree available for a later disagreeing caller.
+        _, _, _, wrapper = selection
+        pop = statement.value if wrapper is None else statement.value.args[0]
+        projected = copy.copy(statement)
+        projected.value = pop.args[1]
+        return (projected,)
+    position = selection[0]
     if isinstance(statement, ast.If):
         return (statement.body, statement.orelse)[position]
     return statement.cases[position].body
@@ -229,6 +299,15 @@ def finish_matches(definition, decisions):
 
     for match, cells in decisions.items():
         selected = selected_statements(match, cells)
+        if isinstance(match, ast.Assign):
+            # The default now occupies the call's source path. Revise that
+            # path before literal ingestion and retain the assignment itself.
+            match.value = selected[0].value
+            literal = post_source_span(definition, match.value, stage=PURSUIT, source_cells=cells)
+            assignment = post_source_span(definition, match, stage=PURSUIT,
+                                          source_cells=(*cells, literal))
+            post_source_span(definition, definition, stage=PURSUIT, source_cells=(assignment,))
+            continue
         before = tuple(post_source_span(definition, stmt, stage=PURSUIT)
                        for stmt in selected)
         index = definition.body.index(match)
