@@ -405,7 +405,7 @@ class _ContextInliner(ast.NodeTransformer):
     def _bind(self, definition: ast.FunctionDef, call: ast.Call,
               setup: list[ast.stmt], yielded: ast.expr | None,
               success: list[ast.stmt], cleanup: list[ast.stmt],
-              epilogue: list[ast.stmt]):
+              epilogue: list[ast.stmt], *, capture_receiver=False):
         """Both halves, in ONE renaming scope, parameters bound by assignment.
 
         The halves must share a scope: the set-up's temporary is what the
@@ -448,10 +448,12 @@ class _ContextInliner(ast.NodeTransformer):
                 kept.append(Rebind().visit(copy.deepcopy(statement)))
             return kept
 
+        # A class manager moves its constructor into the receiver binding.
+        # Preserve the original Call and its pursued operand occurrences.
         binding = [
             ast.Assign(targets=[ast.Name(id=tag + name, ctx=ast.Store())],
-                       value=copy.deepcopy(value))
-            for name, value in zip(parameters, call.args)
+                       value=value if capture_receiver else copy.deepcopy(value))
+            for name, value in zip(parameters, (call,) if capture_receiver else call.args)
         ]
         rebound_yield = (
             ast.Constant(value=None)

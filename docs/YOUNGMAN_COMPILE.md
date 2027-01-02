@@ -1198,7 +1198,7 @@ No artifact ran. The next seed repro isolates the sliced digest field.
 
 #### Full authored draw, defaults for absent keyword pops
 
-Fix commit `Project literal defaults from proven absent keyword pops`
+Fix commit `e273c960a`, `Project literal defaults from proven absent keyword pops`
 after `78dcdfe4`. A proved-absent key permits using the original pop's
 literal default when the intervening operations preserve that key.
 The assignment still owns the value and carries both the call proof
@@ -1212,6 +1212,25 @@ All three checks passed after the repair in 28.25 s at the
 compilation-unit plan. False and None reach the ordinary call binding
 with their exact identities. The next full-draw stop remains resource
 entry, exit and cleanup for the class context.
+
+#### Full authored draw, implicit class context methods
+
+Fix commit `Concord exact class contexts through existing protected cleanup`.
+The focused fixture imports the same _CreationTapeCtx under an alias.
+On the base it refuses its With with missing native resource topology.
+Source discovery reached the constructor but found no ordinary Call
+for the implicit entry and exit methods.
+
+Admit the exact class and method declarations and use the existing
+context inliner and exception control. The constructor is evaluated
+once before protected execution. The exit may not observe the exception
+parameters or suppress an exception in this path. Both those cases
+retain the general resource demand.
+
+Run `py -3.11 -m pytest -q tests/test_class_context_ingestion.py`.
+All three tests passed in 71.53 s at the compilation-unit plan.
+This does not establish a native timing. The next attempt of the full
+draw is `$s/prng-full-context1`.
 
 ### Stop 19, the nested centroid row index (open)
 
