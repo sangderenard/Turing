@@ -997,6 +997,11 @@ SOURCE_PURSUIT_ACTIVATION = declare_page("source_pursuit_activation_concordance"
 SOURCE_ENUM_MATCH_ARM = declare_page("source_enum_match_arm", (
     RowField("match", K.PAGE_REF), RowField("call", K.PAGE_REF),
 ), tuple)
+# A private **kwargs membership predicate at one source call. Fact:
+# (selected arm, ordered keyword names bound to the variadic formal).
+SOURCE_KEYWORD_MEMBERSHIP_ARM = declare_page("source_keyword_membership_arm", (
+    RowField("guard", K.PAGE_REF), RowField("call", K.PAGE_REF),
+), tuple)
 SOURCE_BOUND_FIELD_METHOD = declare_page("source_bound_field_method", (
     RowField("owner", K.NAME), RowField("field", K.NAME),
 ), tuple)

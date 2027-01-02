@@ -42,11 +42,11 @@ def _receiver(call, owner, scope, decisions):
         return None
     # The worklist is still open. Read the same arm receipts as lexical
     # call pursuit, leaving the authored match intact for later callers.
-    from .source_enum_match import selected_position
+    from .source_enum_match import selected_statements
 
     nodes = tuple(
         node for statement in owner.body
-        for root in (statement.cases[selected_position(decisions[statement])].body
+        for root in (selected_statements(statement, decisions[statement])
                      if statement in decisions else (statement,))
         for node in ast.walk(root)
     )
