@@ -826,7 +826,8 @@ def _package_compute(rack, out, programs, ray_receipt, add, quoted, inventory_pa
             continue
         phong = machine["name"] == "phong-renderer"
         chip = next(chip for chip in chips if chip["name"] == ("shade" if phong else "native"))
-        add("map_compute_board", quoted(placement), quoted(chip["source"]))
+        supply = ("mains",) if placement in rack.get("fabricated", ()) else ()
+        add("map_compute_board", quoted(placement), quoted(chip["source"]), *supply)
         # A board of programmed row chips on the machine (the Phong renderer's still spool): its chips' rows, in stack order.
         for card in machine["boards"]:
             if card["name"] == "still_spool":
@@ -1054,6 +1055,53 @@ def _package_render_timing(data, out, add, quoted):
         product, _ = timing_card.build(card, staging, installed=True)
         destination = _stage_law_table(Path(product["table"]), out / "render-timing")
     add("map_render_timing", quoted(timing["card"]), quoted(destination.relative_to(out).as_posix()))
+
+
+def _package_render_cables(data, camera, phong, add, quoted):
+    """Lay the seated camera fibers and the Phong chassis's timing ribbon."""
+    timing = data.get("render_timing", {})
+    card = timing.get("card")
+    status = "bytes 8 slots 2 type abstract-tensor dtype 16 medium fiber"
+    orders = "bytes 40 slots 4 medium fiber"
+    ribbon = "bytes 40 slots 4 medium ribbon"
+    if frame_link := timing.get("frame_link"):
+        camera_body = camera.removesuffix(".main")
+        phong_body = phong.removesuffix(".main")
+        fiber = {part["jacket"].rpartition("/")[2]: part for part in data["fiber_backbone"]}
+        leads = {part["part"]: part for part in data["inventory_parts"] if part.get("lead")}
+        for name, output_pin, sink, input_pin, suffix, size, data_type in (
+                ("camera_status", "status", phong, "camera", "camera.flange", 8, " type abstract-tensor dtype 16"),
+                ("frame_orders", "frame_orders", card, "request", "render_request.flange", 40, "")):
+            line = fiber.get(name, {})
+            jacket = line.get("jacket", "")
+            plug = jacket + ".tx"
+            policy = line.get("fifo", {})
+            members = leads.get(plug, {}).get("members", ())
+            if (line.get("from") != f"{camera_body}.{output_pin}.flange" or
+                    line.get("to") != f"{phong_body}.{suffix}" or
+                    line.get("transport") != "nodus-fifo" or
+                    jacket not in members or jacket + ".rx" not in members or
+                    policy.get("keep") != 0 or policy.get("slots", 0) < 1):
+                raise ValueError(f"Render cable {name} needs its fitted LC plugs and FIFO")
+            add("map_view_fiber", quoted(name), quoted(plug), policy["slots"], policy["keep"])
+            _cable(add, quoted, camera, output_pin, sink, input_pin,
+                   f"bytes {size} slots {policy['slots']}{data_type} medium fiber", name)
+        if (frame_link.get("from") != f"{card}.J_IO" or
+                frame_link.get("to") != f"{phong_body}.frame_header" or
+                frame_link.get("transport") != "ribbon" or
+                frame_link.get("jacket") != f"{phong_body}.frame_ribbon.run_0" or
+                (policy := frame_link.get("fifo", {})).get("keep") != 0 or policy.get("slots", 0) < 1):
+            raise ValueError("The render timing card's ribbon must terminate at the Phong frame input")
+        _cable(add, quoted, card, "frame", phong, "frame",
+               f"bytes 40 slots {policy['slots']} medium ribbon")
+        return
+    # Retain the routes in property manifests exported before the harness was fitted.
+    _cable(add, quoted, camera, "status", phong, "camera", status)
+    if card:
+        _cable(add, quoted, camera, "frame_orders", card, "request", orders)
+        _cable(add, quoted, card, "frame", phong, "frame", ribbon)
+    else:
+        _cable(add, quoted, camera, "frame_orders", phong, "frame", orders)
 
 
 def _package_tone_tables(data, out, table, add, quoted):
@@ -1759,6 +1807,10 @@ def lower_property(manifest: Path, assets_dir: Path, out: Path, *,
             table["data"].extend(other["data"][source*stride:(source+1)*stride])
             table["records"]+=1
     out.mkdir(parents=True, exist_ok=True)
+    if fabricated := data.get("fabricated_boards"):
+        (out / "fabricated-boards.json").write_text(
+            json.dumps(fabricated, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+        )
     if data.get("house_plan") == "house-plan.json":
         source = manifest.parent / "house-plan.json"
         if source != out / source.name:
@@ -2603,17 +2655,7 @@ void main() {""")
                 view_fiber("phong_view", camera, "phong", renderer, "view")
                 view_fiber("phong_studio_view", camera, "phong_studio", renderer, "studio_view")   # the studio head's feed
                 view_fiber("phong_importance", camera, "phong_importance", renderer, "importance")
-                # The camera's status to the Phong board's camera input (machines/phong_board.cpp's state pins).
-                _cable(add, quoted, places[camera], "status", places[renderer], "camera",
-                       "bytes 8 slots 2 type abstract-tensor dtype 16 medium fiber")
-                # The camera's frame orders (machines/timing_gates.h FrameRequest, 5 doubles): through the render
-                # timing card when one is fitted, which lets frames through to the board's frame pin, else straight in.
-                orders = "bytes 40 slots 4 medium fiber"
-                if card := data.get("render_timing", {}).get("card"):
-                    _cable(add, quoted, places[camera], "frame_orders", card, "request", orders)
-                    _cable(add, quoted, card, "frame", places[renderer], "frame", "bytes 40 slots 4 medium ribbon")
-                else:
-                    _cable(add, quoted, places[camera], "frame_orders", places[renderer], "frame", orders)
+                _package_render_cables(data, places[camera], places[renderer], add, quoted)
                 add("map_compute_phong_glyphs", *phong_glyphs)
                 images = [(route, endpoint) for route in data.get("rest_routes", ())
                           for endpoint in route["manifest"]["endpoints"]
@@ -2949,6 +2991,21 @@ void main() {""")
                     pose = owners[pointer] = next_pose
                     next_pose += 1
                 add("light_panel_pose",pose,quoted(control["action"]),*control["center"],*control["normal"])
+    layers = list(data.get("work_photo_selectors", ()))
+    if data.get("compute_rack") and data.get("faceplates"):
+        engine = Path(os.environ.get("ENGINE_TOY_ROOT", Path(__file__).resolve().parents[3] / "engine_toy"))
+        sys.path.insert(0, str(engine))
+        try:
+            from rack_photo_regions import panel_layers
+            layers.extend(panel_layers(data, {layer["layer"] for layer in layers}))
+        finally:
+            sys.path.pop(0)
+    for layer in layers:
+        name, pose = quoted(layer["layer"]), owners[layer["pointer"]]
+        add("map_photo_state", quoted(layer["board"]), name, quoted(layer["field"]),
+            layer.get("kind", "switch"), layer.get("step", 1), len(layer["poses"]), layer.get("initial", 0))
+        for key, matrix in enumerate(layer["poses"]):
+            add("map_photo_key", name, key, *layer["center"], *layer["half"], 1, pose, *matrix)
     if tone_table:
         for segment in data.get("tone_segments", ()):
             part = segment["part"]
@@ -3499,6 +3556,8 @@ void main() {""")
                 values = [card["title"], card["identity"], card["room"], card["drawing"], *details]
                 stream.write(" ".join(quoted(value) for value in values) + "\n")
     _package_face_controls(data.get("faceplates", {}), shifted_controls, retrofit_controls, add, quoted)
+    from .abstract_ui_terminal import package_terminals
+    package_terminals(data, add, quoted)
     write_faceplate_cache(data,out/"faceplates.json")
     if monitor := data.get("map_display"):
         add("monitor", material_ids["display_screen"], *monitor["pixels"], *monitor["center"],
